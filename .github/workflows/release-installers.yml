@@ -8,10 +8,22 @@ on:
         type: string
         default: ''
       install-source:
-        description: Check direct DMG startup or installation through the official Homebrew tap.
+        description: Check direct startup, the official tap, or a staged cask.
         type: choice
-        options: [dmg, homebrew]
+        options: [dmg, homebrew, homebrew-candidate]
         default: dmg
+      candidate-version:
+        description: Exact version in the private release for a staged cask check.
+        type: string
+        default: ''
+      candidate-cask-sha256:
+        description: SHA-256 of the staged cask recipe.
+        type: string
+        default: ''
+      candidate-cask-base64:
+        description: Base64 of the staged cask recipe.
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -27,11 +39,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
+        include: >-
+          ${{ fromJSON(inputs.install-source == 'homebrew-candidate'
+            && '[{"arch":"arm64","runner":"macos-15"}]'
+            || '[{"arch":"arm64","runner":"macos-15"},{"arch":"x86_64","runner":"macos-15-intel"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     env:
@@ -42,6 +53,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ inputs.release-id }}
+          CANDIDATE_VERSION: ${{ inputs.candidate-version }}
+          CANDIDATE_CASK_SHA256: ${{ inputs.candidate-cask-sha256 }}
+          CANDIDATE_CASK_BASE64: ${{ inputs.candidate-cask-base64 }}
         run: |
           test "$(uname -m)" = "$TRAVERSE_ARCH"
           os="$(sw_vers -productVersion)"
@@ -51,7 +65,21 @@ jobs:
           dir="$RUNNER_TEMP/traverse-release-smoke"
           mkdir -m 700 "$dir"
           gh api "repos/$GITHUB_REPOSITORY/releases/$release" > "$dir/release.json"
-          version="$(jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$")) | ltrimstr("v")' "$dir/release.json")"
+          if [[ "$INSTALL_SOURCE" == homebrew-candidate ]]; then
+            [[ "$release" != latest && "$CANDIDATE_VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            [[ "$CANDIDATE_CASK_SHA256" =~ ^[a-f0-9]{64}$ ]]
+            (( ${#CANDIDATE_CASK_BASE64} <= 4096 ))
+            [[ "$CANDIDATE_CASK_BASE64" =~ ^[A-Za-z0-9+/=]+$ ]]
+            jq -e --arg tag "v$CANDIDATE_VERSION" '
+              (.prerelease | not) and (.draft or (.tag_name == $tag and .immutable))
+            ' "$dir/release.json" >/dev/null
+            version="$CANDIDATE_VERSION"
+            printf '%s' "$CANDIDATE_CASK_BASE64" | /usr/bin/base64 -D > "$dir/traverse.rb"
+            printf '%s  %s\n' "$CANDIDATE_CASK_SHA256" "$dir/traverse.rb" | shasum -a 256 --check
+          else
+            version="$(jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$")) | ltrimstr("v")' "$dir/release.json")"
+          fi
+          printf '%s\n' "$version" > "$dir/version.txt"
           jq -e --arg arch "$TRAVERSE_ARCH" --arg version "$version" '
             [.assets[] | select(.state == "uploaded" and
               (.name | startswith("Traverse-" + $version + "-")) and
@@ -69,18 +97,35 @@ jobs:
         run: |
           dir="$RUNNER_TEMP/traverse-release-smoke"
           image="$dir/Traverse.dmg"
-          version="$(jq -r '.tag_name | ltrimstr("v")' "$dir/release.json")"
+          version="$(cat "$dir/version.txt")"
           name="$(jq -r '.name' "$dir/asset.json")"
           build="${name#"Traverse-$version-"}"
           build="${build%"-$TRAVERSE_ARCH.dmg"}"
           [[ "$build" =~ ^[1-9][0-9]{0,9}$ ]]
           digest="$(jq -er '.digest | ltrimstr("sha256:")' "$dir/asset.json")"
           mkdir "$dir/Applications"
-          if [[ "$INSTALL_SOURCE" == homebrew ]]; then
+          if [[ "$INSTALL_SOURCE" == homebrew* ]]; then
             export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_INSTALL_CLEANUP=1
             export HOMEBREW_CACHE="$dir/brew-cache" XDG_CONFIG_HOME="$dir/brew-config"
-            cask=respawn-studios/tap/traverse
-            brew tap respawn-studios/tap
+            if [[ "$INSTALL_SOURCE" == homebrew-candidate ]]; then
+              export HOMEBREW_NO_INSTALL_FROM_API=1 HOMEBREW_NO_CONFIG_ENV=1 HOMEBREW_TEMP="$dir"
+              cask=respawn-release/check/traverse
+              tap="$(brew --repository)/Library/Taps/respawn-release/homebrew-check"
+              test ! -e "$tap"
+              mkdir -p "$tap/Casks"
+              cp "$dir/traverse.rb" "$tap/Casks/traverse.rb"
+              git -C "$tap" init -q
+              git -C "$tap" add Casks/traverse.rb
+              git -C "$tap" -c user.name='Release CI' -c user.email='release-ci@example.invalid' \
+                commit -qm 'Stage the exact checked cask'
+              cached="$(brew --cache --cask "$cask")"
+              [[ "$cached" == "$HOMEBREW_CACHE/downloads/"* && ! -e "$cached" ]]
+              mkdir -p "$HOMEBREW_CACHE/downloads"
+              cp "$image" "$cached"
+            else
+              cask=respawn-studios/tap/traverse
+              brew tap respawn-studios/tap
+            fi
             if brew help trust >/dev/null 2>&1; then brew trust --cask "$cask"; fi
             brew fetch --cask "$cask"
             image="$(brew --cache --cask "$cask")"
@@ -89,7 +134,7 @@ jobs:
           printf '%s  %s\n' "$digest" "$image" | shasum -a 256 --check
           xcrun stapler validate "$image"
           app="$dir/Applications/Traverse.app"
-          if [[ "$INSTALL_SOURCE" == homebrew ]]; then
+          if [[ "$INSTALL_SOURCE" == homebrew* ]]; then
             brew install --cask --appdir="$dir/Applications" "$cask"
             brew list --cask "$cask" >/dev/null
           else
