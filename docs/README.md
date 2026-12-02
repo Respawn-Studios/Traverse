@@ -6,6 +6,8 @@ notes are nearby when you want to look under the hood.
 
 ## Use Traverse
 
+- [Traverse 0.5.0 guide](guides/traverse-0.5.md) covers the public direct edition,
+  with steps for the new workspace, connection, editor and storage features.
 - [Feature guide](guides/features.md): panes, file operations, archives, editing,
   servers, storage analysis and drive tools.
 - [Wiki walkthroughs](https://github.com/Respawn-Studios/Traverse/wiki): practical steps for everyday tasks.

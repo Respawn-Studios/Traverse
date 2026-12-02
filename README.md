@@ -41,6 +41,7 @@
 
 <p align="center">
   <a href="https://github.com/Respawn-Studios/Traverse/releases">Releases</a> ·
+  <a href="docs/guides/traverse-0.5.md">0.5.0 guide</a> ·
   <a href="docs/guides/features.md">Feature guide</a> ·
   <a href="https://github.com/Respawn-Studios/Traverse/wiki">Wiki</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
@@ -59,6 +60,25 @@
     <tr><td align="center"><a href="https://github.com/Respawn-Studios/Traverse/releases">Downloads and release notes</a></td><td align="center"><a href="CONTRIBUTING.md">Build it yourself</a></td></tr>
   </tbody>
 </table>
+
+## What’s new in 0.5.0
+
+- **Connections in one place.** Open **This Mac → Network Storage** to add an
+  SMB or SFTP server, open iCloud Drive on your Mac, or choose a synced Google
+  Drive, OneDrive, Dropbox or other supported folder.
+- **A workspace that adapts.** Drive cards reflow as panes and the sidebar
+  resize. Search keeps its scope visible, and the Git footer can show the
+  staged count. Branch comparison has a searchable chooser.
+- **More files you can recognize and edit.** Preview detects supported
+  extensionless files by their headers. The editor recognizes more text
+  formats, searches them with **Find in Project**, and can suggest an
+  extension when you save a new copy.
+- **Quieter recovery and clearer storage history.** Dismiss eligible
+  reminders while keeping operation records. Compare saved scans, filter by
+  minimum size and copy the recorded changes or breakdown.
+
+The [0.5.0 guide](docs/guides/traverse-0.5.md) walks through the public features,
+including which cloud actions require a configured Preview build.
 
 ## Make room for your files
 
@@ -80,8 +100,8 @@
 ## Get everyday file work done
 
 - **Cut, Copy and Paste in plain sight.** Use the toolbar, menus, context actions
-  or keyboard. Create folders and text files, duplicate items, or put a selection
-  into a new folder.
+  or keyboard. Create folders or choose **New File** to enter a name with any
+  extension, duplicate items, or put a selection into a new folder.
 - **Rename with a preview.** Add text, replace text or number a batch of names.
   Review the Before/After list before applying the change.
 - **Choose what happens at a collision.** Skip or Keep Both, with explicit Replace
@@ -128,7 +148,7 @@
 
 [Editor behavior and saved versions](docs/guides/features.md#text-editor)
 
-## Bring your servers into the workspace
+## Bring network storage into the workspace
 
 - **SFTP and SMB alongside local folders.** Browse, inspect properties and use
   supported file, group and folder transfers and server actions.
@@ -138,15 +158,19 @@
 - **Keep SSH setup explicit.** Select keys and OpenSSH user certificates, retain
   their access when requested, and reread a refreshed certificate on reconnect.
   Remembered servers and saved passwords remain separate choices.
+- **Open your Mac's synced drives.** Choose a supported folder in Network
+  Storage and remember it by name. macOS or the installed provider manages
+  sync and online-only files. Direct provider sign-in is in private testing.
 
-[Connections, reconnect and transfer scope](docs/guides/features.md#sftp-and-smb)
+[Connections and transfers](docs/guides/features.md#sftp-and-smb) · [Synced drives](docs/guides/traverse-0.5.md#open-cloud-storage-already-on-your-mac)
 
 ## See where your storage goes
 
 - **Understand folder usage.** View charts, largest files and type/purpose
   breakdowns from filesystem metadata. Compare logical and allocated size.
-- **Keep analyses across launches.** Reopen dated results without another scan,
-  refresh eligible changed folders, or request a full scan when you want one.
+- **Keep analyses across launches.** Reopen dated results without another scan.
+  A compatible refresh can compare the updated measurement with its saved
+  predecessor.
 - **Inspect drives.** View device and volume information, read SMART data on
   supported hardware, or run an explicit verified file benchmark in a folder
   you choose. Supported internal health monitoring is opt-in.
@@ -195,9 +219,10 @@ If Homebrew asks for permission to load the cask, run
 then run the install command again.
 
 Requires macOS 15 or later. Choose the Apple Silicon or Intel download, or let
-Homebrew pick for you. The signed 0.4.0 installers passed startup and quit checks
-on native Apple Silicon and Intel macOS 15 runners. We'd love to hear how
-Traverse runs on your own Intel Mac. [Installer checks](https://github.com/Respawn-Studios/Traverse/actions/runs/44879475010)
+Homebrew pick the installer for the cask's published version. Use the release
+DMG if you need a version the cask does not yet offer. The 0.5.0 installers
+passed startup and quit checks on native Apple Silicon and Intel macOS 15
+runners. [Installer checks](https://github.com/Respawn-Studios/Traverse/actions/runs/46891146676)
 
 Coming from a private beta? Finish pending operations there and quit it before
 installing. The direct edition keeps its settings and recovery records in a

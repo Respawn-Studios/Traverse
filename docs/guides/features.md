@@ -1,9 +1,10 @@
 # Using Traverse
 
 Traverse is a Mac file explorer for Apple Silicon and Intel with macOS 15 or
-later. This guide describes current source; a downloaded release
-has its own feature set in its release notes. Start with the
-[main README](../../README.md) for downloads, setup and community links.
+later. This guide describes current source across public, Preview and
+Development editions. For features in the public direct build, start with the
+[Traverse 0.5.0 guide](traverse-0.5.md). The [main README](../../README.md)
+links to downloads, setup and the community.
 
 ## Workspace and navigation
 
@@ -273,8 +274,8 @@ access, Traverse starts with its own folder picker. Choose **Use System
 Picker…** if you need macOS to grant folder access.
 Browse it like other folders with tabs, Back, Forward, and Search. It appears
 under **Locations** and **This Mac → Network Storage**. Choose **Remember
-access** in the picker to keep the drive and its name on this Mac. Traverse
-checks its folder when you open the drive or switch back to its tab. Inside
+folder access** in the picker to keep the drive and its name on this Mac.
+Traverse checks its folder when you open the drive or switch back to its tab. Inside
 that tab, the address bar starts at the named drive. Click an ancestor
 breadcrumb to go directly there while keeping the chosen drive context.
 If a remembered drive is temporarily unavailable when restoring **Last
@@ -287,8 +288,9 @@ shortcut keeps the provider and its files as they are. Use **Settings →
 Permissions** to forget remembered folder access.
 Use **Hide Online-Only Files** in the tab’s filter menu to keep available
 files and folders in view. The filter stays with that folder visit.
-In a named synced drive, **File → Copy Available Text to Local Pane…**
-saves one available UTF-8 text file up to 64 KiB. **Copy Available File
+In a qualifying Preview or Development build, **File → Copy Available Text
+to Local Pane…** from a named synced drive saves one available UTF-8 text
+file up to 64 KiB. **Copy Available File
 to Local Pane…** saves the data from one available PNG, JPEG or PDF up to
 16 MiB. Use the pane divider or drag the selected file onto the ordinary
 local pane in the same window to open the same Copy review. Choose a
@@ -306,6 +308,12 @@ Use the Proton Drive or Custom Synced Folder entries for other installed
 sync apps. macOS and the provider’s app handle sync for these connections.
 
 #### Direct connections
+
+The signed public 0.5.0 download offers the synced-drive workflows above.
+It does not offer direct provider sign-in. The following sections describe
+provider capabilities in separately configured Preview and Development
+builds. Individual read and write actions depend on the build, connection
+and selected item. [Public 0.5.0 cloud workflows](traverse-0.5.md#open-cloud-storage-already-on-your-mac)
 
 Direct Google Drive and personal OneDrive sign-in are available in local
 builds configured for those providers. **Synced Folders** opens iCloud Drive,
