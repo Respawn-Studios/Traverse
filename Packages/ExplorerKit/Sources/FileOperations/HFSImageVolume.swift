@@ -203,11 +203,14 @@ package struct HFSImageVolume {
         for offset in stride(from: 12, through: 24, by: 4) { folder.writeBigEndian(date, at: offset) }
         folder.writeBigEndian(UInt16(S_IFDIR | 0o755), at: 42)
 
-        let records = [
-            catalogKey(parent: parent, name: label) + folder,
+        var folderEntry = catalogKey(parent: parent, name: label)
+        folderEntry.append(folder)
+        var records = [
+            folderEntry,
             thread(id: root, parent: parent, name: label, type: 3)
-        ] + files.map { fileRecord($0, parent: root, date: date) }
-            + files.map { thread(id: $0.id, parent: root, name: $0.name, type: 4) }
+        ]
+        records.append(contentsOf: files.map { fileRecord($0, parent: root, date: date) })
+        records.append(contentsOf: files.map { thread(id: $0.id, parent: root, name: $0.name, type: 4) })
         var node = Data(count: blockBytes)
         node[8] = 0xff // BTLeafNode
         node[9] = 1
@@ -241,7 +244,9 @@ package struct HFSImageVolume {
             record.writeBigEndian(UInt32(file.firstBlock), at: dataFork + 16)
             record.writeBigEndian(UInt32(file.blocks), at: dataFork + 20)
         }
-        return catalogKey(parent: parent, name: file.name) + record
+        var entry = catalogKey(parent: parent, name: file.name)
+        entry.append(record)
+        return entry
     }
 
     private static func thread(id: UInt32, parent: UInt32, name: [UInt16], type: UInt16) -> Data {
@@ -249,7 +254,9 @@ package struct HFSImageVolume {
         record.writeBigEndian(type, at: 0)
         record.writeBigEndian(parent, at: 4)
         writeName(name, in: &record, at: 8)
-        return catalogKey(parent: id, name: []) + record
+        var entry = catalogKey(parent: id, name: [])
+        entry.append(record)
+        return entry
     }
 
     private static func catalogKey(parent: UInt32, name: [UInt16]) -> Data {

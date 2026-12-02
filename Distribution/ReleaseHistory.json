@@ -3,7 +3,7 @@
   "releases": [
     {
       "version": "0.5.0",
-      "build": 133,
+      "build": 134,
       "state": "published",
       "date": "2026-12-02",
       "title": "A clearer workspace and broader file previews",

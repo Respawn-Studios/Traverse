@@ -23,7 +23,7 @@ struct TraverseReleaseNote: Identifiable, Sendable {
 
 enum TraverseReleaseNotes {
     static let all: [TraverseReleaseNote] = [
-        .init(version: "0.5.0", build: 133, state: .published, era: .current,
+        .init(version: "0.5.0", build: 134, state: .published, era: .current,
               date: "2026-12-02", title: "A clearer workspace and broader file previews",
               summary: "Find network connections in one place, recognize more files without extensions, and see what changed in a more readable release history.", sections: [
                 .init(title: "Workspace and connections", changes: [
