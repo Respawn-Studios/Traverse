@@ -1,0 +1,50 @@
+name: Focused ExplorerKit test on macOS 15
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Swift test or suite name
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  apple-silicon:
+    runs-on: macos-15
+    timeout-minutes: 80
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      TRAVERSE_TEST_NAME: ${{ inputs.test }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the selected test on Apple Silicon
+        id: test
+        run: |
+          [[ "$TRAVERSE_TEST_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]{0,127}$ ]]
+          test "$(uname -m)" = arm64
+          version="$(sw_vers -productVersion)"
+          test "${version%%.*}" = 15
+          xcodebuild -version
+          python3 -B tools/dev.py test --serial --filter "$TRAVERSE_TEST_NAME"
+      - name: Capture the failing thread for an unexpected signal
+        if: ${{ failure() && steps.test.conclusion == 'failure' }}
+        timeout-minutes: 5
+        run: |
+          if ! /usr/bin/grep -q 'Exited with unexpected signal code' .build/logs/test-*.log; then
+            exit 0
+          fi
+          binary="$(find "$PWD/.build/swift-tests" -type f -path '*/Contents/MacOS/ExplorerKitPackageTests' -print -quit)"
+          helper="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain/usr/libexec/swift/pm/swiftpm-testing-helper"
+          test -f "$binary"
+          test -x "$helper"
+          platform="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer"
+          export TMPDIR="$PWD/.build/tmp/"
+          export MAC_EXPLORER_TEST_ROOT="$PWD/.build/test-fixtures"
+          xcrun lldb --batch -o "settings set target.env-vars \"DYLD_FRAMEWORK_PATH=$platform/Library/Frameworks\" \"DYLD_LIBRARY_PATH=$platform/usr/lib\"" \
+            -o run -k 'thread backtrace -c 32' -- "$helper" --test-bundle-path "$binary" \
+            --testing-library swift-testing --no-parallel --filter "$TRAVERSE_TEST_NAME"
