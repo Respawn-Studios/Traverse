@@ -59,7 +59,7 @@ jobs:
             build-arch: x86_64
             developer-dir: /Applications/Xcode_27.2.app/Contents/Developer
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.build-arch != '' && 90 || 55 }}
     env:
       DEVELOPER_DIR: ${{ matrix.developer-dir }}
       TRAVERSE_CI_HOST: ${{ matrix.host-arch }}
@@ -107,6 +107,12 @@ jobs:
           /usr/bin/grep -m 1 -B 4 -A 28 '^Stack dump:' .build/logs/build-*.log | cut -c1-1400 || true
       - name: Run ExplorerKit tests
         if: matrix.test-packages
+        id: packages
         env:
           TRAVERSE_TEST_HOSTED_INTEL_SEQUOIA: ${{ matrix.os-major == '15' && matrix.host-arch == 'x86_64' && runner.environment == 'github-hosted' }}
         run: python3 -B tools/dev.py test --serial
+      - name: Show package test diagnostics
+        if: ${{ failure() && steps.packages.conclusion == 'failure' }}
+        run: |
+          /usr/bin/grep -m 24 -B 3 -A 3 -E '(^|[[:space:]])error:|recorded an issue| : XCTFail| : XCTAssert' .build/logs/test-*.log |
+            cut -c1-1000 || true
