@@ -2164,7 +2164,10 @@ struct RawDiskImageLayoutTests {
             case .hfsPlus, .hfsX: [0xaf]
             default: [0x83]
             }
-            #expect(Array(stride(from: 450, through: 498, by: 16).map { converted[$0] }.filter { $0 != 0 }) == types)
+            let typeOffsets = stride(from: 450, through: 498, by: 16)
+            let partitionTypes: [UInt8] = typeOffsets.map { converted[$0] }
+            let usedTypes = partitionTypes.filter { $0 != 0 }
+            #expect(usedTypes == types)
             if mode == .hfsPlus || mode == .hfsX {
                 #expect(result.partitions.first?.hfsVolumeHeader == source.partitions.first?.hfsVolumeHeader
                     && result.partitions.first?.hfsVolumeHeader?.format == (mode == .hfsX ? .hfsX : .hfsPlus))
@@ -7650,8 +7653,8 @@ struct RawDiskImageLayoutTests {
         let bytes = Self.apfsVolumeImage()
         let standalone = try Self.read(bytes)
         func uuid(_ byte: UInt8) -> UUID { .init(uuid: (byte, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) }
-        let expected = [
-            RawDiskImageLayout.Container.Volume(id: 0, name: "Checked Volume", uuid: uuid(2), role: .system, volumeGroup: uuid(8), caseSensitive: false,
+        let expected: [RawDiskImageLayout.Container.Volume] = [
+            .init(id: 0, name: "Checked Volume", uuid: uuid(2), role: .system, volumeGroup: uuid(8), caseSensitive: false,
                 encryptionFlags: nil, reportedFiles: 11, reportedSnapshots: 2,
                 space: .init(allocatedBytes: 7 * 4_096, reserveBytes: 3 * 4_096, quotaBytes: 12 * 4_096)),
             .init(id: 2, name: "Other Volume", uuid: uuid(3), role: .data, volumeGroup: uuid(8), caseSensitive: true,
@@ -9569,7 +9572,14 @@ struct RawDiskImageLayoutTests {
             data.withUnsafeBytes { UInt32(truncatingIfNeeded: zlib.crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, uInt($0.count))) }
         }
         let lastAPFS = apfsExtent.map { 40 + $0.count / sector - 1 }
-        let standardLastLBA = lastAPFS.map { (($0 + 9 + 511) / 512) * 512 - 1 } ?? (linux ? 8_191 : 127)
+        let standardLastLBA: Int
+        if let lastAPFS {
+            let requiredSectors = lastAPFS + 9
+            let alignedSectors = (requiredSectors + 511) / 512 * 512
+            standardLastLBA = alignedSectors - 1
+        } else {
+            standardLastLBA = linux ? 8_191 : 127
+        }
         let lastLBA: Int = diskSectors.map { $0 - 1 } ?? standardLastLBA
         let tableSectors = fullGUIDTable ? 16_384 / sector : 1
         let lastUsable = lastLBA - (fullGUIDTable ? tableSectors + 1 : 8)
