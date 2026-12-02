@@ -951,10 +951,11 @@ import Testing
         let olderTicket = Self.fileRoute + "/revision/?p=/Notes%2BOne.txt&commit_id=" + earlierCommit
         let address = "\"\(Self.serverOrigin)\(earlierMedia)\""
         let body: [Step] = [.init(olderTicket, address, headers: ["oid": earlierObject]), .init(earlierMedia, earlierText, media: true)]
-        let steps = Self.withFile + history + history + body + Self.fileRead + history
-            + history + [.init(olderTicket, address, headers: ["oid": Self.fileID])]
-            + history + body + catalog([latest])
-        let script = Script(steps), session = Self.session(script)
+        let phases: [[Step]] = [
+            Self.withFile, history, history, body, Self.fileRead, history, history,
+            [.init(olderTicket, address, headers: ["oid": Self.fileID])], history, body, catalog([latest]),
+        ]
+        let script = Script(Array(phases.joined())), session = Self.session(script)
         let (page, selected) = try await Self.openFile(in: session)
         let report = try await session.versionHistory(for: selected, in: page)
         let version = try #require(report.versions.first)
@@ -986,7 +987,8 @@ import Testing
         let submission = Step(Self.uploadPath + "?ret-json=1", route == .lostResponse ? "" : reply,
             status: route == .lostResponse ? 503 : 200, uploading: name, uploadBody: draft)
         let offer = Step(Self.uploadLinkRoute, "\"\(Self.serverOrigin)\(Self.uploadPath)\"")
-        var steps = Self.connection + before + before + before + [offer] + before + [submission]
+        let phases: [[Step]] = [Self.connection, before, before, before, [offer], before, [submission]]
+        var steps = Array(phases.joined())
         if route != .lostResponse { steps += after + read }
         if route == .exact { steps += after }
         let script = Script(steps), session = Self.session(script)
@@ -1267,7 +1269,8 @@ import Testing
         let ticket = Step(Self.uploadLinkRoute, "\"\(Self.serverOrigin)\(Self.uploadPath)\"")
         let submission = Step(Self.uploadPath + "?ret-json=1", status == 200 ? reply : "", status: status, uploading: requested)
         let after = output + Self.readGeneratedCopy(actual, metadata: created)
-        var steps = Self.connection + listing + listing + listing + [ticket] + listing + [submission]
+        let phases: [[Step]] = [Self.connection, listing, listing, listing, [ticket], listing, [submission]]
+        var steps = Array(phases.joined())
         if status == 200 { steps += after }
         let script = Script(steps)
         let session = Self.session(script)
@@ -1786,8 +1789,9 @@ import Testing
         let foreign = Step(Self.uploadLinkRoute, "\"https://foreign.example:8443\(Self.uploadPath)\"")
         let unsafe = Step(Self.uploadLinkRoute, "\"\(Self.serverOrigin)\(Self.uploadPath)?replace=1\"")
         let ticket = Step(Self.uploadLinkRoute, "\"\(Self.serverOrigin)\(Self.uploadPath)\"")
-        let script = Script(Self.connection + root + root + root + [foreign] + root + root + [unsafe]
-            + root + root + [ticket] + Self.libraryRootRows("", version: Self.directoryOID))
+        let phases: [[Step]] = [Self.connection, root, root, root, [foreign], root, root, [unsafe],
+            root, root, [ticket], Self.libraryRootRows("", version: Self.directoryOID)]
+        let script = Script(Array(phases.joined()))
         let session = Self.session(script)
         let start = try await session.connect(to: SeafileServer(address: Self.installation), username: Self.owner,
             password: "generated-password", allowingUploads: true)

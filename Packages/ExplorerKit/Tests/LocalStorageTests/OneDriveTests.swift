@@ -388,11 +388,13 @@ import Testing
         func listing(_ file: String) -> [Script.Step] {
             [root, child, .init(Self.child + "/children", Self.list([file])), root, child]
         }
-        let script = Script(Self.connection + [.init(Self.rootChildren, Self.list([Self.folder])), root,
-            root, .init(Self.rootChildren, Self.list([Self.folder], next: next)), root]
-            + listing(foreign) + [root]
-            + [root, .init(Self.rootChildren, Self.list([Self.folder])), root] + listing(checked) + [root]
-            + listing(replaced) + listing(checked))
+        let phases: [[Script.Step]] = [
+            Self.connection, [.init(Self.rootChildren, Self.list([Self.folder])), root,
+                root, .init(Self.rootChildren, Self.list([Self.folder], next: next)), root],
+            listing(foreign), [root], [root, .init(Self.rootChildren, Self.list([Self.folder])), root],
+            listing(checked), [root], listing(replaced), listing(checked),
+        ]
+        let script = Script(Array(phases.joined()))
         let session = Self.session(script)
         let consent = try OneDriveConsent.generated()
         let displayed = try await session.connect(consent.consent, callback: consent.callback)
@@ -1355,12 +1357,15 @@ import Testing
             .replacingOccurrences(of: "A1100FF6690!102", with: createdID)
         let path = "/v1.0/drives/\(Self.driveID)/items/" + createdID
         let baseline = Self.connection(allowingChanges: true) + [.init(Self.rootChildren, Self.list([original])), .init(Self.graphRoot, Self.root)]
-        let script = Script(baseline + Self.vacantFolder(name) + Self.vacantFolder(name)
-            + [.init(Self.uploadSessionRoute(name), Self.uploadTicket(Self.uploadAddress), uploadSessionFor: name)]
-            + Self.vacantFolder(name) + [.init("/up/generated-file", created, status: 201, payload: bytes),
-                .init(Self.graphRoot + ":/" + name, created)]
-            + Self.contentRead(media: path, entry: created, bytes: bytes)
-            + [.init(Self.graphRoot + ":/" + name, created), .init(Self.graphRoot, Self.root)])
+        let vacancy = Self.vacantFolder(name)
+        let createdName = Script.Step(Self.graphRoot + ":/" + name, created)
+        let phases: [[Script.Step]] = [
+            baseline, vacancy, vacancy,
+            [.init(Self.uploadSessionRoute(name), Self.uploadTicket(Self.uploadAddress), uploadSessionFor: name)],
+            vacancy, [.init("/up/generated-file", created, status: 201, payload: bytes), createdName],
+            Self.contentRead(media: path, entry: created, bytes: bytes), [createdName, .init(Self.graphRoot, Self.root)],
+        ]
+        let script = Script(Array(phases.joined()))
         let session = Self.session(script)
         let consent = try OneDriveConsent.generated(allowingChanges: true)
         let page = try await session.connect(consent.consent, callback: consent.callback)
@@ -1541,7 +1546,8 @@ import Testing
         let opened = Self.checkedChild() + [Script.Step(Self.child + "/children", Self.list([]))] + Self.checkedChild()
         let ticket = Script.Step(route + ":/createUploadSession", Self.uploadTicket(Self.uploadAddress), uploadSessionFor: name)
         let submit = Script.Step("/up/generated-file", "", status: 503, payload: bytes)
-        let script = Script(initial + opened + vacancy + vacancy + [ticket] + vacancy + [submit])
+        let uploadPhases: [[Script.Step]] = [initial, opened, vacancy, vacancy, [ticket], vacancy, [submit]]
+        let script = Script(Array(uploadPhases.joined()))
         let session = Self.session(script)
         let consent = try OneDriveConsent.generated(allowingChanges: true)
         let root = try await session.connect(consent.consent, callback: consent.callback)
@@ -1558,9 +1564,10 @@ import Testing
             .init(file + "/content", "", status: 302, headers: ["Location": Self.consumerFixtureURL]),
             .init("/generated-content", String(decoding: bytes, as: UTF8.self), exactURL: Self.consumerFixtureURL),
         ]
-        let coldSteps = Self.checkedChild() + [Script.Step(route, entry)] + Self.checkedChild()
-            + selected + media + selected + [Script.Step(route, entry)] + Self.checkedChild()
-        let coldScript = Script(Self.connection + Self.listingWithChild + coldSteps)
+        let named = [Script.Step(route, entry)]
+        let coldPhases: [[Script.Step]] = [Self.connection, Self.listingWithChild, Self.checkedChild(), named, Self.checkedChild(),
+            selected, media, selected, named, Self.checkedChild()]
+        let coldScript = Script(Array(coldPhases.joined()))
         let cold = Self.session(coldScript)
         let readOnly = try OneDriveConsent.generated()
         let reconnected = try await cold.connect(readOnly.consent, callback: readOnly.callback)
@@ -1588,9 +1595,9 @@ import Testing
         let ticket = Script.Step(route + ":/createUploadSession", Self.uploadTicket(Self.uploadAddress), uploadSessionFor: name)
         let shared = Self.folder.replacingOccurrences(of: "\"folder\":{}", with: "\"folder\":{},\"shared\":{}")
         let changed = Self.checkedChild(shared)
-        let steps = Self.connection(allowingChanges: true) + Self.listingWithChild + opened + vacancy + vacancy + [ticket]
-            + changed + changed + [listing] + changed
-        let script = Script(steps)
+        let phases: [[Script.Step]] = [Self.connection(allowingChanges: true), Self.listingWithChild, opened, vacancy, vacancy, [ticket],
+            changed, changed, [listing], changed]
+        let script = Script(Array(phases.joined()))
         let session = Self.session(script)
         let consent = try OneDriveConsent.generated(allowingChanges: true)
         let root = try await session.connect(consent.consent, callback: consent.callback)
@@ -1769,8 +1776,13 @@ import Testing
         let outputCheck = Self.checkedChild() + [Script.Step(outputPath, output)]
         let media = Script.Step(outputPath + "/content", "", status: 302, headers: ["Location": Self.consumerFixtureURL])
         let content = Script.Step("/generated-content", String(decoding: bytes, as: UTF8.self), exactURL: Self.consumerFixtureURL)
-        let verification = nameCheck + Self.checkedChild() + outputCheck + [media, content]
-            + outputCheck + [Script.Step(route, output)] + Self.checkedChild()
+        var verification = nameCheck
+        verification.append(contentsOf: Self.checkedChild())
+        verification.append(contentsOf: outputCheck)
+        verification.append(contentsOf: [media, content])
+        verification.append(contentsOf: outputCheck)
+        verification.append(.init(route, output))
+        verification.append(contentsOf: Self.checkedChild())
         var receiverSteps = Self.connection(allowingChanges: true) + openTarget + vacancy
         if mode != .shared {
             receiverSteps += vacancy
@@ -2154,8 +2166,12 @@ import Testing
             .init(oldRoute, older.replacingOccurrences(of: "10:00:00", with: "09:00:00"))]
         let foreignRedirect = Script.Step(oldRoute + "/content", "", status: 302,
             headers: ["Location": "https://generated.files.1drv.com.example.test/earlier-content"])
-        let script = Script(ready + history + before + oldBody + currentBody + before
-            + before + oldBody + lateChange + before + [foreignRedirect])
+        var steps = ready
+        for phase in [history, before, oldBody, currentBody, before, before, oldBody, lateChange, before] {
+            steps.append(contentsOf: phase)
+        }
+        steps.append(foreignRedirect)
+        let script = Script(steps)
         let session = Self.session(script), auth = try OneDriveConsent.generated()
         let page = try await session.connect(auth.consent, callback: auth.callback)
         let file = try #require(page.items.first)
