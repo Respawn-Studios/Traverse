@@ -499,7 +499,9 @@ def test(filter_expression: str | None, configuration: str = "debug", *, serial:
             print("Waiting for the current package-test run to drain…", flush=True)
             fcntl.flock(lock, fcntl.LOCK_EX)
         prior_fixtures = generated_test_fixture_roots()
-        log = execute(command, "test", timeout=300 if filter_expression else 1800, fixture_root=fixture_root)
+        # Hosted jobs compile SwiftPM from a cold cache before running the full suite.
+        full_timeout = 2700 if os.environ.get("GITHUB_ACTIONS") == "true" else 1800
+        log = execute(command, "test", timeout=300 if filter_expression else full_timeout, fixture_root=fixture_root)
         transcript = log.read_text()
         if "error: unable to attach DB:" in transcript:
             raise RuntimeError(f"Shared build-database collision; test result is not accepted: {log}")
