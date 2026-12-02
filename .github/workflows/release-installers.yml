@@ -165,11 +165,45 @@ jobs:
           cat > "$dir/startup.swift" <<'SWIFT'
           import AppKit
           import Darwin
+          import Security
 
-          let bundle = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
+          let bundle = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+          let stagedCask = CommandLine.arguments[2] == "homebrew-candidate"
+          let launchFloor = TimeInterval(CommandLine.arguments[3]) ?? .infinity
+          func identity(_ code: SecStaticCode) -> Data? {
+              var information: CFDictionary?
+              guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess,
+                    let values = information as? [String: Any],
+                    values[kSecCodeInfoTeamIdentifier as String] as? String == "CDLNJRG82U" else { return nil }
+              return values[kSecCodeInfoUnique as String] as? Data
+          }
+          func expectedIdentity() -> Data? {
+              var code: SecStaticCode?
+              guard stagedCask, SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess,
+                    let code else { return nil }
+              return identity(code)
+          }
+          func liveIdentity(_ app: NSRunningApplication) -> Data? {
+              var running: SecCode?
+              var disk: SecStaticCode?
+              let attributes = [kSecGuestAttributePid as String: app.processIdentifier] as CFDictionary
+              guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &running) == errSecSuccess,
+                    let running, SecCodeCheckValidity(running, [], nil) == errSecSuccess,
+                    SecCodeCopyStaticCode(running, [], &disk) == errSecSuccess, let disk else { return nil }
+              return identity(disk)
+          }
+          let expected = expectedIdentity()
           func app() -> NSRunningApplication? {
-              NSRunningApplication.runningApplications(withBundleIdentifier: "com.respawnstudios.traverse")
-                  .first { $0.bundleURL?.standardizedFileURL.path == bundle.path }
+              let registered = NSRunningApplication.runningApplications(withBundleIdentifier: "com.respawnstudios.traverse")
+              if let exact = registered.first(where: { $0.bundleURL?.resolvingSymlinksInPath().path == bundle.path }) {
+                  return exact
+              }
+              // Gatekeeper can launch the same signed app from a separate location.
+              guard let expected else { return nil }
+              return registered.first {
+                  $0.isFinishedLaunching && $0.bundleURL?.lastPathComponent == bundle.lastPathComponent
+                      && ($0.launchDate?.timeIntervalSince1970 ?? 0) >= launchFloor && liveIdentity($0) == expected
+              }
           }
           func wait(_ seconds: TimeInterval, for condition: () -> Bool) -> Bool {
               let deadline = Date().addingTimeInterval(seconds)
@@ -181,6 +215,9 @@ jobs:
               fputs("The installed app did not finish launching.\n", stderr)
               exit(1)
           }
+          if launched.bundleURL?.resolvingSymlinksInPath().path != bundle.path {
+              print("Verified the signing identity of the relocated Homebrew launch.")
+          }
           RunLoop.current.run(until: Date().addingTimeInterval(2))
           guard !launched.isTerminated, launched.terminate(), wait(15, for: { launched.isTerminated }) else {
               fputs("The installed app did not settle and quit normally.\n", stderr)
@@ -188,6 +225,7 @@ jobs:
           }
           print("Verified startup and normal quit of the signed installer on this runner.")
           SWIFT
+          launch_floor="$(date -u +%s)"
           if [[ "$INSTALL_SOURCE" == homebrew-candidate ]]; then
             # LaunchServices can keep open waiting after the app process starts.
             open -gn "$app" > "$dir/launch.log" 2>&1 &
@@ -196,4 +234,4 @@ jobs:
           else
             open -gn "$app"
           fi
-          swift "$dir/startup.swift" "$app"
+          swift "$dir/startup.swift" "$app" "$INSTALL_SOURCE" "$launch_floor"
