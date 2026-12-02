@@ -158,6 +158,7 @@ jobs:
 
       - name: Check startup and normal quit
         if: inputs.install-source != 'homebrew'
+        timeout-minutes: 3
         run: |
           dir="$RUNNER_TEMP/traverse-release-smoke"
           app="$dir/Applications/Traverse.app"
@@ -187,5 +188,12 @@ jobs:
           }
           print("Verified startup and normal quit of the signed installer on this runner.")
           SWIFT
-          open -gn "$app"
+          if [[ "$INSTALL_SOURCE" == homebrew-candidate ]]; then
+            # LaunchServices can keep open waiting after the app process starts.
+            open -gn "$app" > "$dir/launch.log" 2>&1 &
+            launcher=$!
+            trap 'if jobs -pr | grep -Fxq "$launcher"; then kill -TERM "$launcher"; fi; wait "$launcher" || true; cat "$dir/launch.log"' EXIT
+          else
+            open -gn "$app"
+          fi
           swift "$dir/startup.swift" "$app"
