@@ -133,7 +133,8 @@ jobs:
               raise SystemExit
           reports = Path.home() / 'Library/Logs/DiagnosticReports'
           for _ in range(4):
-              recent = sorted((report for report in reports.glob('ExplorerKitPackageTests*.ips')
+              recent = sorted((report for prefix in ('swiftpm-testing-helper', 'ExplorerKitPackageTests')
+                               for report in reports.glob(prefix + '*.ips')
                                if time.time() - report.stat().st_mtime < 180),
                               key=lambda report: report.stat().st_mtime, reverse=True)
               if recent:
