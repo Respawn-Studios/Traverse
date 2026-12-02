@@ -125,7 +125,8 @@ import Testing
         case .library:
             steps += [libraries] + relisted + [libraries] + relisted
         case .nested, .changedTarget:
-            steps += relisted + relisted + relisted + child + relisted + relisted
+            let nestedVisits = [relisted, relisted, relisted, child, relisted, relisted]
+            steps.append(contentsOf: nestedVisits.joined())
             steps += scenario == .nested ? child : [libraries, .init(path, "[]", headers: ["oid": Self.rootOID, "dir_perm": "r"])]
         case .cancelled:
             steps += relisted
@@ -1857,10 +1858,13 @@ import Testing
         case .changedSource, .empty: break
         case .changedChild: steps += first.resolved
         case .complete, .lostSecondReply:
-            steps += empty.resolved + empty.resolved + empty.resolved + [ticket] + empty.resolved + [submitted(names[0], status: 200)]
+            let firstUpload: [[Step]] = [empty.resolved, empty.resolved, empty.resolved, [ticket],
+                empty.resolved, [submitted(names[0], status: 200)]]
+            steps.append(contentsOf: firstUpload.joined())
             steps += first.resolved + firstRead + first.resolved
-            steps += first.resolved + first.resolved + [ticket] + first.resolved
-                + [submitted(names[1], status: route == .complete ? 200 : 503)]
+            let secondUpload: [[Step]] = [first.resolved, first.resolved, [ticket], first.resolved,
+                [submitted(names[1], status: route == .complete ? 200 : 503)]]
+            steps.append(contentsOf: secondUpload.joined())
             if route == .complete { steps += after.resolved + secondRead + after.resolved }
         }
         let wire = Script(steps), session = Self.session(wire), server = try SeafileServer(address: Self.installation)

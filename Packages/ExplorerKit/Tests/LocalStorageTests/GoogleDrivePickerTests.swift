@@ -6711,12 +6711,15 @@ struct GoogleDrivePickerTests {
 
         private func recordUploadedRequest(_ request: URLRequest) throws {
             let declared = try GoogleDrivePickerTests.multipartMetadata(request, expecting: expectedBytes)
-            #expect(declared["mimeType"] as? String == expectedMediaType)
+            let mime = declared["mimeType"] as? String
+            #expect(mime == expectedMediaType)
             try recordCreatedFields(declared)
         }
 
         private func recordCreatedFields(_ declared: [String: Any]) throws {
-            #expect(declared["id"] as? String == reservedID && declared["parents"] as? [String] == [createdParent])
+            let identifier = declared["id"] as? String
+            let parents = declared["parents"] as? [String]
+            #expect(identifier == reservedID && parents == [createdParent])
             let values = try #require(declared["appProperties"] as? [String: String])
             let marker = try #require(values["traverseDraftCopy"])
             try #require(UUID(uuidString: marker) != nil)
