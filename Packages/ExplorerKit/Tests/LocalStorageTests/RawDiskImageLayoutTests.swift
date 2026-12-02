@@ -2035,7 +2035,8 @@ struct RawDiskImageLayoutTests {
             try #require(await engine.performReceivedFile(carrier).result.disposition == .succeeded)
             sourceURL = carrier.destination
         } else {
-            var payload = try Data(contentsOf: guestURL, options: .mappedIfSafe)
+            // The bootable fixture changes sector zero before packing the guest image.
+            var payload = try Data(contentsOf: guestURL)
             if variant == .bootableDMG { payload[446] = 0x80 }
             let image = if variant == .contiguousDMG {
                 try payload + UDIFImageFooter(guestBytes: UInt64(payload.count)).encode(
@@ -3844,7 +3845,8 @@ struct RawDiskImageLayoutTests {
                 observing: directory, chosenCloudRoots: [])
         }
         try #require(await engine.performReceivedFile(original).result.disposition == .succeeded)
-        var raw = try Data(contentsOf: original.destination, options: .mappedIfSafe)
+        // The packed fixture gets a canary and, in one case, a nonzero gap byte.
+        var raw = try Data(contentsOf: original.destination)
         let before = try Self.readImage(raw)
         let selected = try #require(before.partitions.first)
         let marker = Int(selected.bytes.lowerBound) + (20 << 20)
