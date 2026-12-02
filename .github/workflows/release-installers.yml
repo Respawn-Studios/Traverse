@@ -118,15 +118,17 @@ jobs:
               git -C "$tap" add Casks/traverse.rb
               git -C "$tap" -c user.name='Release CI' -c user.email='release-ci@example.invalid' \
                 commit -qm 'Stage the exact checked cask'
-              cached="$(brew --cache --cask "$cask")"
-              [[ "$cached" == "$HOMEBREW_CACHE/downloads/"* && ! -e "$cached" ]]
-              mkdir -p "$HOMEBREW_CACHE/downloads"
-              cp "$image" "$cached"
             else
               cask=respawn-studios/tap/traverse
               brew tap respawn-studios/tap
             fi
             if brew help trust >/dev/null 2>&1; then brew trust --cask "$cask"; fi
+            if [[ "$INSTALL_SOURCE" == homebrew-candidate ]]; then
+              cached="$(brew --cache --cask "$cask")"
+              [[ "$cached" == "$HOMEBREW_CACHE/downloads/"* && ! -e "$cached" ]]
+              mkdir -p "$HOMEBREW_CACHE/downloads"
+              cp "$image" "$cached"
+            fi
             brew fetch --cask "$cask"
             image="$(brew --cache --cask "$cask")"
             [[ "$image" == "$HOMEBREW_CACHE/"* && -f "$image" ]]
