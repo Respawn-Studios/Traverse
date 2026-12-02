@@ -7,35 +7,54 @@ on:
         description: Swift test or suite name
         required: true
         type: string
+      architecture:
+        description: Native runner architecture
+        type: choice
+        default: arm64
+        options: [arm64, x86_64]
+      swift_error:
+        description: Optional Swift error type to trace on failure
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  apple-silicon:
-    runs-on: macos-15
+  test:
+    runs-on: ${{ inputs.architecture == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 80
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       TRAVERSE_TEST_NAME: ${{ inputs.test }}
+      TRAVERSE_TEST_ARCH: ${{ inputs.architecture }}
+      TRAVERSE_SWIFT_ERROR: ${{ inputs.swift_error }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the selected test on Apple Silicon
+      - name: Run the selected native test
         id: test
+        env:
+          TRAVERSE_TEST_HOSTED_INTEL_SEQUOIA: ${{ inputs.architecture == 'x86_64' && runner.environment == 'github-hosted' }}
         run: |
           [[ "$TRAVERSE_TEST_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]{0,127}$ ]]
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "$TRAVERSE_TEST_ARCH"
           version="$(sw_vers -productVersion)"
           test "${version%%.*}" = 15
           xcodebuild -version
+          env -u DEVELOPER_DIR /usr/bin/git --version
           python3 -B tools/dev.py test --serial --filter "$TRAVERSE_TEST_NAME"
-      - name: Capture the failing thread for an unexpected signal
+      - name: Capture the selected error or unexpected signal
         if: ${{ failure() && steps.test.conclusion == 'failure' }}
         timeout-minutes: 5
         run: |
-          if ! /usr/bin/grep -q 'Exited with unexpected signal code' .build/logs/test-*.log; then
+          trace=()
+          if [[ -n "$TRAVERSE_SWIFT_ERROR" ]]; then
+            [[ "$TRAVERSE_SWIFT_ERROR" =~ ^[A-Za-z_][A-Za-z0-9_.]{0,127}$ ]]
+            trace=(-o "breakpoint set -E swift -O $TRAVERSE_SWIFT_ERROR"
+                   -o "breakpoint command add -o 'thread backtrace -c 20' 1"
+                   -o 'breakpoint modify --auto-continue true 1')
+          elif ! /usr/bin/grep -q 'Exited with unexpected signal code' .build/logs/test-*.log; then
             exit 0
           fi
           binary="$(find "$PWD/.build/swift-tests" -type f -path '*/Contents/MacOS/ExplorerKitPackageTests' -print -quit)"
@@ -43,8 +62,9 @@ jobs:
           test -f "$binary"
           test -x "$helper"
           platform="$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer"
+          frameworks="$platform/Library/Frameworks:$platform/Library/PrivateFrameworks"
           export TMPDIR="$PWD/.build/tmp/"
           export MAC_EXPLORER_TEST_ROOT="$PWD/.build/test-fixtures"
-          xcrun lldb --batch -o "settings set target.env-vars \"DYLD_FRAMEWORK_PATH=$platform/Library/Frameworks\" \"DYLD_LIBRARY_PATH=$platform/usr/lib\"" \
-            -o run -k 'thread backtrace -c 32' -- "$helper" --test-bundle-path "$binary" \
+          xcrun lldb --batch -o "settings set target.env-vars \"DYLD_FRAMEWORK_PATH=$frameworks\" \"DYLD_LIBRARY_PATH=$platform/usr/lib\"" \
+            "${trace[@]}" -o run -k 'thread backtrace -c 32' -- "$helper" --test-bundle-path "$binary" \
             --testing-library swift-testing --no-parallel --filter "$TRAVERSE_TEST_NAME"
