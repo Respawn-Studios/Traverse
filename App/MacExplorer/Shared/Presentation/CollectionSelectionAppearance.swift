@@ -7,6 +7,21 @@ import AppKit
     }
 }
 
+@MainActor enum FileDropAppearance {
+    static func draw(_ outline: NSBezierPath, fillsArea: Bool = false, prominent: Bool = false) {
+        let accessibility = NSWorkspace.shared
+        let highContrast = accessibility.accessibilityDisplayShouldIncreaseContrast
+        let accent = highContrast ? NSColor.labelColor : InterfaceAccent.nativeColor
+        if fillsArea {
+            accent.withAlphaComponent(accessibility.accessibilityDisplayShouldReduceTransparency ? 0.2 : 0.12).setFill()
+            outline.fill()
+        }
+        accent.setStroke()
+        outline.lineWidth = highContrast || prominent ? 3 : 2
+        outline.stroke()
+    }
+}
+
 @MainActor extension NSCollectionViewItem {
     /// Native marquee tracking proposes changes before committing selection.
     /// Drawing follows that proposal; commands and accessibility use isSelected.

@@ -19,6 +19,7 @@ public final class LocalMetadataSearch: @unchecked Sendable {
         let scope: SearchScope
         let state: SearchSessionState
         let lifetime: (any Sendable)?
+        let cloudFolder: CloudSearchFolder?
     }
 
     public convenience init(activityGate: FileActivityGate? = nil) {
@@ -41,14 +42,14 @@ public final class LocalMetadataSearch: @unchecked Sendable {
     #endif
 
     public func start(request: SearchRequest, scope: SearchScope, policy: SearchPolicy = SearchPolicy(),
-                      retaining lifetime: (any Sendable)? = nil) -> SearchSession {
+                      retaining lifetime: (any Sendable)? = nil, matchingCloudFolder cloudFolder: CloudSearchFolder? = nil) -> SearchSession {
         lock.withLock {
             active?.cancel()
             let session = SearchSession(roots: [scope.root], policy: policy, source: .recursiveMetadata)
             active = session
             // Replace the sole waiting request, rather than adding one operation
             // per keystroke behind a potentially slow filesystem syscall.
-            pending = Work(request: request, scope: scope, state: session.state, lifetime: lifetime)
+            pending = Work(request: request, scope: scope, state: session.state, lifetime: lifetime, cloudFolder: cloudFolder)
             if !workerScheduled {
                 workerScheduled = true
                 queue.addOperation { [self] in drain() }
@@ -82,17 +83,26 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                 do {
                     let activity = try activityGate?.begin()
                     defer { withExtendedLifetime(activity) {} }
-                    Self.search(request: work.request, scope: work.scope, state: work.state, checkpoint: qualificationVisit)
+                    try DatalessFilePolicy.withoutMaterialization {
+                        Self.search(request: work.request, scope: work.scope, cloudFolder: work.cloudFolder,
+                                    state: work.state, checkpoint: qualificationVisit)
+                    }
                 } catch { work.state.issue(work.scope.root, .unavailable); work.state.finish(.failed) }
             }
         }
     }
 
-    private static func search(request: SearchRequest, scope: SearchScope, state: SearchSessionState, checkpoint: (@Sendable () -> Void)?) {
+    private static func search(request: SearchRequest, scope: SearchScope, cloudFolder: CloudSearchFolder?,
+                               state: SearchSessionState, checkpoint: (@Sendable () -> Void)?) {
         guard !MetadataObservation.isCredentialLocation(scope.root) else {
             state.issue(scope.root, .credentialLocation); state.finish(.failed); return
         }
-        let descriptor = MetadataObservation.openPermittedDirectory(scope.root, reporting: scope.root, state: state)
+        guard cloudFolder.map({ $0.directory.path.utf8.elementsEqual(scope.root.path.utf8) }) ?? true else {
+            state.issue(scope.root, .changedDuringSearch); state.finish(.failed); return
+        }
+        let includesCloudMetadata = scope.includesKnownCloudMetadata || cloudFolder != nil
+        let descriptor = MetadataObservation.openPermittedDirectory(scope.root, reporting: scope.root,
+            includingKnownCloudMetadata: scope.includesKnownCloudMetadata, matchingCloudFolder: cloudFolder, state: state)
         guard descriptor >= 0 else {
             state.finish(.failed); return
         }
@@ -101,23 +111,41 @@ public final class LocalMetadataSearch: @unchecked Sendable {
         guard fstat(descriptor, &rootStat) == 0 else {
             state.issue(scope.root, .unavailable); state.finish(.failed); return
         }
+        if includesCloudMetadata {
+            var filesystem = statfs()
+            guard fstatfs(descriptor, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else {
+                state.issue(scope.root, .unavailable); state.finish(.failed); return
+            }
+        }
         do {
             let values = try scope.root.resourceValues(forKeys: [.isPackageKey, .isUbiquitousItemKey])
             if values.isPackage == true { state.issue(scope.root, .package); state.finish(.failed); return }
-            if values.isUbiquitousItem == true || MetadataObservation.isDataless(rootStat) {
+            if (values.isUbiquitousItem == true && !includesCloudMetadata) || MetadataObservation.isDataless(rootStat) {
                 state.issue(scope.root, .cloudItem); state.finish(.failed); return
             }
         } catch { state.issue(scope.root, .metadataUnavailable); state.finish(.failed); return }
-        walk(descriptor, url: scope.root, depth: 0, rootDevice: rootStat.st_dev, scope: scope, request: request, state: state, checkpoint: checkpoint)
+        walk(descriptor, url: scope.root, depth: 0, rootDevice: rootStat.st_dev, scope: scope,
+             inChosenCloudFolder: cloudFolder != nil, request: request, state: state, checkpoint: checkpoint)
         state.finish()
     }
 
     private static func walk(_ descriptor: Int32, url: URL, depth: Int, rootDevice: dev_t,
-                             scope: SearchScope, request: SearchRequest, state: SearchSessionState, checkpoint: (@Sendable () -> Void)?) {
+                             scope: SearchScope, inChosenCloudFolder: Bool, request: SearchRequest,
+                             state: SearchSessionState, checkpoint: (@Sendable () -> Void)?) {
         guard !state.isStopped else { return }
         guard MetadataObservation.descriptorPath(descriptor) == url.path else {
             state.issue(url, .changedDuringSearch); return
         }
+        let parentIdentity: ListedEntryIdentity?
+        if inChosenCloudFolder {
+            var observed = stat()
+            guard fstat(descriptor, &observed) == 0,
+                  observed.st_flags & UInt32(SF_FIRMLINK | SF_DATALESS) == 0 else {
+                state.issue(url, .changedDuringSearch); return
+            }
+            parentIdentity = ListedEntryIdentity(observed)
+        } else { parentIdentity = nil }
+        let includesCloudMetadata = scope.includesKnownCloudMetadata || inChosenCloudFolder
         let copied = dup(descriptor)
         guard copied >= 0, let directory = fdopendir(copied) else {
             if copied >= 0 { close(copied) }
@@ -156,14 +184,25 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                 }
                 if !scope.showHidden && observed.st_flags & UInt32(UF_HIDDEN) != 0 { state.issue(child, .hidden); return true }
                 guard observed.st_dev == rootDevice else { state.issue(child, .nestedVolume); return true }
-                if MetadataObservation.isDataless(observed) { state.issue(child, .cloudItem); return true }
+                if inChosenCloudFolder && observed.st_flags & UInt32(SF_FIRMLINK) != 0 {
+                    state.issue(child, .excluded); return true
+                }
+                if MetadataObservation.isDataless(observed) {
+                    if let entry = MetadataObservation.onlineOnlyFile(child, name: name, observed: observed,
+                                                                      scope: scope, inChosenParent: parentIdentity) {
+                        if request.matches(entry) { state.match(SearchMatch(entry: entry)) }
+                    } else { state.issue(child, .cloudItem) }
+                    return true
+                }
                 var kind = MetadataObservation.kind(observed)
                 if kind == .symbolicLink {
                     state.issue(child, .symbolicLink)
                 } else {
                     do {
                         let values = try child.resourceValues(forKeys: [.isPackageKey, .isUbiquitousItemKey, .isHiddenKey])
-                        if values.isUbiquitousItem == true { state.issue(child, .cloudItem); return true }
+                        if values.isUbiquitousItem == true && !includesCloudMetadata {
+                            state.issue(child, .cloudItem); return true
+                        }
                         if !scope.showHidden && values.isHidden == true { state.issue(child, .hidden); return true }
                         if kind == .directory && values.isPackage == true { kind = .package }
                     } catch {
@@ -175,8 +214,15 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                           MetadataObservation.sameObject(observed, rechecked) else {
                         state.issue(child, .changedDuringSearch); return true
                     }
+                    guard !MetadataObservation.isDataless(rechecked) else {
+                        state.issue(child, .changedDuringSearch); return true
+                    }
                 }
-                let entry = MetadataObservation.entry(child, name: name, kind: kind, observed: observed)
+                var entry = MetadataObservation.entry(child, name: name, kind: kind, observed: observed)
+                if inChosenCloudFolder {
+                    if kind == .directory { entry.recordListedIdentity(observed) }
+                    entry.listedSearchParent = parentIdentity
+                }
                 if request.matches(entry) { state.match(SearchMatch(entry: entry)) }
                 guard !state.isStopped else { return false }
                 if kind == .package { state.issue(child, .package); return true }
@@ -185,8 +231,10 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                 let childFD = openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 guard childFD >= 0 else { state.issue(child, MetadataObservation.failure(errno)); return true }
                 var opened = stat()
-                if fstat(childFD, &opened) == 0 && MetadataObservation.sameObject(observed, opened) {
-                    walk(childFD, url: child, depth: depth + 1, rootDevice: rootDevice, scope: scope, request: request, state: state, checkpoint: checkpoint)
+                if fstat(childFD, &opened) == 0 && MetadataObservation.sameObject(observed, opened)
+                    && !MetadataObservation.isDataless(opened) {
+                    walk(childFD, url: child, depth: depth + 1, rootDevice: rootDevice, scope: scope,
+                         inChosenCloudFolder: inChosenCloudFolder, request: request, state: state, checkpoint: checkpoint)
                 } else { state.issue(child, .changedDuringSearch) }
                 close(childFD)
                 return true
@@ -213,21 +261,33 @@ enum MetadataObservation {
     static func sameObject(_ left: stat, _ right: stat) -> Bool {
         left.st_dev == right.st_dev && left.st_ino == right.st_ino && (left.st_mode & S_IFMT) == (right.st_mode & S_IFMT)
     }
+
+    static func onlineOnlyFile(_ url: URL, name: String, observed: stat, scope: SearchScope,
+                               inChosenParent parentIdentity: ListedEntryIdentity? = nil) -> FileEntry? {
+        guard scope.includesKnownCloudMetadata || parentIdentity != nil, kind(observed) == .file,
+              isDataless(observed), scope.permits(url) else { return nil }
+        var match = entry(url, name: name, kind: .file, observed: observed)
+        match.listedSearchParent = parentIdentity
+        return match
+    }
     static func entry(_ url: URL, name: String, kind: FileKind, observed: stat) -> FileEntry {
         func date(_ time: timespec) -> Date {
             Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
         }
         let birth = observed.st_birthtimespec
-        return FileEntry(url: url, name: name, kind: kind,
+        var entry = FileEntry(url: url, name: name, kind: kind,
                          byteCount: kind == .file || kind == .symbolicLink ? Int64(observed.st_size) : nil,
                          modifiedAt: date(observed.st_mtimespec),
                          createdAt: birth.tv_sec == 0 && birth.tv_nsec == 0 ? nil : date(birth),
-                         accessedAt: date(observed.st_atimespec))
+                         accessedAt: date(observed.st_atimespec), isDataless: isDataless(observed))
+        if kind == .file { entry.recordListedIdentity(observed) }
+        return entry
     }
     static func failure(_ code: Int32) -> SearchBoundary {
         switch code {
         case EACCES, EPERM: .denied
         case ELOOP: .symbolicLink
+        case EDEADLK: .cloudItem
         default: .unavailable
         }
     }
@@ -236,10 +296,11 @@ enum MetadataObservation {
         guard fcntl(descriptor, F_GETPATH, &bytes) == 0 else { return nil }
         return String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
-    /// Check each package/provider boundary before opening that ancestor, and
-    /// bind every step to its no-follow descriptor observation. This also rejects
-    /// selecting a root inside a package/cloud boundary or symlink ancestor.
-    static func openPermittedDirectory(_ url: URL, reporting result: URL, state: SearchSessionState) -> Int32 {
+    /// Check each package/provider boundary before opening an ancestor, and
+    /// bind every step to its no-follow descriptor observation.
+    static func openPermittedDirectory(_ url: URL, reporting result: URL,
+                                       includingKnownCloudMetadata: Bool = false, matchingCloudFolder: CloudSearchFolder? = nil,
+                                       state: SearchSessionState) -> Int32 {
         var descriptor = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard descriptor >= 0 else { state.issue(result, failure(errno)); return -1 }
         var path = URL(fileURLWithPath: "/", isDirectory: true)
@@ -252,17 +313,26 @@ enum MetadataObservation {
             }
             if kind(observed) == .symbolicLink { state.issue(result, .symbolicLink); close(descriptor); return -1 }
             if isDataless(observed) { state.issue(result, .cloudItem); close(descriptor); return -1 }
+            let chosen = matchingCloudFolder?.contains(path) == true
+            let expected = matchingCloudFolder?.identity(at: path)
+            if chosen && observed.st_flags & UInt32(SF_FIRMLINK) != 0
+                || (expected.map { $0 != ListedEntryIdentity(observed) } ?? false) {
+                state.issue(result, .changedDuringSearch); close(descriptor); return -1
+            }
             do {
                 let values = try path.resourceValues(forKeys: [.isPackageKey, .isUbiquitousItemKey])
                 if values.isPackage == true { state.issue(result, .package); close(descriptor); return -1 }
-                if values.isUbiquitousItem == true { state.issue(result, .cloudItem); close(descriptor); return -1 }
+                if values.isUbiquitousItem == true && !chosen && !(includingKnownCloudMetadata && KnownCloudLocation.contains(path)) {
+                    state.issue(result, .cloudItem); close(descriptor); return -1
+                }
             } catch { state.issue(result, .metadataUnavailable); close(descriptor); return -1 }
             let next = openat(descriptor, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             let errorCode = errno
             close(descriptor)
             guard next >= 0 else { state.issue(result, failure(errorCode)); return -1 }
             var opened = stat()
-            guard fstat(next, &opened) == 0, sameObject(observed, opened), descriptorPath(next) == path.path else {
+            guard fstat(next, &opened) == 0, sameObject(observed, opened), !isDataless(opened), descriptorPath(next) == path.path,
+                  expected.map({ $0 == ListedEntryIdentity(opened) }) ?? true else {
                 state.issue(result, .changedDuringSearch); close(next); return -1
             }
             descriptor = next

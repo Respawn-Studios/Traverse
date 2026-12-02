@@ -158,7 +158,8 @@ enum RenameWorkflowVerification {
                 createEditor.insertText("Created and Renamed", replacementRange: createEditor.selectedRange())
                 observingRefresh = true; refreshStayedVisible = false
                 key(36, text: "\r", to: createEditor)
-                try UIVerification.require(usesQuietSelection(), "Rename emphasized the pre-rename position")
+                try UIVerification.require(!usesQuietSelection() && browser.selectedURLs == [automaticFolder]
+                    && browser.inlineRename.field == nil, "Return dropped the selection highlight while Rename was pending")
                 let renamedFolder = listing.appendingPathComponent("Created and Renamed", isDirectory: true)
                 try await waitUntil("New Folder Rename and visible result") {
                     browser.operationTask == nil && browser.operationPreparationTask == nil && browser.inlineRename.field == nil
@@ -443,6 +444,7 @@ enum RenameWorkflowVerification {
                         && !browser.isLoading && browser.orderingTask == nil
                 }
                 try UIVerification.require(errors.isEmpty && browser.lastOperationResult?.items.first?.status == .failed(.conflict), "Existing destination did not produce a guarded conflict refusal")
+                try UIVerification.require(browser.selectedURLs == [changed], "An occupied name lost the selected original row")
                 let conflictPreserved = try await Task.detached {
                     try Data(contentsOf: conflict) == conflictBytes && Data(contentsOf: changed).isEmpty
                 }.value
@@ -464,6 +466,7 @@ enum RenameWorkflowVerification {
                         && !browser.isLoading && browser.orderingTask == nil
                 }
                 try UIVerification.require(errors.isEmpty && browser.lastOperationResult?.items.first?.status == .failed(.sourceChanged), "Replacement did not produce a guarded source-change refusal")
+                try UIVerification.require(browser.selectedURLs.isEmpty, "A replaced source inherited the original selection")
                 let replacementPreserved = try await Task.detached {
                     try Data(contentsOf: backup).isEmpty && Data(contentsOf: changed) == replacementBytes
                         && !FileManager().fileExists(atPath: listing.appendingPathComponent(refusedName).path)
@@ -490,6 +493,7 @@ enum RenameWorkflowVerification {
             try UIVerification.require(failures.isEmpty, failures.joined(separator: "; "))
             return ["Details/List/Icons inline rename uses actual filename frames, full editable names, UTF16 stem selection and native Return/Escape with the qualified name-only protocol (legacy strict fallback remains separate)",
                     "Immediate New Folder numbers occupied names, selects/reveals the current directory row and offers ordinary Rename; Escape retains creation, both Undos work separately and existing folders never merge",
+                    "An occupied rename destination preserves selection of the original row; a replaced source does not inherit it",
                     "All 24 generated name/payload cases plus extension changes passed; focus/selection/navigation/tab/search/suspension cancellation made no file/journal changes",
                     "All 9 case-only/Unicode file and folder workflows preserve exact native spelling; native Undo restores names and keeps subsequent file edits/current children"]
         } catch {

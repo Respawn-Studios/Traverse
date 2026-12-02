@@ -33,9 +33,11 @@ private struct MetadataFixture {
         RecoverableFileOperations(journalDirectory: journal, hooks: RecoveryHooks(copyFaults: hooks))
     }
 }
-private func setMetadataAttribute(_ fd: Int32, _ name: String, _ value: String) throws {
-    let data = Data(value.utf8)
+private func setMetadataAttribute(_ fd: Int32, _ name: String, _ data: Data) throws {
     guard data.withUnsafeBytes({ fsetxattr(fd, name, $0.baseAddress, data.count, 0, 0) }) == 0 else { throw posixFailure() }
+}
+private func setMetadataAttribute(_ fd: Int32, _ name: String, _ value: String) throws {
+    try setMetadataAttribute(fd, name, Data(value.utf8))
 }
 private func setMetadataAttribute(_ url: URL, _ name: String, _ value: String) throws {
     let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -143,6 +145,22 @@ private enum Fat32MountProof {
 /// independently checks the live hdiutil graph and FAT32 boot sector. It never
 /// mounts or detaches a volume.
 private struct Fat32CopyFixture {
+    // Rez produced this resource map with one generated TEXT resource.
+    static func setRichAttributes(on descriptor: Int32, attribute: String = "generated attribute") throws {
+        let encoded = """
+        AAABAAAAARYAAAAWAAAAMgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABJHZW5l
+        cmF0ZWQgUmVzb3VyY2UAAAEAAAABFgAAABYAAAAyAAAAAAoAAAAAHAAyAABURVhUAAAACgCA//8AAAAAAQAAAA==
+        """
+        guard let fork = Data(base64Encoded: encoded, options: .ignoreUnknownCharacters), fork.count == 328 else {
+            throw FileOperationFailure.invalidRequest
+        }
+        try setMetadataAttribute(descriptor, "com.macexplorer.generated-test", attribute)
+        try setMetadataAttribute(descriptor, "com.apple.ResourceFork", fork)
+    }
+
     private struct Marker: Decodable {
         let version: Int
         let jobID: String
@@ -264,16 +282,13 @@ private struct Fat32CopyFixture {
         try FileManager().createDirectory(at: destinationDirectory, withIntermediateDirectories: false)
         let source = sourceDirectory.appendingPathComponent("generated.bin")
         try Data("Traverse generated FAT32 copy fixture\n".utf8).write(to: source, options: .withoutOverwriting)
-        if rich {
-            try setMetadataAttribute(source, "com.macexplorer.generated-test", "generated attribute")
-            try setMetadataAttribute(source, "com.apple.ResourceFork", "generated fork")
-        }
         if label == "marked" {
             try markGeneratedPublicQuarantine(source)
         }
         let fd = open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw posixFailure() }
         defer { close(fd) }
+        if rich { try Self.setRichAttributes(on: fd) }
         var times = [timespec(tv_sec: 1_700_000_001, tv_nsec: 123_456_789),
                      timespec(tv_sec: 1_700_000_001, tv_nsec: 123_456_789)]
         guard futimens(fd, &times) == 0 else { throw posixFailure() }
@@ -285,6 +300,110 @@ private struct Fat32CopyFixture {
         return (source, destinationDirectory, root.url.appendingPathComponent("journal-" + name))
     }
 
+    func createIdentityControlDirectory() throws -> (DirectoryAnchor, usesFSKit: Bool) {
+        try validate()
+        var info = statfs()
+        guard fstatfs(mount.fd, &info) == 0 else { throw posixFailure() }
+        let name = "identity-controls-" + UUID().uuidString
+        guard mkdirat(mount.fd, name, 0o700) == 0 else { throw posixFailure() }
+        let directory = try DirectoryAnchor(mount.url.appendingPathComponent(name), resolve: false)
+        guard directory.identity.device == mount.identity.device else { throw FileOperationFailure.destinationChanged }
+        return (directory, info.f_flags_ext & UInt32(MNT_EXT_FSKIT) != 0)
+    }
+}
+
+private struct Fat32RawFile: Equatable {
+    let identity: EntrySnapshot
+    let flags: UInt32
+    let bytes: Data
+
+    static func read(in parent: DirectoryAnchor, name: String) throws -> Self? {
+        var info = stat()
+        guard fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw posixFailure()
+        }
+        let observed = EntrySnapshot(info)
+        guard observed.type == S_IFREG, (0...65_536).contains(observed.size) else {
+            throw FileOperationFailure.destinationChanged
+        }
+        let fd = openat(parent.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw posixFailure() }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_flags == info.st_flags,
+              EntrySnapshot(opened) == observed else { throw FileOperationFailure.destinationChanged }
+        // A native AppleDouble companion is read as opaque data, without
+        // asking VFS for attributes of the companion itself.
+        var bytes = Data(), buffer = [UInt8](repeating: 0, count: 4096)
+        while bytes.count < observed.size {
+            let count = Darwin.read(fd, &buffer, min(buffer.count, Int(observed.size) - bytes.count))
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw FileOperationFailure.ioFailure }
+            bytes.append(contentsOf: buffer.prefix(count))
+        }
+        var after = stat(), named = stat()
+        guard fstat(fd, &after) == 0, fstatat(parent.fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
+              after.st_flags == info.st_flags, named.st_flags == info.st_flags,
+              EntrySnapshot(after) == observed, EntrySnapshot(named) == observed else {
+            throw FileOperationFailure.destinationChanged
+        }
+        return Self(identity: observed, flags: info.st_flags, bytes: bytes)
+    }
+
+    func matchesAfterRename(_ other: Self) -> Bool {
+        identity.sameObject(as: other.identity) && identity.mode == other.identity.mode
+            && identity.modifiedSeconds == other.identity.modifiedSeconds
+            && identity.modifiedNanos == other.identity.modifiedNanos
+            && flags == other.flags && bytes == other.bytes
+    }
+
+    static func stillNamed(_ expected: Self?, in parent: DirectoryAnchor, name: String) throws -> Bool {
+        var info = stat()
+        guard fstatat(parent.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return expected == nil }
+            throw posixFailure()
+        }
+        return expected?.identity == EntrySnapshot(info) && expected?.flags == info.st_flags
+    }
+}
+
+private final class Fat32CopyErrorObservation {
+    private var error: (family: String, code: Int32)?
+
+    func copy(source: Int32, destination: Int32) throws -> (result: Int32, code: Int32) {
+        guard let state = copyfile_state_alloc() else { throw FileOperationFailure.ioFailure }
+        defer { copyfile_state_free(state) }
+        let callback: copyfile_callback_t = { what, stage, state, _, _, context in
+            guard stage == COPYFILE_ERR else { return COPYFILE_CONTINUE }
+            let code = errno
+            defer { errno = code }
+            if let context {
+                let observation = Unmanaged<Fat32CopyErrorObservation>.fromOpaque(context).takeUnretainedValue()
+                var family = what == COPYFILE_COPY_DATA ? "data" : "other"
+                if what == COPYFILE_COPY_XATTR, let state {
+                    var name: UnsafePointer<CChar>?
+                    if copyfile_state_get(state, UInt32(COPYFILE_STATE_XATTRNAME), &name) == 0, let name {
+                        if strcmp(name, "com.apple.ResourceFork") == 0 { family = "resourceFork" }
+                        else if strcmp(name, "com.macexplorer.generated-test") == 0 { family = "generatedAttribute" }
+                        else { family = "otherAttribute" }
+                    } else { family = "unidentifiedAttribute" }
+                }
+                if observation.error == nil { observation.error = (family, code) }
+            }
+            // Continue can skip a failed attribute. Keep the same strict
+            // error behavior as the native descriptor copy used by the app.
+            return COPYFILE_QUIT
+        }
+        guard copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self)) == 0,
+              copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CTX), Unmanaged.passUnretained(self).toOpaque()) == 0 else {
+            throw FileOperationFailure.ioFailure
+        }
+        let result = fcopyfile(source, destination, state, UInt32(COPYFILE_ALL))
+        let code = result == 0 ? 0 : errno
+        print("FAT32_NATIVE_ERROR_STAGE family=\(error?.family ?? "none") callbackErrno=\(error?.code ?? 0) returnedErrno=\(code)")
+        return (result, code)
+    }
 }
 
 /// Injects only at the generated payload's publish rename, before its native post-walk.
@@ -338,6 +457,25 @@ private final class MetadataPublicationMark: @unchecked Sendable {
 }
 
 @Suite(.serialized) struct CopyMetadataTests {
+    @Test func richFixturePreservesNativeForkAndOtherMetadataOnLocalStorage() async throws {
+        let f = try MetadataFixture()
+        defer { f.remove() }
+        let fd = open(f.source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        try Fat32CopyFixture.setRichAttributes(on: fd)
+        #expect(fgetxattr(fd, "com.apple.ResourceFork", nil, 0, 0, 0) == 328)
+
+        let result = await f.service().perform(.copy(sources: [f.source], destinationDirectory: f.destination))
+        #expect(result.result.disposition == .succeeded)
+        let source = CopyComparison(diagnoseMetadataFamilies: true)
+        let copy = CopyComparison(diagnoseMetadataFamilies: true)
+        _ = try verifiedTree(f.source, cancellation: .init(), copyComparison: source)
+        _ = try verifiedTree(f.destination.appendingPathComponent("source"), cancellation: .init(), copyComparison: copy)
+        #expect(copy.contentDigest == source.contentDigest)
+        #expect(try source.differingMetadataFamilies(from: copy).isEmpty)
+    }
+
     @Test func fat32OfflineGraphAndBootProofRejectMismatches() throws {
         var boot = [UInt8](repeating: 0, count: 512)
         boot[11] = 0; boot[12] = 2             // 512-byte sectors
@@ -431,40 +569,9 @@ private final class MetadataPublicationMark: @unchecked Sendable {
                    "Requires a separately admitted generated FAT32 image; observations do not authorize a transfer policy."))
     func generatedFAT32NativeCopyObservesFilesystemMetadataWithoutChangingCopyPolicy() throws {
         let fixture = try Fat32CopyFixture()
-        struct RawFile: Equatable { let identity: EntrySnapshot; let flags: UInt32; let bytes: Data }
-        func rawSnapshot(_ url: URL) throws -> RawFile? {
+        func rawSnapshot(_ url: URL) throws -> Fat32RawFile? {
             let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
-            var info = stat()
-            guard fstatat(parent.fd, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                if errno == ENOENT { return nil }
-                throw posixFailure()
-            }
-            let observed = try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent)
-            guard observed.type == S_IFREG, (0...65_536).contains(observed.size) else {
-                throw FileOperationFailure.destinationChanged
-            }
-            let fd = openat(parent.fd, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { throw posixFailure() }; defer { close(fd) }
-            var opened = stat()
-            guard fstat(fd, &opened) == 0, opened.st_flags == info.st_flags,
-                  try EntrySnapshot(fd: fd) == observed else { throw FileOperationFailure.destinationChanged }
-            // AppleDouble is itself an opaque generated metadata file here.
-            // Read its raw bytes, without asking VFS for attributes of a sidecar.
-            var bytes = Data(), buffer = [UInt8](repeating: 0, count: 4096)
-            while bytes.count < observed.size {
-                let count = read(fd, &buffer, min(buffer.count, Int(observed.size) - bytes.count))
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0 else { throw FileOperationFailure.ioFailure }
-                bytes.append(contentsOf: buffer.prefix(count))
-            }
-            var after = stat(), named = stat()
-            guard fstat(fd, &after) == 0, fstatat(parent.fd, url.lastPathComponent, &named, AT_SYMLINK_NOFOLLOW) == 0,
-                  after.st_flags == info.st_flags, named.st_flags == info.st_flags,
-                  try EntrySnapshot(fd: fd) == observed,
-                  try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == observed else {
-                throw FileOperationFailure.destinationChanged
-            }
-            return RawFile(identity: observed, flags: info.st_flags, bytes: bytes)
+            return try Fat32RawFile.read(in: parent, name: url.lastPathComponent)
         }
         func quarantineState(_ url: URL) -> String {
             do {
@@ -545,6 +652,7 @@ private final class MetadataPublicationMark: @unchecked Sendable {
                            ("path", "rich", true)]
         let remainingOnly = ProcessInfo.processInfo.environment["MAC_EXPLORER_FAT32_NATIVE_REMAINDER"] == "1"
         let collisionOnly = ProcessInfo.processInfo.environment["MAC_EXPLORER_FAT32_NATIVE_COLLISION_DIAGNOSTIC"] == "1"
+        let occupiedControl: URL? = try collisionOnly ? prepareIdentityControls(in: fixture) : nil
         if collisionOnly { print("FAT32_NATIVE_DIAGNOSTIC_OWNER job=\(fixture.diagnosticJobID)") }
         for (method, label, rich) in comparisons where (!remainingOnly || rich)
             && (!collisionOnly || method == "descriptor" && rich) {
@@ -581,8 +689,12 @@ private final class MetadataPublicationMark: @unchecked Sendable {
                 let destinationFD = open(destination.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 guard destinationFD >= 0 else { throw posixFailure() }
                 defer { close(destinationFD) }
-                result = fcopyfile(sourceFD, destinationFD, nil, UInt32(COPYFILE_ALL))
-                nativeError = result == 0 ? 0 : errno
+                if collisionOnly {
+                    (result, nativeError) = try Fat32CopyErrorObservation().copy(source: sourceFD, destination: destinationFD)
+                } else {
+                    result = fcopyfile(sourceFD, destinationFD, nil, UInt32(COPYFILE_ALL))
+                    nativeError = result == 0 ? 0 : errno
+                }
             }
             print("FAT32_NATIVE_CALL method=\(method) variant=\(label) result=\(result) errno=\(nativeError)")
             guard result == 0 || result < 0 && (1...4095).contains(nativeError) else {
@@ -622,40 +734,75 @@ private final class MetadataPublicationMark: @unchecked Sendable {
             guard names.count <= 2 else { throw FileOperationFailure.destinationChanged }
             print("FAT32_NATIVE method=\(method) variant=\(label) result=\(result) errno=\(nativeError) outputPresent=true contentEqual=\(sourceBytes.bytes == rawCopied.bytes) families=\(families) sourceMode=\(before.identity.mode & 0o7777) destinationMode=\(rawCopied.identity.mode & 0o7777) sourceTime=\(before.identity.modifiedSeconds).\(before.identity.modifiedNanos) destinationTime=\(rawCopied.identity.modifiedSeconds).\(rawCopied.identity.modifiedNanos) appleDouble=\(sidecar != nil)")
             print("FAT32_NATIVE_PROTECTION method=\(method) variant=\(label) sourceQuarantine=\(sourceQuarantine) destinationQuarantine=\(destinationQuarantine) sourceProvenance=\(sourceProvenance) destinationProvenance=\(destinationProvenance)")
+            if result == 0, rawCopied.bytes != sourceBytes.bytes { throw FileOperationFailure.copyContentMismatch }
             // This is a diagnostic of native EXCL behavior, not publication
             // or Undo qualification. Metadata inspection may itself update
             // native emulation state, so take the collision baseline last.
-            stage = "collisionBaseline"
-            let baselineOutput = try rawSnapshot(destination)
-            let baselineSidecar = try rawSnapshot(sidecarURL)
-            let baselineNames = try Set(FileManager.default.contentsOfDirectory(atPath: item.destination.path))
-            guard baselineOutput != nil, baselineNames.count <= 2 else {
+            let occupied = occupiedControl ?? destination
+            let occupiedParent = occupied.deletingLastPathComponent()
+            let occupiedSidecar = occupiedParent.appendingPathComponent("._" + occupied.lastPathComponent)
+            stage = "collisionBaselineOutput"
+            let baselineOutput = try rawSnapshot(occupied)
+            stage = "collisionBaselineCompanion"
+            let baselineSidecar = try rawSnapshot(occupiedSidecar)
+            stage = "collisionBaselineNames"
+            let baselineNames = try Set(FileManager.default.contentsOfDirectory(atPath: occupiedParent.path))
+            stage = "collisionBaselineShape"
+            guard let baselineOutput, baselineNames.count <= 2 else {
+                print("FAT32_NATIVE_COLLISION_BASELINE outputPresent=\(baselineOutput != nil) namesBounded=\(baselineNames.count <= 2)")
+                throw FileOperationFailure.destinationChanged
+            }
+            if collisionOnly {
+                let dataMatches = baselineOutput.bytes == Self.fat32OccupiedControlBytes
+                let companionAbsent = baselineSidecar == nil
+                let namesMatch = baselineNames == ["empty.bin", "allocated.bin"]
+                print("FAT32_NATIVE_COLLISION_BASELINE dataMatches=\(dataMatches) companionAbsent=\(companionAbsent) namesMatch=\(namesMatch)")
+                guard dataMatches, companionAbsent, namesMatch else {
+                    throw FileOperationFailure.destinationChanged
+                }
+            }
+            // Keep the occupied vnode alive during the focused comparison.
+            // This distinguishes a changed pathname observation from a
+            // changed open object, without relaxing the original guard.
+            stage = "collisionBaselineOpen"
+            let held = collisionOnly ? open(occupied.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1
+            defer { if held >= 0 { close(held) } }
+            guard !collisionOnly || held >= 0 else { throw posixFailure() }
+            stage = "collisionBaselineDescriptor"
+            let heldBefore = try held >= 0 ? EntrySnapshot(fd: held) : nil
+            if let heldBefore, heldBefore != baselineOutput.identity {
+                print("FAT32_NATIVE_COLLISION_BASELINE descriptorMatches=false deviceMatches=\(heldBefore.device == baselineOutput.identity.device) inodeMatches=\(heldBefore.inode == baselineOutput.identity.inode)")
                 throw FileOperationFailure.destinationChanged
             }
             stage = "collision"
             errno = 0
-            let collision = copyfile(item.source.path, destination.path, nil,
+            let collision = copyfile(item.source.path, occupied.path, nil,
                                      UInt32(COPYFILE_ALL | COPYFILE_EXCL | COPYFILE_NOFOLLOW))
             let collisionError = errno
             print("FAT32_NATIVE_COLLISION_CALL method=\(method) variant=\(label) result=\(collision) errno=\(collisionError)")
             stage = "collisionRecheck"
-            let afterOutput = try rawSnapshot(destination)
+            let afterOutput = try rawSnapshot(occupied)
             let outputUnchanged = baselineOutput == afterOutput
             // Compare the snapshots already required by the collision guard.
             // Fixed booleans distinguish metadata drift from replacement/data
             // changes without logging generated bodies or adding native reads.
-            if let baselineOutput, let afterOutput {
+            if let afterOutput {
                 let a = baselineOutput.identity, b = afterOutput.identity
-                let identity = a.device == b.device && a.inode == b.inode
+                let deviceSame = a.device == b.device, inodeSame = a.inode == b.inode
                 let modified = a.modifiedSeconds == b.modifiedSeconds && a.modifiedNanos == b.modifiedNanos
                 let changed = a.changedSeconds == b.changedSeconds && a.changedNanos == b.changedNanos
                 let birth = a.birthSeconds == b.birthSeconds && a.birthNanos == b.birthNanos
-                print("FAT32_NATIVE_COLLISION_FIELDS method=\(method) variant=\(label) outputPresent=true identitySame=\(identity) modeSame=\(a.mode == b.mode) sizeSame=\(a.size == b.size) modifiedSame=\(modified) changedSame=\(changed) birthSame=\(birth) flagsSame=\(baselineOutput.flags == afterOutput.flags) bytesSame=\(baselineOutput.bytes == afterOutput.bytes)")
+                print("FAT32_NATIVE_COLLISION_FIELDS method=\(method) variant=\(label) outputPresent=true identitySame=\(deviceSame && inodeSame) deviceSame=\(deviceSame) inodeSame=\(inodeSame) modeSame=\(a.mode == b.mode) sizeSame=\(a.size == b.size) modifiedSame=\(modified) changedSame=\(changed) birthSame=\(birth) flagsSame=\(baselineOutput.flags == afterOutput.flags) bytesSame=\(baselineOutput.bytes == afterOutput.bytes)")
+                if let heldBefore {
+                    let heldAfter = try EntrySnapshot(fd: held)
+                    print("FAT32_NATIVE_OCCUPIED_DESCRIPTOR method=\(method) variant=\(label) beforeNameMatched=\(a == heldBefore) descriptorUnchanged=\(heldBefore == heldAfter) afterNameMatched=\(b == heldAfter)")
+                    guard heldBefore == heldAfter else { throw FileOperationFailure.destinationChanged }
+                }
             } else {
                 print("FAT32_NATIVE_COLLISION_FIELDS method=\(method) variant=\(label) outputPresent=false")
             }
-            let sidecarUnchanged = baselineSidecar == (try rawSnapshot(sidecarURL))
-            let namesUnchanged = baselineNames == (try Set(FileManager.default.contentsOfDirectory(atPath: item.destination.path)))
+            let sidecarUnchanged = baselineSidecar == (try rawSnapshot(occupiedSidecar))
+            let namesUnchanged = baselineNames == (try Set(FileManager.default.contentsOfDirectory(atPath: occupiedParent.path)))
             let sourceUnchanged = before.matches(try verifiedTree(item.source, cancellation: .init()))
             let refused = collision == -1 && collisionError == EEXIST
             print("FAT32_NATIVE_COLLISION method=\(method) variant=\(label) attempted=true refused=\(refused) outputUnchanged=\(outputUnchanged) sidecarUnchanged=\(sidecarUnchanged) namesUnchanged=\(namesUnchanged) sourceUnchanged=\(sourceUnchanged)")
@@ -668,6 +815,419 @@ private final class MetadataPublicationMark: @unchecked Sendable {
             stage = "finished"
         }
         if !collisionOnly { try observeOrphanCompanion() }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MAC_EXPLORER_RUN_FAT32_COPY_TESTS"] == "1"
+        && ProcessInfo.processInfo.environment["MAC_EXPLORER_FAT32_EXCLUSIVE_RENAME_DIAGNOSTIC"] == "1",
+        "Requires one separately admitted generated FAT32 image."))
+    func generatedFAT32StagedRenameObservesNativeCompanions() throws {
+        let fixture = try Fat32CopyFixture()
+        print("FAT32_NATIVE_DIAGNOSTIC_OWNER job=\(fixture.diagnosticJobID)")
+        let payload = "generated.bin", companion = "._generated.bin"
+        let expectedNames: Set<String> = [payload, companion]
+        let cancellation = OperationCancellation()
+
+        func names(in directory: DirectoryAnchor) throws -> Set<String> {
+            try Set(childNames(in: directory.fd, cancellation: cancellation, limit: expectedNames.count))
+        }
+        func seed(_ directory: DirectoryAnchor, value: String) throws {
+            let fd = openat(directory.fd, payload, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw posixFailure() }
+            defer { close(fd) }
+            let data = Data(value.utf8)
+            let written = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, data.count) }
+            guard written == data.count else { throw FileOperationFailure.ioFailure }
+            try Fat32CopyFixture.setRichAttributes(on: fd, attribute: value)
+        }
+        func hold(_ file: Fat32RawFile, _ name: String, in directory: DirectoryAnchor) throws -> FileHandle {
+            let fd = openat(directory.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw posixFailure() }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            guard try EntrySnapshot(fd: fd) == file.identity else { throw FileOperationFailure.destinationChanged }
+            return handle
+        }
+        func verifyGeneratedAttributes(_ handle: FileHandle, value: String) throws {
+            let expected = Data(value.utf8)
+            var received = Data(count: expected.count)
+            let count = received.withUnsafeMutableBytes {
+                fgetxattr(handle.fileDescriptor, "com.macexplorer.generated-test", $0.baseAddress, $0.count, 0, 0)
+            }
+            let forkSize = fgetxattr(handle.fileDescriptor, "com.apple.ResourceFork", nil, 0, 0, 0)
+            guard count == expected.count, received == expected, forkSize == 328 else {
+                throw FileOperationFailure.copyMetadataMismatch
+            }
+        }
+        func nativeMetadata(in directory: DirectoryAnchor) throws -> VerifiedTree {
+            try verifiedTree(parent: directory.fd, name: payload, cancellation: cancellation)
+        }
+        func companionMatches(_ file: Fat32RawFile) -> Bool {
+            file.bytes.starts(with: [0x00, 0x05, 0x16, 0x07])
+        }
+
+        for occupied in [false, true] {
+            let variant = occupied ? "occupied" : "vacant"
+            var stage = "directories"
+            defer {
+                if stage != "finished" { print("FAT32_RENAME_STOP variant=\(variant) stage=\(stage)") }
+            }
+            let (source, usesFSKit) = try fixture.createIdentityControlDirectory()
+            let (destination, targetUsesFSKit) = try fixture.createIdentityControlDirectory()
+            let capabilities = try? destination.url.resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey])
+            let reported = capabilities?.volumeSupportsExclusiveRenaming.map { $0 ? "yes" : "no" } ?? "unknown"
+            print("FAT32_RENAME_MOUNT variant=\(variant) usesFSKit=\(usesFSKit) reportsExclusiveRename=\(reported)")
+            stage = "mountImplementation"
+            guard usesFSKit, targetUsesFSKit else { throw FileOperationFailure.unsupported }
+            stage = "seedNativeCompanions"
+            try seed(source, value: "staged generated data")
+            if occupied { try seed(destination, value: "occupied generated data") }
+            stage = "baseline"
+            guard try names(in: source) == expectedNames, try names(in: destination) == (occupied ? expectedNames : []),
+                  let staged = try Fat32RawFile.read(in: source, name: payload),
+                  staged.bytes == Data("staged generated data".utf8),
+                  let stagedCompanion = try Fat32RawFile.read(in: source, name: companion),
+                  companionMatches(stagedCompanion) else { throw FileOperationFailure.destinationChanged }
+            let heldStage = try hold(staged, payload, in: source)
+            let heldStageCompanion = try hold(stagedCompanion, companion, in: source)
+            stage = "baselineNativeMetadata"
+            try verifyGeneratedAttributes(heldStage, value: "staged generated data")
+            let stagedMetadata = try nativeMetadata(in: source)
+            let priorOccupant = try Fat32RawFile.read(in: destination, name: payload)
+            let priorCompanion = try Fat32RawFile.read(in: destination, name: companion)
+            let priorMetadata: VerifiedTree?
+            let heldOccupant: FileHandle?
+            let heldOccupantCompanion: FileHandle?
+            if occupied {
+                guard let priorOccupant, priorOccupant.bytes == Data("occupied generated data".utf8),
+                      let priorCompanion, companionMatches(priorCompanion), priorCompanion.bytes != stagedCompanion.bytes else {
+                    throw FileOperationFailure.destinationChanged
+                }
+                let occupant = try hold(priorOccupant, payload, in: destination)
+                try verifyGeneratedAttributes(occupant, value: "occupied generated data")
+                heldOccupant = occupant
+                heldOccupantCompanion = try hold(priorCompanion, companion, in: destination)
+                priorMetadata = try nativeMetadata(in: destination)
+            } else {
+                guard priorOccupant == nil, priorCompanion == nil else { throw FileOperationFailure.destinationChanged }
+                priorMetadata = nil
+                heldOccupant = nil
+                heldOccupantCompanion = nil
+            }
+            try fixture.validate(); try source.validate(); try destination.validate()
+            stage = "finalNames"
+            guard try names(in: source) == expectedNames,
+                  try names(in: destination) == (occupied ? expectedNames : []),
+                  try Fat32RawFile.stillNamed(staged, in: source, name: payload),
+                  try Fat32RawFile.stillNamed(stagedCompanion, in: source, name: companion),
+                  try Fat32RawFile.stillNamed(priorOccupant, in: destination, name: payload),
+                  try Fat32RawFile.stillNamed(priorCompanion, in: destination, name: companion) else {
+                throw FileOperationFailure.destinationChanged
+            }
+            stage = "exclusiveRename"
+            let result = renameatx_np(source.fd, payload, destination.fd, payload, UInt32(RENAME_EXCL))
+            let code = result == 0 ? 0 : errno
+            print("FAT32_RENAME_CALL variant=\(variant) result=\(result) errno=\(code)")
+            stage = "readbackMount"
+            try fixture.validate(); try source.validate(); try destination.validate()
+            stage = "readbackNames"
+            let sourceNames = try names(in: source), targetNames = try names(in: destination)
+            stage = "readbackStagePayload"
+            let sourceBody = try Fat32RawFile.read(in: source, name: payload)
+            stage = "readbackStageCompanion"
+            let sourceSidecar = try Fat32RawFile.read(in: source, name: companion)
+            stage = "readbackTargetPayload"
+            let targetBody = try Fat32RawFile.read(in: destination, name: payload)
+            stage = "readbackTargetCompanion"
+            let targetSidecar = try Fat32RawFile.read(in: destination, name: companion)
+            stage = "readbackStageNativeMetadata"
+            let sourceMetadata = try sourceBody.map { _ in try nativeMetadata(in: source) }
+            stage = "readbackTargetNativeMetadata"
+            let targetMetadata = try targetBody.map { _ in try nativeMetadata(in: destination) }
+            stage = "readbackHeldDescriptors"
+            let heldStageAfter = try EntrySnapshot(fd: heldStage.fileDescriptor)
+            let heldStageCompanionAfter = try EntrySnapshot(fd: heldStageCompanion.fileDescriptor)
+            let sourcePreserved = sourceNames == expectedNames && sourceBody == staged
+                && sourceSidecar == stagedCompanion && sourceMetadata == stagedMetadata
+                && heldStageAfter == staged.identity && heldStageCompanionAfter == stagedCompanion.identity
+            let heldOccupantAfter = try heldOccupant.map { try EntrySnapshot(fd: $0.fileDescriptor) }
+            let heldOccupantCompanionAfter = try heldOccupantCompanion.map { try EntrySnapshot(fd: $0.fileDescriptor) }
+            let targetPreserved = targetNames == (occupied ? expectedNames : []) && targetBody == priorOccupant
+                && targetSidecar == priorCompanion && targetMetadata == priorMetadata
+                && heldOccupantAfter == priorOccupant?.identity && heldOccupantCompanionAfter == priorCompanion?.identity
+            let sourceRetired = sourceNames.isEmpty && sourceBody == nil && sourceSidecar == nil
+            let payloadArrived = targetBody.map { staged.matchesAfterRename($0) } == true
+                && targetBody?.identity == heldStageAfter && targetMetadata?.identity == heldStageAfter
+                && targetMetadata?.digest == stagedMetadata.digest
+            let companionArrived = targetSidecar.map { stagedCompanion.matchesAfterRename($0) } == true
+                && targetSidecar?.identity == heldStageCompanionAfter
+            stage = "finalBinding"
+            let bindings = try Fat32RawFile.stillNamed(sourceBody, in: source, name: payload)
+                && Fat32RawFile.stillNamed(sourceSidecar, in: source, name: companion)
+                && Fat32RawFile.stillNamed(targetBody, in: destination, name: payload)
+                && Fat32RawFile.stillNamed(targetSidecar, in: destination, name: companion)
+                && names(in: source) == sourceNames && names(in: destination) == targetNames
+            let expectedTransition = occupied ? result == -1 && code == EEXIST && sourcePreserved && targetPreserved
+                : result == 0 && sourceRetired && targetNames == expectedNames && payloadArrived && companionArrived
+            let accepted = bindings && expectedTransition
+            print("FAT32_RENAME_READBACK variant=\(variant) sourcePreserved=\(sourcePreserved) targetPreserved=\(targetPreserved) sourceRetired=\(sourceRetired) targetNamesExact=\(targetNames == expectedNames) payloadArrived=\(payloadArrived) companionArrived=\(companionArrived) namesStillBound=\(bindings) accepted=\(accepted)")
+            guard accepted else { throw FileOperationFailure.destinationChanged }
+            try fixture.validate()
+            stage = "finished"
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MAC_EXPLORER_RUN_FAT32_COPY_TESTS"] == "1"
+        && ProcessInfo.processInfo.environment["MAC_EXPLORER_FAT32_PAYLOAD_RENAME_DIAGNOSTIC"] == "1",
+        "Requires one separately admitted generated FAT32 image; one vacant payload rename only."))
+    func generatedFAT32VacantPayloadRenameReachesFilesystemCall() throws {
+        let fixture = try Fat32CopyFixture()
+        // The inherited one-image controller binds its exact package log to
+        // this administrative owner receipt.
+        print("FAT32_NATIVE_DIAGNOSTIC_OWNER job=\(fixture.diagnosticJobID)")
+        print("FAT32_PAYLOAD_RENAME_OWNER job=\(fixture.diagnosticJobID)")
+        var step = "destination"
+        defer {
+            if step != "finished" { print("FAT32_PAYLOAD_RENAME_STOP step=\(step)") }
+        }
+        let (destination, usesFSKit) = try fixture.createIdentityControlDirectory()
+        print("FAT32_PAYLOAD_RENAME_MOUNT usesFSKit=\(usesFSKit)")
+        step = "mount"
+        guard usesFSKit else { throw FileOperationFailure.unsupported }
+
+        // Match the production Copy geometry, but leave security metadata and
+        // AppleDouble out of this one-payload syscall observation.
+        step = "stage"
+        let stage = try Stage(in: destination) { _ in }
+        let name = "payload", target = "generated.bin"
+        let expected = Data("Traverse generated vacant rename\n".utf8)
+        step = "seedPayload"
+        let fd = openat(stage.fd, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw posixFailure() }
+        defer { close(fd) }
+        let written = expected.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, expected.count) }
+        guard written == expected.count else { throw FileOperationFailure.ioFailure }
+        let heldBefore = try EntrySnapshot(fd: fd)
+        guard heldBefore.type == S_IFREG, heldBefore.size == expected.count,
+              try EntrySnapshot(parent: stage.fd, name: name) == heldBefore else {
+            throw FileOperationFailure.destinationChanged
+        }
+
+        step = "beforeCall"
+        try fixture.validate()
+        try destination.validate()
+        try stage.validate(in: destination)
+        guard try EntrySnapshot(fd: fd) == heldBefore,
+              try EntrySnapshot(parent: stage.fd, name: name) == heldBefore else {
+            throw FileOperationFailure.destinationChanged
+        }
+        var occupied = stat()
+        guard fstatat(destination.fd, target, &occupied, AT_SYMLINK_NOFOLLOW) == -1, errno == ENOENT else {
+            throw FileOperationFailure.destinationChanged
+        }
+        print("FAT32_PAYLOAD_RENAME_BEFORE_CALL ownership=true payloadPinned=true targetVacant=true")
+        step = "exclusiveRename"
+        let result = renameatx_np(stage.fd, name, destination.fd, target, UInt32(RENAME_EXCL))
+        let code = result == 0 ? 0 : errno
+        print("FAT32_PAYLOAD_RENAME_CALL result=\(result) errno=\(code)")
+
+        step = "readbackOwnership"
+        try fixture.validate()
+        try destination.validate()
+        try stage.validate(in: destination)
+        step = "readbackHeld"
+        let heldAfter = try EntrySnapshot(fd: fd)
+        var heldBytes = [UInt8](repeating: 0, count: expected.count)
+        let read = pread(fd, &heldBytes, heldBytes.count, 0)
+        let heldStable = heldAfter.sameObject(as: heldBefore) && heldAfter.size == expected.count
+            && read == expected.count && heldBytes == Array(expected)
+        step = "readbackSourceParent"
+        let sourceParent = try DirectoryAnchor(stage.url, resolve: false)
+        guard sourceParent.identity.sameObject(as: stage.identity),
+              sourceParent.identity.device == destination.identity.device else {
+            throw FileOperationFailure.destinationChanged
+        }
+        step = "readbackSource"
+        let sourceAfter = try Fat32RawFile.read(in: sourceParent, name: name)
+        step = "readbackTarget"
+        let targetAfter = try Fat32RawFile.read(in: destination, name: target)
+        step = "finalBinding"
+        try fixture.validate()
+        try sourceParent.validate()
+        try destination.validate()
+        try stage.validate(in: destination)
+        let sourceStillBound = try Fat32RawFile.stillNamed(sourceAfter, in: sourceParent, name: name)
+        let targetStillBound = try Fat32RawFile.stillNamed(targetAfter, in: destination, name: target)
+        let namesStillBound = sourceStillBound && targetStillBound
+        let sourcePreserved = sourceAfter?.identity.sameObject(as: heldBefore) == true
+            && sourceAfter?.bytes == expected
+        let targetVacant = targetAfter == nil
+        let sourceRetired = sourceAfter == nil
+        let targetArrived = targetAfter?.identity.sameObject(as: heldBefore) == true
+            && targetAfter?.bytes == expected
+        let refusalPreserved = result == -1 && heldStable && sourcePreserved && targetVacant && namesStillBound
+        let accepted = result == 0 && code == 0 && heldStable && sourceRetired && targetArrived && namesStillBound
+        print("FAT32_PAYLOAD_RENAME_READBACK heldStable=\(heldStable) refusalPreserved=\(refusalPreserved) sourceRetired=\(sourceRetired) targetArrived=\(targetArrived) namesStillBound=\(namesStillBound) accepted=\(accepted)")
+        step = "decision"
+        guard accepted else { throw FileOperationFailure.destinationChanged }
+        step = "finished"
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MAC_EXPLORER_RUN_FAT32_COPY_TESTS"] == "1"
+        && ProcessInfo.processInfo.environment["MAC_EXPLORER_FAT32_DIRECT_CREATE_DIAGNOSTIC"] == "1",
+        "Requires a fresh separately admitted generated FAT32 image; one empty vacant exclusive create only."))
+    func generatedFAT32EmptyDirectCreateObservesEffectiveSecurity() throws {
+        let fixture = try Fat32CopyFixture()
+        print("FAT32_NATIVE_DIAGNOSTIC_OWNER job=\(fixture.diagnosticJobID)")
+        var stage = "destination"
+        defer {
+            if stage != "finished" { print("FAT32_DIRECT_CREATE_STOP stage=\(stage)") }
+        }
+        let (parent, usesFSKit) = try fixture.createIdentityControlDirectory()
+        print("FAT32_DIRECT_CREATE_MOUNT usesFSKit=\(usesFSKit)")
+        stage = "mount"
+        guard usesFSKit else { throw FileOperationFailure.unsupported }
+
+        let name = "generated.bin"
+        stage = "preflight"
+        try fixture.validate()
+        try parent.validate()
+        let beforeNames = try GroupedCopyFilesystemEvidence.children(in: parent, cancellation: .init(), limit: 4)
+        var existing = stat()
+        guard beforeNames.isEmpty,
+              fstatat(parent.fd, name, &existing, AT_SYMLINK_NOFOLLOW) == -1,
+              errno == ENOENT else { throw FileOperationFailure.destinationChanged }
+        print("FAT32_DIRECT_CREATE_PRECHECK ownership=true targetVacant=true namespaceEmpty=true")
+
+        // The only final-name file creation in this diagnostic. It writes no
+        // payload, changes no mode or mark, and never retries or unlinks.
+        stage = "exclusiveCreate"
+        let fd = openat(parent.fd, name,
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        let callErrno = fd >= 0 ? 0 : errno
+        print("FAT32_DIRECT_CREATE_CALL result=\(fd >= 0 ? 0 : -1) errno=\(callErrno)")
+        guard fd >= 0 else { throw posixFailure(callErrno) }
+        defer { close(fd) }
+
+        stage = "captureHeld"
+        let created = try EntrySnapshot(fd: fd)
+        var first = stat()
+        guard fstat(fd, &first) == 0 else { throw posixFailure() }
+        try fixture.validate()
+        try parent.validate()
+        guard try EntrySnapshot(parent: parent.fd, name: name).sameObject(as: created) else {
+            throw FileOperationFailure.destinationChanged
+        }
+
+        func rawMark(_ attribute: String) -> String {
+            errno = 0
+            let length = fgetxattr(fd, attribute, nil, 0, 0, 0)
+            if length >= 0 { return "present" }
+            if errno == ENOATTR { return "absent" }
+            return errno == ENOTSUP ? "unsupported" : "error"
+        }
+        func xattrState() -> String {
+            errno = 0
+            let length = flistxattr(fd, nil, 0, 0)
+            if length < 0 { return errno == ENOTSUP ? "unsupported" : "error" }
+            if length == 0 { return "absent" }
+            guard length <= 512 else { return "oversized" }
+            var bytes = [CChar](repeating: 0, count: length)
+            guard flistxattr(fd, &bytes, length, 0) == length, bytes.last == 0 else {
+                return "changed"
+            }
+            return "present"
+        }
+        func aclState() -> String {
+            errno = 0
+            guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+                if errno == ENOENT { return "absent" }
+                return errno == ENOTSUP ? "unsupported" : "error"
+            }
+            defer { acl_free(UnsafeMutableRawPointer(acl)) }
+            var entry: acl_entry_t?
+            errno = 0
+            let result = acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry)
+            if result == 0 { return "present" }
+            return result == -1 && errno == EINVAL ? "absent" : "error"
+        }
+
+        stage = "security"
+        let rawQuarantine = rawMark(CopySecurity.quarantineName)
+        let rawProvenance = rawMark(CopySecurity.provenanceName)
+        let xattrs = xattrState()
+        let acl = aclState()
+        stage = "publicMark"
+        let output = parent.url.appendingPathComponent(name)
+        try parent.validate()
+        guard try EntrySnapshot(parent: parent.fd, name: name).sameObject(as: created) else {
+            throw FileOperationFailure.destinationChanged
+        }
+        let publicQuarantine: String
+        do {
+            let fresh = URL(fileURLWithPath: output.path)
+            publicQuarantine = try fresh.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties == nil
+                ? "absent" : "present"
+        } catch { publicQuarantine = "error" }
+
+        stage = "namespace"
+        let afterNames = try GroupedCopyFilesystemEvidence.children(in: parent, cancellation: .init(), limit: 8)
+        let namesExact = afterNames.count == 1 && afterNames[0] == name
+        let companionPresent = afterNames.contains("._" + name)
+        stage = "finalBinding"
+        try fixture.validate()
+        try parent.validate()
+        let heldAfter = try EntrySnapshot(fd: fd)
+        let namedAfter = try EntrySnapshot(parent: parent.fd, name: name)
+        var final = stat()
+        guard fstat(fd, &final) == 0 else { throw posixFailure() }
+        let heldSame = heldAfter.sameObject(as: created)
+        let namedSame = namedAfter.sameObject(as: heldAfter)
+        let sameDevice = heldAfter.device == parent.identity.device
+        let snapshotStable = heldAfter == created && first.st_flags == final.st_flags
+        let regular = final.st_mode & S_IFMT == S_IFREG
+        let empty = final.st_size == 0
+        let linkOne = final.st_nlink == 1
+        let ownerSelf = final.st_uid == geteuid()
+        let flagsZero = final.st_flags == 0
+        let ownerExec = final.st_mode & 0o100 != 0
+        let groupExec = final.st_mode & 0o010 != 0
+        let otherExec = final.st_mode & 0o001 != 0
+        print("FAT32_DIRECT_CREATE_FIELDS regular=\(regular) empty=\(empty) linkOne=\(linkOne) ownerSelf=\(ownerSelf) flagsZero=\(flagsZero) ownerExec=\(ownerExec) groupExec=\(groupExec) otherExec=\(otherExec) rawQuarantine=\(rawQuarantine) rawProvenance=\(rawProvenance) publicQuarantine=\(publicQuarantine) acl=\(acl) xattrs=\(xattrs)")
+        print("FAT32_DIRECT_CREATE_BINDING heldSame=\(heldSame) namedSame=\(namedSame) sameDevice=\(sameDevice) snapshotStable=\(snapshotStable) namesExact=\(namesExact) companionPresent=\(companionPresent)")
+        stage = "decision"
+        guard heldSame, namedSame, sameDevice else { throw FileOperationFailure.destinationChanged }
+        let outputSubsetEligible = regular && empty && linkOne && ownerSelf && flagsZero
+            && !ownerExec && !groupExec && !otherExec && snapshotStable && namesExact && !companionPresent
+            && rawQuarantine == "absent" && rawProvenance == "absent" && publicQuarantine == "absent"
+            && acl == "absent" && xattrs == "absent"
+        print("FAT32_DIRECT_CREATE_DECISION observed=true outputSubsetEligible=\(outputSubsetEligible) productionQualified=false")
+        stage = "finished"
+    }
+
+    private static let fat32OccupiedControlBytes = Data("Generated allocated control\n".utf8)
+
+    private func prepareIdentityControls(in fixture: Fat32CopyFixture) throws -> URL {
+        let (directory, usesFSKit) = try fixture.createIdentityControlDirectory()
+        print("FAT32_NATIVE_MOUNT usesFSKit=\(usesFSKit)")
+        for (label, bytes) in [("empty", Data()), ("allocated", Self.fat32OccupiedControlBytes)] {
+            let name = label + ".bin"
+            try bytes.write(to: directory.url.appendingPathComponent(name), options: .withoutOverwriting)
+            let namedBefore = try EntrySnapshot(parent: directory.fd, name: name)
+            let fd = openat(directory.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw posixFailure() }
+            defer { close(fd) }
+            let openedBefore = try EntrySnapshot(fd: fd)
+            let namedAfter = try EntrySnapshot(parent: directory.fd, name: name)
+            let openedAfter = try EntrySnapshot(fd: fd)
+            guard [namedBefore, openedBefore, namedAfter, openedAfter].allSatisfy({
+                $0.device == directory.identity.device && $0.type == S_IFREG && $0.size == bytes.count
+            }) else { throw FileOperationFailure.destinationChanged }
+            let stable = openedBefore == openedAfter && namedBefore == namedAfter && namedAfter == openedAfter
+            print("FAT32_NATIVE_IDENTITY_CONTROL variant=\(label) namedStable=\(namedBefore == namedAfter) descriptorStable=\(openedBefore == openedAfter) namedInodeStable=\(namedBefore.inode == namedAfter.inode) descriptorInodeStable=\(openedBefore.inode == openedAfter.inode) matchesBefore=\(namedBefore == openedBefore) matchesAfter=\(namedAfter == openedAfter)")
+            if label == "allocated", !stable { throw FileOperationFailure.destinationChanged }
+        }
+        try directory.validate()
+        try fixture.validate()
+        return directory.url.appendingPathComponent("allocated.bin")
     }
 
     @Test func publicQuarantineSetterMarksOnlyTheGeneratedSource() throws {

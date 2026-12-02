@@ -3,11 +3,75 @@ import AppKit
 import Darwin
 import ExplorerCore
 @_spi(ArchiveProduction) import FileOperations
-import LocalStorage
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// Actual app composition with generated documents and intercepted launches.
 /// No default application, association, network or personal profile is changed.
 @MainActor enum EditorPreferencesVerification {
+    private nonisolated static let markdownTableRows = "Place\tWhen\nA\\B|C\t**today** 🤝"
+    private nonisolated static let generatedLog = """
+    2026-11-22T21:00:00Z INFO Started 🧭
+    Ordinary text with ERROR in the middle.
+    2026-11-22 21:00:01.25+0530 [Warning] Slow fixture 🧪
+    [ERROR] Sample check needs attention
+    FATAL: Sample run stopped
+    Error without a log prefix
+    """
+    private nonisolated static let generatedPatch = #"""
+    diff --git a/Agenda.md b/Agenda.md
+    --- a/Agenda.md
+    +++ b/Agenda.md
+    @@ -2,2 +2,2 @@ Plan
+     Same line 🧭
+    --- header-shaped deletion
+    +++ header-shaped insertion
+    \ No newline at end of file
+    +stray line
+    --- Old.txt
+    +++ /dev/null
+    @@ -1 +0,0 @@
+    -old single line
+    diff --git a/Sketch b/Sketch
+    Binary files a/Sketch and b/Sketch differ
+    @@@ -1,2 -1,2 +1,2 @@@
+    +combined context
+    """#
+    private nonisolated static let generatedCMake = #"""
+    cmake_minimum_required(VERSION 3.24)
+    PrOjEcT(Orion-Test LANGUAGES NONE)
+    #[=[
+    function(hidden_comment)
+    ]]
+    ]=]
+    FuNcTiOn(configure_route
+        label
+    )
+        message("Generated 🧭 # and \"quoted\" text")
+        set(body [==[
+    macro(hidden_argument)
+    ]=]
+    ]==])
+        if(FALSE AND (FALSE OR TRUE))
+            message(${label})
+        endif()
+        MaCrO(show_route)
+            message($CACHE{GENERATED_LABEL})
+        endmacro(show_route)
+    endfunction()
+    function(unclosed)
+    """#
+    private nonisolated static let generatedXcodeConfiguration = #"""
+    #include? "Missing Generated Settings.xcconfig"
+    // PRETEND_SETTING = Ignored
+    SWIFT_VERSION = 6.0
+    OTHER_SWIFT_FLAGS[sdk=macosx*][arch=arm64] = $(inherited) -DGENERATED \
+        CONTINUED_VALUE = Text
+    GENERATED_PATH = "Generated 🧭 Project" // a real comment
+    QUOTED_VALUE = "Generated \ ; // continuation before separator and comment
+        CONTINUED_QUOTE = Path"
+    MARKER = yes
+    INCOMPLETE_CONDITION[sdk= = Text
+    """#
     private struct Failure: Error { let stage: String }
     private final class Hold: @unchecked Sendable {
         private let lock = NSLock()
@@ -25,6 +89,60 @@ import LocalStorage
         let deadline = ContinuousClock.now + .seconds(8)
         while !condition() { try need(.now < deadline, stage); try await Task.sleep(for: .milliseconds(10)) }
     }
+
+    private static func verifyProviderLocalCopy(_ context: Context, in host: NSWindow) async throws {
+        let editors = ApplicationLocalTextEditors.shared
+        let directory = context.files.directory
+        let output = directory.appendingPathComponent("Generated Drive working copy.md")
+        let contents = try TextDocumentValue.original(Data("# Generated Drive snapshot 🧭\r\n".utf8))
+        var current = true, choices = 0
+        let declared = directory.appendingPathComponent("Generated Sync Folder", isDirectory: true)
+        let child = declared.appendingPathComponent("Child", isDirectory: true)
+        try await Task.detached { try FileManager().createDirectory(at: child, withIntermediateDirectories: true) }.value
+        let browser = context.browser
+        let previous = browser.location
+        let checked = try await browser.fileSystem.observeChosenCloudFolder(declared)
+        browser.navigate(to: .directory(declared), fromCloudChooser: true, cloudFolderObservation: checked)
+        editors.previewCopyDestinationForVerification = { _, _ in
+            choices += 1
+            if choices == 1 { current = false }
+            return .init(directory: choices == 2 ? child : directory, name: output.lastPathComponent,
+                         access: FileAccessLifetimes(leases: []))
+        }
+        defer { editors.previewCopyDestinationForVerification = nil }
+        host.makeKeyAndOrderFront(nil)
+        try await wait("provider-local-copy-host") { host.isKeyWindow && host.attachedSheet == nil }
+        let stale = try await editors.editLocalCopy(of: contents, suggestedName: "Generated Drive snapshot.md",
+            from: context.browser, in: host, whileCurrent: { current })
+        let issuedFile = await Task.detached { FileManager().fileExists(atPath: output.path) }.value
+        try need(stale == nil && choices == 1 && !issuedFile, "stale-provider-copy-before-save")
+
+        current = true
+        do {
+            _ = try await editors.editLocalCopy(of: contents, suggestedName: "Generated Drive snapshot.md",
+                from: browser, in: host, whileCurrent: { current })
+            throw Failure(stage: "declared-cloud-draft-destination-accepted")
+        } catch FileOperationFailure.cloudTextDestinationUnsupported {
+            let emptyChild = try await Task.detached { try FileManager().contentsOfDirectory(atPath: child.path).isEmpty }.value
+            try need(choices == 2 && emptyChild, "declared-cloud-draft-destination-untouched")
+        }
+        let copied = try await editors.editLocalCopy(of: contents, suggestedName: "Generated Drive snapshot.md",
+            from: context.browser, in: host, whileCurrent: { current })
+        try need(copied == "Saved a local copy." && choices == 3, "provider-copy-publication")
+        defer { editors.documentForVerification(at: output)?.requestClose() }
+        try await wait("provider-copy-native-editor") {
+            guard let document = editors.documentForVerification(at: output), !document.hasPendingFileWork else { return false }
+            return document.window.surface.textView.isEditable && document.window.surface.textView.string == contents.text
+        }
+        let exactBytes = try await Task.detached { try Data(contentsOf: output) == contents.encoded }.value
+        try need(exactBytes, "provider-copy-exact-encoded-draft")
+        editors.documentForVerification(at: output)?.requestClose()
+        try await wait("provider-copy-editor-drained") { editors.documentForVerification(at: output) == nil }
+        browser.navigate(to: previous)
+        try await wait("provider-copy-browser-listing-restored") {
+            !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[context.files.first] != nil
+        }
+    }
     private static func fixture(_ root: URL) async throws -> Fixture {
         try await Task.detached {
             let directory = root.appendingPathComponent("source/Generated Documents")
@@ -36,29 +154,129 @@ import LocalStorage
             for type in EditorOpeningSupport.fileTypes where type.fileExtension != "json" {
                 let text: String
                 switch type.fileExtension {
+                case "log": text = generatedLog
+                case "diff", "patch": text = generatedPatch
+                case "cmake": text = generatedCMake
+                case "xcconfig": text = generatedXcodeConfiguration
+                case "sql": text = EditorSettingsAppChecks.generatedSQL
                 case "c", "h": text = "#include <stdio.h>\n/* Generated source 🧭 */\nint main(void) { printf(\"Orion\"); return 42 + 2; }\n"
                 case "cc", "cpp", "cxx", "hh", "hpp", "hxx": text = "#include <string>\n// Generated source 🧭\ntemplate <typename T> struct Box { T value; };\nconstexpr auto count = 1'024ULL;\nauto note = R\"orion(// String content 🧭)orion\";\n"
                 case "m": text = "#import <Foundation/Foundation.h>\n@interface Generated : NSObject\n@property(nonatomic) NSInteger count;\n@end\n@implementation Generated\n- (NSString *)title { return @\"Orion 🧭\"; }\n@end\n"
                 case "mm": text = "#include <string>\n#import <Foundation/Foundation.h>\n// Generated source 🧭\nauto note = R\"orion(/* String content */)orion\";\nNSString *title = @\"Orion 🧭\";\n"
                 case "swift": text = "public struct Orion {\n    public func chart() {}\n}\n"
+                case "java": text = "record Orion(String chart) {\n    String title() { return \"Orion 🧭\"; }\n}\n"
+                case "kt", "kts": text = "class Orion {\n    fun chart(): String = \"Orion 🧭\"\n}\n"
+                case "gql", "graphql", "graphqls": text = "# Generated schema\ntype LaunchReport {\n    ready: Boolean\n}\n"
+                case "proto": text = "syntax = \"proto3\";\nmessage LaunchReport {\n    bool ready = 1;\n}\n"
                 case "py": text = "class Orion:\n    async def chart(self):\n        pass\n"
                 case "rs": text = "pub(crate) mod orion {\n    pub(super) fn chart() {}\n}\n"
                 case "js": text = "export class Orion {}\nexport const chart = async (label = \")\") => label;\n"
                 case "ts": text = "export interface Orion { label: string }\nexport const chart = (track: Orion): string => track.label;\n"
                 case "css": text = ".generated { color: #123abc; }\n"
+                case "scss": text = "$theme: orion;\n.#{$theme} { color: #123abc; }\n"
+                case "less": text = "@theme: orion;\n.@{theme} { color: #123abc; }\n"
                 case "jsonc": text = "{\n  // Generated configuration only\n  \"project\" /* label */: \"Orion 🧭\",\n  \"enabled\": true,\n  \"count\": 123,\n}\n"
-                case "jsonl", "ndjson": text = "{\"project\":\"Orion 🧭\"}\n{\"done\":true}\n"
+                case "code-workspace": text = "{\n  // Source folders\n  \"folders\": [{ \"path\": \"Sources 🧭\" }],\n}\n"
+                case "xcstrings": text = "{\"sourceLanguage\":\"en\",\"strings\":{\"Orion 🧭\":{}},\"version\":\"1.0\"}\n"
+                case "xcscheme": text = "<?xml version=\"1.0\"?>\n<Scheme version=\"1.7\">\n  <BuildAction parallelizeBuildables=\"YES\"/>\n</Scheme>\n"
+                case "slnx": text = "<Solution><Project Path=\"Generated.csproj\" /></Solution>\n"
+                case "slnf": text = "{\"solution\":{\"path\":\"Generated.sln\",\"projects\":[]}}\n"
+                case "ics": text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Traverse//Test Calendar//EN\r\nEND:VCALENDAR\r\n"
+                case "vcf", "vcard": text = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Generated Test\r\nEND:VCARD\r\n"
+                case "ipynb": text = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}\n"
+                case "jsonl": text = "{\"project\":\"Orion 🧭\"}\n{\"done\":true}\n"
+                case "ndjson": text = "{\"project\":\"Orion 🧭\"}\r\n{\"bad\" false}\r\n{\"enabled\":true}\r\n"
+                case "geojson": text = "{\"type\":\"Point\",\"coordinates\":[12.5,45.0]}\n"
+                case "webmanifest": text = "{\"name\":\"Orion 🧭\",\"start_url\":\"/\",\"display\":\"standalone\"}\n"
+                case "csv": text = "Port,Note,Value\r\nWest,\"North, \"\"East\"\"\r\nagain\",=SUM(2)\r\nSouth,,\r\n"
+                case "tsv": text = "Port\tNote\tValue\nWest\t\"North, East\"\t=SUM(2)\nSouth\t\t"
                 case "yaml", "yml": text = "orion:\n  chart: star\n"
-                case "htm", "html": text = "<!DOCTYPE html>\n<!-- Generated text only -->\n<html lang=\"en\">\n  <body><h1>Orion 🧭</h1><p class=\"note\">Source &amp; text.</p></body>\n</html>\n"
+                case "htm", "html": text = """
+                    <!DOCTYPE html>
+                    <html lang="en">
+                    <head><style>/* style-only preview fixture */</style></head>
+                    <body>
+                    <h1>Orion 🧭</h1>
+                    <h2>Route &amp; weather</h2>
+                    <p>Source &amp; <strong>text</strong> <a href="https://example.invalid">reference</a>.</p>
+                    <ol start="3"><li><p>Plan the route</p></li><li>Chart the course</li></ol>
+                    <blockquote>Keep reading.</blockquote>
+                    <table><tr><th>Route</th><th>Distance</th></tr><tr><td>West</td><td>42</td></tr></table>
+                    <table><tr><th>Next route planning waypoint</th><th>Ready</th></tr><tr><td>North</td><td>Yes</td></tr></table>
+                    <img alt="diagram" src="https://example.invalid/fixture-private.png">
+                    <script>const fixture = '<h2>script-only preview fixture</h2>';</script>
+                    <div hidden><h3>hidden-only preview fixture heading</h3></div>
+                    <p hidden>hidden-only preview fixture</p>
+                    </body></html>
+                    """
                 case "xml": text = "<?xml version=\"1.0\"?>\n<!-- Generated text only -->\n<project name=\"Orion 🧭\">\n  <item kind=\"note\">Source &amp; text.</item>\n</project>\n"
-                case "md", "markdown": text = "# Orion 🧭\n\nA generated note with `inline code` and [documentation](https://example.invalid).\n\n## Chart\n\n```swift\nlet generated = 123\n```\n"
+                case "plist": text = """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                    <plist version="1.0">
+                    <dict>
+                        <key>Ports</key><array><integer>42</integer><true/><data>YQ==</data></array>
+                        <key>Status</key><string>Ready &amp; checked 🧭</string>
+                    </dict>
+                    </plist>
+                    """
+                case "stringsdict", "entitlements", "xcprivacy":
+                    let data = try PropertyListSerialization.data(fromPropertyList: ["Generated": "Orion 🧭"], format: .xml, options: 0)
+                    text = String(decoding: data, as: UTF8.self)
+                case "svg": text = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 20\"><circle r=\"5\" cx=\"10\" cy=\"10\"/></svg>\n"
+                case "kml": text = "<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Placemark><name>Orion 🧭</name><Point><coordinates>12.5,45,0</coordinates></Point></Placemark></kml>\n"
+                case "gpx": text = "<gpx version=\"1.1\" creator=\"Traverse\" xmlns=\"http://www.topografix.com/GPX/1/1\"><wpt lat=\"45\" lon=\"12.5\"><name>Orion 🧭</name></wpt></gpx>\n"
+                case "rss": text = "<rss version=\"2.0\"><channel><title>Orion 🧭</title><link>https://example.invalid/</link><description>Generated notes</description></channel></rss>\n"
+                case "atom": text = "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Orion 🧭</title><updated>2026-01-01T00:00:00Z</updated><author><name>Traverse</name></author><id>urn:example:feed</id></feed>\n"
+                case "storyboard", "xib": text = "<?xml version=\"1.0\"?>\n<document><objects><view id=\"Generated\"/></objects></document>\n"
+                case "xhtml": text = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Orion 🧭</p></body></html>\n"
+                case "md", "markdown", "mdown", "mkd": text = """
+                    # Orion 🧭
+
+                    A generated note with **emphasis**, `inline code`, and [documentation](https://example.invalid).
+                    ![diagram](file:///fixture-private.png)
+
+                    > Watch for **storms**.
+
+                    3. Plan the route
+                    4. Chart the course
+
+                    ## Chart
+
+                    ```swift
+                    let generated = 123
+                    ```
+
+                    ```unknown-language
+                    let unclassified = 456
+                    ```
+
+                    | Port | Depth | Note |
+                    | --- | ---: | :---: |
+                    | West | 42 | Survey |
+                    | | 7 | |
+                    | Stop | | Okay |
+
+                    | Next route planning waypoint | Ready |
+                    | ---: | --- |
+                    | North | Yes |
+
+                    <span>literal HTML</span>
+                    """ + "\n\n" + markdownTableRows + "\n\n"
                 case "dockerfile": text = "# Generated build file 🧭\nFROM alpine:3 AS base\nARG MODE=debug\nENV APP_NAME=\"Orion\"\nCOPY --from=base /source /app\nRUN <<'SCRIPT'\nFROM is content here\nSCRIPT\nEXPOSE 8080\n"
-                case "makefile": text = "# Generated build file 🧭\nNAME := Orion\n.PHONY: build\nbuild: input.txt\n\t@echo \"$(NAME)\" $@\ninclude generated.mk\n"
+                case "makefile", "mk", "mak": text = "# Generated build file 🧭\nNAME := Orion\n.PHONY: build\nbuild: input.txt\n\t@echo \"$(NAME)\" $@\ninclude generated.mk\n"
+                case "gitconfig": text = "[submodule \"generated\"]\n\tpath = Fixture\n\turl = ../Generated\n"
                 default: text = "Generated Orion text 🧭\n"
                 }
-                let file = directory.appendingPathComponent(type.sampleFilename)
+                let filename = type.fileExtension == "gitconfig" ? ".gitmodules" : type.sampleFilename
+                let file = directory.appendingPathComponent(filename)
                 try Data(text.utf8).write(to: file, options: .withoutOverwriting)
                 nativeFiles.append(file)
+                if type.fileExtension == "cmake" {
+                    let module = directory.appendingPathComponent("Generated.cmake")
+                    try Data("set(GENERATED_LABEL Orion)\n".utf8).write(to: module, options: .withoutOverwriting)
+                    nativeFiles.append(module)
+                }
             }
             let application = directory.appendingPathComponent("Generated External.app"), own = directory.appendingPathComponent("Generated Traverse.app")
             for (url, id) in [(application, "com.traverse.generated.neverlaunch"), (own, "com.respawnstudios.traverse")] {
@@ -147,37 +365,122 @@ import LocalStorage
     }
     private static func nativeDefaultChecks(_ c: Context) async throws -> [String] {
         try need(c.settings.editorPreferences.openingRules.isEmpty, "fresh-native-default-needs-no-rule")
+        var editableWorkspace = c.settings.editorPreferences
+        try editableWorkspace.setTarget(.traverse, forExtension: "CODE-WORKSPACE")
+        try need(editableWorkspace.isValid && editableWorkspace.target(forFilename: "Generated.code-workspace") == .traverse
+                    && EditorPreferences.extensionKey("-workspace") == nil
+                    && EditorPreferences.extensionKey("workspace-") == nil
+                    && EditorPreferences.extensionKey("test/workspace") == nil,
+                 "A workspace suffix can be customized without admitting paths")
         let editors = ApplicationLocalTextEditors.shared
+        let xmlAliases: Set<String> = ["gpx", "kml", "rss", "atom", "xcscheme", "slnx"]
+        let localSourceOnly: Set<String> = ["ics", "vcf", "vcard", "ipynb"]
+        let nativeDefaults = xmlAliases.union(localSourceOnly).union(["geojson", "code-workspace", "strings", "xcstrings", "slnf"])
+        let expectedAliases: [String: TextSyntaxLanguage] = [
+            "geojson": .json, "webmanifest": .json, "mdown": .markdown, "mkd": .markdown, "mk": .makefile, "mak": .makefile,
+            "gpx": .xml, "kml": .xml, "rss": .xml, "atom": .xml, "csv": .csv, "tsv": .tsv, "log": .log,
+            "diff": .patch, "patch": .patch, "cmake": .cmake, "xcconfig": .xcconfig,
+            "xcscheme": .xml, "strings": .appleStrings, "xcstrings": .json, "code-workspace": .jsonc,
+            "slnx": .xml, "slnf": .json, "ics": .iCalendar, "ipynb": .json, "vcard": .vCard
+        ]
+        try need(expectedAliases.keys.allSatisfy { key in c.files.nativeFiles.contains { $0.pathExtension == key } },
+            "additional-native-file-types-listed")
         for url in c.files.nativeFiles {
             c.select(url)
             guard let row = c.browser.rowsByURL[url], c.browser.displayedEntries.indices.contains(row) else {
                 throw Failure(stage: "native-default-listed-file")
             }
             let entry = c.browser.displayedEntries[row]
-            try need(c.browser.fileOpeningAppearance(entry).cue == .editor, "ordinary-native-file-indicator")
-            let column = c.browser.table.tableColumns.firstIndex { $0.identifier.rawValue == "name" }!
-            c.browser.table.scrollRowToVisible(row)
-            guard let cell = c.browser.table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView else {
-                throw Failure(stage: "native-default-visible-name-cell")
+            let target = c.settings.editorPreferences.target(forFilename: entry.name)
+            if expectedAliases[url.pathExtension] != nil {
+                let externalDefault = nativeDefaults.contains(url.pathExtension)
+                try need(target == (externalDefault ? .systemDefault : .traverse), "additional-native-file-type-open-target")
             }
-            try need(cell.imageView?.contentTintColor == .labelColor
-                && cell.accessibilityHelp() == "Opens in Traverse Editor", "actual-native-opening-icon-and-accessible-reason")
-            c.browser.openSelection(nil)
-            try await wait("recommended-native-file-open") { editors.documentForVerification(at: url)?.window.surface.textView.isEditable == true }
+            if target == .traverse {
+                try need(c.browser.fileOpeningAppearance(entry).cue == .editor, "ordinary-native-file-indicator")
+                let column = c.browser.table.tableColumns.firstIndex { $0.identifier.rawValue == "name" }!
+                c.browser.table.scrollRowToVisible(row)
+                guard let cell = c.browser.table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView else {
+                    throw Failure(stage: "native-default-visible-name-cell")
+                }
+                try need(cell.imageView?.contentTintColor == .labelColor
+                    && cell.accessibilityHelp() == "Opens in Traverse Editor", "actual-native-opening-icon-and-accessible-reason")
+                c.browser.openSelection(nil)
+            } else {
+                var delegated: URL?
+                let previous = c.browser.defaultOpenForVerification
+                c.browser.defaultOpenForVerification = { delegated = $0; return true }
+                defer { c.browser.defaultOpenForVerification = previous }
+                c.browser.openSelection(nil)
+                try need(c.browser.fileOpeningAppearance(entry).cue == .none && delegated == url
+                    && editors.documentForVerification(at: url) == nil, "source-mode-preserves-default-app")
+                let inline = EditorOpeningSupport.inlineSourceLanguage(forFilename: entry.name)
+                if localSourceOnly.contains(url.pathExtension) {
+                    try need(inline == nil, "local-source-mode-keeps-inline-preview-closed-\(url.pathExtension)")
+                } else if let expected = expectedAliases[url.pathExtension] {
+                    try need(inline == expected, "explicit-source-language-\(url.pathExtension)")
+                }
+                try need(c.browser.canEditTextInTraverse, "explicit-source-command-\(url.pathExtension)")
+                c.browser.editTextInTraverse(nil)
+            }
+            try await wait("recommended-native-file-open-\(url.pathExtension)") {
+                editors.documentForVerification(at: url)?.window.surface.textView.isEditable == true
+            }
             guard let doc = editors.documentForVerification(at: url) else { throw Failure(stage: "recommended-native-editor-missing") }
             let surface = doc.window.surface, text = surface.textView
-            let body = text.string, generation = surface.generation
             let inferred = c.settings.editorPreferences.language(forFilename: url.lastPathComponent)
-            if [.html, .xml, .markdown, .jsonc, .dockerfile, .makefile, .c, .cpp, .objectiveC, .objectiveCPP].contains(inferred) {
+            if let expected = expectedAliases[url.pathExtension] {
+                try need(inferred == expected && doc.window.language.titleOfSelectedItem == expected.title, "additional-native-syntax-inference")
+            }
+            if xmlAliases.contains(url.pathExtension) {
+                guard case .checked(let issues, false) = try EditorXMLCheck.check(text.string), issues.isEmpty else {
+                    throw Failure(stage: "additional-XML-file-type-check")
+                }
+            }
+            if url.pathExtension == "xcstrings" || url.pathExtension == "code-workspace" {
+                let format: EditorDocumentPreview.Format = inferred == .jsonc ? .jsonc : .json
+                guard case .document(let blocks)? = EditorDocumentPreview.prepare(text.string, format: format, cancelled: { false }),
+                      blocks.count > 1 else { throw Failure(stage: "workspace-or-string-catalog-structure") }
+            }
+            if url.lastPathComponent == ".gitmodules" {
+                try need(inferred == .gitConfig && doc.window.language.titleOfSelectedItem == TextSyntaxLanguage.gitConfig.title,
+                    "native-git-configuration-language")
+            }
+            if [.html, .xml, .markdown, .jsonc, .dockerfile, .makefile, .c, .cpp, .objectiveC, .objectiveCPP, .kotlin, .java].contains(inferred) {
                 let language = inferred
                 try need(doc.window.language.titleOfSelectedItem == language.title, "native-markup-language-inference")
-                if !ProcessInfo.processInfo.arguments.contains("--offscreen"), CGPreflightScreenCaptureAccess(), let window = doc.window.window {
+                if url.pathExtension != "kts", !ProcessInfo.processInfo.arguments.contains("--offscreen"),
+                   CGPreflightScreenCaptureAccess(), let window = doc.window.window {
                     window.makeKeyAndOrderFront(nil)
                     try await Task.sleep(for: .milliseconds(120))
                     let evidence = c.files.directory.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("evidence")
                     try await GlassVerification.captureOwnedWindow(window, to: evidence.appendingPathComponent("editor-" + language.rawValue + ".png"))
                 }
             }
+            if url.pathExtension == "md", !ProcessInfo.processInfo.arguments.contains("--offscreen") {
+                try await verifyMarkdownPreview(in: doc, settings: c.settings, root: c.root)
+            }
+            if url.pathExtension == "html", !ProcessInfo.processInfo.arguments.contains("--offscreen") {
+                try await verifyHTMLPreview(in: doc, root: c.root)
+            }
+            if url == c.files.first { try await verifyJSONStructure(in: doc, root: c.root) }
+            if url.pathExtension == "ndjson" { try await verifyJSONStructure(in: doc, format: .jsonLines, root: c.root) }
+            if url.pathExtension == "plist" { try await verifyPropertyListStructure(in: doc, root: c.root) }
+            if inferred == .log { try await verifyLogOutline(in: doc, root: c.root) }
+            if inferred == .patch { try await verifyPatchOutline(in: doc, root: c.root, capture: url.pathExtension == "patch") }
+            if url.lastPathComponent == "CMakeLists.txt" {
+                try need(inferred == .cmake && doc.window.language.titleOfSelectedItem == "CMake", "named-CMake-file-infers-build-language")
+                try await verifyCMakeOutline(in: doc, root: c.root)
+            }
+            if inferred == .xcconfig { try await verifyXcodeConfiguration(in: doc, root: c.root) }
+            if inferred == .sql {
+                try await wait("SQL outline prepares from the opened document") { surface.outlinePresentation?.generation == surface.generation }
+                if let prepared = surface.outlinePresentation?.value { _ = try EditorSettingsAppChecks.sqlOutlineCheck(text.string, prepared: prepared) }
+            }
+            if inferred == .csv || inferred == .tsv, !ProcessInfo.processInfo.arguments.contains("--offscreen") {
+                try await verifyDelimitedPreview(in: doc, at: url, format: inferred == .csv ? .csv : .tsv, settings: c.settings, root: c.root)
+            }
+            let body = text.string, generation = surface.generation
             try need(!doc.isDirty && c.defaultLaunches == 0 && c.externalLaunches == 0
                 && text.findHighlightColor == .systemBlue, "recommended-open-is-native-with-blue-find")
             var p = c.settings.editorPreferences; p.findHighlightColor = .purple
@@ -188,9 +491,1008 @@ import LocalStorage
             doc.requestClose()
             try await wait("recommended-native-editor-closes") { doc.isClosed && editors.documentCount == 0 }
         }
-        return ["Actual ordinary Open uses Traverse for supported text types and named configuration files with no per-type setup",
+        return ["Actual ordinary Open uses Traverse for recommended text types and named configuration files with no per-type setup",
+                "Property lists, Interface Builder, XHTML, SVG, map files and feeds keep their macOS default Open and use the shared XML syntax for explicit editing",
+                "Text Log uses the same bounded syntax and outline owner to locate warnings and errors without changing the file",
+                "Unified Diff opens through the native editor, colors only genuine hunk additions and deletions, and navigates files and hunks without changing source",
+                "CMake files use native command coloring and project/function/macro navigation. Only matching named blocks fold, while comments and bracket arguments stay literal.",
+                "An Xcode configuration outlines plain and conditional assignments, ignoring continued values and comments. Include paths remain literal source.",
+                "Xcode schemes and string catalogs and VS Code workspaces keep their default app, with explicit native XML or JSON source tools.",
+                "JSON Structure keeps source order and jumps to the exact property even when several properties share one line.",
+                "JSON Lines Structure shows a broken record alongside valid records and reaches the original Unicode source offset.",
+                "Property List Structure uses the ordinary editor preparation, preserves XML spellings and jumps to exact keys.",
                 "Actual name cells expose the native-opening cue; live Find color preserves the document"]
+            + (ProcessInfo.processInfo.arguments.contains("--offscreen") ? [] : [
+                "Markdown and HTML Preview use inert rendered text, update from the current draft, and jump to exact source lines",
+                "HTML Tags wraps the selected source or inserts a pair at the caret through the native menu, toolbar and Undo",
+                "CSV and TSV Preview display bounded rows, preserve literal cells and navigate to the start of each source record. Live issues and Check identify malformed quotes and inconsistent columns.",
+                "Sort Rows uses the native column chooser, preserves multiline records and the original file, and applies one undoable draft change.",
+                "Optional source-scroll following aligns rendered blocks without changing either selection or source focus. Disabling it restores independent scrolling."
+            ])
     }
+
+    private static func verifyLogOutline(in doc: LocalTextDocumentController, root: URL) async throws {
+        let surface = doc.window.surface, text = surface.textView
+        try await wait("text-log-outline-prepares-from-the-open-file") {
+            surface.outlinePresentation?.generation == surface.generation
+                && surface.outlinePresentation?.value.entries.map(\.line) == [3, 4, 5]
+        }
+        guard let outline = surface.outlinePresentation?.value else { throw Failure(stage: "text-log-outline") }
+        try need(outline.entries.map(\.kind) == [.logWarning, .logError, .logError] && outline.scopes.isEmpty
+            && outline.entries.map(\.title) == ["WARNING · Slow fixture 🧪", "ERROR · Sample check needs attention", "FATAL · Sample run stopped"]
+            && !doc.isDirty && text.string == generatedLog, "text-log-outline-keeps-exact-messages-and-plain-lines")
+        guard !ProcessInfo.processInfo.arguments.contains("--offscreen") else { return }
+        guard let window = text.window, let next = UIVerification.menuItem("Go", "Outline", "Next Outline Item"),
+              let action = next.action else { throw Failure(stage: "text-log-native-outline-menu") }
+        window.makeKeyAndOrderFront(nil)
+        try await wait("text-log-native-window-active") { window.isKeyWindow }
+        text.setSelectedRange(.init(location: 0, length: 0))
+        try need(window.makeFirstResponder(text) && doc.window.validateUserInterfaceItem(next)
+            && NSApp.sendAction(action, to: next.target, from: next)
+            && text.selectedRange().location == outline.entries[0].offset && !doc.isDirty,
+            "text-log-native-outline-jumps-to-the-exact-warning")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-log.png"))
+    }
+
+    private static func verifyPatchOutline(in doc: LocalTextDocumentController, root: URL, capture: Bool) async throws {
+        let surface = doc.window.surface, text = surface.textView, source = generatedPatch as NSString
+        try await wait("unified-patch-outline-prepares-from-the-open-file") {
+            surface.outlinePresentation?.generation == surface.generation
+                && surface.outlinePresentation?.value.entries.map(\.line) == [1, 4, 10, 12, 14]
+        }
+        guard let outline = surface.outlinePresentation?.value,
+              case .tokens(let tokens) = TextSyntax.color(generatedPatch, language: .patch) else {
+            throw Failure(stage: "unified-patch-tokenization")
+        }
+        func lines(of kind: TextSyntaxToken.Kind) -> [String] {
+            tokens.filter { $0.kind == kind }.map { source.substring(with: $0.range) }
+        }
+        try need(lines(of: .patchAddition) == ["+++ header-shaped insertion"]
+            && lines(of: .patchDeletion) == ["--- header-shaped deletion", "-old single line"]
+            && outline.entries.map(\.depth) == [0, 1, 0, 1, 0] && outline.scopes.count == 5
+            && outline.entries[2].title == "Old.txt" && text.string == generatedPatch && !doc.isDirty,
+            "unified-patch-file-and-hunk-boundaries-preserve-source")
+        let malformed = "--- a\n+++ b\n@@ -0 +1 @@\n+still plain\n@@ -1,000000000000 +1 @@\n-not a hunk\n"
+        guard case .tokens(let malformedTokens) = TextSyntax.color(malformed, language: .patch) else {
+            throw Failure(stage: "unified-patch-malformed-readable")
+        }
+        try need(malformedTokens.map(\.kind) == [.comment, .patchFile]
+            && TextSyntax.color(generatedPatch, language: .patch, cancelled: { true }) == .plain(.cancelled),
+            "unified-patch-invalid-boundaries-and-cancellation")
+        guard capture, !ProcessInfo.processInfo.arguments.contains("--offscreen") else { return }
+        guard let window = text.window, let next = UIVerification.menuItem("Go", "Outline", "Next Outline Item"),
+              let action = next.action else { throw Failure(stage: "unified-patch-native-outline-menu") }
+        window.makeKeyAndOrderFront(nil)
+        try await wait("unified-patch-native-window-active") { window.isKeyWindow }
+        text.setSelectedRange(.init(location: 0, length: 0))
+        try need(window.makeFirstResponder(text) && doc.window.validateUserInterfaceItem(next)
+            && NSApp.sendAction(action, to: next.target, from: next)
+            && text.selectedRange().location == outline.entries[1].offset && !doc.isDirty,
+            "unified-patch-native-outline-jumps-to-the-exact-hunk")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-patch.png"))
+    }
+
+    private static func verifyCMakeOutline(in doc: LocalTextDocumentController, root: URL) async throws {
+        let surface = doc.window.surface, text = surface.textView, source = generatedCMake as NSString
+        try await wait("cmake-outline-prepares-from-native-open") { surface.outlinePresentation?.generation == surface.generation }
+        guard let outline = surface.outlinePresentation?.value,
+              case .tokens(let tokens) = TextSyntax.color(generatedCMake, language: .cmake) else {
+            throw Failure(stage: "cmake-tokenization")
+        }
+        let words = tokens.filter { $0.kind == .keyword }.map { source.substring(with: $0.range).lowercased() }
+        let properties = tokens.filter { $0.kind == .property }.map { source.substring(with: $0.range) }
+        try need(outline.entries.map(\.title) == ["Orion-Test", "configure_route", "show_route", "unclosed"]
+            && outline.entries.map(\.depth) == [0, 0, 1, 0]
+            && outline.scopes.map(\.contentStartsAfterLine) == [9, 18]
+            && words.filter { $0 == "function" || $0 == "macro" }.count == 3
+            && properties == ["${label}", "$CACHE{GENERATED_LABEL}"]
+            && surface.canFoldLine(7) && surface.canFoldLine(18) && !surface.canFoldLine(22),
+            "cmake-outline-and-fold-ignore-literal-brackets-and-incomplete-blocks")
+        guard !ProcessInfo.processInfo.arguments.contains("--offscreen") else { return }
+        guard let window = text.window, let next = UIVerification.menuItem("Go", "Outline", "Next Outline Item"),
+              let fold = UIVerification.menuItem("View", "Code Folding", "Fold Block"),
+              let unfold = UIVerification.menuItem("View", "Code Folding", "Unfold Block"),
+              let nextAction = next.action, let foldAction = fold.action, let unfoldAction = unfold.action else {
+            throw Failure(stage: "cmake-native-outline-and-fold-menu")
+        }
+        window.makeKeyAndOrderFront(nil)
+        try await wait("cmake-native-window-active") { window.isKeyWindow }
+        text.setSelectedRange(.init(location: outline.entries[0].offset, length: 0))
+        try need(window.makeFirstResponder(text) && doc.window.validateUserInterfaceItem(next)
+            && NSApp.sendAction(nextAction, to: next.target, from: next)
+            && text.selectedRange().location == outline.entries[1].offset,
+            "cmake-native-outline-jumps-to-the-function-name")
+        try need(doc.window.validateUserInterfaceItem(fold) && NSApp.sendAction(foldAction, to: fold.target, from: fold)
+            && surface.isCodeFolded(on: 7) && !doc.isDirty && text.string == generatedCMake,
+            "cmake-native-fold-hides-layout-only")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-cmake-fold.png"))
+        try need(doc.window.validateUserInterfaceItem(unfold) && NSApp.sendAction(unfoldAction, to: unfold.target, from: unfold)
+            && !surface.isCodeFolded(on: 7) && !doc.isDirty && text.string == generatedCMake,
+            "cmake-native-unfold-keeps-the-draft")
+    }
+
+    private static func verifyXcodeConfiguration(in doc: LocalTextDocumentController, root: URL) async throws {
+        let surface = doc.window.surface, text = surface.textView, source = generatedXcodeConfiguration as NSString
+        try await wait("xcconfig-outline-prepared") { surface.outlinePresentation?.generation == surface.generation }
+        guard let outline = surface.outlinePresentation?.value,
+              case .tokens(let tokens) = TextSyntax.color(generatedXcodeConfiguration, language: .xcconfig) else {
+            throw Failure(stage: "xcconfig-tokenization")
+        }
+        try need(outline.entries.map(\.title) == ["SWIFT_VERSION", "OTHER_SWIFT_FLAGS[sdk=macosx*][arch=arm64]", "GENERATED_PATH",
+            "QUOTED_VALUE", "MARKER"] && outline.entries.map(\.line) == [3, 4, 6, 7, 9]
+            && tokens.filter { $0.kind == .keyword }.map { source.substring(with: $0.range) } == ["#include?"]
+            && tokens.filter { $0.kind == .type }.map { source.substring(with: $0.range) } == ["$(inherited)"]
+            && tokens.contains { $0.kind == .string && source.substring(with: $0.range) == "CONTINUED_QUOTE = Path\"" },
+            "xcconfig-outline-excludes-continuation-comment-and-unfinished-condition")
+        guard !ProcessInfo.processInfo.arguments.contains("--offscreen") else { return }
+        guard let window = text.window, let next = UIVerification.menuItem("Go", "Outline", "Next Outline Item"),
+              let action = next.action else { throw Failure(stage: "xcconfig-native-outline-menu") }
+        window.makeKeyAndOrderFront(nil)
+        try await wait("xcconfig-native-window-active") { window.isKeyWindow }
+        text.setSelectedRange(.init(location: outline.entries[0].offset, length: 0))
+        try need(window.makeFirstResponder(text) && doc.window.validateUserInterfaceItem(next)
+            && NSApp.sendAction(action, to: next.target, from: next)
+            && text.selectedRange().location == outline.entries[1].offset && !doc.isDirty
+            && text.string == generatedXcodeConfiguration, "xcconfig-native-outline-preserves-the-source")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-xcconfig.png"))
+    }
+
+    private static func verifyJSONStructure(in doc: LocalTextDocumentController, format: EditorDocumentPreview.Format = .json,
+                                            root: URL) async throws {
+        let surface = doc.window.surface, source = surface.textView
+        let body = source.string, generation = surface.generation
+        let field = (body as NSString).range(of: #""enabled""#)
+        guard let prepared = EditorDocumentPreview.prepare(body, format: format, cancelled: { false }),
+              case .document(let blocks) = prepared else { throw Failure(stage: "JSON structure preparation") }
+        let fieldLine = format == .jsonLines ? 3 : 1
+        try need(blocks.contains { $0.sourceOffset == field.location && $0.sourceLine == fieldLine
+                    && $0.spans.map(\.text).joined() == #""enabled"  true"# },
+                 "JSON structure uses exact offsets and scalar spelling")
+        if format == .jsonLines {
+            try need(blocks.map(\.sourceLine) == [1, 1, 2, 3, 3] && blocks[2].spans.last?.text.contains("colon") == true,
+                     "JSON Lines structure preserves the valid records following a syntax issue")
+        }
+
+        if ProcessInfo.processInfo.arguments.contains("--offscreen") {
+            let preview = EditorDocumentPreviewPane(format: format, palette: surface.syntaxPalette)
+            preview.present(prepared, for: generation)
+            guard let outline = preview.structure,
+                  let fieldIndex = blocks.firstIndex(where: { $0.sourceOffset == field.location }),
+                  let parentIndex = blocks[..<fieldIndex].lastIndex(where: { $0.kind == .structure(depth: 0) }),
+                  let parent = outline.item(atRow: parentIndex) else {
+                throw Failure(stage: "JSON structure native disclosure rows")
+            }
+            try need(preview.focusTarget === outline && outline.isItemExpanded(parent) && !preview.canGoToSource,
+                     "Structure installs a native hierarchy without an implicit selected source")
+            outline.collapseItem(parent)
+            preview.follow(sourceLine: fieldLine, sourceOffset: field.location, generation: generation)
+            try need(!outline.isItemExpanded(parent) && outline.numberOfRows < blocks.count,
+                     "Following the source does not expand a collapsed branch")
+            var foundOffset: Int?
+            preview.onSource = { position, requestedGeneration in
+                if requestedGeneration == generation { foundOffset = position.offset }
+            }
+            try need(preview.reveal(sourceLine: fieldLine, sourceOffset: field.location + field.length, generation: generation)
+                         && outline.isItemExpanded(parent) && outline.selectedSource?.offset == field.location,
+                     "Showing a source position opens its branch and selects the exact property")
+            preview.goToSelectedSource()
+            try need(foundOffset == field.location, "JSON structure routes to the exact field")
+            outline.collapseItem(parent)
+            let insertion = #""added":null,"#
+            let changed = NSMutableString(string: body)
+            changed.insert(insertion, at: field.location)
+            let next = UUID()
+            preview.present(nil, for: next)
+            try need(!preview.canNavigate && !preview.reveal(sourceLine: fieldLine, sourceOffset: field.location,
+                                                               generation: generation), "Stale rows cannot navigate")
+            guard let updated = EditorDocumentPreview.prepare(changed as String, format: format, cancelled: { false }) else {
+                throw Failure(stage: "JSON structure rebuild after edit")
+            }
+            preview.present(updated, for: next)
+            guard let updatedParent = outline.item(atRow: parentIndex) else { throw Failure(stage: "Retained structure branch") }
+            let shifted = field.location + insertion.utf16.count
+            try need(!outline.isItemExpanded(updatedParent)
+                         && preview.reveal(sourceLine: fieldLine, sourceOffset: shifted, generation: next)
+                         && outline.selectedSource?.offset == shifted,
+                     "Draft updates retain disclosure state and use fresh source offsets")
+            return
+        }
+
+        guard let window = source.window, let viewport = doc.window.documentViewportForVerification,
+              let command = UIVerification.menuItem("View", format.title), let action = command.action else {
+            throw Failure(stage: "JSON structure command")
+        }
+        window.makeKeyAndOrderFront(nil)
+        try await wait("JSON structure owner active") { window.isKeyWindow }
+        try need(doc.window.validateUserInterfaceItem(command) && NSApp.sendAction(action, to: command.target, from: command),
+                 "Open JSON Structure through View")
+        try await wait("JSON structure renders current source") {
+            viewport.preview?.canNavigate == true && !viewport.isPreviewAnimating
+        }
+        guard let preview = viewport.preview, let outline = preview.structure else { throw Failure(stage: "JSON structure pane") }
+        try need(preview.reveal(sourceLine: fieldLine, sourceOffset: field.location, generation: generation)
+                     && window.makeFirstResponder(outline) && outline.selectedSource?.offset == field.location,
+                 "JSON structure exposes a selectable native row")
+        preview.sourceButton.performClick(nil)
+        try need(source.selectedRange().location == field.location && window.firstResponder === source
+                 && source.string == body && surface.generation == generation && !doc.isDirty,
+                 "Go to Source reveals the exact original property without an edit")
+        let capture = format == .jsonLines ? "editor-json-lines-structure.png" : "editor-json-structure.png"
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence").appendingPathComponent(capture))
+        try need(NSApp.sendAction(action, to: command.target, from: command), "Close JSON Structure through View")
+        try await wait("JSON structure closed") { viewport.preview == nil && !viewport.isPreviewAnimating }
+    }
+
+    private static func verifyPropertyListStructure(in doc: LocalTextDocumentController, root: URL) async throws {
+        let surface = doc.window.surface, source = surface.textView
+        let body = source.string, generation = surface.generation
+        let field = (body as NSString).range(of: "<key>Status</key>")
+        let format = EditorDocumentPreview.Format.propertyList
+        let rejected = body.replacingOccurrences(of: "http://www.apple.com/DTDs/PropertyList-1.0.dtd",
+                                                  with: "https://example.invalid/property-list.dtd")
+        guard case .unavailable? = EditorDocumentPreview.prepare(rejected, format: format, cancelled: { false }) else {
+            throw Failure(stage: "property list structure accepted an external declaration")
+        }
+        try need(EditorDocumentPreview.prepare(body, format: format, cancelled: { true }) == nil,
+                 "Superseded Property List Structure has no result")
+
+        let pane: EditorDocumentPreviewPane
+        let window = source.window
+        let controlled = ProcessInfo.processInfo.arguments.contains("--offscreen")
+        if controlled {
+            pane = .init(format: format, palette: surface.syntaxPalette)
+            pane.frame = .init(x: 0, y: 0, width: 480, height: 280)
+            pane.layoutSubtreeIfNeeded()
+            surface.documentPreview = (format, { [weak pane] value, generation in pane?.present(value, for: generation) })
+            surface.onPresentationOptionsChanged?()
+        } else {
+            guard let window, let viewport = doc.window.documentViewportForVerification,
+                  let command = UIVerification.menuItem("View", format.title), let action = command.action else {
+                throw Failure(stage: "property list structure command")
+            }
+            window.makeKeyAndOrderFront(nil)
+            try await wait("property list editor active") { window.isKeyWindow }
+            try need(doc.window.validateUserInterfaceItem(command) && NSApp.sendAction(action, to: command.target, from: command),
+                     "Property List Structure opens from View")
+            guard let opened = viewport.preview else { throw Failure(stage: "property list structure pane") }
+            pane = opened
+        }
+        defer { if controlled { surface.documentPreview = nil } }
+        try await wait("typed editor preparation presents property list structure") { pane.canNavigate }
+        guard let outline = pane.structure else { throw Failure(stage: "Native property list disclosure rows") }
+        let rendered = (0..<outline.numberOfRows).compactMap {
+            (outline.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTextField)?.stringValue
+        }.joined(separator: "\n")
+        try need(rendered.contains("Dictionary · 2 entries") && rendered.contains("Array · 3 items")
+                    && rendered.contains("Integer · 42") && rendered.contains("Boolean · true")
+                    && rendered.contains("Ready &amp; checked 🧭") && !rendered.contains("<plist"),
+                 "Property List Structure shows nested items and literal XML values")
+        try need(pane.reveal(sourceLine: 6, sourceOffset: field.location, generation: generation),
+                 "Find the exact later property list key")
+        if controlled {
+            var reached: Int?
+            pane.onSource = { position, request in if request == generation { reached = position.offset } }
+            pane.goToSelectedSource()
+            try need(reached == field.location, "Property List Structure jumps to the exact key")
+        } else if let window {
+            pane.goToSelectedSource()
+            try need(source.selectedRange().location == field.location && window.firstResponder === source,
+                     "Property List Structure returns focus to the exact key")
+            try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-property-list-structure.png"))
+        }
+        try need(!doc.isDirty && source.string == body && surface.generation == generation,
+                 "Property List Structure left the draft and generation intact")
+    }
+
+    private static func verifyMarkdownPreview(in doc: LocalTextDocumentController, settings: BrowserSettings, root: URL) async throws {
+        let surface = doc.window.surface, source = surface.textView
+        guard let window = doc.window.window, let viewport = doc.window.documentViewportForVerification,
+              let undo = source.undoManager else { throw Failure(stage: "markdown-window") }
+        let previous = window.contentLayoutRect.size
+        let draft = source.string
+        window.makeKeyAndOrderFront(nil)
+        try await wait("markdown-owner-activated") { window.isKeyWindow }
+        guard let command = UIVerification.menuItem("View", "Markdown Preview"), let action = command.action else {
+            throw Failure(stage: "markdown-preview-menu")
+        }
+        window.setContentSize(.init(width: 1_120, height: 710))
+        defer { window.setContentSize(previous) }
+        func togglePreview(_ label: String, record: Bool = true) async throws {
+            let admitsMotion = settings.motion.allows(.panes) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            func toggle() throws {
+                try need(doc.window.validateUserInterfaceItem(command) && NSApp.sendAction(action, to: command.target, from: command),
+                    "markdown-preview-native-action")
+                try need(viewport.isPreviewAnimating == admitsMotion, "\(label)-pane-motion-\(admitsMotion)")
+            }
+            if record, admitsMotion, ProcessInfo.processInfo.arguments.contains("--check-development-motion") {
+                let title = window.title
+                window.title = "Editor Preview · generated review"
+                defer { window.title = title }
+                _ = try await NativeMotionRecorder.record(window: window, root: root, label: label,
+                    sampling: .diagnostic(for: window)) { try toggle() }
+            } else { try toggle() }
+        }
+        try await togglePreview("editor-preview-open")
+        try await wait("markdown-preview-shows-owned-draft") {
+            viewport.preview?.reading.textView.string.contains("West\t│\t42") == true
+        }
+        guard let preview = viewport.preview, let storage = preview.reading.textView.textStorage else {
+            throw Failure(stage: "markdown-preview-contents")
+        }
+        var hasActiveContent = false
+        storage.enumerateAttributes(in: .init(location: 0, length: storage.length)) { attributes, _, _ in
+            hasActiveContent = hasActiveContent || attributes[.link] != nil || attributes[.attachment] != nil
+        }
+        let plain = storage.string
+        try need(!hasActiveContent && plain.contains("[Image: diagram]") && !plain.contains("fixture-private.png")
+            && plain.contains("3. Plan the route") && plain.contains("4. Chart the course") && plain.contains("literal HTML"),
+            "markdown-preview-styles-content-without-active-links-or-attachments")
+        let swift = (plain as NSString).range(of: "let generated = 123")
+        let unknown = (plain as NSString).range(of: "let unclassified = 456")
+        try need(swift.location != NSNotFound && unknown.location != NSNotFound,
+            "markdown-highlighted-and-plain-fences-keep-their-literal-text")
+        func foreground(at location: Int) -> NSColor? {
+            storage.attribute(.foregroundColor, at: location, effectiveRange: nil) as? NSColor
+        }
+        try need(foreground(at: swift.location) == EditorSyntaxColors.color(for: .keyword, palette: surface.syntaxPalette)
+            && foreground(at: unknown.location) == .labelColor, "markdown-only-colors-recognized-fences")
+        try need(plain.contains("\n\t│\t7\t│\t\n") && plain.contains("\nStop\t│\t\t│\tOkay\n"),
+            "markdown-preview-retains-empty-leading-middle-and-trailing-cells")
+        let port = tableStyle(in: storage, at: "Port"), next = tableStyle(in: storage, at: "Next route planning waypoint")
+        try need(port?.tabStops.map(\.alignment) == [.left, .right, .left, .center]
+            && next?.tabStops.first?.alignment == .right && (next?.paragraphSpacingBefore ?? 0) > 0
+            && (port?.tabStops.first?.location ?? 0) < (next?.tabStops.first?.location ?? 0),
+            "markdown-preview-uses-declared-alignment-and-independent-table-widths")
+        try await wait("markdown-preview-wide-layout") { viewport.orientation == .horizontal && preview.frame.width > 300 }
+        try await wait("markdown-preview-focus-ready") { !viewport.isPreviewAnimating }
+        func advanceFocus(backward: Bool = false) -> Bool {
+            let key = UIVerification.key(String(UnicodeScalar(NSF6FunctionKey)!), code: 97,
+                flags: backward ? [.shift, .function] : .function, window: window)
+            return NSApp.mainMenu?.performKeyEquivalent(with: key) == true
+        }
+        let renderedView = preview.reading.textView
+        let sourceSelection = source.selectedRanges, renderedSelection = renderedView.selectedRanges
+        try need(window.makeFirstResponder(source) && advanceFocus() && window.firstResponder === renderedView
+            && advanceFocus(backward: true) && window.firstResponder === source, "preview-F6-uses-native-keyboard-focus")
+        if let sidebar = doc.window.fileSidebar, let files = sidebar.files {
+            let shown = sidebar.isShown
+            if !shown { sidebar.toggle() }
+            try await wait("preview-keyboard-sidebar-visible") { sidebar.isShown && !sidebar.split.isAnimating }
+            for (name, backward, expected) in [("rendered", false, renderedView as NSView),
+                ("outline", false, files.outline), ("back-to-rendered", true, renderedView), ("back-to-source", true, source)] {
+                let delivered = advanceFocus(backward: backward)
+                let actual = window.firstResponder.map { String(describing: type(of: $0)) } ?? "none"
+                try need(delivered && window.firstResponder === expected,
+                    "preview-F6-\(name) delivered=\(delivered) focus=\(actual) key=\(window.isKeyWindow)")
+            }
+            if !shown {
+                sidebar.toggle()
+                try await wait("preview-keyboard-sidebar-restored") { !sidebar.isShown && !sidebar.split.isAnimating }
+            }
+        }
+        try need(source.selectedRanges == sourceSelection && renderedView.selectedRanges == renderedSelection && !doc.isDirty,
+            "preview-keyboard-focus-preserves-both-selections-and-draft")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-markdown-preview-wide.png"))
+
+        let modes: [NSAppearance.Name] = [.aqua, .darkAqua]
+        let appMode = window.effectiveAppearance.bestMatch(from: modes)
+        let editorMode: NSAppearance.Name = appMode == .darkAqua ? .aqua : .darkAqua
+        let originalPreferences = settings.editorPreferences
+        var differentTheme = originalPreferences
+        differentTheme.theme = editorMode == .darkAqua ? .dark : .light
+        differentTheme.palette = originalPreferences.palette == .monochrome ? .adaptive : .monochrome
+        let generation = surface.generation, selection = source.selectedRange()
+        renderedView.setSelectedRange(swift)
+        settings.updateEditorPreferences(differentTheme)
+        try await wait("editor-theme-applies-to-source-and-preview") {
+            source.effectiveAppearance.bestMatch(from: modes) == editorMode
+                && preview.effectiveAppearance.bestMatch(from: modes) == editorMode && viewport.isOpaque
+        }
+        try need(viewport.preview === preview && surface.generation == generation && source.string == draft
+            && source.selectedRange() == selection && renderedView.selectedRange() == swift && !doc.isDirty
+            && foreground(at: swift.location) == EditorSyntaxColors.color(for: .keyword, palette: differentTheme.palette)
+            && window.effectiveAppearance.bestMatch(from: modes) == appMode, "theme-and-palette-keep-draft-preview-selection-and-app-appearance")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-preview-theme.png"))
+        settings.updateEditorPreferences(originalPreferences)
+        try await wait("editor-preview-follows-app-again") {
+            viewport.appearance == nil && preview.effectiveAppearance.bestMatch(from: modes) == appMode && !viewport.isOpaque
+        }
+
+        guard let find = UIVerification.menuItem("Edit", "Find…"), let findAction = find.action,
+              let replace = UIVerification.menuItem("Edit", "Replace…") else {
+            throw Failure(stage: "markdown-preview-find-menu")
+        }
+        try need(window.makeFirstResponder(preview.reading.textView)
+            && doc.window.validateUserInterfaceItem(find) && !doc.window.validateUserInterfaceItem(replace)
+            && NSApp.sendAction(findAction, to: find.target, from: find), "markdown-preview-find-uses-the-focused-surface")
+        try await wait("markdown-preview-find-bar") { preview.reading.isFindBarVisible && !surface.find.isShown }
+        let dismissFind = NSMenuItem()
+        dismissFind.tag = NSTextFinder.Action.hideFindInterface.rawValue
+        preview.reading.textView.performTextFinderAction(dismissFind)
+        try await wait("markdown-preview-find-dismissed") { !preview.reading.isFindBarVisible }
+
+        let section = (plain as NSString).range(of: "\nChart\n")
+        try need(section.location != NSNotFound, "markdown-rendered-section-location")
+        preview.reading.textView.setSelectedRange(.init(location: section.location + 1, length: 0))
+        preview.sourceButton.performClick(nil)
+        let sourceOffset = (draft as NSString).range(of: "## Chart").location
+        try need(source.selectedRange().location == sourceOffset && window.firstResponder === source && !doc.isDirty,
+            "markdown-go-to-source-matches-the-current-section-and-preserves-editability")
+        let otherLine = NSRange(location: (draft as NSString).range(of: "Chart the course").location, length: 0)
+        source.setSelectedRange(otherLine)
+        guard let reveal = UIVerification.menuItem("Go", "Show in Preview"),
+              doc.window.validateUserInterfaceItem(reveal) else { throw Failure(stage: "markdown-reveal-preview-command") }
+        preview.revealButton.performClick(nil)
+        let rendered = (plain as NSString).range(of: "4. Chart the course")
+        try need(rendered.location != NSNotFound && preview.reading.textView.selectedRange().location == rendered.location
+            && window.firstResponder === preview.reading.textView && source.selectedRange() == otherLine && !doc.isDirty,
+            "markdown-reveal-preview-follows-the-exact-source-block-without-editing")
+
+        let atEnd = NSRange(location: draft.utf16.count, length: 0)
+        try need(window.makeFirstResponder(source), "markdown-source-remains-keyboard-editable")
+        source.insertText("\n\n## Unsaved lookout", replacementRange: atEnd)
+        try need(!preview.sourceButton.isEnabled && !preview.revealButton.isEnabled && !doc.window.validateUserInterfaceItem(reveal),
+            "markdown-preview-navigation-waits-for-the-current-draft")
+        try await wait("markdown-shows-unsaved-draft") {
+            doc.isDirty && preview.sourceButton.isEnabled && storage.string.contains("Unsaved lookout")
+        }
+        undo.undo()
+        try await wait("markdown-handles-Undo") {
+            !doc.isDirty && storage.string == plain && source.string == draft && doc.window.navigationStatus == "Ready"
+        }
+        try await verifyMarkdownTables(in: doc, renderedBy: preview.reading.textView)
+
+        window.setContentSize(.init(width: 720, height: 620))
+        do {
+            try await wait("markdown-preview-stacks-in-compact-layout") { viewport.orientation == .vertical && preview.frame.width >= 650 }
+        } catch {
+            throw Failure(stage: "markdown compact layout: window \(window.frame.width), minimum \(window.contentMinSize.width), viewport \(viewport.bounds.width), preview \(preview.frame.width), scale \(InterfaceMetrics.scale)")
+        }
+        if let content = window.contentView,
+           let toolbar = UIVerification.viewTree(from: content).compactMap({ $0 as? NSPopUpButton })
+            .first(where: { $0.accessibilityIdentifier() == "editor-markdown-text-style" }) {
+            try need(toolbar.menu?.item(withTitle: "Insert Markdown Link…") != nil
+                && toolbar.menu?.item(withTitle: "Strikethrough") != nil && !toolbar.isHiddenOrHasHiddenAncestor,
+                "compact Markdown keeps link and text styles reachable")
+        } else { throw Failure(stage: "compact Markdown loses the native Text Style menu") }
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-markdown-preview-compact.png"))
+        let paragraphs = (1...45).map { "\n\nGenerated section \($0) with enough text to preserve a source position across reflow." }.joined()
+        source.insertText(paragraphs, replacementRange: atEnd)
+        try await wait("markdown-prepares-scroll-fixture") { surface.lineIndex != nil && preview.revealButton.isEnabled }
+        try await verifyPreviewFollow(in: doc, preview: preview, first: "Generated section 20", second: "Generated section 28")
+        surface.scroll(to: .init(line: 38, column: 0, fragmentProgress: 0))
+        guard let anchor = surface.scrollAnchor(), anchor.line >= 37 else { throw Failure(stage: "markdown-initial-scroll-position") }
+        let caret = source.selectedRange()
+        try await togglePreview("editor-preview-close")
+        try await wait("markdown-preview-close-settled") { !viewport.isPreviewAnimating }
+        try need(viewport.preview == nil && window.firstResponder === source && source.string == draft + paragraphs
+            && source.selectedRange() == caret && surface.scrollAnchor().map { abs($0.line - anchor.line) <= 1 } == true,
+            "markdown-preview-hide-keeps-caret-and-source-scroll-position")
+        let motion = settings.motion
+        settings.motion.panes = false
+        defer { settings.motion = motion }
+        try await wait("markdown-preview-receives-pane-motion-preference") {
+            (window.contentViewController as? ToolWindowChrome)?.motion.panes == false
+        }
+        try await togglePreview("editor-preview-open", record: false)
+        try need(viewport.preview?.followButton.state == .on, "markdown-scroll-follow-survives-reopen")
+        try await togglePreview("editor-preview-close", record: false)
+        undo.undo()
+        try await wait("markdown-restores-generated-draft") { !doc.isDirty && source.string == draft }
+    }
+
+    private static func verifyMarkdownTables(in doc: LocalTextDocumentController, renderedBy preview: NSTextView) async throws {
+        let source = doc.window.surface.textView
+        guard let window = source.window, let undo = source.undoManager,
+              let menu = UIVerification.menuItem("Edit", "Markdown Text Style")?.submenu else {
+            throw Failure(stage: "markdown-table-menu")
+        }
+        func run(_ title: String) throws {
+            guard let item = menu.item(withTitle: title), let action = item.action else { throw Failure(stage: title) }
+            try need(window.makeFirstResponder(source) && doc.window.validateUserInterfaceItem(item)
+                && NSApp.sendAction(action, to: item.target, from: item), title + " native action")
+        }
+        let draft = source.string, start = draft.utf16.count, original = preview.string
+        source.setSelectedRange(.init(location: start, length: 0))
+        try run("Insert Table")
+        try await wait("markdown-table-insert-current-preview") {
+            source.string == draft + "| Column 1 | Column 2 |\n| --- | --- |\n|  |  |"
+                && source.selectedRange() == .init(location: start + 2, length: 8)
+                && preview.string.contains("Column 1\t│\tColumn 2")
+        }
+        undo.undo()
+        try await wait("markdown-table-insert-one-undo") { source.string == draft && !doc.isDirty }
+
+        let cells = (draft as NSString).range(of: markdownTableRows)
+        try need(cells.location != NSNotFound, "markdown-table-fixture-rows")
+        source.setSelectedRange(cells)
+        try run("Convert Tab-Separated Selection to Table")
+        let converted = (draft as NSString).replacingCharacters(in: cells,
+            with: "| Place | When |\n| --- | --- |\n| A&#92;B&#124;C | \\*\\*today\\*\\* 🤝 |")
+        try await wait("markdown-table-literal-cells-with-escapes") {
+            source.string == converted
+                && preview.string.contains("A\\B|C\t│\t**today** 🤝")
+        }
+        undo.undo()
+        try await wait("markdown-table-conversion-one-undo") { source.string == draft && !doc.isDirty }
+
+        let west = (draft as NSString).range(of: "West")
+        let delimiter = (draft as NSString).range(of: "| --- | ---: | :---: |")
+        guard let storage = preview.textStorage, let content = window.contentView,
+              let toolbar = UIVerification.viewTree(from: content).compactMap({ $0 as? NSPopUpButton })
+                .first(where: { $0.accessibilityIdentifier() == "editor-markdown-text-style" }),
+              let align = toolbar.menu?.item(withTitle: "Align Table Column")?.submenu?.item(withTitle: "Align Column Right"),
+              let action = align.action else { throw Failure(stage: "markdown-table-alignment-menu") }
+        try need(west.location != NSNotFound && delimiter.location != NSNotFound, "markdown-table-alignment-fixture")
+        let aligned = (draft as NSString).replacingCharacters(in: delimiter, with: "| ---: | ---: | :---: |")
+        let tableRows = ["Port\t│\tDepth\t│\tNote", "West\t│\t42\t│\tSurvey", "\t│\t7\t│\t", "Stop\t│\t\t│\tOkay"]
+        let rendered = original.replacingOccurrences(of: "\n" + tableRows.joined(separator: "\n") + "\n",
+            with: "\n" + tableRows.map { "\t" + $0 }.joined(separator: "\n") + "\n")
+        source.setSelectedRange(west)
+        try need(window.makeFirstResponder(preview) && doc.window.validateUserInterfaceItem(align)
+            && NSApp.sendAction(action, to: align.target, from: align), "markdown-table-toolbar-refocuses-source")
+        try need(window.firstResponder === source, "markdown-table-submenu-returns-focus-to-source")
+        try await wait("markdown-column-alignment-updates-source") { doc.isDirty && source.string == aligned }
+        try need(source.selectedRange() == .init(location: west.location + 1, length: west.length),
+            "markdown-column-alignment-preserves-source-selection")
+        try await wait("markdown-column-alignment-preserves-rendered-text-and-other-tables") {
+            rendered != original && preview.string == rendered
+                && tableStyle(in: storage, at: "Port")?.tabStops.map(\.alignment) == [.right, .left, .right, .left, .center]
+                && tableStyle(in: storage, at: "Next route planning waypoint")?.tabStops.first?.alignment == .right
+        }
+        undo.undo()
+        try await wait("markdown-column-alignment-one-undo") {
+            source.string == draft && !doc.isDirty && tableStyle(in: storage, at: "Port")?.tabStops.first?.alignment == .left
+        }
+
+        let fence = "```\n\n```\n"
+        let uneven = "one\ttwo\nthree"
+        let looseTable = "Name | Status\n--- | ---\n🧭 | Ready"
+        let name = (looseTable as NSString).range(of: "Name")
+        try need(EditorLineCommands.plan(.markdownTable(.alignCenter), text: looseTable, selection: name,
+            maximumBytes: 128 << 10) == .replace(.init(range: .init(location: 0, length: 17),
+                text: "Name | Status\n:---:", selection: name)), "markdown-alignment-can-start-in-header-without-outer-pipes")
+        try need(EditorLineCommands.plan(.markdownTable(.insert), text: fence, selection: .init(location: 4, length: 0),
+            maximumBytes: 128 << 10) == .refused(.noMarkdownTable(.insert))
+            && EditorLineCommands.plan(.markdownTable(.convertSelection), text: uneven,
+                selection: .init(location: 0, length: uneven.utf16.count), maximumBytes: 128 << 10) == .refused(.noMarkdownTable(.convertSelection))
+            && EditorLineCommands.plan(.markdownTable(.alignRight), text: fence, selection: .init(location: 4, length: 0),
+                maximumBytes: 128 << 10) == .refused(.noMarkdownTable(.alignRight)),
+            "Markdown tables preserve code blocks and uneven rows")
+    }
+
+    private static func verifyHTMLPreview(in doc: LocalTextDocumentController, root: URL) async throws {
+        let surface = doc.window.surface, source = surface.textView
+        guard let window = doc.window.window, let viewport = doc.window.documentViewportForVerification,
+              let undo = source.undoManager else { throw Failure(stage: "html-preview-window") }
+        let previous = window.contentLayoutRect.size
+        let draft = source.string
+        window.makeKeyAndOrderFront(nil)
+        try await wait("html-owner-activated") { window.isKeyWindow }
+        try await wait("html-outline-is-ready-with-preview-closed") {
+            surface.outlinePresentation?.generation == surface.generation && viewport.preview == nil
+                && surface.outlinePresentation?.value.entries.map(\.title) == ["Orion 🧭", "Route & weather"]
+        }
+        source.setSelectedRange(.init(location: (draft as NSString).range(of: "<h1>").location, length: 0))
+        let goNext = UIVerification.menuItem("Go", "Outline", "Next Outline Item")
+        guard let goNext, let goNextAction = goNext.action else { throw Failure(stage: "html-outline-navigation") }
+        try need(doc.window.validateUserInterfaceItem(goNext) && NSApp.sendAction(goNextAction, to: goNext.target, from: goNext)
+            && source.selectedRange().location == (draft as NSString).range(of: "<h2>").location && !doc.isDirty,
+            "html-outline-jumps-to-the-exact-heading-without-editing")
+        guard let fold = UIVerification.menuItem("View", "Code Folding", "Fold Block"), let foldAction = fold.action else {
+            throw Failure(stage: "html-outline-fold-command")
+        }
+        try need(doc.window.validateUserInterfaceItem(fold) && NSApp.sendAction(foldAction, to: fold.target, from: fold)
+            && surface.hasFoldedCode && source.string == draft && !doc.isDirty, "html-heading-fold-is-presentation-only")
+        surface.revealAllCodeBlocks()
+        let ambiguous = "<h1>One</h1><h2>Two</h2>\n<h1>Clear</h1>"
+        guard let document = EditorDocumentPreview.prepare(ambiguous, format: .html, cancelled: { false }) else {
+            throw Failure(stage: "html-outline-ambiguous-preparation")
+        }
+        let partial = EditorHTMLPreview.outline(from: document, text: ambiguous, lines: EditorLineIndex(ambiguous),
+            syntax: TextSyntax.color(ambiguous, language: .html, cancelled: { false }), cancelled: { false })
+        try need(partial.availability == .limited && partial.entries.map(\.title) == ["Clear"] && partial.scopes.isEmpty,
+            "html-outline-refuses-ambiguous-positions-and-partial-folds")
+        guard let command = UIVerification.menuItem("View", "HTML Preview") else { throw Failure(stage: "html-preview-menu") }
+        window.setContentSize(.init(width: 1_120, height: 710))
+        defer { window.setContentSize(previous) }
+        let key = UIVerification.key("V", code: 9, flags: [.shift, .command], window: window)
+        try need(doc.window.validateUserInterfaceItem(command), "html-preview-menu-admission")
+        try need(NSApp.mainMenu?.performKeyEquivalent(with: key) == true, "html-preview-native-shortcut")
+        try await wait("html-preview-shows-structure") { viewport.preview?.reading.textView.string.contains("West\t│\t42") == true }
+        guard let preview = viewport.preview, let storage = preview.reading.textView.textStorage else {
+            throw Failure(stage: "html-preview-contents")
+        }
+        let plain = storage.string
+        var active = false
+        storage.enumerateAttributes(in: .init(location: 0, length: storage.length)) { attributes, _, _ in
+            active = active || attributes[.link] != nil || attributes[.attachment] != nil
+        }
+        try need(preview.format == .html && !active && plain.contains("Orion 🧭") && plain.contains("Source & text reference.")
+            && plain.contains("[Image: diagram]") && plain.contains("3. Plan the route") && plain.contains("4. Chart the course")
+            && !plain.contains("fixture-private.png") && !plain.contains("preview fixture"), "html-preview-renders-only-inert-draft-content")
+        try await wait("html-preview-wide-layout") { viewport.orientation == .horizontal && preview.frame.width > 300 }
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-html-preview-wide.png"))
+        let reading = preview.reading.textView
+        let selected = (draft as NSString).range(of: "Source")
+        try need(selected.location != NSNotFound && window.makeFirstResponder(source), "html-tags-source-focus")
+        source.setSelectedRange(selected)
+        guard let boldCommand = UIVerification.menuItem("Edit", "HTML Tags", "Bold") else { throw Failure(stage: "html-tags-menu") }
+        try need(doc.window.validateUserInterfaceItem(boldCommand), "html-tags-bold-admitted")
+        let bold = UIVerification.key("b", code: 11, flags: .command, window: window)
+        try need(NSApp.mainMenu?.performKeyEquivalent(with: bold) == true
+            && surface.lineCommands.stateForVerification.hasRetainedWork, "html-tags-native-bold-shortcut")
+        let wrapped = (draft as NSString).replacingCharacters(in: selected, with: "<strong>Source</strong>")
+        try await wait("html-bold-inserts-exact-tags") { source.string == wrapped }
+        try await wait("html-bold-updates-live-preview") {
+            let renderedSource = (storage.string as NSString).range(of: "Source")
+            guard renderedSource.location < storage.length, preview.canNavigate,
+                  let font = storage.attribute(.font, at: renderedSource.location, effectiveRange: nil) as? NSFont else { return false }
+            return NSFontManager.shared.traits(of: font).contains(.boldFontMask)
+        }
+        try need(source.selectedRange() == .init(location: selected.location + 8, length: selected.length) && doc.isDirty,
+            "html-wrap-preserves-native-selection")
+        undo.undo()
+        try await wait("html-bold-one-undo") { !doc.isDirty && source.string == draft && preview.canNavigate }
+
+        guard let content = window.contentView, let tags = UIVerification.viewTree(from: content).compactMap({ $0 as? NSPopUpButton })
+            .first(where: { $0.accessibilityIdentifier() == "editor-html-tags" }), !tags.isHiddenOrHasHiddenAncestor,
+              let code = tags.menu?.item(withTitle: "Inline Code"), let codeAction = code.action else { throw Failure(stage: "html-tags-toolbar") }
+        let caret = NSRange(location: selected.location, length: 0)
+        source.setSelectedRange(caret)
+        try need(window.makeFirstResponder(reading) && doc.window.validateUserInterfaceItem(code)
+            && NSApp.sendAction(codeAction, to: code.target, from: code), "html-paired-tag-toolbar-refocuses-source")
+        try await wait("html-inserts-tags-around-empty-caret") {
+            window.firstResponder === source && doc.isDirty && source.selectedRange() == .init(location: caret.location + 6, length: 0)
+                && source.string == (draft as NSString).replacingCharacters(in: caret, with: "<code></code>")
+        }
+        undo.undo()
+        try await wait("html-paired-tags-one-undo") { !doc.isDirty && source.string == draft && preview.canNavigate }
+        guard let link = UIVerification.menuItem("Edit", "HTML Tags", "Insert HTML Link…") else {
+            throw Failure(stage: "html-link-menu")
+        }
+        source.setSelectedRange(selected)
+        let linkKey = UIVerification.key("k", code: 40, flags: .command, window: window)
+        try need(tags.item(withTitle: "Insert HTML Link…") != nil && doc.window.validateUserInterfaceItem(link)
+            && NSApp.mainMenu?.performKeyEquivalent(with: linkKey) == true, "html-link-toolbar-and-keyboard")
+        try await wait("html-link-sheet") { window.attachedSheet != nil }
+        guard let sheet = window.attachedSheet, let contents = sheet.contentView else { throw Failure(stage: "html-link-sheet") }
+        let controls = UIVerification.viewTree(from: contents)
+        guard let field = controls.compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityLabel() == "Link destination" }),
+              let insert = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "Insert Link" }),
+              sheet.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
+            throw Failure(stage: "html-link-input")
+        }
+        editor.insertText("https:", replacementRange: editor.selectedRange())
+        try need(!insert.isEnabled, "html-link-refuses-incomplete-address")
+        let address = "https://example.invalid/guide?label=\"two\"&page=2"
+        editor.insertText(address, replacementRange: .init(location: 0, length: editor.string.utf16.count))
+        try need(insert.isEnabled, "html-link-valid-address")
+        insert.performClick(nil)
+        let opening = "<a href=\"https://example.invalid/guide?label=&quot;two&quot;&amp;page=2\">"
+        let expected = (draft as NSString).replacingCharacters(in: selected, with: opening + "Source</a>")
+        try await wait("html-link-escapes-attribute-and-keeps-selection") {
+            window.attachedSheet == nil && doc.isDirty && source.string == expected
+                && source.selectedRange() == .init(location: selected.location + opening.utf16.count, length: selected.length)
+                && preview.canNavigate
+        }
+        var linkedContentIsActive = false
+        storage.enumerateAttributes(in: .init(location: 0, length: storage.length)) { attributes, _, _ in
+            linkedContentIsActive = linkedContentIsActive || attributes[.link] != nil || attributes[.attachment] != nil
+        }
+        try need(!linkedContentIsActive && storage.string == plain && undo.undoActionName == "Insert HTML Link",
+            "html-link-preview-remains-inert-and-has-one-undo")
+        undo.undo()
+        try await wait("html-link-one-undo") { !doc.isDirty && source.string == draft && preview.canNavigate }
+        guard let layout = reading.layoutManager, let container = reading.textContainer else { throw Failure(stage: "html-table-layout") }
+        let header = (plain as NSString).range(of: "Route\t│\tDistance")
+        let row = (plain as NSString).range(of: "West\t│\t42")
+        try need(header.location != NSNotFound && row.location != NSNotFound, "html-table-separators")
+        layout.ensureLayout(for: container)
+        func separatorX(after column: String, rowLocation: Int) -> CGFloat {
+            let range = NSRange(location: rowLocation + column.utf16.count + 1, length: 1)
+            let glyph = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            return layout.boundingRect(forGlyphRange: glyph, in: container).minX
+        }
+        try need(abs(separatorX(after: "Route", rowLocation: header.location) - separatorX(after: "West", rowLocation: row.location)) < 1,
+            "html-table-uses-shared-column-stops")
+        guard let storage = reading.textStorage, let first = tableStyle(in: storage, at: "Route")?.tabStops.first,
+              let nextTable = tableStyle(in: storage, at: "Next route planning waypoint")?.tabStops.first
+        else { throw Failure(stage: "adjacent-html-table-layout") }
+        try need(first.location < nextTable.location, "adjacent-html-tables-have-independent-column-widths")
+        preview.reading.textView.setSelectedRange(.init(location: 0, length: 0))
+        guard let goToSource = UIVerification.menuItem("Go", "Go to Source"), let goToSourceAction = goToSource.action else {
+            throw Failure(stage: "html-preview-go-to-source-menu")
+        }
+        try need(window.makeFirstResponder(reading) && doc.window.validateUserInterfaceItem(goToSource)
+            && NSApp.sendAction(goToSourceAction, to: goToSource.target, from: goToSource), "html-preview-go-to-source-menu-admission")
+        try need(source.selectedRange().location == (draft as NSString).range(of: "<h1>").location
+            && window.firstResponder === source && !doc.isDirty, "html-preview-go-to-source")
+
+        let edit = (draft as NSString).range(of: "Orion 🧭")
+        source.insertText("Unsaved 🧭", replacementRange: edit)
+        try need(!preview.sourceButton.isEnabled, "html-source-jump-waits-for-current-draft")
+        try await wait("html-live-preview-uses-unsaved-text") { doc.isDirty && storage.string.contains("Unsaved 🧭") }
+        undo.undo()
+        try await wait("html-live-preview-undo") { !doc.isDirty && source.string == draft && storage.string == plain }
+        let paragraphs = (1...80).map { "\n<p>Generated section \($0) with enough text to preserve a source position.</p>" }.joined()
+        let bodyEnd = (draft as NSString).range(of: "</body>").location
+        try need(bodyEnd != NSNotFound, "html-scroll-fixture-body")
+        source.insertText(paragraphs + "\n", replacementRange: .init(location: bodyEnd, length: 0))
+        try await wait("html-prepares-scroll-fixture") { preview.revealButton.isEnabled && storage.string.contains("Generated section 80") }
+        try await verifyPreviewFollow(in: doc, preview: preview, first: "Generated section 20", second: "Generated section 36")
+        undo.undo()
+        try await wait("html-restores-scroll-fixture") { !doc.isDirty && source.string == draft && storage.string == plain }
+        window.setContentSize(.init(width: 720, height: 620))
+        do {
+            try await wait("html-preview-stacks-in-compact-layout") {
+                viewport.orientation == .vertical && abs(preview.frame.width - viewport.bounds.width) < 1
+                    && preview.frame.width >= 650 && !viewport.isPreviewAnimating
+            }
+        } catch {
+            throw Failure(stage: "html-preview-stacks-in-compact-layout: window \(window.frame.width), minimum \(window.minSize.width), "
+                + "viewport \(viewport.bounds.width), preview \(preview.frame.width), scale \(InterfaceMetrics.scale), axis \(viewport.orientation)")
+        }
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-html-preview-compact.png"))
+        doc.window.selectLanguage(.plain)
+        try need(UIVerification.menuItem("View", "Document Preview")?.isHidden == true
+            && UIVerification.menuItem("Edit", "HTML Tags")?.isHidden == true
+            && tags.isHidden && viewport.preview == nil && source.string == draft,
+            "changing-language-releases-html-tools-and-preview")
+        doc.window.selectLanguage(.html)
+    }
+
+    private static func tableStyle(in text: NSAttributedString, at firstCell: String) -> NSParagraphStyle? {
+        let range = (text.string as NSString).range(of: firstCell + "\t│\t")
+        guard range.location != NSNotFound else { return nil }
+        return text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+    }
+
+    private static func verifyDelimitedPreview(in doc: LocalTextDocumentController, at url: URL, format: EditorDocumentPreview.Format,
+                                               settings: BrowserSettings, root: URL) async throws {
+        let surface = doc.window.surface, source = surface.textView
+        guard let window = doc.window.window, let viewport = doc.window.documentViewportForVerification,
+              let undo = source.undoManager else { throw Failure(stage: "delimited-preview-window") }
+        let draft = source.string, previous = window.contentLayoutRect.size
+        defer { window.setContentSize(previous) }
+        window.setContentSize(.init(width: 720, height: 620))
+        window.makeKeyAndOrderFront(nil)
+        try await wait("delimited-preview-key-window") { window.isKeyWindow && window.firstResponder === source }
+        guard let command = UIVerification.menuItem("View", format.title) else { throw Failure(stage: "delimited-preview-menu") }
+        let key = UIVerification.key("V", code: 9, flags: [.shift, .command], window: window)
+        try need(doc.window.validateUserInterfaceItem(command)
+            && NSApp.mainMenu?.performKeyEquivalent(with: key) == true, "delimited-preview-native-shortcut")
+        let expectedNote = format == .csv ? "North, \"East\"↵again" : "\"North, East\""
+        let rendered = "Port\t│\tNote\t│\tValue\nWest\t│\t\(expectedNote)\t│\t=SUM(2)\nSouth\t│\t\t│\t\n"
+        try await wait("delimited-preview-complete-table") {
+            viewport.preview?.reading.textView.string == rendered && !viewport.isPreviewAnimating
+        }
+        guard let preview = viewport.preview, let storage = preview.reading.textView.textStorage else {
+            throw Failure(stage: "delimited-preview-content")
+        }
+        try need(preview.format == format && preview.reading.hasHorizontalScroller && !doc.isDirty
+            && source.string == draft, "delimited-preview-is-read-only-and-keeps-all-columns")
+        preview.reading.textView.setSelectedRange(.init(location: (rendered as NSString).range(of: "South").location, length: 0))
+        preview.goToSelectedSource()
+        try need(window.firstResponder === source
+            && source.selectedRange().location == (draft as NSString).range(of: "South").location,
+            "delimited-preview-multiline-record-source-navigation")
+        guard let check = UIVerification.menuItem("Edit", "Check \(format.name)"),
+              let checkAction = check.action,
+              let content = window.contentView,
+              let toolbar = UIVerification.viewTree(from: content).first(where: { $0.accessibilityIdentifier() == "editor-check-table" }) else {
+            throw Failure(stage: "delimited-check-menu-and-toolbar")
+        }
+        try need(!toolbar.isHiddenOrHasHiddenAncestor && doc.window.validateUserInterfaceItem(check)
+            && NSApp.sendAction(checkAction, to: check.target, from: check), "delimited-check-current-draft")
+        try await wait("delimited-check-valid-draft") { doc.window.navigationStatus == "\(format.name) Check found no issues." }
+        try await verifyDelimitedSort(in: doc, at: url, preview: preview, captureAt: format == .csv
+            ? root.appendingPathComponent("evidence/editor-csv-sort.png") : nil)
+        try await wait("delimited-preview-after-sort-undo") { storage.string == rendered && !doc.isDirty && source.string == draft }
+        if format == .csv {
+            try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/editor-csv-preview.png"))
+            source.setSelectedRange(.init(location: draft.utf16.count, length: 0))
+            source.insertText("\"Incomplete", replacementRange: .init(location: NSNotFound, length: 0))
+            let caretAfterTyping = source.selectedRange()
+            try await wait("delimited-preview-reports-open-quote") {
+                storage.string.contains("line 5") && storage.string.contains("missing its closing quote")
+                    && !preview.canNavigate && !preview.reading.hasHorizontalScroller
+                    && surface.visibleDiagnostics.issues.first?.line == 5
+            }
+            try need(source.selectedRange() == caretAfterTyping,
+                "delimited-live-check-keeps-the-typing-caret")
+            try need(NSApp.sendAction(checkAction, to: check.target, from: check), "delimited-check-malformed-draft")
+            try await wait("delimited-check-jumps-to-opening-line") {
+                surface.visibleDiagnostics.issues.first?.line == 5 && source.selectedRange().location == draft.utf16.count
+            }
+            undo.undo()
+            try await wait("delimited-preview-refreshes-after-undo") {
+                storage.string == rendered && preview.canNavigate && surface.issues.isEmpty && !doc.isDirty && source.string == draft
+            }
+            guard case .unavailable = EditorDocumentPreview.prepare(String(repeating: "a,", count: 12) + "z",
+                                                                    format: .csv, cancelled: { false }) else {
+                throw Failure(stage: "delimited-preview-refuses-too-many-columns")
+            }
+        } else {
+            source.insertText("\nOnly one", replacementRange: .init(location: draft.utf16.count, length: 0))
+            try await wait("delimited-preview-keeps-short-rows") {
+                storage.string.hasSuffix("Only one\n") && surface.issues.first?.line == 4
+            }
+            let preferences = settings.editorPreferences
+            var silent = preferences
+            silent.showsLiveSyntaxIssues = false
+            settings.updateEditorPreferences(silent)
+            defer { settings.updateEditorPreferences(preferences) }
+            try await wait("delimited-live-opt-out-keeps-preview") {
+                surface.issues.isEmpty && storage.string.hasSuffix("Only one\n")
+            }
+            try need(NSApp.sendAction(checkAction, to: check.target, from: check), "delimited-check-ragged-draft")
+            try await wait("delimited-check-reports-column-count") {
+                surface.visibleDiagnostics.issues.first?.line == 4 && doc.window.navigationStatus.contains("first row has 3")
+            }
+            undo.undo()
+            try await wait("delimited-diagnostics-clear-after-undo") {
+                storage.string == rendered && surface.visibleDiagnostics.issues.isEmpty && !doc.isDirty
+            }
+        }
+    }
+
+    private static func verifyDelimitedSort(in doc: LocalTextDocumentController, at url: URL, preview: EditorDocumentPreviewPane,
+                                            captureAt: URL?) async throws {
+        let surface = doc.window.surface, source = surface.textView
+        guard let window = doc.window.window, let content = window.contentView, let undo = source.undoManager,
+              let menu = UIVerification.menuItem("Edit", "Sort Rows…"), let action = menu.action,
+              let button = UIVerification.viewTree(from: content).first(where: { $0.accessibilityIdentifier() == "editor-sort-table" }) as? NSButton
+        else { throw Failure(stage: "delimited-sort-controls") }
+        defer {
+            if let sheet = window.attachedSheet, sheet.title == "Sort Rows" {
+                window.endSheet(sheet, returnCode: .cancel)
+            }
+        }
+        let draft = source.string, original = try Data(contentsOf: url)
+        let caret = NSRange(location: (draft as NSString).range(of: "West").location, length: 4)
+        source.setSelectedRange(caret)
+        func showSort(fromToolbar: Bool) async throws -> NSWindow {
+            try await wait("delimited-sort-ready-to-open") { doc.window.validateUserInterfaceItem(menu) && button.isEnabled }
+            if fromToolbar { button.performClick(nil) }
+            else {
+                try need(doc.window.validateUserInterfaceItem(menu) && NSApp.sendAction(action, to: menu.target, from: menu),
+                    "delimited-sort-menu-admission")
+            }
+            do {
+                try await wait("delimited-sort-column-chooser") { window.attachedSheet?.title == "Sort Rows" && window.attachedSheet?.isKeyWindow == true }
+            } catch {
+                throw Failure(stage: "delimited-sort-column-chooser toolbar=\(fromToolbar) attached=\(window.attachedSheet?.title ?? "none") parent-key=\(window.isKeyWindow) sheet-key=\(window.attachedSheet?.isKeyWindow == true) shows-button=\(!button.isHiddenOrHasHiddenAncestor) button-enabled=\(button.isEnabled) selection=\(source.selectedRange() == caret) status=\(doc.window.navigationStatus)")
+            }
+            guard let sheet = window.attachedSheet,
+                  let table = UIVerification.nativeTables(in: sheet.contentView).first,
+                  table.numberOfRows == 3, table.selectedRow == 0, sheet.firstResponder === table else {
+                throw Failure(stage: "delimited-sort-column-selection")
+            }
+            return sheet
+        }
+        let cancelled = try await showSort(fromToolbar: false)
+        cancelled.sendEvent(UIVerification.key("\u{1b}", code: 53, flags: [], window: cancelled))
+        try await wait("delimited-sort-cancel") { window.attachedSheet == nil && window.isKeyWindow }
+        try need(!doc.isDirty && source.string == draft && source.selectedRange() == caret, "delimited-sort-cancel-preserves-draft-and-selection")
+
+        let picker = try await showSort(fromToolbar: true)
+        if let captureAt {
+            try need(picker.contentLayoutRect.height < 300, "delimited-sort-short-list-fits-the-sheet")
+            try await UIVerification.snapshot(picker, to: captureAt)
+        }
+        picker.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: picker))
+        let body = draft as NSString
+        let south = body.range(of: "South").location
+        let rawWest = body.substring(with: .init(location: caret.location, length: south - caret.location - 1))
+        let southRow = body.substring(from: south).trimmingCharacters(in: .newlines)
+        let expected = body.substring(to: caret.location) + southRow + "\n" + rawWest + (draft.hasSuffix("\n") ? "\n" : "")
+        try await wait("delimited-sort-draft-refreshes-without-saving") {
+            let rendered = preview.reading.textView.string
+            guard let south = rendered.range(of: "South"), let west = rendered.range(of: "West") else { return false }
+            return doc.isDirty && source.string == expected && window.firstResponder === source && south.lowerBound < west.lowerBound
+        }
+        let retained = try Data(contentsOf: url)
+        try need(source.selectedRange() == .init(location: (expected as NSString).range(of: "West").location, length: 4)
+            && undo.undoActionName == "Sort Rows" && retained == original,
+            "delimited-sort-preserves-record-selection-and-file")
+        undo.undo()
+        try await wait("delimited-sort-is-one-undo") { !doc.isDirty && source.string == draft }
+
+        guard captureAt != nil else { return }
+        source.setSelectedRange(caret)
+        let descending = try await showSort(fromToolbar: false)
+        guard let content = descending.contentView else { throw Failure(stage: "delimited-sort-descending-content") }
+        let controls = UIVerification.viewTree(from: content).compactMap { $0 as? NSButton }
+        guard let keepHeader = controls.first(where: { $0.title == "Keep first row in place" }), keepHeader.state == .on,
+              let alternate = controls.first(where: { $0.accessibilityIdentifier() == "editor-sort-descending" }) else {
+            throw Failure(stage: "delimited-sort-descending-controls")
+        }
+        descending.sendEvent(UIVerification.key("\t", code: 48, flags: [], window: descending))
+        do { try await wait("delimited-sort-keyboard-reaches-header-option") { descending.firstResponder === keepHeader } }
+        catch {
+            throw Failure(stage: "delimited-sort-keyboard-reaches-header-option key=\(descending.isKeyWindow) responder=\(String(describing: descending.firstResponder.map { type(of: $0) })) option=\(type(of: keepHeader)) accepts=\(keepHeader.acceptsFirstResponder)")
+        }
+        descending.sendEvent(UIVerification.key(" ", code: 49, flags: [], window: descending))
+        try need(keepHeader.state == .off, "delimited-sort-space-toggles-header-option")
+        for _ in 0..<2 { descending.sendEvent(UIVerification.key("\t", code: 48, flags: [], window: descending)) }
+        try await wait("delimited-sort-keyboard-reaches-secondary-button") { descending.firstResponder === alternate }
+        descending.sendEvent(UIVerification.key(" ", code: 49, flags: [], window: descending))
+        let expectedDescending = rawWest + "\n" + southRow + "\n" + body.substring(to: caret.location)
+        try await wait("delimited-sort-descending-includes-first-row") { doc.isDirty && source.string == expectedDescending }
+        undo.undo()
+        try await wait("delimited-descending-sort-is-one-undo") { !doc.isDirty && source.string == draft }
+
+        let raw = "Title\r\n10\r\na\r\nA\r\n2"
+        guard case .available(let table) = EditorDelimitedPreview.prepareSort(raw, delimiter: .comma, cancelled: { false }),
+              case .replacement(let sorted) = table.sort(column: 0, ascending: true, keepsFirstRow: true,
+                  selection: .init(location: 0, length: raw.utf16.count), cancelled: { false }) else {
+            throw Failure(stage: "delimited-sort-raw-record-plan")
+        }
+        try need(sorted.text == "Title\r\n2\r\n10\r\na\r\nA" && sorted.selection == .init(location: 0, length: raw.utf16.count),
+            "delimited-sort-preserves-crlf-stable-natural-order-and-missing-final-newline")
+        guard case .available(let emptyLast) = EditorDelimitedPreview.prepareSort("\nA", delimiter: .tab, cancelled: { false }),
+              case .unavailable = emptyLast.sort(column: 0, ascending: false, keepsFirstRow: false,
+                  selection: .init(location: 0, length: 0), cancelled: { false }),
+              case .unavailable = EditorDelimitedPreview.prepareSort("a,b\nc", delimiter: .comma, cancelled: { false }) else {
+            throw Failure(stage: "delimited-sort-refuses-row-loss-and-ragged-records")
+        }
+    }
+
+    private static func verifyPreviewFollow(in doc: LocalTextDocumentController, preview: EditorDocumentPreviewPane,
+                                            first: String, second: String) async throws {
+        let surface = doc.window.surface, source = surface.textView, rendered = preview.reading.textView
+        guard let window = doc.window.window, window.makeFirstResponder(source),
+              let layout = rendered.layoutManager, let container = rendered.textContainer,
+              let command = UIVerification.menuItem("View", "Follow Source Scroll"), let action = command.action,
+              doc.window.validateUserInterfaceItem(command) else { throw Failure(stage: "preview-follow-native-command") }
+        func scrollSource(to marker: String) throws {
+            let location = (source.string as NSString).range(of: marker).location
+            guard location != NSNotFound, let line = surface.lineIndex?.location(at: location)?.line else {
+                throw Failure(stage: "preview-follow-source-location")
+            }
+            surface.scroll(to: .init(line: line - 1, column: 0, fragmentProgress: 0))
+        }
+        func distanceFromTop(to marker: String) -> CGFloat {
+            let range = (rendered.string as NSString).range(of: marker)
+            guard range.location != NSNotFound else { return .infinity }
+            let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let top = layout.boundingRect(forGlyphRange: glyphs, in: container).minY + rendered.textContainerOrigin.y
+            return top - rendered.visibleRect.minY
+        }
+        let body = source.string, caret = source.selectedRange(), generation = surface.generation
+        let readingSelection = NSRange(location: 2, length: 3)
+        rendered.setSelectedRange(readingSelection)
+        let clip = preview.reading.contentView
+        clip.scroll(to: .zero); preview.reading.reflectScrolledClipView(clip)
+        try need(preview.followButton.state == .off && command.state == .off, "preview-scrolls-independently-by-default")
+        try scrollSource(to: first)
+        let independent = clip.bounds.origin
+        try need(independent.y < 2, "preview-remains-in-place-while-follow-is-off")
+        try need(NSApp.sendAction(action, to: command.target, from: command), "preview-toggle-follow-from-view-menu")
+        try await wait("preview-follows-visible-source-block") {
+            preview.followButton.state == .on && abs(distanceFromTop(to: first)) < 12
+        }
+        try scrollSource(to: second)
+        do {
+            try await wait("preview-follows-subsequent-source-scroll") { abs(distanceFromTop(to: second)) < 12 }
+        } catch {
+            let caret = (source.string as NSString).range(of: second).location
+            let expected = surface.lineIndex?.location(at: caret)?.line ?? 0
+            let actual = surface.scrollAnchor().map { $0.line + 1 } ?? 0
+            throw Failure(stage: "\(preview.format.name)-preview-follow: source \(actual)/\(expected), rendered delta \(distanceFromTop(to: second))")
+        }
+        try need(source.string == body && surface.generation == generation && source.selectedRange() == caret
+            && rendered.selectedRange() == readingSelection && window.firstResponder === source,
+            "preview-follow-preserves-draft-selections-and-focus")
+        preview.followButton.performClick(nil)
+        let paused = clip.bounds.origin
+        try scrollSource(to: first)
+        try need(preview.followButton.state == .off && clip.bounds.origin == paused, "preview-follow-toolbar-restores-independent-scrolling")
+        try need(NSApp.sendAction(action, to: command.target, from: command)
+            && preview.followButton.state == .on, "preview-follow-can-be-reenabled")
+    }
+
     private static func overviewStartupChecks(_ c: Context, root: URL) async throws {
         try need(c.owner.isWorkspacePresentation, "ordinary-workspace-editor-acceptance-required")
         let workspace = c.owner.workspace
@@ -225,17 +1527,14 @@ import LocalStorage
         c.browser.volumeBrowser.updateConnections([], saved: saved)
         c.owner.window?.contentView?.layoutSubtreeIfNeeded()
         c.browser.volumeBrowser.layoutSubtreeIfNeeded()
-        let split = c.browser.splitController.splitView, volume = c.browser.volumeBrowser
-        let body = split.arrangedSubviews.first
+        let body = c.browser.paneContentView!, volume = c.browser.volumeBrowser
         let clip = volume.scrollView.contentView
         let value: [String: Any] = ["workspace": c.browser.workspace != nil,
             "browserWidth": c.browser.view.bounds.width,
             "stackWidth": c.browser.paneBody?.bounds.width ?? -1,
-            "splitX": split.frame.minX,
-            "splitIsControllerView": split === c.browser.splitController.view,
             "stackWidths": c.browser.paneBody?.arrangedSubviews.map { $0.frame.width } ?? [],
-            "splitWidth": split.bounds.width, "splitItems": split.arrangedSubviews.count,
-            "bodyX": body?.frame.minX ?? -1, "bodyWidth": body?.frame.width ?? -1,
+            "usesDirectContent": body === c.browser.contentSurface,
+            "bodyX": body.frame.minX, "bodyWidth": body.frame.width,
             "surfaceX": c.browser.contentSurface?.frame.minX ?? -1,
             "surfaceWidth": c.browser.contentSurface?.frame.width ?? -1,
             "glassContentX": c.browser.contentSurface?.contentView.frame.minX ?? -1,
@@ -249,8 +1548,8 @@ import LocalStorage
             "clipPaints": clip.drawsBackground]
         try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys])
             .write(to: root.appendingPathComponent("evidence/overview-startup-geometry.json"), options: .withoutOverwriting)
-        try need(split.arrangedSubviews.count == 1 && abs(body?.frame.minX ?? -1) < 1
-            && abs((body?.frame.width ?? 0) - c.browser.view.bounds.width) < 1
+        try need(body === c.browser.contentSurface && abs(body.frame.minX) < 1
+            && abs(body.frame.width - c.browser.view.bounds.width) < 1
             && abs(volume.convert(volume.bounds, to: c.browser.view).minX) < 1,
             "ordinary-overview-content-fills-workspace")
         try need(abs(clip.bounds.minX) < 1 && volume.contentBackgroundIsTransparent && !clip.drawsBackground,
@@ -353,16 +1652,39 @@ import LocalStorage
             "unknown-optional-language-retains-preferences")
         encoded.removeValue(forKey: "backspaceUnindents")
         encoded.removeValue(forKey: "showsWhitespaceMarks")
+        encoded.removeValue(forKey: "highlightsCurrentLine")
+        encoded.removeValue(forKey: "matchesFileIndentation")
         let oldPreferences = try JSONDecoder().decode(EditorPreferences.self, from: JSONSerialization.data(withJSONObject: encoded))
-        try need(oldPreferences.backspaceUnindents && !oldPreferences.showsWhitespaceMarks, "older-preferences-get-editing-defaults")
+        try need(oldPreferences.backspaceUnindents && !oldPreferences.showsWhitespaceMarks
+            && oldPreferences.highlightsCurrentLine && !oldPreferences.matchesFileIndentation,
+            "older-preferences-get-editing-defaults-and-keep-fixed-indentation")
         encoded["backspaceUnindents"] = false
         encoded["showsWhitespaceMarks"] = true
+        encoded["highlightsCurrentLine"] = false
         let optedOut = try JSONDecoder().decode(EditorPreferences.self, from: JSONSerialization.data(withJSONObject: encoded))
         let roundTrip = try JSONDecoder().decode(EditorPreferences.self, from: JSONEncoder().encode(optedOut))
-        try need(!roundTrip.backspaceUnindents && roundTrip.showsWhitespaceMarks,
+        try need(!roundTrip.backspaceUnindents && roundTrip.showsWhitespaceMarks && !roundTrip.highlightsCurrentLine,
             "explicit-Backspace-and-whitespace-preferences-survive-round-trip")
-        try need(EditorOpeningSupport.fileTypes.count <= EditorPreferences.maximumOpeningRules,
+        var opening = EditorPreferences()
+        for type in EditorOpeningSupport.fileTypes {
+            try opening.setTarget(type.recommendedOpening, forExtension: type.fileExtension)
+        }
+        let spare = EditorPreferences.maximumOpeningRules - opening.openingRules.count
+        try need(opening.openingRules.count == EditorOpeningSupport.fileTypes.count && spare > 0,
             "every-supported-opening-type-fits-explicit-preferences")
+        for index in 0..<spare {
+            try opening.setTarget(.systemDefault, forExtension: "check-custom-\(index)")
+        }
+        try opening.setTarget(.systemDefault, forExtension: "txt")
+        let full = try JSONDecoder().decode(EditorPreferences.self, from: JSONEncoder().encode(opening))
+        try need(full == opening && full.openingRules.count == EditorPreferences.maximumOpeningRules
+            && full.explicitTarget(forExtension: "txt") == .systemDefault, "complete-opening-choice-round-trip-and-replace")
+        do {
+            try opening.setTarget(.traverse, forExtension: "check-extra")
+            throw Failure(stage: "opening-choice-limit-admitted-an-extra-rule")
+        } catch EditorPreferenceFailure.tooManyRules {
+            try need(opening == full, "opening-choice-limit-preserves-saved-rules")
+        }
     }
 
     private static func initialLayoutChecks(_ c: Context) async throws -> [String] {
@@ -450,6 +1772,12 @@ import LocalStorage
         }
         guard let first = editors.documentForVerification(at: url) else { throw Failure(stage: "extensionless-editor-missing") }
         defer { if !first.isClosed { first.requestClose() } }
+        if ApplicationGoogleDrive.available {
+            try need(first.window.canPublishCloudCopy && first.window.canReviewCloudCopies
+                && first.window.onPublishICloudCopy != nil && first.window.onReviewICloudCopies != nil
+                && first.window.onPublishGoogleDriveCopy != nil && first.window.onReviewGoogleDriveCopies != nil,
+                "development-local-editor-cloud-copy-actions")
+        }
         let plain = TextSyntaxLanguage.allCases.firstIndex(of: .plain)!
         first.window.language.selectItem(at: plain)
         try need(first.window.language.sendAction(first.window.language.action, to: first.window.language.target), "extensionless-manual-mode-action")
@@ -582,6 +1910,124 @@ import LocalStorage
         return ["Actual ordinary Open uses the configured Traverse editor without an external launch", "Live preferences scale once and preserve buffer, generation, selection and Undo", "Per-window Wrap/Syntax choices survive preference changes and Reload; actual close drains"]
             + (ProcessInfo.processInfo.arguments.contains("--offscreen") ? [] : ["Refused-review presentation dispatches Before/Edited native buttons without changing text or dirty state; no backend refusal is inferred"])
             + (ProcessInfo.processInfo.arguments.contains("--offscreen") ? [] : ["Actual editor tabs keep separate buffers and Save menus, native Next/Previous and detach work, connection groups stay separate, and the separate-window preference preserves existing groups", "Explorer editor Control aliases follow the live preference through native menus; Mac Command actions remain and no clipboard/file write is made"])
+    }
+
+    private static func verifyReferencedSchema(_ context: Context) async throws {
+        let previous = context.settings.editorPreferences
+        let previousSize = context.settings.interfaceSize
+        let large = ProcessInfo.processInfo.arguments.contains("--large-interface")
+        var preferences = previous
+        preferences.defaultLanguage = nil
+        preferences.wrapsLines = true
+        context.settings.updateEditorPreferences(preferences)
+        if large { context.settings.interfaceSize = .init(150) }
+        defer {
+            context.settings.interfaceSize = previousSize
+            context.settings.updateEditorPreferences(previous)
+        }
+        let url = context.files.directory.appendingPathComponent("Referenced Schema.json")
+        let fileName = "Editor Constraints.schema.json"
+        let file = context.files.directory.appendingPathComponent(fileName)
+        let draft = #"{"count":123,"$schema":"Editor Constraints.schema.json"}"#
+        try await Task.detached {
+            try Data(draft.utf8).write(to: url, options: .withoutOverwriting)
+            try Data(#"{"properties":{"count":{"type":"integer","description":"Number of files to show in the generated report.","minimum":200,"default":240}}}"#.utf8)
+                .write(to: file, options: .withoutOverwriting)
+        }.value
+        let editors = ApplicationLocalTextEditors.shared
+        editors.open(url, from: context.browser)
+        try await wait("ordinary-referenced-schema-document-open") {
+            editors.documentForVerification(at: url)?.window.surface.textView.string == draft
+        }
+        guard let doc = editors.documentForVerification(at: url) else { throw Failure(stage: "ordinary-reference-schema-document") }
+        defer { if !doc.isClosed { doc.requestClose() } }
+        let surface = doc.window.surface, text = surface.textView
+        let offset = (draft as NSString).range(of: "123")
+        guard let undo = text.undoManager, offset.location != NSNotFound, let window = doc.window.window,
+              let content = window.contentView,
+              let button = UIVerification.viewTree(from: content).compactMap({ $0 as? NSButton })
+                .first(where: { $0.accessibilityIdentifier() == "editor-json-schema" }) else {
+            throw Failure(stage: "ordinary-live-schema-fixture")
+        }
+        window.makeKeyAndOrderFront(nil)
+        try need(window.makeFirstResponder(text), "ordinary-schema-restore-text-focus")
+        try await wait("ordinary-schema-native-command-context") {
+            window.isKeyWindow && window.firstResponder === text && text.isEditable && !doc.hasPendingFileWork
+                && UIVerification.menuItem("Edit", "JSON", "Check Referenced Local Schema") != nil
+        }
+        guard let command = UIVerification.menuItem("Edit", "JSON", "Check Referenced Local Schema"),
+              let action = command.action else { throw Failure(stage: "ordinary-live-schema-menu") }
+        try need(doc.window.language.titleOfSelectedItem == TextSyntaxLanguage.json.title, "ordinary-schema-json-language")
+        try need(!button.isHidden, "ordinary-schema-footer-visible")
+        try need(doc.window.validateUserInterfaceItem(command), "ordinary-schema-native-command-enabled")
+        try need(NSApp.sendAction(action, to: command.target, from: command), "ordinary-schema-native-command-dispatch")
+        try await wait("ordinary-live-schema-appears-without-an-edit") { surface.issues.first?.offset == offset.location }
+        try need(!doc.isDirty && !undo.canUndo && window.attachedSheet == nil
+            && button.accessibilityValue() as? String == fileName, "ordinary-live-schema-needs-no-chooser-or-edit")
+        let finding = surface.issues.first?.message
+        try await wait("ordinary-schema-finding-remains-in-the-footer") {
+            finding != nil && doc.window.navigationStatus == finding
+        }
+        if large, !ProcessInfo.processInfo.arguments.contains("--offscreen"), CGPreflightScreenCaptureAccess() {
+            let size = window.contentLayoutRect.size
+            defer { window.setContentSize(size) }
+            window.setContentSize(.init(width: 720, height: 520))
+            content.layoutSubtreeIfNeeded()
+            guard let label = UIVerification.viewTree(from: content).compactMap({ $0 as? NSTextField })
+                .first(where: { $0.accessibilityIdentifier() == "editor-status" }) else {
+                throw Failure(stage: "ordinary-schema-footer-label")
+            }
+            let bounds = label.convert(label.bounds, to: content)
+            try need(bounds.width >= 101 && content.bounds.contains(bounds) && label.toolTip == finding,
+                "ordinary-schema-enlarged-footer-keeps-readable-status-space")
+            let evidence = context.root.appendingPathComponent("evidence/editor-referenced-schema.png")
+            try await GlassVerification.captureOwnedWindow(window, to: evidence)
+            try need(doc.window.navigationStatus == finding && InterfaceMetrics.scale == 1.5, "ordinary-schema-enlarged-footer-retains-the-finding")
+        }
+        text.setSelectedRange(offset)
+        guard let details = UIVerification.menuItem("Edit", "JSON", "Schema Details"), let showDetails = details.action else {
+            throw Failure(stage: "ordinary-schema-details-menu")
+        }
+        try need(doc.window.validateUserInterfaceItem(details)
+            && NSApp.sendAction(showDetails, to: details.target, from: details), "ordinary-schema-details-dispatch")
+        try await wait("ordinary-schema-details-visible") { doc.window.schemaDetailsForVerification != nil }
+        guard let detailView = doc.window.schemaDetailsForVerification else { throw Failure(stage: "ordinary-schema-details-view") }
+        let displayed = UIVerification.viewTree(from: detailView).compactMap { $0 as? NSTextField }
+        try need(displayed.map(\.stringValue) == ["Schema Details", "/count", "Number of files to show in the generated report.",
+                "Declared type · integer", "Default · 240"], "ordinary-schema-details-content")
+        detailView.layoutSubtreeIfNeeded()
+        try need(displayed.allSatisfy { detailView.bounds.insetBy(dx: -1, dy: -1).contains($0.convert($0.bounds, to: detailView)) },
+            "ordinary-schema-details-within-popover")
+        try need(text.string == draft && text.selectedRange() == offset && !doc.isDirty && !undo.canUndo,
+            "ordinary-schema-details-preserve-draft-and-undo")
+        text.setSelectedRange(.init(location: 0, length: 0))
+        try await wait("ordinary-schema-details-dismiss-on-caret-change") { doc.window.schemaDetailsForVerification == nil }
+        try need(window.makeFirstResponder(text), "ordinary-schema-details-return-to-text")
+        text.setSelectedRange(offset)
+        text.insertText("321", replacementRange: offset)
+        try await wait("ordinary-live-schema-clears-the-corrected-value") {
+            doc.isDirty && surface.presentedGeneration == surface.generation && surface.issues.isEmpty
+        }
+        undo.undo()
+        try await wait("ordinary-live-schema-returns-after-Undo") {
+            !doc.isDirty && text.string == draft && surface.issues.first?.offset == offset.location
+        }
+        try await Task.detached {
+            try Data(#"{"properties":{"count":{"minimum":100}}}"#.utf8).write(to: file)
+        }.value
+        try need(surface.issues.first?.offset == offset.location
+            && doc.window.validateUserInterfaceItem(command)
+            && NSApp.sendAction(action, to: command.target, from: command), "ordinary-live-schema-recheck")
+        try await wait("ordinary-live-schema-explicitly-rereads-the-reference") {
+            !doc.isDirty && text.string == draft && surface.issues.isEmpty && surface.textView.diagnosticRanges.isEmpty
+                && doc.window.navigationStatus == "JSON matches the selected schema."
+        }
+        let stored = try await Task.detached { try Data(contentsOf: url) }.value
+        try need(stored == Data(draft.utf8), "ordinary-live-schema-keeps-original-bytes")
+        doc.window.setJSONSchemaForVerification(nil)
+        try await wait("ordinary-live-schema-forget") { surface.issues.isEmpty && surface.textView.diagnosticRanges.isEmpty }
+        doc.requestClose()
+        try await wait("ordinary-referenced-schema-document-closed") { doc.isClosed && editors.documentCount == 0 }
     }
     private static func keyboardChecks(_ c: Context, document: LocalTextDocumentController) async throws {
         guard !ProcessInfo.processInfo.arguments.contains("--offscreen"), let window = document.window.window else { return }
@@ -742,7 +2188,7 @@ import LocalStorage
         let firstText = "{\n  \"name\": \"🧭 Orion\"\n}\n"
         let secondText = "# Orion\n" + String(repeating: "Generated text only.\n", count: 120)
         for (native, name, text) in [(first, "Generated.json", firstText), (second, "Other.md", secondText)] {
-            native.bindKeyboardBehavior(to: c.settings)
+            native.bindPreferences(to: c.settings)
             native.surface.install(try TextDocumentValue.original(Data(text.utf8)))
             native.update(displayName: name, dirty: false, status: "Generated search review",
                 documentFormat: .init(bom: false, lineEnding: .lf), canSave: false, working: false,
@@ -848,7 +2294,7 @@ import LocalStorage
         })
         peer.shouldClose = { true }
         defer { peer.finishClose() }
-        peer.bindKeyboardBehavior(to: c.settings)
+        peer.bindPreferences(to: c.settings)
         let current = try TextDocumentValue.original(Data([0xef, 0xbb, 0xbf]) + Data("Peer first\r\n".utf8))
         let changed = try TextDocumentValue.original(Data([0xef, 0xbb, 0xbf]) + Data("Peer changed\r\n".utf8))
         peer.surface.install(current)
@@ -981,6 +2427,12 @@ import LocalStorage
             try need(words.count == 2 && words.first == "🟦" && words.last?.utf8.elementsEqual("é".utf8) == true
                 && newWords.count == 2 && newWords.first == "🟩" && newWords.last?.utf8.elementsEqual("e\u{301}".utf8) == true,
                 "comparison-inline-spans-preserve-composed-characters-and-exact-spelling")
+            let ambiguous = EditorComparisonCapture(baseline: "Use cyan as the editor accent\n",
+                current: "Use blue as the editor accent\nUse rose as the editor accent\n",
+                format: .init(bom: false, lineEnding: .lf), language: .plain)
+            let unmatched = try EditorTextComparison.prepare(ambiguous, cancelled: { false })
+            try need(unmatched.changes.count == 1 && unmatched.beforeDetails.isEmpty && unmatched.currentDetails.isEmpty,
+                "comparison-ambiguous-uneven-hunk-retains-only-the-exact-line-marks")
             let longLine = EditorComparisonCapture(baseline: String(repeating: "a", count: 2_000) + "\n",
                 current: String(repeating: "b", count: 2_000) + "\n", format: .init(bom: false, lineEnding: .lf), language: .plain)
             let lineOnly = try EditorTextComparison.prepare(longLine, cancelled: { false })
@@ -1046,9 +2498,35 @@ import LocalStorage
         let revisedDetails = comparison.currentSurface.textView.comparisonDetails
         try need(oldDetails == [originalName] && revisedDetails == [.init(location: originalName.location, length: 2)]
             && comparison.validateUserInterfaceItem(marks) && marks.state == .on, "comparison-native-character-ranges")
+        let left = comparison.beforeSurface.textView, right = comparison.currentSurface.textView
+        func foreground(_ view: NSTextView, at index: Int) -> NSColor? {
+            view.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: index, effectiveRange: nil) as? NSColor
+        }
+        let unchangedQuote = originalName.location - 1
+        let ordinaryStringColor = EditorSyntaxColors.color(for: .string, palette: c.settings.editorPreferences.palette)
+        let removedTint = EditorComparisonBackground.Tint(.removed, appearance: left.effectiveAppearance)
+        let insertedTint = EditorComparisonBackground.Tint(.inserted, appearance: right.effectiveAppearance)
+        let leftString = removedTint.readableForeground(ordinaryStringColor)
+        let rightString = insertedTint.readableForeground(ordinaryStringColor)
+        try need(foreground(left, at: originalName.location) == .labelColor
+            && foreground(right, at: originalName.location) == .labelColor
+            && foreground(left, at: unchangedQuote) == leftString && removedTint.contrastRatio(with: leftString) >= 4.5,
+            "inline changes are readable and surrounding syntax uses the contrast-adjusted color")
         try need(NSApp.sendAction(toggle, to: comparison, from: marks) && comparison.beforeSurface.textView.comparisonDetails.isEmpty
             && comparison.currentSurface.textView.comparisonDetails.isEmpty && !comparison.currentSurface.textView.comparisonHighlights.isEmpty,
             "comparison-disabling-character-marks-retains-line-marks")
+        try need(foreground(left, at: originalName.location) == leftString
+            && foreground(right, at: originalName.location) == rightString
+            && insertedTint.contrastRatio(with: rightString) >= 4.5, "disable restores readable syntax on both sides")
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            guard let appearance = NSAppearance(named: name) else { throw Failure(stage: "comparison-system-appearance") }
+            for accent in [EditorComparisonBackground.Accent.removed, .inserted] {
+                let tint = EditorComparisonBackground.Tint(accent, appearance: appearance)
+                try need([NSColor.systemBlue, .systemIndigo, .systemRed, .systemGreen, .systemPurple, .secondaryLabelColor].allSatisfy {
+                    tint.contrastRatio(with: tint.readableForeground($0)) >= 4.5
+                }, "comparison-native-color-roles-maintain-readable-contrast")
+            }
+        }
         try need(NSApp.sendAction(toggle, to: comparison, from: marks) && comparison.beforeSurface.textView.comparisonDetails == oldDetails,
             "comparison-inline-marks-restored")
         try need(ToolWindowMenuOwnership.owns(comparison) && comparisonFile?.item(withTitle: "Save") == nil
@@ -1103,6 +2581,25 @@ import LocalStorage
             "comparison-wide-panes-actually-paired")
         if capture {
             try await GlassVerification.captureOwnedWindow(window, to: c.root.appendingPathComponent("evidence/editor-comparison-paired.png"))
+            let originalAppearance = left.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+            let otherAppearance: NSAppearance.Name = originalAppearance == .aqua ? .darkAqua : .aqua
+            let priorPreferences = c.settings.editorPreferences
+            defer { c.settings.updateEditorPreferences(priorPreferences) }
+            var preferences = priorPreferences
+            preferences.theme = otherAppearance == .aqua ? .light : .dark
+            c.settings.updateEditorPreferences(preferences)
+            try await wait("comparison-canvas-receives-editor-theme") {
+                left.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == otherAppearance
+                    && right.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == otherAppearance
+            }
+            try await wait("comparison-contrast-restyles-current-glyphs") {
+                let tint = EditorComparisonBackground.Tint(.removed, appearance: left.effectiveAppearance)
+                return foreground(left, at: unchangedQuote) == tint.readableForeground(ordinaryStringColor)
+            }
+            try need(comparison.unifiedDiffView.appearance?.bestMatch(from: [.aqua, .darkAqua]) == otherAppearance,
+                "unified-diff-inherits-the-editor-theme")
+            try await GlassVerification.captureOwnedWindow(window,
+                to: c.root.appendingPathComponent("evidence/editor-comparison-paired-other-appearance.png"))
         }
         if ProcessInfo.processInfo.arguments.contains("--check-development-motion"),
            !ProcessInfo.processInfo.arguments.contains("--offscreen") {
@@ -1147,6 +2644,9 @@ import LocalStorage
         text.undoManager?.undo(); text.undoManager?.undo()
         try await wait("comparison-native-undo") { text.string == before && !document.isDirty }
         try await clipboardComparisonChecks(document.window, parent: native)
+        try await originalComparisonChecks(document, browser: c.owner.window, provider: .iCloud)
+        try await originalComparisonChecks(document, browser: c.owner.window, provider: .googleDrive)
+        try await originalComparisonChecks(document, browser: c.owner.window, provider: .oneDrive)
         native.makeKeyAndOrderFront(nil); document.window.compareChanges(nil)
         guard let pending = document.window.comparisonForVerification else { throw Failure(stage: "comparison-parent-close-reopens") }
         document.requestClose(); try await wait("comparison-document-close") { document.isClosed && editors.documentCount == 0 }
@@ -1169,11 +2669,91 @@ import LocalStorage
             "Whitespace filters retain exact text, native Find, focus and scroll position at enlarged size. They hide only the selected spacing differences.",
             "Comparison Find and Go to Line use the focused pane, including an exact line and optional column. Find in Diff reuses the displayed comparison, counts large identical pairs as checked, and invalidates old results on Refresh. The location trail restores selection and scrolling. Closing joins Find before clearing both snapshots.",
             "Comparison cancellation/close drains actual work and clears both buffers; native Undo and the unchanged generated original remain intact",
-            "Compare with Clipboard uses only the explicitly supplied plain text and the selected text or entire draft. A second invocation reuses the comparison window and both source snapshots are read-only."]
+            "Compare with Clipboard uses only the explicitly supplied plain text and the selected text or entire draft. A second invocation reuses the comparison window and both source snapshots are read-only.",
+            "Compare with iCloud, Google Drive or OneDrive Original opens the shared diff with an injected original and the exact editor draft. Losing the source preserves the last diff. Closing cancels the in-flight read and clears both snapshots."]
             + ["Unified Diff collapses exact unchanged lines. Return expands one block, and Show All toggles every block. Find reaches an exact match over 7,000 lines down and returning to Split restores the original selection."]
+            + ["Copy Unified Diff copies exact hunks with line context and a missing terminal newline marker, using an isolated clipboard writer."]
             + (visible ? ["Stopping a file step retains the prior comparison. An unavailable file clears both panes without trapping navigation or showing another file’s text.",
                 "Find Across Diffs searches changed or all lines in the exact visible sequence, including when just one comparable file remains. It reports skipped files, jumps to the selected UTF-16 match, and rejects an obsolete hit.",
                 "Stop keeps completed diff matches and Search More resumes with both text viewports steady. Resizing preserves search focus, and changing the query cannot publish stopped results."] : [])
+    }
+
+    private enum OriginalComparisonProvider: String { case iCloud = "iCloud", googleDrive = "Google Drive", oneDrive = "OneDrive" }
+
+    private static func originalComparisonChecks(_ document: LocalTextDocumentController, browser: NSWindow?,
+                                                 provider: OriginalComparisonProvider) async throws {
+        let editor = document.window
+        guard let window = editor.window else { throw Failure(stage: "original-comparison-window") }
+        let draft = editor.surface.textView.string
+        let service = provider.rawValue
+        let original = "Generated \(service) original 🧭\r\n"
+        let sourceName = "Generated \(service) Original.txt"
+        let reference: EditorFileComparisonSource.Reference = switch provider {
+        case .iCloud: .local(document.currentURL)
+        case .googleDrive: .googleDrive(folder: UUID(), item: "generated_original")
+        case .oneDrive: .connectedOriginal(UUID())
+        }
+        let leftLabel = provider == .iCloud ? "iCloud Original on This Mac" : "\(service) Original"
+        var available = true, held = false, reads = 0
+        let getSource: () -> EditorFileComparisonSource? = {
+            guard available else { return nil }
+            return .init(reference: reference, name: sourceName, draftBinding: nil) {
+                guard available, let current = document.captureCurrentText() else {
+                    throw EditorComparisonLoadFailure.unavailable("Original selection changed.")
+                }
+                reads += 1
+                if held { try await Task.sleep(for: .seconds(15)) }
+                let before = try TextDocumentValue.original(Data(original.utf8))
+                return .init(left: .init(text: before.text, format: before.format, language: current.language), right: current)
+            }
+        }
+        switch provider {
+        case .iCloud: editor.iCloudComparisonSource = getSource
+        case .googleDrive: editor.googleDriveComparisonSource = getSource
+        case .oneDrive: editor.connectedOriginalComparison = (service, getSource)
+        }
+        defer {
+            switch provider {
+            case .iCloud: editor.iCloudComparisonSource = nil
+            case .googleDrive: editor.googleDriveComparisonSource = nil
+            case .oneDrive: editor.connectedOriginalComparison = nil
+            }
+        }
+        func comparison() -> EditorComparisonWindow? {
+            switch provider {
+            case .iCloud: editor.iCloudComparisonForVerification
+            case .googleDrive: editor.googleDriveComparisonForVerification
+            case .oneDrive: editor.connectedOriginalComparisonForVerification
+            }
+        }
+        browser?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
+        try await wait("original-comparison-menu") {
+            window.isKeyWindow && UIVerification.menuItem("File", "Compare", "Compare with \(service) Original…") != nil
+        }
+        guard let item = UIVerification.menuItem("File", "Compare", "Compare with \(service) Original…"), let action = item.action
+        else { throw Failure(stage: "original-comparison-command") }
+        try need(editor.validateUserInterfaceItem(item) && reads == 0 && NSApp.sendAction(action, to: editor, from: item),
+                 "original-comparison-explicit-command")
+        guard let view = comparison() else { throw Failure(stage: "original-comparison-owner") }
+        try await wait("original-comparison-pair") { !view.hasWorkForVerification && view.planForVerification != nil }
+        let plan = view.planForVerification
+        try need(view.labels.left == leftLabel && view.labels.right == "Local Editor Draft" && view.labels.source == sourceName
+            && plan?.before.encoded == Data(original.utf8) && view.currentSurface.textView.string == draft
+            && !view.beforeSurface.textView.isEditable && !view.currentSurface.textView.isEditable && reads == 1,
+            "original-comparison-exact-read-only-sides")
+        available = false
+        view.refresh()
+        try await wait("original-comparison-unavailable") { !view.hasWorkForVerification && view.status.contains("previous snapshot") }
+        try need(view.planForVerification?.snapshot == plan?.snapshot && reads == 1,
+                 "original-comparison-stale-keeps-last-snapshot")
+        available = true; held = true
+        view.refresh()
+        try await wait("original-comparison-pending") { reads == 2 }
+        await editor.closeComparisonAndDrain()
+        try need(view.closed && comparison() == nil && !view.hasWorkForVerification
+            && view.beforeSurface.textView.string.isEmpty && view.currentSurface.textView.string.isEmpty
+            && editor.surface.textView.string == draft, "original-comparison-joins-and-keeps-draft")
     }
 
     private static func clipboardComparisonChecks(_ editor: NativeTextEditorWindow, parent: NSWindow) async throws {
@@ -1236,8 +2816,8 @@ import LocalStorage
         let middle = (1...28).map { number in
             number == 15 ? String(repeating: "prefix ", count: 250) + target : "Shared context \(number)"
         }.joined(separator: "\n")
-        let before = "Retired heading\n" + middle + "\nRetired end\n"
-        let after = "New heading\nAdded line\n" + middle + "\nNew end\n"
+        let before = "Use 🟦 as the window accent\n" + middle + "\nRetired end"
+        let after = "Use 🟩 as the window accent\nAdded line\n" + middle + "\nNew end\n"
         let previousSize = c.settings.interfaceSize
         defer { c.settings.interfaceSize = previousSize }
         c.settings.interfaceSize = .init(125)
@@ -1258,18 +2838,86 @@ import LocalStorage
               let item = UIVerification.menuItem("View", "Unified Diff"), let action = item.action else {
             throw Failure(stage: "unified-native-menu")
         }
+        guard let copy = UIVerification.menuItem("Edit", "Copy Unified Diff"), let copyAction = copy.action else {
+            throw Failure(stage: "unified-copy-native-menu")
+        }
+        var copied: [String] = []
+        view.writeCopiedDiffForVerification = { copied.append($0); return true }
+        defer { view.writeCopiedDiffForVerification = nil }
+        try need(view.validateUserInterfaceItem(copy) && copied.isEmpty
+            && NSApp.sendAction(copyAction, to: view, from: copy), "unified-copy-requires-the-native-command")
+        try await wait("unified-copy-completed") { !view.hasWorkForVerification && copied.count == 1 }
+        let expected = """
+            --- Before
+            +++ After
+            @@ -1,4 +1,5 @@
+            -Use 🟦 as the window accent
+            +Use 🟩 as the window accent
+            +Added line
+             Shared context 1
+             Shared context 2
+             Shared context 3
+            @@ -27,4 +28,4 @@
+             Shared context 26
+             Shared context 27
+             Shared context 28
+            -Retired end
+            \\ No newline at end of file
+            +New end
+
+            """
+        try need(copied == [expected] && view.status == "Copied unified diff."
+            && view.beforeSurface.textView.string == before && view.currentSurface.textView.string == after,
+            "unified-copy-exact-hunks-and-unchanged-buffers")
+        let visible = !ProcessInfo.processInfo.arguments.contains("--offscreen")
+        let oldAccent = (before as NSString).range(of: "🟦"), newAccent = (after as NSString).range(of: "🟩")
+        let added = (after as NSString).range(of: "Added line")
+        try need(view.beforeSurface.textView.comparisonDetails.contains(oldAccent)
+            && view.currentSurface.textView.comparisonDetails.contains(newAccent)
+            && !view.currentSurface.textView.comparisonDetails.contains { NSIntersectionRange($0, added).length > 0 },
+            "comparison-uneven-hunk-highlights-only-the-related-character-change")
+        if visible {
+            try await UIVerification.snapshot(window, to: c.root.appendingPathComponent("evidence/editor-uneven-diff.png"))
+        }
         try need(view.validateUserInterfaceItem(item) && NSApp.sendAction(action, to: view, from: item),
             "unified-native-menu-invocation")
         let unified = view.unifiedDiffView, table = unified.tableForVerification
         try await wait("unified-table-owns-focus") { view.showsUnifiedDiff && table.window === window && window.firstResponder === table }
         let collapsedCount = table.numberOfRows
+        func attributedLine(at row: Int) -> NSAttributedString? {
+            (table.view(atColumn: 2, row: row, makeIfNecessary: true) as? NSTextField)?.attributedStringValue
+        }
+        func detailColor(_ text: String, at row: Int) -> NSColor? {
+            guard let line = attributedLine(at: row) else { return nil }
+            let mark = (line.string as NSString).range(of: text)
+            guard mark.location != NSNotFound else { return nil }
+            return line.attribute(.backgroundColor, at: mark.location, effectiveRange: nil) as? NSColor
+        }
+        guard let oldRow = (0..<collapsedCount).first(where: { attributedLine(at: $0)?.string.contains("🟦") == true }),
+              let newRow = (0..<collapsedCount).first(where: { attributedLine(at: $0)?.string.contains("🟩") == true }),
+              let removed = detailColor("🟦", at: oldRow), let inserted = detailColor("🟩", at: newRow), removed != inserted,
+              let marks = UIVerification.menuItem("View", "Highlight Changes Within Lines"), let toggle = marks.action else {
+            throw Failure(stage: "unified removed and inserted characters share the readable split-diff palette")
+        }
+        table.selectRowIndexes(IndexSet(integer: oldRow), byExtendingSelection: false)
+        let selectedTint = table.rowView(atRow: oldRow, makeIfNecessary: true)
+        try need(selectedTint?.isSelected == true && selectedTint?.interiorBackgroundStyle == .normal,
+            "outline selection keeps the normal line-number contrast")
+        let viewport = table.visibleRect.origin
+        try need(detailColor("Use", at: oldRow) == nil && detailColor("Use", at: newRow) == nil
+            && NSApp.sendAction(toggle, to: view, from: marks)
+            && detailColor("🟦", at: oldRow) == nil && detailColor("🟩", at: newRow) == nil,
+            "unified detail toggle removes only the inline accents")
+        try need(NSApp.sendAction(toggle, to: view, from: marks)
+            && detailColor("🟦", at: oldRow) == removed && detailColor("🟩", at: newRow) == inserted
+            && table.selectedRow == oldRow && table.visibleRect.origin == viewport && window.firstResponder === table,
+            "unified detail toggle preserves the selected row, scroll position and focus")
         let folded = (0..<collapsedCount).first {
             (table.view(atColumn: 2, row: $0, makeIfNecessary: true) as? NSButton)?.title.contains("unchanged lines") == true
         }
         guard let folded else { throw Failure(stage: "unified-context-button") }
         try need(unified.foldedSectionsForVerification == 1 && !view.canLinkScrolling && view.position?.index == 0,
             "unified-starts-folded-with-the-same-change")
-        let visible = !ProcessInfo.processInfo.arguments.contains("--offscreen")
         if visible {
             window.setContentSize(.init(width: 1040, height: 640))
             try await UIVerification.snapshot(window, to: c.root.appendingPathComponent("evidence/editor-unified-diff.png"))
@@ -1386,6 +3034,7 @@ import LocalStorage
         try await wait("unified-falls-back-for-whitespace-filter") {
             !view.hasWorkForVerification && !view.showsUnifiedDiff && !view.canShowUnifiedDiff && table.numberOfRows == 0
         }
+        try need(!view.validateUserInterfaceItem(copy) && copied == [expected], "unified-copy-refuses-filtered-text")
         await view.closeAndDrain()
         try need(table.numberOfRows == 0, "unified-close-clears-all-context-rows")
     }
@@ -2284,10 +3933,11 @@ import LocalStorage
             "A narrow sidebar uses a native mode picker, and a wider sidebar restores the segmented control with the same selected mode and space for each label.",
             "Open shows both documents and Files retains expansion; a real edit shows an unsaved mark, collapse returns focus without replacing the surface or buffer, and Undo leaves the source bytes unchanged",
             "Document Outline follows the exact JSON draft generation. The text location commands retrace the jump and invalidate offsets after an edit. Stale outline rows refuse and Undo returns to the original files.",
-            "Find in Selection uses native keyboard and Find options. Replace All only changes matches inside the captured scope, adjusts its length, and Undo requires a new scope. Each comparison side keeps its own search.",
+            "Find in Selection uses native keyboard and Find options. Preview compares exact proposed changes without editing. Replace All stays within the captured scope and Undo requires a new scope.",
             "Markdown headings, YAML block keys and supported declarations, including C-family definitions, open from the browser. Their native Outline rows move the caret to the exact token with Return.",
             "The editor's scroll context stays in the path row, follows the visible code, respects the live preference, and jumps back through the ordinary text location trail.",
             "F12 finds a declaration in the current file and ignores strings and comments. The native list fits both overloads and supports Down, Return and Escape. Back restores the caret and the Undo history remains intact.",
+            "Task Comments lists the current draft's inline and block comment markers, ignores strings and identifiers, rejects a changed draft, and reuses ordinary keyboard navigation and location history.",
             "F5 completes one local name directly or lets the reader choose among distinct names. Cancel and moving through suggestions leave the file alone, and one native Undo restores the typed prefix.",
             "The distinct Outline and Go to Symbol shortcuts work in their native menus. Symbol search reaches prepared YAML keys and an unsaved declaration in a peer editor. Changed matches refuse to jump and Previous Text Location restores the source caret.",
             "Indent guides, matching-bracket highlights and optional whitespace marks use the visible native layout. Tabs, spaces and hard line breaks, local visibility overrides, wrapping and theme leave the buffer, viewport and Undo intact."]
@@ -2454,7 +4104,17 @@ import LocalStorage
         }
         func result() async throws -> (EditorProjectFileSearch, NSPanel) {
             let (picker, panel) = try await search(needle)
-            try await wait("project-text-one-saved-match") { picker.table.numberOfRows == 1 && picker.table.selectedRow == 0 }
+            let more = picker.searchButtonForVerification
+            for _ in 0..<8 {
+                try await wait("project-text-page-completes") { more.title != "Stop" }
+                guard picker.table.numberOfRows == 0, more.title == "Search More", more.isEnabled else { break }
+                more.performClick(nil)
+            }
+            do {
+                try await wait("project-text-one-saved-match") { picker.table.numberOfRows == 1 && picker.table.selectedRow == 0 }
+            } catch {
+                throw Failure(stage: "project-text-one-saved-match: \(picker.statusForVerification)")
+            }
             return (picker, panel)
         }
 
@@ -2513,8 +4173,7 @@ import LocalStorage
         try await wait("project-text-generated-editor-closed") { editors.documentForVerification(at: nested) == nil }
         parent.makeKeyAndOrderFront(nil)
 
-        let firstFolder = nested.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("00 Paged Search", isDirectory: true)
+        let firstFolder = files.projectFolder.appendingPathComponent("00 Paged Search", isDirectory: true)
         let pagedNeedle = "pagedtoken"
         let sampleText = "Found \(pagedNeedle) here\n"
         let last = try await Task.detached {
@@ -2528,7 +4187,8 @@ import LocalStorage
             }
             return created
         }.value
-        let (paged, pagedPanel) = try await search(pagedNeedle)
+        let (paged, pagedPanel) = try await submitProjectQuery(pagedNeedle, editor: document.window, files: files,
+            menu: "Edit", title: "Find in Project…", relativeFolder: firstFolder.lastPathComponent)
         let more = paged.searchButtonForVerification
         try await wait("project-text-first-page-holds-next-candidate") {
             paged.table.numberOfRows == 1 && paged.statusForVerification.contains("64 files searched") && more.title == "Search More"
@@ -2541,8 +4201,16 @@ import LocalStorage
                 && paged.statusForVerification.hasPrefix("Search stopped.")
         }
         try need(NSApp.sendAction(advance, to: more.target, from: more), "project-text-resume-next-page-command")
-        try await wait("project-text-appends-and-preserves-selection") {
-            paged.table.numberOfRows == 2 && paged.table.selectedRow == 0 && more.title == "Search"
+        do {
+            try await wait("project-text-appends-and-preserves-selection") {
+                paged.table.numberOfRows == 2 && paged.table.selectedRow == 0 && more.title == "Search"
+            }
+        } catch {
+            let state: [String: Any] = ["rows": paged.table.numberOfRows, "selected": paged.table.selectedRow,
+                "action": more.title, "status": paged.statusForVerification, "panelKey": pagedPanel.isKeyWindow]
+            try? JSONSerialization.data(withJSONObject: state, options: [.prettyPrinted, .sortedKeys])
+                .write(to: root.appendingPathComponent("evidence/project-text-pagination.json"), options: .withoutOverwriting)
+            throw error
         }
         try await UIVerification.snapshot(pagedPanel, to: root.appendingPathComponent("evidence/editor-project-text-continuation.png"))
         pagedPanel.sendEvent(UIVerification.key("\u{f701}", code: 125, flags: [], window: pagedPanel))
@@ -2558,17 +4226,23 @@ import LocalStorage
         parent.makeKeyAndOrderFront(nil)
 
         let project = files.projectFolder
+        let typedFolder = project.appendingPathComponent("File Type Search", isDirectory: true)
         let scoped = "scopedfiletoken"
         try await Task.detached {
-            try Data("let \(scoped) = 1\n".utf8).write(to: project.appendingPathComponent("Scoped Example.SWIFT"), options: .withoutOverwriting)
-            try Data("Generated \(scoped)\n".utf8).write(to: project.appendingPathComponent("Scoped Example.md"), options: .withoutOverwriting)
-            try Data([255, 254, 0]).write(to: project.appendingPathComponent("Unavailable Example.swift"), options: .withoutOverwriting)
+            try FileManager().createDirectory(at: typedFolder, withIntermediateDirectories: false)
+            try Data("let \(scoped) = 1\n".utf8).write(to: typedFolder.appendingPathComponent("Scoped Example.SWIFT"), options: .withoutOverwriting)
+            try Data("Generated \(scoped)\n".utf8).write(to: typedFolder.appendingPathComponent("Scoped Example.md"), options: .withoutOverwriting)
+            try Data([255, 254, 0]).write(to: typedFolder.appendingPathComponent("Unavailable Example.swift"), options: .withoutOverwriting)
         }.value
         let (typed, scopedPanel) = try await submitProjectQuery(scoped, editor: document.window, files: files,
-            menu: "Edit", title: "Find in Project…", fileType: "Swift")
-        try await wait("project-text-filter-only-reads-matching-file-types") {
-            typed.table.numberOfRows == 1 && typed.statusForVerification.contains("4 files searched")
-                && typed.statusForVerification.contains("1 file skipped")
+            menu: "Edit", title: "Find in Project…", fileType: "Swift", relativeFolder: typedFolder.lastPathComponent)
+        do {
+            try await wait("project-text-filter-only-reads-matching-file-types") {
+                typed.table.numberOfRows == 1 && typed.statusForVerification.contains("1 file searched")
+                    && typed.statusForVerification.contains("1 file skipped")
+            }
+        } catch {
+            throw Failure(stage: "project-text-filter-only-reads-matching-file-types: \(typed.statusForVerification)")
         }
         try await UIVerification.snapshot(scopedPanel, to: root.appendingPathComponent("evidence/editor-project-text-file-type.png"))
         try selectProjectFileType("Markdown", in: typed)
@@ -2576,7 +4250,7 @@ import LocalStorage
             "changing-file-type-retires-results-without-reading")
         scopedPanel.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: scopedPanel))
         try await wait("project-text-file-type-restarts-exact-scope") {
-            typed.table.numberOfRows == 1 && typed.statusForVerification.contains("searched")
+            typed.table.numberOfRows == 1 && typed.statusForVerification.contains("1 file searched")
                 && !typed.statusForVerification.contains("skipped")
         }
         let narrow = project.appendingPathComponent("Nested Search", isDirectory: true)
@@ -2619,7 +4293,8 @@ import LocalStorage
     }
 
     private static func submitProjectQuery(_ query: String, editor: NativeTextEditorWindow, files: EditorFileSidebar,
-                                           menu: String, title: String, fileType: String? = nil) async throws -> (EditorProjectFileSearch, NSPanel) {
+                                           menu: String, title: String, fileType: String? = nil,
+                                           relativeFolder: String? = nil) async throws -> (EditorProjectFileSearch, NSPanel) {
         let command = menu == "Edit" ? UIVerification.menuItem(menu, "Search Scope", title) : UIVerification.menuItem(menu, title)
         guard let item = command, let action = item.action,
               editor.validateUserInterfaceItem(item), NSApp.sendAction(action, to: editor, from: item) else {
@@ -2631,6 +4306,13 @@ import LocalStorage
         guard let picker = files.projectSearch, let panel = picker.panel else { throw Failure(stage: "project-query-panel") }
         if let fileType { try selectProjectFileType(fileType, in: picker) }
         for letter in query { panel.sendEvent(UIVerification.key(String(letter), code: 0, flags: [], window: panel)) }
+        if let relativeFolder {
+            let folder = picker.folderForVerification
+            guard panel.makeFirstResponder(folder), let input = folder.currentEditor() as? NSTextView else {
+                throw Failure(stage: "project-query-relative-folder")
+            }
+            input.insertText(relativeFolder, replacementRange: .init(location: 0, length: input.string.utf16.count))
+        }
         try need(picker.table.numberOfRows == 0 && picker.statusForVerification.hasPrefix("Press Return"),
             "project-query-waits-for-explicit-search")
         panel.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: panel))
@@ -2639,13 +4321,14 @@ import LocalStorage
 
     private static func verifyProjectDeclarations(_ document: LocalTextDocumentController, parent: NSWindow,
                                                    files: EditorFileSidebar, root: URL, settings: BrowserSettings) async throws {
-        let project = files.projectFolder
+        let project = files.projectFolder.appendingPathComponent("Declaration Search", isDirectory: true)
         let swift = project.appendingPathComponent("A Navigation Source.SWIFT")
         let script = project.appendingPathComponent("B Navigation Source.ts")
         let cFile = project.appendingPathComponent("C Navigation Source.c")
         let original = "// Header\nstruct EditorDraftHistory {}\n"
         let target = (original as NSString).range(of: "struct").location
         try await Task.detached {
+            try FileManager().createDirectory(at: project, withIntermediateDirectories: false)
             try Data(original.utf8).write(to: swift, options: .withoutOverwriting)
             try Data("// function EditorDecoyHandler() {}\nconst decoy = \"class EditorDecoyHistory {}\";\nexport const EditorDraftHelpers = () => true;\n".utf8)
                 .write(to: script, options: .withoutOverwriting)
@@ -2662,7 +4345,7 @@ import LocalStorage
         let editors = ApplicationLocalTextEditors.shared
         func result() async throws -> (EditorProjectFileSearch, NSPanel) {
             let (picker, panel) = try await submitProjectQuery("edh", editor: document.window, files: files,
-                menu: "Go", title: "Find Project Declarations…")
+                menu: "Go", title: "Find Project Declarations…", relativeFolder: project.lastPathComponent)
             try await wait("project-declaration-expected-rows") {
                 picker.table.numberOfRows == 3 && picker.table.selectedRow == 0
             }
@@ -2720,7 +4403,7 @@ import LocalStorage
         settings.updateEditorPreferences(includesDependencies)
         defer { settings.updateEditorPreferences(savedPreferences) }
         let (all, allPanel) = try await submitProjectQuery("edh", editor: document.window, files: files,
-            menu: "Go", title: "Find Project Declarations…")
+            menu: "Go", title: "Find Project Declarations…", relativeFolder: project.lastPathComponent)
         try await wait("project-declarations-opt-in-adds-one-generated-dependency") { all.table.numberOfRows == 4 }
         allPanel.sendEvent(UIVerification.key("\u{1b}", code: 53, flags: [], window: allPanel))
         try await wait("project-declarations-dismissing-dependency-search") { all.panel == nil && parent.isKeyWindow }
@@ -2783,6 +4466,34 @@ import LocalStorage
         let replacement = "append_prefix_alpha"
         let edited = prefix + selection.replacingOccurrences(of: "alpha", with: replacement) + suffix
         find.bar.replacement.stringValue = replacement
+        try need(find.bar.previewReplacements.isEnabled, "selection-find-preview-native-button")
+        find.bar.previewReplacements.performClick(nil)
+        find.bar.replacement.stringValue = "changed during preview"
+        try await wait("selection-preview-refuses-stale-replacement") {
+            !find.isWorking && find.bar.notice.stringValue == "Replacement text changed"
+        }
+        try need(document.window.replacementComparisonForVerification == nil && text.string == original && !document.isDirty,
+            "selection-preview-keeps-the-original-after-stale-input")
+        find.bar.replacement.stringValue = replacement
+        guard let previewMenu = UIVerification.menuItem("Edit", "Replacements", "Preview Replacements…"),
+              let previewAction = previewMenu.action, document.window.validateUserInterfaceItem(previewMenu),
+              NSApp.sendAction(previewAction, to: document.window, from: previewMenu) else {
+            throw Failure(stage: "selection-preview-native-menu")
+        }
+        try await wait("selection-find-preview-contains-only-scoped-matches") {
+            guard let review = document.window.replacementComparisonForVerification, let plan = review.planForVerification else { return false }
+            return review.window?.isKeyWindow == true && plan.before.text == original && plan.current.text == edited
+                && review.labels.refresh == nil && review.labels.detail == "3 replacements in the captured draft."
+        }
+        guard let preview = document.window.replacementComparisonForVerification, let previewWindow = preview.window else {
+            throw Failure(stage: "selection-preview-comparison-window")
+        }
+        try await UIVerification.snapshot(previewWindow, to: context.root.appendingPathComponent("evidence/editor-find-preview.png"))
+        await preview.closeAndDrain()
+        try await wait("selection-preview-returns-to-editor-with-original-selection") {
+            window.isKeyWindow && document.window.replacementComparisonForVerification == nil && text.selectedRange() == range
+        }
+        try need(text.string == original && !document.isDirty, "selection-preview-leaves-the-edit-for-replace-all")
         find.bar.replaceAll.performClick(nil)
         try await wait("selection-find-replacement-and-expanded-scope") {
             text.string == edited && document.isDirty && find.matchCount == 3 && !find.isWorking
@@ -2871,7 +4582,7 @@ import LocalStorage
         } else { try openOutline() }
         try await wait("outline-initial-json-keys") {
             files.outline.numberOfRows == 3 && surface.outlinePresentation?.generation == surface.generation
-                && files.outlineSearch.currentEditor() != nil && window.firstResponder === files.outlineSearch.currentEditor()
+                && files.searchField.currentEditor() != nil && window.firstResponder === files.searchField.currentEditor()
         }
         func activateRow(_ row: Int) {
             window.makeFirstResponder(files.outline)
@@ -2889,7 +4600,7 @@ import LocalStorage
             "outline-caret-reaches-exact-key-on-shared-line")
         try openOutline()
         window.sendEvent(UIVerification.key("\u{1b}", code: 53, flags: [], window: window))
-        try await wait("outline-search-escape-clears") { files.outline.numberOfRows == 3 && files.outlineSearch.stringValue.isEmpty }
+        try await wait("outline-search-escape-clears") { files.outline.numberOfRows == 3 && files.searchField.stringValue.isEmpty }
         window.sendEvent(UIVerification.key("\u{1b}", code: 53, flags: [], window: window))
         try need(window.firstResponder === text && text.selectedRange().location == enabled, "outline-search-escape-returns-to-caret")
         guard let previous = UIVerification.menuItem("Go", "Previous Text Location"), let next = UIVerification.menuItem("Go", "Next Text Location") else {
@@ -3143,21 +4854,7 @@ import LocalStorage
                 """, .typescript)
             try need(typeScript.entries.map(\.title) == ["Generated.Example", "View", "Value", "Reading", "Drawing", "plot", "render"]
                 && typeScript.entries.map(\.depth) == [0, 1, 1, 1, 1, 1, 1], "outline-typescript-types-and-proven-arrows")
-            let tomlSource = #"""
-                "root 🌱".choice = true
-                [package . "public.widgets"] # note
-                description = """
-                [ignore.string]
-                closing quotes"""""
-                ports = [
-                  [8080, 443], # not a table
-                ]
-                "a=b" . enabled = true
-                [[target]]
-                path = 'notes#file'
-                [[target]]
-                path = 'other'
-                """#
+            let tomlSource = EditorSettingsAppChecks.generatedTOML
             let toml = try outline(tomlSource, .toml)
             let outlineLines = EditorLineIndex(tomlSource)
             try need(toml.availability == .ready && toml.entries.map(\.title) == [
@@ -3219,6 +4916,12 @@ import LocalStorage
                 && cppScopes.scrolledScopes(at: cppLines.starts[5], onLine: 6).map(\.title) == ["Demo"]
                 && cppScopes.scrolledScopes(at: cppLines.starts[7], onLine: 8).isEmpty,
                 "scroll-context-C-family-pairs-real-implementation-braces")
+            let css = "@media (width > 400px) {\n .chart {\n  color: #123abc;\n }\n .sample {}\n}\n/* outside */"
+            let styles = outline(css, .css), cssLines = EditorLineIndex(css)
+            try need(styles.scrolledScopes(at: cssLines.starts[2], onLine: 3).map(\.title) == ["@media (width > 400px)", ".chart"]
+                && styles.scrolledScopes(at: cssLines.starts[4], onLine: 5).map(\.title) == ["@media (width > 400px)"]
+                && styles.scrolledScopes(at: cssLines.starts[6], onLine: 7).isEmpty,
+                "scroll-context-stylesheet-nested-scope-and-exit")
         }.value
         let initial = context.settings.editorPreferences
         defer { context.settings.updateEditorPreferences(initial) }
@@ -3244,10 +4947,26 @@ import LocalStorage
         let originalAnchor = surface.scrollAnchor()
         let originalGeneration = surface.generation
         try await UIVerification.snapshot(window, to: context.root.appendingPathComponent("evidence/editor-scroll-context.png"))
+        let fold = editor.scrollFoldButton
+        guard let line = surface.scrollContext?.fold?.line, !fold.isHidden, fold.toolTip == "Fold calculate",
+              let menu = UIVerification.menuItem("View", "Code Folding", "Fold Visible Block"), let toggle = menu.action else {
+            throw Failure(stage: "scroll-context-visible-fold-controls")
+        }
+        fold.performClick(nil)
+        try await wait("scroll-context-fold-retains-reopen-action") {
+            surface.isCodeFolded(on: line) && !fold.isHidden && fold.toolTip == "Unfold calculate"
+        }
+        try need(editor.validateUserInterfaceItem(menu) && menu.title == "Unfold Visible Block"
+            && NSApp.sendAction(toggle, to: editor, from: menu), "unfold the same visible scope from the menu")
+        try need(!surface.isCodeFolded(on: line) && surface.generation == originalGeneration
+            && surface.textView.selectedRange() == originalCaret && surface.textView.string == original
+            && !document.isDirty, "the visual fold and unfold never edit the draft")
+        if let originalAnchor { surface.scroll(to: originalAnchor) }
+        try await wait("scroll-context-restored-after-fold-review") { button.title == "Workspace › calculate" }
         var disabled = initial
         disabled.showsScrollContext = false
         context.settings.updateEditorPreferences(disabled)
-        try await wait("scroll-context-live-toggle-off") { button.isHidden }
+        try await wait("scroll-context-live-toggle-off") { button.isHidden && fold.isHidden }
         try need(surface.scrollAnchor() == originalAnchor && surface.textView.selectedRange() == originalCaret,
             "scroll-context-toggle-does-not-move-text")
         context.settings.updateEditorPreferences(initial)
@@ -3278,13 +4997,21 @@ import LocalStorage
             throw Failure(stage: "visible-scope-native-picker")
         }
         try await wait("visible-scopes-open-in-their-current-editor") { window.attachedSheet?.isKeyWindow == true }
-        guard let scopeSheet = window.attachedSheet else { throw Failure(stage: "visible-scope-native-sheet") }
+        guard let scopeSheet = window.attachedSheet, let scopeContent = scopeSheet.contentView,
+              let scopes = UIVerification.viewTree(from: scopeContent).compactMap({ $0 as? NSTableView }).first else {
+            throw Failure(stage: "visible-scope-native-sheet")
+        }
         try await UIVerification.snapshot(scopeSheet, to: context.root.appendingPathComponent("evidence/editor-visible-scopes.png"))
         scopeSheet.sendEvent(UIVerification.key(String(UnicodeScalar(NSUpArrowFunctionKey)!), code: 126, flags: [], window: scopeSheet))
+        try await wait("visible-scopes-keyboard-selects-the-parent") { scopes.selectedRow == 0 }
         scopeSheet.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: scopeSheet))
-        try await wait("visible-scope-picker-opens-the-parent") {
-            window.attachedSheet == nil && window.isKeyWindow && window.firstResponder === surface.textView
-                && surface.textView.selectedRange().location == 0 && surface.scrollAnchor()?.line == 0
+        do {
+            try await wait("visible-scope-picker-opens-the-parent") {
+                window.attachedSheet == nil && window.isKeyWindow && window.firstResponder === surface.textView
+                    && surface.textView.selectedRange().location == 0 && surface.scrollAnchor()?.line == 0
+            }
+        } catch let failure as Failure {
+            throw Failure(stage: "\(failure.stage)-sheet-\(window.attachedSheet != nil)-key-\(window.isKeyWindow)-focus-\(window.firstResponder === surface.textView)-caret-\(surface.textView.selectedRange().location)-anchor-\(surface.scrollAnchor()?.line ?? -1)")
         }
         try need(surface.generation == originalGeneration && !document.isDirty,
             "visible-scope-picker-does-not-edit-the-document")
@@ -3348,6 +5075,13 @@ import LocalStorage
             let note = "uniqueTarget()"
             uniqueT
             proc
+            pt
+            draftOn
+            let marker = "🧭 FIXME: ignore" // todo: Inline task
+            /*
+             * FIXME(owner): Revisit the choice
+             */
+            // TODO_COUNT is an identifier, and this mention of FIXME is prose.
         }
         """
         try await Task.detached { try Data(code.utf8).write(to: file, options: .withoutOverwriting) }.value
@@ -3365,11 +5099,13 @@ import LocalStorage
               let find = command.action, let previous = UIVerification.menuItem("Go", "Previous Text Location"),
               let back = previous.action else { throw Failure(stage: "declaration-native-commands") }
         let editor = document.window, surface = editor.surface, text = surface.textView, value = code as NSString
-        try need(edit.items.filter { !$0.isHidden && !$0.isSeparatorItem }.count <= 25
-            && edit.item(withTitle: command.title) == nil,
-            "editor-edit-menu-organization")
+        let systemEditItems: Set = ["AutoFill", "Start Dictation…", "Emoji & Symbols"]
+        let visibleEditItems = edit.items.filter { !$0.isHidden && !$0.isSeparatorItem && !systemEditItems.contains($0.title) }
+        try need(visibleEditItems.count <= 25 && edit.item(withTitle: command.title) == nil,
+            "editor-edit-menu-organization: \(visibleEditItems.map(\.title))")
         try need(UIVerification.menuItem("Edit", "Lines", "Duplicate Lines") != nil
-            && UIVerification.menuItem("Edit", "JSON", "Format JSON") != nil, "editor-edit-submenus")
+            && UIVerification.menuItem("Edit", "Selection", "Select Inside Brackets") != nil
+            && edit.item(withTitle: "JSON")?.isHidden == true, "editor-edit-submenus")
         try need(editor.discoverableCommands().contains(where: { $0.0.action == find && $0.1 == "Go" }), "editor-go-command-discovery")
         let generation = surface.generation, canUndo = text.undoManager?.canUndo
         window.makeFirstResponder(text)
@@ -3449,6 +5185,8 @@ import LocalStorage
         try need(text.string == code && window.attachedSheet == nil && !document.isDirty, "local-name-refuses-interior-of-name")
         let partial = caret("    proc\n", inside: 8)
         text.setSelectedRange(partial)
+        try need(surface.nameCompletion()?.entries.map(\.title) == ["processText", "process"],
+            "local-name-prefers-the-nearest-distinct-declaration")
         func completeChoices(_ phase: String) async throws -> NSWindow {
             try send(complete, item: completion, phase: phase)
             try await wait("local-name-native-choice-sheet-\(phase)") {
@@ -3468,13 +5206,83 @@ import LocalStorage
         try await wait("local-name-next-candidate-without-edit") { choices.selectedRow == 1 }
         try need(text.string == code && !document.isDirty, "local-name-preview-does-not-change-document")
         NSApp.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: offered))
-        let two = code.replacingOccurrences(of: "    proc\n", with: "    processText\n")
+        let two = code.replacingOccurrences(of: "    proc\n", with: "    process\n")
         try await wait("local-name-accepting-exact-second-choice") { window.attachedSheet == nil && text.string == two && document.isDirty }
         text.undoManager?.undo()
         try await wait("local-name-Undo-preserves-source") { text.string == code && !document.isDirty }
+        text.setSelectedRange(caret("    pt\n", inside: 6))
+        try need(surface.nameCompletion(allowsAbbreviations: false) == nil, "inline-completion-refuses-initials")
+        try send(complete, item: completion, phase: "initials")
+        let initials = code.replacingOccurrences(of: "    pt\n", with: "    processText\n")
+        try await wait("local-name-completes-from-explicit-initials") { text.string == initials && document.isDirty }
+        text.undoManager?.undo()
+        try await wait("local-name-initials-Undo-preserves-source") { text.string == code && !document.isDirty }
+        try await verifyTaskCommentNavigation(in: document, window: window, code: code, root: context.root)
         try await verifyOpenSymbolSearch(from: document, window: window, context: context)
         document.requestClose()
         try await wait("declaration-generated-editor-closed") { editors.documentForVerification(at: file) == nil }
+    }
+
+    private static func verifyTaskCommentNavigation(in doc: LocalTextDocumentController, window: NSWindow,
+                                                    code: String, root: URL) async throws {
+        let editor = doc.window, surface = editor.surface, text = surface.textView
+        let original = code as NSString
+        let first = original.range(of: "todo: Inline task"), second = original.range(of: "FIXME(owner)")
+        let origin = NSRange(location: 0, length: 0)
+        text.setSelectedRange(origin)
+        try await wait("task-comments-prepared-for-the-active-buffer") {
+            window.isKeyWindow && window.firstResponder === text && surface.currentTaskComments?.entries.count == 2
+        }
+        let entries = surface.currentTaskComments?.entries ?? []
+        try need(entries.map(\.marker) == ["TODO", "FIXME"] && entries.map(\.range.location) == [first.location, second.location]
+            && entries[0].line < entries[1].line && entries.map(\.excerpt) == ["Inline task", "(owner): Revisit the choice"],
+            "task-comments-lexical-ranges-and-comment-only-excerpts")
+        guard let command = UIVerification.menuItem("Go", "Outline", "Go to Task Comment…"), let show = command.action,
+              let previous = UIVerification.menuItem("Go", "Previous Text Location"), let back = previous.action else {
+            throw Failure(stage: "task-comments-menu")
+        }
+        func showList() async throws -> NSWindow {
+            try need(editor.validateUserInterfaceItem(command) && NSApp.sendAction(show, to: editor, from: command), "task-comments-show")
+            try await wait("task-comments-native-sheet") { window.attachedSheet?.title == "Task Comments" && window.attachedSheet?.isKeyWindow == true }
+            guard let sheet = window.attachedSheet else { throw Failure(stage: "task-comments-sheet-missing") }
+            return sheet
+        }
+        let sheet = try await showList()
+        guard let table = UIVerification.nativeTables(in: sheet.contentView).first else { throw Failure(stage: "task-comments-table") }
+        try need(table.numberOfRows == 2 && table.selectedRow == 0, "task-comments-expected-two-rows")
+        try await UIVerification.snapshot(sheet, to: root.appendingPathComponent("evidence/editor-task-comments.png"))
+        NSApp.sendEvent(UIVerification.key("\u{f701}", code: 125, flags: [], window: sheet))
+        try await wait("task-comments-arrow-selection") { table.selectedRow == 1 }
+        NSApp.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: sheet))
+        try await wait("task-comments-return-jumps-to-the-marker") {
+            window.attachedSheet == nil && text.selectedRange().location == second.location && window.firstResponder === text
+        }
+        try need(NSApp.sendAction(back, to: editor, from: previous) && text.selectedRange() == origin && !doc.isDirty,
+            "task-comments-reuses-location-history-without-editing")
+
+        let stale = try await showList()
+        text.insertText("Done", replacementRange: first)
+        text.breakUndoCoalescing()
+        try await wait("task-comments-follows-unsaved-edits") { doc.isDirty && surface.currentTaskComments?.entries.count == 1 }
+        let selectionAfterEdit = text.selectedRange()
+        NSApp.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: stale))
+        try await wait("task-comments-refuses-stale-choice") {
+            window.attachedSheet == nil && window.firstResponder === text && text.selectedRange() == selectionAfterEdit
+                && editor.navigationStatus == "The text or selection changed. Try again."
+        }
+        let remaining = (text.string as NSString).range(of: "FIXME(owner)").location
+        try need(editor.validateUserInterfaceItem(command) && NSApp.sendAction(show, to: editor, from: command)
+            && window.attachedSheet == nil && text.selectedRange().location == remaining, "task-comments-single-direct-jump")
+        text.undoManager?.undo()
+        try await wait("task-comments-Undo-restores-the-list") {
+            !doc.isDirty && text.string == code && surface.currentTaskComments?.entries.count == 2
+        }
+        let many = String(repeating: "// TODO: Bounded\n", count: EditorTaskComments.maximumEntries + 1)
+        let bounded = EditorTaskComments.prepare(text: many, syntax: TextSyntax.color(many, language: .swift),
+            lines: EditorLineIndex(many), cancelled: { false })
+        try need(bounded?.entries.count == EditorTaskComments.maximumEntries && bounded?.hasMore == true
+            && !EditorTaskComments.supports(.json) && !EditorTaskComments.supports(.jsonLines)
+            && EditorTaskComments.supports(.jsonc), "task-comments-reports-overflow-and-syntax-admission")
     }
 
     private static func verifyOpenSymbolSearch(from source: LocalTextDocumentController, window: NSWindow,
@@ -3482,7 +5290,7 @@ import LocalStorage
         let editors = ApplicationLocalTextEditors.shared
         let file = context.files.directory.appendingPathComponent("Symbol Peer.swift")
         let original = "func originalPeer() {}\n"
-        let draft = "func draftOnlySymbol() {}\n"
+        let draft = "func draftOnlySymbol() {}\n// FIXME: Retire the generated cache\n"
         let shifted = "// shifted declaration\n"
         let originalCaret = source.window.surface.textView.selectedRange()
         try await Task.detached { try Data(original.utf8).write(to: file, options: .withoutOverwriting) }.value
@@ -3508,6 +5316,7 @@ import LocalStorage
         try await wait("open-symbols-source-focus") {
             window.isKeyWindow && window.firstResponder === sourceText && source.window.surface.currentOutlineForSymbols != nil
         }
+        try await verifyProjectNameCompletion(from: source, peer: peer, window: window)
         let search = source.window.openSearch
         let here = UIVerification.key("o", code: 31, flags: [.command, .control], window: window)
         try need(NSApp.mainMenu?.performKeyEquivalent(with: here) == true, "document-symbols-shortcut")
@@ -3567,6 +5376,7 @@ import LocalStorage
         try visitTextLocation("Previous Text Location", from: peer.window)
         try await wait("open-symbols-exact-origin") { window.isKeyWindow && source.window.surface.textView.selectedRange() == originalCaret }
         try need(peerText.string == shifted + original + draft && peer.isDirty && !source.isDirty, "open-symbols-keeps-both-documents")
+        try await verifyOpenTaskComments(from: source.window, to: peer.window, root: context.root)
         peer.window.focusNavigationTarget()
         try await wait("open-symbols-peer-undo-focus") { peerWindow.isKeyWindow }
         peerText.undoManager?.undo(); peerText.undoManager?.undo()
@@ -3575,31 +5385,127 @@ import LocalStorage
         try await wait("open-symbols-peer-closed") { editors.documentForVerification(at: file) == nil }
     }
 
+    private static func verifyProjectNameCompletion(from source: LocalTextDocumentController,
+                                                    peer: LocalTextDocumentController, window: NSWindow) async throws {
+        let text = source.window.surface.textView, peerText = peer.window.surface.textView
+        let before = text.string, peerDraft = peerText.string, origin = text.selectedRange()
+        let prefix = (before as NSString).range(of: "draftOn")
+        try need(prefix.location != NSNotFound, "project-completion-generated-prefix")
+        text.setSelectedRange(.init(location: NSMaxRange(prefix), length: 0))
+        defer { text.setSelectedRange(origin) }
+        func choose() async throws -> NSWindow {
+            let shortcut = UIVerification.key(String(UnicodeScalar(NSF5FunctionKey)!), code: 96, flags: [.option], window: window)
+            try need(NSApp.mainMenu?.performKeyEquivalent(with: shortcut) == true, "project-completion-keyboard-command")
+            try await wait("project-completion-native-choice") {
+                window.attachedSheet?.title == "Complete Project Name" && window.attachedSheet?.isKeyWindow == true
+            }
+            guard let sheet = window.attachedSheet, let table = UIVerification.nativeTables(in: sheet.contentView).first else {
+                throw Failure(stage: "project-completion-native-result-list")
+            }
+            try need(table.numberOfRows == 1 && table.selectedRow == 0, "project-completion-one-matching-unsaved-declaration")
+            return sheet
+        }
+        let stale = try await choose()
+        peerText.breakUndoCoalescing()
+        peerText.insertText("// Declaration moved\n", replacementRange: .init(location: 0, length: 0))
+        peerText.breakUndoCoalescing()
+        NSApp.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: stale))
+        try await wait("project-completion-refuses-stale-peer") {
+            window.attachedSheet == nil && text.string == before
+                && source.window.navigationStatus == "The declaration or project changed. Try again."
+        }
+        peerText.undoManager?.undo()
+        try await wait("project-completion-restores-peer-outline") {
+            window.isKeyWindow && window.firstResponder === text && peerText.string == peerDraft
+                && peer.window.surface.currentOutlineForSymbols?.value.entries.contains { $0.title == "draftOnlySymbol" } == true
+        }
+        let fresh = try await choose()
+        NSApp.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: fresh))
+        let expected = (before as NSString).replacingCharacters(in: prefix, with: "draftOnlySymbol")
+        try await wait("project-completion-one-matching-buffer-mutation") {
+            window.attachedSheet == nil && text.string == expected && source.isDirty && peerText.string == peerDraft
+        }
+        text.undoManager?.undo()
+        try await wait("project-completion-one-native-undo") { text.string == before && !source.isDirty }
+    }
+
+    private static func verifyOpenTaskComments(from source: NativeTextEditorWindow, to peer: NativeTextEditorWindow,
+                                               root: URL) async throws {
+        let text = peer.surface.textView
+        let origin = source.surface.textView.selectedRange(), draft = text.string
+        guard let command = UIVerification.menuItem("Go", "Outline", "Task Comments in Open Editors…"),
+              let action = command.action, source.validateUserInterfaceItem(command),
+              NSApp.sendAction(action, to: source, from: command) else {
+            throw Failure(stage: "open-task-comments-menu")
+        }
+        let search = source.openSearch
+        try await wait("open-task-comments-native-focus") {
+            search.window?.title == "Task Comments in Open Editors"
+                && search.window?.isKeyWindow == true && search.query.currentEditor() != nil
+        }
+        guard let panel = search.window else { throw Failure(stage: "open-task-comments-panel") }
+        for letter in "retire" { panel.sendEvent(UIVerification.key(String(letter), code: 0, flags: [], window: panel)) }
+        try await wait("open-task-comments-finds-the-unsaved-peer") {
+            !search.isWorking && search.matches.count == 1
+                && search.matches.first?.id == peer.openSearchID && search.matches.first?.task?.marker == "FIXME"
+        }
+        if CGPreflightScreenCaptureAccess() {
+            try await GlassVerification.captureOwnedWindow(panel, to: root.appendingPathComponent("evidence/editor-open-task-comments.png"))
+        }
+        text.insertText("// Shift the generated comment\n", replacementRange: .init(location: 0, length: 0))
+        text.breakUndoCoalescing()
+        panel.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: panel))
+        try need(search.window === panel && panel.isKeyWindow && peer.window?.isKeyWindow == false,
+            "open-task-comments-stale-row-refused")
+        let relocated = (text.string as NSString).range(of: "FIXME").location
+        try await wait("open-task-comments-new-generation") {
+            peer.surface.currentTaskComments?.entries.first?.range.location == relocated
+        }
+        search.updateMatches()
+        try await wait("open-task-comments-current-result") {
+            !search.isWorking && search.matches.count == 1 && search.matches.first?.range.location == relocated
+        }
+        panel.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: panel))
+        try await wait("open-task-comments-exact-peer-position") {
+            search.window == nil && peer.window?.isKeyWindow == true
+                && text.selectedRange() == .init(location: relocated, length: 0)
+        }
+        text.undoManager?.undo()
+        try await wait("open-task-comments-preserves-native-undo") { text.string == draft && peer.surface.currentTaskComments != nil }
+        try visitTextLocation("Previous Text Location", from: peer)
+        try await wait("open-task-comments-returns-to-the-original-caret") {
+            source.window?.isKeyWindow == true && source.surface.textView.selectedRange() == origin
+        }
+    }
+
     private static func verifyNativeDeclarationOutlines(_ context: Context) async throws {
         let owner = ApplicationLocalTextEditors.shared
         let directory = context.files.directory
-        let cExamples = [
+        let examples = [
             "c": "struct Orion { int altitude; };\nstatic int chart(int value)\n{\n    return value;\n}\n",
             "cpp": "class Orion final : public Base {\n    static int chart(int value) noexcept { return value; }\n};\n",
             "m": "@interface Orion : NSObject\n@end\nint chart(void) { return 1; }\n",
-            "mm": "@interface Orion : NSObject\n@end\nint chart(void) { return 1; }\n"
+            "mm": "@interface Orion : NSObject\n@end\nint chart(void) { return 1; }\n",
+            "tf": "terraform {\n  required_version = \">= 1.0\"\n}\nresource \"example_widget\" \"chart\" {\n  name = \"Sample\"\n}\n",
+            "scss": "$theme: orion;\n@media (width > 400px) {\n .chart-#{$theme} {\n  color: #123abc;\n }\n}\n"
         ]
-        let cFiles = try await Task.detached {
-            Dictionary(uniqueKeysWithValues: try cExamples.map { fileExtension, source in
+        let files = try await Task.detached {
+            Dictionary(uniqueKeysWithValues: try examples.map { fileExtension, source in
                 let url = directory.appendingPathComponent("Outline." + fileExtension)
                 try Data(source.utf8).write(to: url, options: .withoutOverwriting)
                 return (fileExtension, url)
             })
         }.value
         context.browser.refresh(nil)
-        try await wait("outline-c-family-fixtures-listed") {
+        try await wait("outline-generated-fixtures-listed") {
             !context.browser.isLoading && context.browser.orderingTask == nil
-                && cFiles.values.allSatisfy { context.browser.rowsByURL[$0] != nil }
+                && files.values.allSatisfy { context.browser.rowsByURL[$0] != nil }
         }
         for (fileExtension, token) in [("md", "## Chart"), ("yaml", "chart:"), ("swift", "func chart"), ("py", "def chart"),
                                        ("rs", "fn chart"), ("js", "const chart"), ("ts", "const chart"),
-                                       ("c", "chart("), ("cpp", "chart("), ("m", "chart("), ("mm", "chart(")] {
-            guard let url = cFiles[fileExtension] ?? context.files.nativeFiles.first(where: { $0.pathExtension == fileExtension }) else {
+                                       ("c", "chart("), ("cpp", "chart("), ("m", "chart("), ("mm", "chart("),
+                                       ("tf", #"resource "example_widget" "chart""#), ("scss", ".chart-#{$theme}")] {
+            guard let url = files[fileExtension] ?? context.files.nativeFiles.first(where: { $0.pathExtension == fileExtension }) else {
                 throw Failure(stage: "outline-\(fileExtension)-fixture")
             }
             context.select(url)
@@ -3617,7 +5523,7 @@ import LocalStorage
             try need(start != NSNotFound && document.window.validateUserInterfaceItem(command)
                 && NSApp.sendAction(action, to: document.window, from: command), "outline-\(fileExtension)-native-menu")
             try await wait("outline-\(fileExtension)-native-rows") {
-                sidebar.outline.numberOfRows == 2 && sidebar.outlineSearch.currentEditor() != nil
+                sidebar.outline.numberOfRows == 2 && sidebar.searchField.currentEditor() != nil
             }
             for letter in "chart" { window.sendEvent(UIVerification.key(String(letter), code: 0, flags: [], window: window)) }
             try await wait("outline-\(fileExtension)-search") { sidebar.outline.numberOfRows == 1 && sidebar.outline.selectedRow == 0 }
@@ -3646,6 +5552,27 @@ import LocalStorage
     }
 
     private static func verifyIndentGuides(_ context: Context) async throws {
+        for name in EditorSyntaxColors.appearances {
+            guard let appearance = NSAppearance(named: name) else { throw Failure(stage: "editor-palette-reference-appearance") }
+            let surfaces = EditorSyntaxColors.referenceBackgrounds(in: appearance)
+            let minimum = EditorSyntaxColors.minimumContrast(for: name)
+            try need(surfaces.count == 5, "editor-palette-includes-both-focus-backgrounds")
+            var lowestReference = CGFloat.infinity, lowestResolved = CGFloat.infinity
+            appearance.performAsCurrentDrawingAppearance {
+                for palette in EditorSyntaxPalette.allCases {
+                    for kind in TextSyntaxToken.Kind.allCases {
+                        let color = EditorSyntaxColors.color(for: kind, palette: palette)
+                        let reference = EditorSyntaxColors.referenceColor(for: kind, palette: palette, name: name) ?? .clear
+                        for surface in surfaces {
+                            lowestResolved = min(lowestResolved, InterfaceTextContrast.ratio(foreground: color, background: surface))
+                            lowestReference = min(lowestReference, InterfaceTextContrast.ratio(foreground: reference, background: surface))
+                        }
+                    }
+                }
+            }
+            try need(lowestReference >= minimum && lowestResolved >= 4.5,
+                "editor-palette-native-foreground-contrast-\(name.rawValue)")
+        }
         let editors = ApplicationLocalTextEditors.shared
         let file = context.files.directory.appendingPathComponent("Indent Guides.swift")
         let body = String(repeating: "generated visible text ", count: 22)
@@ -3659,6 +5586,7 @@ import LocalStorage
         preferences.indentation.columns = 4
         preferences.showsIndentGuides = true
         preferences.showsMatchingBrackets = true
+        preferences.highlightsCurrentLine = true
         preferences.theme = .dark
         settings.updateEditorPreferences(preferences)
         context.browser.refresh(nil)
@@ -3719,6 +5647,37 @@ import LocalStorage
         let closing = source.range(of: "} //").location
         let pair = Set([NSRange(location: opening, length: 1), NSRange(location: closing, length: 1)])
         window.makeFirstResponder(text)
+        func currentLine() -> NSRect? { EditorCurrentLine.rectangle(in: text, dirtyRect: text.visibleRect) }
+        let bodyOffset = source.range(of: body).location
+        text.setSelectedRange(.init(location: bodyOffset, length: 0))
+        guard let firstLine = currentLine() else { throw Failure(stage: "current-line-focused-caret") }
+        let wrappedOffset = bodyOffset + body.utf16.count / 2
+        let wrappedCaret = NSRange(location: wrappedOffset, length: 0)
+        text.setSelectedRange(wrappedCaret)
+        text.scrollRangeToVisible(wrappedCaret)
+        try need(currentLine().map { $0.minY > firstLine.minY && $0.width == text.visibleRect.width } == true,
+            "current-line-follows-the-wrapped-visual-row")
+        try await UIVerification.snapshot(window, to: context.root.appendingPathComponent("evidence/editor-current-line-light.png"))
+        text.setSelectedRange(.init(location: wrappedOffset, length: 1))
+        try need(currentLine() == nil, "current-line-yields-to-native-selection")
+        let trailingBlank = NSRange(location: source.length, length: 0)
+        text.setSelectedRange(trailingBlank)
+        text.scrollRangeToVisible(trailingBlank)
+        try need(currentLine() != nil, "current-line-supports-trailing-blank")
+        window.makeFirstResponder(nil)
+        try need(currentLine() == nil, "current-line-clears-when-editor-loses-focus")
+        window.makeFirstResponder(text)
+        preferences.theme = .dark
+        settings.updateEditorPreferences(preferences)
+        try await wait("current-line-restores-with-focus") { currentLine() != nil }
+        try await UIVerification.snapshot(window, to: context.root.appendingPathComponent("evidence/editor-current-line-dark.png"))
+        preferences.highlightsCurrentLine = false
+        settings.updateEditorPreferences(preferences)
+        try need(currentLine() == nil && text.selectedRange() == trailingBlank && surface.generation == generation
+            && text.string == original && !document.isDirty && text.undoManager?.canUndo == undo,
+            "current-line-live-opt-out-preserves-the-draft")
+        preferences.theme = .light
+        settings.updateEditorPreferences(preferences)
         text.setSelectedRange(.init(location: opening, length: 0))
         try need(Set(text.bracketHighlights) == pair, "matching-brackets-exact-nested-pair")
         try await UIVerification.snapshot(window, to: context.root.appendingPathComponent("evidence/editor-bracket-highlights-light.png"))
@@ -3776,7 +5735,9 @@ import LocalStorage
             c.owner.showWindow(nil); c.owner.window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
             if ProcessInfo.processInfo.arguments.contains("--offscreen") { c.owner.window?.setFrameOrigin(.init(x: -12000, y: -12000)) }
             c.browser.navigate(to: .directory(files.directory))
-            try await wait("generated-preferences-listing") { !c.browser.isLoading && c.browser.orderingTask == nil && c.browser.displayedEntries.count == EditorOpeningSupport.fileTypes.count + 3 }
+            try await wait("generated-preferences-listing") {
+                !c.browser.isLoading && c.browser.orderingTask == nil && c.browser.displayedEntries.count == c.files.nativeFiles.count + 3
+            }
             if fullEditor {
                 try buildSyntaxChecks()
                 try await outlineSyntaxChecks()
@@ -3788,12 +5749,21 @@ import LocalStorage
                 checks += try await initialLayoutChecks(c)
                 checks += try await nativeDefaultChecks(c)
                 checks += try await extensionlessChecks(c)
+                if let host = c.owner.window {
+                    host.makeKeyAndOrderFront(nil)
+                    try await ApplicationLocalTextEditors.verifyICloudCopyStatusSheet(in: host)
+                    checks.append("The iCloud publication sheet checks only on request, stays open during a status read, and drains a cancelled read on close.")
+                    try await verifyProviderLocalCopy(c, in: host)
+                    checks.append("A stale selection or a destination inside a chosen cloud root creates no file. The exact local draft opens in the native editor and closes cleanly.")
+                }
             }
             if !archiveOnly { checks += try await comparisonChecks(c) }
             if fullEditor {
                 if !ProcessInfo.processInfo.arguments.contains("--offscreen") { checks += try await sidebarChecks(c) }
                 checks += try await openEditorSearchChecks(c)
                 checks += try await documentChecks(c)
+                try await verifyReferencedSchema(c)
+                checks += ["The local editor checks a referenced JSON schema through its native menu, shows details at the caret without changing the draft or Undo, rechecks edits and Undo against the captured version, and reads it again only on request"]
                 checks += try await openingChecks(c)
             }
             if !comparisonOnly {
@@ -3806,6 +5776,7 @@ import LocalStorage
             if case EditorSettingsAppChecks.Failure.check(let label) = error { failure = label }
             else if let error = error as? ArchiveTextEditorVerification.Failure { failure = error.stage }
             else if let error = error as? NativeMotionRecorder.Failure { failure = "editor-motion-" + error.rawValue }
+            else if let error = error as? UIVerification.Failure { failure = error.message }
             else { failure = (error as? Failure)?.stage
                 ?? "editor-error-" + String(reflecting: type(of: error)) + "-" + String((error as NSError).code) }
         }

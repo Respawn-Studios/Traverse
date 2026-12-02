@@ -4,6 +4,8 @@ import SwiftUI
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
 
+private let savedServerSidebarWidth: CGFloat = 226
+
 /// One native form for new connections and saved-server navigation. It owns no
 /// socket, Keychain calls, preferences writes or local/remote file operations.
 struct SMBConnectServerChoice: Identifiable, Sendable, Equatable {
@@ -697,16 +699,51 @@ private extension SFTPConnectionStage {
 }
 
 @MainActor private struct SMBConnectForm: View {
+    private enum SetupPage: String, CaseIterable, Identifiable {
+        case basic = "Basic", advanced = "Advanced", extra = "Extra"
+        var id: Self { self }
+    }
+
     @ObservedObject var model: SMBConnectModel
     @ObservedObject var settings: BrowserSettings
+    let setup: NetworkConnectionSetup?
     let toggleSidebar: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @FocusState private var addressFocused: Bool
     @FocusState private var domainFocused: Bool
     @State private var advancedHeight: CGFloat = 92
+    @State private var setupPage = SetupPage.basic
     var body: some View {
-        HStack(spacing: 0) {
+        GeometryReader { bounds in
+            form(width: bounds.size.width)
+        }
+        .onChange(of: model.selectedServer) { _, id in model.selectionChanged(id) }
+        .onChange(of: model.showAdvanced) { _, expanded in if !expanded && domainFocused { addressFocused = true } }
+        .onChange(of: model.jumpHost.enabled) { _, enabled in
+            if enabled { if !SFTPRoutedUploadFeature.available { model.freshUploads = false }; if !SFTPRoutedFolderUploadFeature.available { model.freshFolderUploads = false } }
+        }
+        .onChange(of: model.freshUploads) { _, enabled in if !enabled { model.freshFolderUploads = false } }
+        .onAppear { addressFocused = true }
+        .onChange(of: setupPage) { _, page in
+            addressFocused = page == .basic
+            domainFocused = false
+        }
+        .interfaceAppearance(settings.appearance)
+        .animation(ToolPageMotionPolicy.detailAnimation(.disclosure, motion: settings.motion, reduceMotion: reduceMotion),
+                   value: model.showAdvanced)
+        .toolPageCrossfade(model.sftpAuthentication, motion: settings.motion)
+        .transaction { if reduceMotion || !settings.motion.allows(.pages) { $0.disablesAnimations = true } }
+    }
+    private func form(width: CGFloat) -> some View {
+        let sidebarWidth = min(savedServerSidebarWidth, max(0, width - model.editorWidth))
+        let dividerWidth = min(1, sidebarWidth)
+        let sidebar = SidebarCollapseAppearance(visibleWidth: sidebarWidth, readableWidth: savedServerSidebarWidth,
+            motion: settings.motion, reduceMotion: reduceMotion, reduceTransparency: reduceTransparency)
+        let slide = settings.motion.allows(.panes) && !reduceMotion ? settings.motion.mode.distanceScale * 0.35 : 0
+        let sidebarAccessible = model.showServers && sidebarWidth > 0
+        return HStack(spacing: 0) {
+            HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Saved \(model.connectionProtocol.rawValue) Servers").interfaceFont(.headline)
                     if model.visibleServers.isEmpty {
@@ -727,143 +764,168 @@ private extension SFTPConnectionStage {
                         .disabled(model.unavailable)
                     Button("Connection Storage…") { model.onStorage?() }.disabled(model.unavailable)
                         .interfaceFont(.callout)
-                }.padding(14).frame(width: 225).disabled(model.unavailable)
-                    .opacity(model.showServers ? 1 : 0).allowsHitTesting(model.showServers)
-                    .accessibilityHidden(!model.showServers)
-                Divider().frame(width: 1)
+                }.padding(14).frame(width: savedServerSidebarWidth - 1).disabled(model.unavailable)
+                    .blur(radius: sidebar.blurRadius)
+                    .offset(x: -(savedServerSidebarWidth - sidebarWidth) * slide)
+                    .frame(width: sidebarWidth - dividerWidth, alignment: .leading)
+                    .clipped()
+                Divider().frame(width: dividerWidth)
+            }
+            .opacity(sidebar.opacity)
+            .allowsHitTesting(sidebarAccessible)
+            .accessibilityHidden(!sidebarAccessible)
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: "network").interfaceFont(.system(size: 30)).foregroundStyle(.tint).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Connect to Server").interfaceFont(.title2.weight(.semibold))
-                        Text("Browse your shared folders and servers.").foregroundStyle(.secondary)
+                        Text(setup.map { "Set up \($0.route.title)" } ?? "Connect to Server").interfaceFont(.title2.weight(.semibold))
+                        if setup == nil { Text("Browse your shared folders and servers.").foregroundStyle(.secondary) }
                     }
                     Spacer()
                     Button(action: toggleSidebar) { Image(systemName: "sidebar.left") }
                         .help(model.showServers ? "Hide saved servers" : "Show saved servers")
                         .accessibilityLabel(model.showServers ? "Hide saved servers" : "Show saved servers")
                 }
+                if setup != nil {
+                    Picker("Setup page", selection: $setupPage) {
+                        ForEach(SetupPage.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Connection setup page")
+                        .accessibilityIdentifier("connectionSetupPages").disabled(model.unavailable)
+                }
                 ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if !model.workspaceNotice.isEmpty {
-                        Label(model.workspaceNotice, systemImage: model.workspaceBlocked ? "exclamationmark.circle" : "rectangle.on.rectangle")
-                            .interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    if model.sftpHandler != nil {
-                        Picker("Protocol", selection: $model.connectionProtocol) {
-                            ForEach(ExplorerConnectionProtocol.allCases) { Text($0.rawValue).tag($0) }
-                        }.pickerStyle(.segmented).accessibilityLabel("Connection protocol")
-                    }
-                    HStack(alignment: .firstTextBaseline, spacing: 14) {
-                        LabeledContent("Host / IP") {
-                            TextField("server.example.com or 192.168.1.25", text: $model.serverField).focused($addressFocused)
-                                .accessibilityLabel("Server host or IP address").accessibilityIdentifier("connectHost")
-                                .onSubmit { model.acceptAddressEntry() }
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !model.workspaceNotice.isEmpty {
+                            Label(model.workspaceNotice, systemImage: model.workspaceBlocked ? "exclamationmark.circle" : "rectangle.on.rectangle")
+                                .interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                        LabeledContent("Port") {
-                            TextField(model.connectionProtocol == .sftp ? "22" : "445", text: $model.portField)
-                                .frame(width: 68 * CGFloat(settings.interfaceSize.percent) / 100).accessibilityLabel("Server port").accessibilityIdentifier("connectPort")
-                        }.fixedSize(horizontal: true, vertical: false)
-                    }
-                    if model.connectionProtocol == .smb {
-                        LabeledContent("Share") { TextField("Shared folder name", text: $model.shareField).accessibilityIdentifier("connectShare") }
-                    }
-                    LabeledContent("Account") { TextField("Account name", text: $model.account).textContentType(.username) }
-                    if model.connectionProtocol == .sftp, model.jumpHost.enabled {
-                        Label("Via \(model.jumpHost.address)", systemImage: "arrow.triangle.turn.up.right.diamond")
-                            .interfaceFont(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                    if model.connectionProtocol == .sftp, model.profileFeaturesAvailable {
-                        SFTPAuthenticationEditor(model: model, profiles: model.sshProfiles)
-                    }
-                    if model.connectionProtocol == .smb || !model.profileFeaturesAvailable || model.sftpAuthentication == .password {
-                        if model.usingSavedPassword {
-                            LabeledContent("Password") {
-                                HStack(spacing: 12) {
-                                    Label("Saved in Keychain", systemImage: "key.fill").foregroundStyle(.secondary)
-                                    Button("Change Password…") { model.changeSavedPassword() }
-                                        .accessibilityIdentifier("connectChangePassword")
+                        if setup == nil, model.sftpHandler != nil {
+                            Picker("Protocol", selection: $model.connectionProtocol) {
+                                ForEach(ExplorerConnectionProtocol.allCases) { Text($0.rawValue).tag($0) }
+                            }.pickerStyle(.segmented).accessibilityLabel("Connection protocol")
+                        }
+                        if setup == nil || setupPage == .basic {
+                            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                                LabeledContent("Host / IP") {
+                                    TextField("server.example.com or 192.168.1.25", text: $model.serverField).focused($addressFocused)
+                                        .accessibilityLabel("Server host or IP address").accessibilityIdentifier("connectHost")
+                                        .onSubmit { model.acceptAddressEntry() }
                                 }
+                                LabeledContent("Port") {
+                                    TextField(model.connectionProtocol == .sftp ? "22" : "445", text: $model.portField)
+                                        .frame(width: 68 * CGFloat(settings.interfaceSize.percent) / 100).accessibilityLabel("Server port").accessibilityIdentifier("connectPort")
+                                }.fixedSize(horizontal: true, vertical: false)
                             }
-                        } else {
-                            LabeledContent("Password") {
-                                HStack(spacing: 12) {
-                                    SecureField(model.changingSavedPassword ? "New password" : "Password", text: $model.password)
-                                        .textContentType(.password)
-                                    if model.changingSavedPassword {
-                                        Button("Use Saved Password") { model.useSavedPassword() }
-                                            .accessibilityIdentifier("connectUseSavedPassword")
+                            if model.connectionProtocol == .smb {
+                                LabeledContent("Share") { TextField("Shared folder name", text: $model.shareField).accessibilityIdentifier("connectShare") }
+                            }
+                            LabeledContent("Account") { TextField("Account name", text: $model.account).textContentType(.username) }
+                            if model.connectionProtocol == .sftp, model.jumpHost.enabled {
+                                Label("Via \(model.jumpHost.address)", systemImage: "arrow.triangle.turn.up.right.diamond")
+                                    .interfaceFont(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            if model.connectionProtocol == .sftp, model.profileFeaturesAvailable {
+                                SFTPAuthenticationEditor(model: model, profiles: model.sshProfiles)
+                            }
+                            if model.connectionProtocol == .smb || !model.profileFeaturesAvailable || model.sftpAuthentication == .password {
+                                if model.usingSavedPassword {
+                                    LabeledContent("Password") {
+                                        HStack(spacing: 12) {
+                                            Label("Saved in Keychain", systemImage: "key.fill").foregroundStyle(.secondary)
+                                            Button("Change Password…") { model.changeSavedPassword() }
+                                                .accessibilityIdentifier("connectChangePassword")
+                                        }
+                                    }
+                                } else {
+                                    LabeledContent("Password") {
+                                        HStack(spacing: 12) {
+                                            SecureField(model.changingSavedPassword ? "New password" : "Password", text: $model.password)
+                                                .textContentType(.password)
+                                            if model.changingSavedPassword {
+                                                Button("Use Saved Password") { model.useSavedPassword() }
+                                                    .accessibilityIdentifier("connectUseSavedPassword")
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    LabeledContent("Start in") {
-                        TextField(model.connectionProtocol == .sftp ? "Home, ~/folder, or /folder" : "Share root (default), or /folder", text: $model.startingFolderField)
-                            .accessibilityLabel("Optional starting folder").accessibilityIdentifier("connectStartingFolder")
-                    }
-                    HStack(spacing: 20) {
-                        Toggle(model.connectionProtocol == .sftp && model.jumpHost.enabled ? "Remember connection" : "Remember server", isOn: $model.rememberServer)
-                        if model.connectionProtocol == .smb || model.sftpAuthentication == .password {
-                            Toggle("Remember password", isOn: $model.rememberPassword)
-                                .disabled(model.connectionProtocol == .sftp && model.jumpHost.enabled && !model.rememberServer)
-                        } else if model.profileFeaturesAvailable && model.sftpAuthentication == .keyFile {
-                            Toggle(model.useUserCertificate ? "Remember key and certificate access" : "Remember key access",
-                                isOn: Binding(get: { model.rememberKeyAccess }, set: { model.setRememberKeyAccess($0, owner: NSApp.keyWindow) }))
-                                .disabled(!model.rememberServer)
-                                .help(model.useUserCertificate
-                                    ? "After a successful connection, remember the key and the certificate’s folder. Each reconnect reads the current certificate. Passphrases aren’t saved."
-                                    : "Save access to this key file after a successful connection. Its passphrase is not saved.")
+                        if setup == nil || setupPage == .extra {
+                            LabeledContent("Start in") {
+                                TextField(model.connectionProtocol == .sftp ? "Home, ~/folder, or /folder" : "Share root (default), or /folder", text: $model.startingFolderField)
+                                    .accessibilityLabel("Optional starting folder").accessibilityIdentifier("connectStartingFolder")
+                            }
+                            HStack(spacing: 20) {
+                                Toggle(model.connectionProtocol == .sftp && model.jumpHost.enabled ? "Remember connection" : "Remember server", isOn: $model.rememberServer)
+                                if model.connectionProtocol == .smb || model.sftpAuthentication == .password {
+                                    Toggle("Remember password", isOn: $model.rememberPassword)
+                                        .disabled(model.connectionProtocol == .sftp && model.jumpHost.enabled && !model.rememberServer)
+                                } else if model.profileFeaturesAvailable && model.sftpAuthentication == .keyFile {
+                                    Toggle(model.useUserCertificate ? "Remember key and certificate access" : "Remember key access",
+                                        isOn: Binding(get: { model.rememberKeyAccess }, set: { model.setRememberKeyAccess($0, owner: NSApp.keyWindow) }))
+                                        .disabled(!model.rememberServer)
+                                        .help(model.useUserCertificate
+                                            ? "After a successful connection, remember the key and the certificate’s folder. Each reconnect reads the current certificate. Passphrases aren’t saved."
+                                            : "Save access to this key file after a successful connection. Its passphrase is not saved.")
+                                }
+                            }.toggleStyle(.checkbox).interfaceFont(.callout).padding(.top, 2)
+                            if model.rememberServer || setup != nil {
+                                LabeledContent(setup == nil ? "Save as" : "Nickname") {
+                                    TextField(setup == nil ? "Server name" : "Optional connection name", text: $model.name)
+                                        .accessibilityIdentifier("connectionNickname")
+                                }
+                            }
+                            if model.connectionProtocol == .sftp && model.jumpHost.enabled && model.rememberServer {
+                                Text("Saves this route and both verified server identities after sign-in succeeds. Passwords and key-file access are separate choices.")
+                                    .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text(model.connectionProtocol == .sftp && model.sftpAuthentication == .serverPrompts
+                                 ? "Server settings can be remembered. Answers to server prompts stay in this connection only."
+                                 : model.connectionProtocol == .sftp && model.sftpAuthentication == .keyFile
+                                 ? "Remember server also saves your chosen sign-in method. Key-file access is a separate choice; passphrases aren’t saved."
+                                 : "Passwords are saved locally in your login Keychain only when requested, after connecting successfully.")
+                                .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                    }.toggleStyle(.checkbox).interfaceFont(.callout).padding(.top, 2)
-                    if model.rememberServer { LabeledContent("Save as") { TextField("Server name", text: $model.name) } }
-                    if model.connectionProtocol == .sftp && model.jumpHost.enabled && model.rememberServer {
-                        Text("Saves this route and both verified server identities after sign-in succeeds. Passwords and key-file access are separate choices.")
-                            .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                    Text(model.connectionProtocol == .sftp && model.sftpAuthentication == .serverPrompts
-                         ? "Server settings can be remembered. Answers to server prompts stay in this connection only."
-                         : model.connectionProtocol == .sftp && model.sftpAuthentication == .keyFile
-                         ? "Remember server also saves your chosen sign-in method. Key-file access is a separate choice; passphrases aren’t saved."
-                         : "Passwords are saved locally in your login Keychain only when requested, after connecting successfully.")
-                        .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button { model.showAdvanced.toggle() } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: "chevron.right").interfaceFont(.caption.weight(.semibold))
-                                .rotationEffect(.degrees(model.showAdvanced ? 90 : 0))
-                            Text("Advanced")
-                            Spacer()
-                        }.frame(minHeight: 28).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel("Advanced")
-                        .accessibilityValue(model.showAdvanced ? "Expanded" : "Collapsed")
-                        .accessibilityHint(model.connectionProtocol == .smb ? "Domain and connection security" : "Authentication and saved password")
-                        .accessibilityIdentifier("smbConnectAdvanced")
-                        VStack(alignment: .leading, spacing: 10) {
-                            if model.connectionProtocol == .smb {
-                            LabeledContent("Domain") { TextField("Optional", text: $model.domain).focused($domainFocused) }
-                            Picker("Security", selection: $model.security) {
-                                Text("Encrypted (recommended)").tag(SMBWorkerSecurityPolicy.encrypted)
-                                Text("Signed compatibility").tag(SMBWorkerSecurityPolicy.signedCompatibility)
-                            }
-                            } else {
-                                if model.profileFeaturesAvailable { SFTPProfileControls(model: model, profiles: model.sshProfiles) }
-                                Text(model.profileFeaturesAvailable ? "Server identity is verified before sign-in." : "Password authentication · Ed25519 server identity").interfaceFont(.callout)
-                                Text(model.profileFeaturesAvailable ? "SSH profiles supply settings. External commands and automatic agent access are not used."
-                                     : "Server identity is verified before using a password. SSH config, agents and private keys are not read.").interfaceFont(.caption).foregroundStyle(.secondary)
-                                if model.routeFeaturesAvailable { SFTPJumpHostEditor(model: model.jumpHost, connection: model, settings: settings) }
-                            }
-                            Button(model.connectionProtocol == .sftp && model.jumpHost.enabled ? "Manage saved connection details…" : "Forget saved password for these details…") {
-                                if model.connectionProtocol == .sftp && model.jumpHost.enabled { model.onStorage?() } else { model.onForgetPassword?() }
-                            }
-                                .interfaceFont(.caption).disabled(model.address.isEmpty || model.account.isEmpty)
-                        }.padding(.top, 2).fixedSize(horizontal: false, vertical: true)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { advancedHeight = $0 }
-                            .frame(height: model.showAdvanced ? advancedHeight : 0, alignment: .top).clipped()
-                            .allowsHitTesting(model.showAdvanced).accessibilityElement(children: .contain)
-                            .accessibilityHidden(!model.showAdvanced)
-                }.textFieldStyle(ToolTextEntryStyle()).disabled(model.unavailable).padding(.trailing, 3)
+                        if setup == nil {
+                            Button { model.showAdvanced.toggle() } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "chevron.right").interfaceFont(.caption.weight(.semibold))
+                                        .rotationEffect(.degrees(model.showAdvanced ? 90 : 0))
+                                    Text("Advanced")
+                                    Spacer()
+                                }.frame(minHeight: 28).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("Advanced")
+                                .accessibilityValue(model.showAdvanced ? "Expanded" : "Collapsed")
+                                .accessibilityHint(model.connectionProtocol == .smb ? "Domain and connection security" : "Authentication and saved password")
+                                .accessibilityIdentifier("smbConnectAdvanced")
+                        }
+                        if setup == nil || setupPage == .advanced {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if model.connectionProtocol == .smb {
+                                LabeledContent("Domain") { TextField("Optional", text: $model.domain).focused($domainFocused) }
+                                Picker("Security", selection: $model.security) {
+                                    Text("Encrypted (recommended)").tag(SMBWorkerSecurityPolicy.encrypted)
+                                    Text("Signed compatibility").tag(SMBWorkerSecurityPolicy.signedCompatibility)
+                                }
+                                } else {
+                                    if model.profileFeaturesAvailable { SFTPProfileControls(model: model, profiles: model.sshProfiles) }
+                                    Text(model.profileFeaturesAvailable ? "Server identity is verified before sign-in." : "Password authentication · Ed25519 server identity").interfaceFont(.callout)
+                                    Text(model.profileFeaturesAvailable ? "SSH profiles supply settings. External commands and automatic agent access are not used."
+                                         : "Server identity is verified before using a password. SSH config, agents and private keys are not read.").interfaceFont(.caption).foregroundStyle(.secondary)
+                                    if model.routeFeaturesAvailable { SFTPJumpHostEditor(model: model.jumpHost, connection: model, settings: settings) }
+                                }
+                                Button(model.connectionProtocol == .sftp && model.jumpHost.enabled ? "Manage saved connection details…" : "Forget saved password for these details…") {
+                                    if model.connectionProtocol == .sftp && model.jumpHost.enabled { model.onStorage?() } else { model.onForgetPassword?() }
+                                }
+                                    .interfaceFont(.caption).disabled(model.address.isEmpty || model.account.isEmpty)
+                            }.padding(.top, 2).fixedSize(horizontal: false, vertical: true)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { advancedHeight = $0 }
+                                .frame(height: setup == nil ? (model.showAdvanced ? advancedHeight : 0) : nil, alignment: .top).clipped()
+                                .allowsHitTesting(setup != nil || model.showAdvanced).accessibilityElement(children: .contain)
+                                .accessibilityHidden(setup == nil && !model.showAdvanced)
+                        }
+                    }.textFieldStyle(ToolTextEntryStyle()).disabled(model.unavailable).padding(.trailing, 3)
                 }.scrollBounceBehavior(.basedOnSize).frame(maxHeight: .infinity).layoutPriority(1)
-                if model.connectionProtocol == .sftp || model.smbUploadAvailable {
+                if (setup == nil || setupPage == .extra) && (model.connectionProtocol == .sftp || model.smbUploadAvailable) {
                     VStack(alignment: .leading, spacing: 5) {
                         Picker("Use this connection", selection: Binding(get: { model.transferBehavior }, set: { model.transferBehavior = $0 })) {
                             ForEach(SFTPTransferBehavior.allCases) { Text($0.rawValue).tag($0) }
@@ -882,7 +944,8 @@ private extension SFTPConnectionStage {
                 Label(model.canUseFreshUploads && model.freshUploads ? (model.canUseFreshFolderUploads && model.freshFolderUploads ? "Encrypted · File and folder uploads" : "Encrypted · File uploads")
                     : model.connectionProtocol == .sftp || model.security == .encrypted ? "Encrypted connection · Read-only browsing" : "Signed connection · Traffic is not encrypted",
                     systemImage: model.connectionProtocol == .sftp || model.security == .encrypted ? "lock.shield" : "exclamationmark.shield")
-                    .interfaceFont(.callout).foregroundStyle(model.connectionProtocol == .sftp || model.security == .encrypted ? Color.secondary : Color.orange)
+                    .interfaceFont(.callout).foregroundStyle(model.connectionProtocol == .sftp || model.security == .encrypted
+                        ? Color.secondary : InterfaceStatusTone.warning.textColor)
                 HStack(alignment: .top, spacing: 8) {
                     if model.busy { ProgressView().controlSize(.small) }
                     Text(model.message).interfaceFont(.callout).foregroundStyle(model.connected ? Color.primary : Color.secondary)
@@ -912,42 +975,38 @@ private extension SFTPConnectionStage {
                 }
             }.padding(22).frame(width: model.editorWidth)
         }
-        .frame(width: model.editorWidth + 226).frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing).clipped()
-        .onChange(of: model.selectedServer) { _, id in model.selectionChanged(id) }
-        .onChange(of: model.showAdvanced) { _, expanded in if !expanded && domainFocused { addressFocused = true } }
-        .onChange(of: model.jumpHost.enabled) { _, enabled in
-            if enabled { if !SFTPRoutedUploadFeature.available { model.freshUploads = false }; if !SFTPRoutedFolderUploadFeature.available { model.freshFolderUploads = false } }
-        }
-        .onChange(of: model.freshUploads) { _, enabled in if !enabled { model.freshFolderUploads = false } }
-        .onAppear { addressFocused = true }
-        .environment(\.colorScheme, settings.appearance == .system ? systemColorScheme : settings.appearance == .dark ? .dark : .light)
-        .animation(reduceMotion || !settings.motion.allows(.pages) ? nil : .easeInOut(duration: 0.25 * settings.motion.mode.durationScale), value: model.showAdvanced)
-        .toolPageCrossfade(model.sftpAuthentication, motion: settings.motion)
-        .transaction { if reduceMotion || !settings.motion.allows(.pages) { $0.disablesAnimations = true } }
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing).clipped()
     }
 }
 
 @MainActor final class SMBConnectWindowController: NSWindowController, NSWindowDelegate {
     let model: SMBConnectModel
+    let setup: NetworkConnectionSetup?
     private let settings: BrowserSettings
     private var closeAfterDrain = false
     private var positioned = false
     private let resizeMotion = SMBConnectResizeMotion()
     private var settingSidebarFrame = false
     var didClose: (() -> Void)?
-    init(settings: BrowserSettings, servers: [SMBConnectServerChoice] = [], handler: @escaping SMBConnectModel.Handler) {
-        self.settings = settings; model = SMBConnectModel(servers: servers, handler: handler)
-        let window = ToolWindowChrome.makeWindow(title: "Connect to Server", size: .init(width: 600, height: 540),
-            minimumSize: .init(width: 600, height: 540))
-        window.contentMinSize = .init(width: 600, height: 540)
+    init(settings: BrowserSettings, servers: [SMBConnectServerChoice] = [], setup: NetworkConnectionSetup? = nil,
+         handler: @escaping SMBConnectModel.Handler) {
+        self.settings = settings; self.setup = setup; model = SMBConnectModel(servers: servers, handler: handler)
+        let height: CGFloat = setup == nil ? 540 : 455 + CGFloat(max(0, settings.interfaceSize.percent - 100)) * 2
+        let size = NSSize(width: 600, height: height)
+        let window = ToolWindowChrome.makeWindow(title: "Connect to Server", size: size, minimumSize: size)
+        window.contentMinSize = size
         super.init(window: window); window.delegate = self
-        let host = InterfaceHostingController(rootView: SMBConnectForm(model: model, settings: settings) { [weak self] in self?.toggleSidebar() })
+        let host = InterfaceHostingController(rootView: SMBConnectForm(model: model, settings: settings,
+            setup: setup) { [weak self] in self?.toggleSidebar() })
         // This controller owns window geometry, including the display-aligned
         // sidebar reveal. The SwiftUI ideal size must not resize it separately.
         host.sizingOptions = []
         window.contentViewController = host
         ToolWindowChrome.install(in: window, settings: settings)
-        window.setContentSize(.init(width: 600, height: 540))
+        setup?.installNavigation(in: window) { [weak self] in
+            self.map { !$0.model.unavailable && !$0.model.connected } == true
+        }
+        window.setContentSize(size)
         model.onCancelled = { [weak self] in self?.window?.close() }
         model.onConnected = { [weak self] in
             guard let self else { return }
@@ -972,12 +1031,12 @@ private extension SFTPConnectionStage {
         setSidebarVisible(!model.showServers)
     }
     func setSidebarVisible(_ visible: Bool, animated: Bool = true) {
-        let allowed = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && settings.motion.allows(.pages)
+        let allowed = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && settings.motion.allows(.panes)
         // AppKit is the single geometry animator. The fixed-width form remains
         // right-anchored; SwiftUI never independently squeezes or translates it.
         model.showServers = visible
         guard let window else { return }
-        let width: CGFloat = model.editorWidth + (model.showServers ? 226 : 0)
+        let width = model.editorWidth + (visible ? savedServerSidebarWidth : 0)
         var frame = window.frame; frame.origin.x = frame.maxX - width; frame.size.width = width
         if let visible = window.screen?.visibleFrame {
             frame.origin.x = max(visible.minX, min(frame.origin.x, visible.maxX - width))
@@ -999,7 +1058,14 @@ private extension SFTPConnectionStage {
     func windowWillStartLiveResize(_ notification: Notification) { resizeMotion.cancel() }
     func windowDidResize(_ notification: Notification) {
         guard let window, !settingSidebarFrame, !resizeMotion.isAnimating else { return }
-        model.editorWidth = max(600, window.frame.width - (model.showServers ? 226 : 0))
+        model.editorWidth = max(600, window.frame.width - (model.showServers ? savedServerSidebarWidth : 0))
+    }
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard model.showServers, let window else { return }
+        let visibleWidth = window.frame.width - model.editorWidth
+        if visibleWidth < savedServerSidebarWidth {
+            setSidebarVisible(visibleWidth > savedServerSidebarWidth / 2)
+        }
     }
 }
 
@@ -1010,11 +1076,15 @@ private extension SFTPConnectionStage {
     var isAnimating: Bool { transition.isAnimating }
     func animate(_ window: NSWindow, to frame: NSRect, mode: BrowserMotionMode) {
         let start = window.frame
-        transition.animate(in: window, duration: 0.36 * mode.durationScale, update: { [weak window] progress in
+        transition.animate(in: window, duration: 0.36 * mode.durationScale, startsOnFirstFrame: true, update: { [weak window] progress in
             guard let window else { return }
             let intermediate = NSRect(x: start.minX + (frame.minX - start.minX) * progress, y: start.minY,
                 width: start.width + (frame.width - start.width) * progress, height: start.height)
             window.setFrame(intermediate, display: true, animate: false)
+            window.contentView?.layoutSubtreeIfNeeded()
+        }, completion: { [weak window] in
+            guard let window, window.frame != frame else { return }
+            window.setFrame(frame, display: true, animate: false)
             window.contentView?.layoutSubtreeIfNeeded()
         })
     }

@@ -36,7 +36,7 @@ extension UIVerification {
         try require(failures.isEmpty, failures.joined(separator: "; "))
         try await verifyViewChoices(browser, output: output)
         try verifyColumnPreferences()
-        try verifyCollectionWidthAdmission(browser, output: output)
+        try await verifyCollectionWidthAdmission(browser, output: output)
     }
 
     private static func verifyViewChoices(_ browser: BrowserViewController, output: URL?) async throws {
@@ -141,7 +141,7 @@ extension UIVerification {
 
     /// A native allocated child reproduces transient zero/narrow widths without
     /// resizing a real owner window, reading files or entering the full suite.
-    private static func verifyCollectionWidthAdmission(_ browser: BrowserViewController, output: URL?) throws {
+    private static func verifyCollectionWidthAdmission(_ browser: BrowserViewController, output: URL?) async throws {
         let entries = Array(browser.displayedEntries.prefix(8))
         try require(!entries.isEmpty, "Collection allocation check has no generated observations")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
@@ -155,13 +155,16 @@ extension UIVerification {
         host.layoutSubtreeIfNeeded()
         icons.update(OrderedRows(entries: entries, rowsByURL: Dictionary(uniqueKeysWithValues:
             entries.enumerated().map { ($0.element.url, $0.offset) })), selected: [entries[0].url], cut: [], showsExtensions: true)
-        var observations: [[String: Any]] = []
-        var invalid: [Int] = []
-        for width in [0, 1, 8, 19, 20, 21, 32, 36, 52, 53, 54, 64, 156, 320, 64, 320] {
+        func resize(_ width: Int) {
             icons.setFrameSize(NSSize(width: width, height: 240))
             icons.needsLayout = true
             icons.layoutSubtreeIfNeeded()
             icons.collectionView.layoutSubtreeIfNeeded()
+        }
+        var observations: [[String: Any]] = []
+        var invalid: [Int] = []
+        for width in [0, 1, 8, 19, 20, 21, 32, 36, 52, 53, 54, 64, 156, 320, 64, 320] {
+            resize(width)
             guard let flow = icons.collectionView.collectionViewLayout as? NSCollectionViewFlowLayout else {
                 throw Failure(message: "File Icons lost its native flow layout")
             }
@@ -186,6 +189,47 @@ extension UIVerification {
         try require(!icons.visibleItems.isEmpty
             && (icons.collectionView.collectionViewLayout as? NSCollectionViewFlowLayout)?.itemSize.width == 136,
             "Normal allocation did not restore the existing Icons tile size and visible rows")
+
+        guard let owner = browser.view.window, owner.isVisible, owner.isKeyWindow, owner.isOnActiveSpace,
+              entries.count >= 2 else { return }
+        window.setContentSize(.init(width: 350, height: 240))
+        window.center()
+        resize(272)
+        owner.addChildWindow(window, ordered: .above)
+        defer { owner.removeChildWindow(window) }
+        window.orderFront(nil)
+        let index = IndexPath(item: 1, section: 0)
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let initial = try requireFrame(in: icons.collectionView, at: index)
+        icons.motion = .init(mode: .full)
+        resize(350)
+        if !reduced {
+            try await waitUntil("visible Icons row reflow") {
+                icons.collectionView.item(at: index)?.view.layer?.animation(forKey: "workspaceReflow") != nil
+            }
+        }
+        let expanded = try requireFrame(in: icons.collectionView, at: index)
+        let moving = icons.collectionView.item(at: index)?.view.layer?.animation(forKey: "workspaceReflow") != nil
+        try require(abs(initial.midY - expanded.midY) > 80 && moving == !reduced,
+            "Icons row did not move to the earlier row with the selected motion preference")
+        icons.motion = .init(mode: .off)
+        resize(272)
+        let returned = try requireFrame(in: icons.collectionView, at: index)
+        try require(returned == initial && icons.selectedURLs == [entries[0].url]
+            && icons.collectionView.item(at: index)?.view.layer?.animation(forKey: "workspaceReflow") == nil,
+            "Motion Off did not settle the previous row while retaining selection")
+        if let output {
+            try JSONSerialization.data(withJSONObject: ["initial": NSStringFromRect(initial), "expanded": NSStringFromRect(expanded),
+                "returned": NSStringFromRect(returned), "animated": moving, "systemReduceMotion": reduced],
+                options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("icon-reflow.json"), options: .withoutOverwriting)
+        }
+    }
+
+    private static func requireFrame(in collection: NSCollectionView, at index: IndexPath) throws -> NSRect {
+        guard let frame = collection.layoutAttributesForItem(at: index)?.frame else {
+            throw Failure(message: "Generated Icons tile has no layout frame")
+        }
+        return frame
     }
 
     private static func verifyColumnPreferences() throws {

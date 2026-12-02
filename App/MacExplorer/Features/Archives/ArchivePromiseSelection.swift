@@ -28,23 +28,25 @@ enum ArchivePromiseRoots {
         }
     }
     func prepare(_ index: Int, engine: RecoverableFileOperations, parent: URL, name: String,
-                 observing destination: FileOperationSelection, publicFile: Bool, publicTree: Bool) async throws -> ArchivePromisePlan {
+                 observing destination: FileOperationSelection, publicFile: Bool, publicTree: Bool,
+                 chosenCloudRoots: [URL]) async throws -> ArchivePromisePlan {
         switch self {
         case .zip(let roots):
             return .zip(try await ZIPRootExtractionPreparation.prepare(roots[index], engine: engine,
-                parent: parent, name: name, observing: destination, publicFile: publicFile, publicTree: publicTree))
+                parent: parent, name: name, observing: destination, publicFile: publicFile, publicTree: publicTree,
+                chosenCloudRoots: chosenCloudRoots))
         case .tar(let roots):
             let root = roots[index]
             if root.singleFileName != nil {
                 guard publicFile else { throw FileOperationFailure.unavailable }
                 return .file(try await engine.prepareTARFilePublicExtraction(root,
-                    parent: parent, name: name, observing: destination))
+                    parent: parent, name: name, observing: destination, chosenCloudRoots: chosenCloudRoots))
             }
             guard root.singleFolderName != nil, publicTree else { throw FileOperationFailure.unavailable }
-            let source = try await engine.observeSelection([root.archiveURL])
+            let source = try await engine.observeSelection([root.archiveURL], preventingMaterialization: true)
             return .tree(try await engine.prepareTARExtraction(source: root.archiveURL,
                 parent: parent, name: name, observing: source, members: root, observingParent: destination,
-                directly: true, publicQuarantineTreeV16: true))
+                directly: true, publicQuarantineTreeV16: true, chosenCloudRoots: chosenCloudRoots))
         }
     }
 }

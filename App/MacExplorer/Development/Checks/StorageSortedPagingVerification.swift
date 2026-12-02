@@ -36,6 +36,8 @@ import StorageAnalysis
         let started = ProcessInfo.processInfo.systemUptime
         try require(coordinator.openFullAnalysis(owner: owner, root: root), "Sorted full-analysis handoff refused")
         guard let tool = coordinator.toolWindow else { throw StorageScanFailure.invalidOutput }
+        try await wait("Sorted analysis is available") { tool.pagedModelForVerification != nil }
+        tool.selectFoldersForVerification()
         do { try await wait("Sorted native root page") { tool.pagedReadyForVerification && tool.pagedRowCountForVerification == 100 && StoredAnalysisTableProbe.latest?.window === tool.window } }
         catch {
             throw UIVerification.Failure(message: "Sorted native root page: loading=\(tool.pagedModelForVerification?.loading == true), rows=\(tool.pagedRowCountForVerification), message=\(tool.pagedModelForVerification?.message ?? "no model")")
@@ -46,15 +48,21 @@ import StorageAnalysis
         model.open(block)
         try await wait("Sorted generated child page") { !model.loading && model.rows.count == 256 }
         try await wait("Sorted native rows installed") { table.installedRowIDsForQualification == model.rows.map(\.id) && result.activeReaderCount == 0 }
-        let firstSeconds = ProcessInfo.processInfo.systemUptime - started, original = model.rows.map(\.id), lastName = model.rows.last!.rawName
-        // The retained wide corpus is100 folders with999 files each, not one
-        //100k-child directory. block-000 contains indices0,100,...99800, with
-        //64 bytes at multiples of16 and zero at the other generated names.
+        let firstSeconds = ProcessInfo.processInfo.systemUptime - started
+        // The retained corpus has 100 folders of 999 generated files.
+        // block-000 has 64 bytes at multiples of 16 and zero otherwise.
         let allNames = (0..<999).map { String(format: "item-%06d.txt", $0 * 100) }
         let largestNames = (0..<999).sorted {
             let left = $0 % 4 == 0, right = $1 % 4 == 0
             return left == right ? $0 < $1 : left
         }.map { allNames[$0] }
+        try require(model.sortOrder == .nameAscending && model.canSort && model.hasNext
+            && model.rows.map(\.title) == Array(allNames.prefix(256)), "Browse did not start with the indexed name page")
+        model.changeSort(.logicalDescending)
+        try await wait("Requested logical-size page") {
+            !model.loading && table.installedRowIDsForQualification == model.rows.map(\.id) && result.activeReaderCount == 0
+        }
+        let original = model.rows.map(\.id), lastName = model.rows.last!.rawName
         try require(model.sortOrder == .logicalDescending && model.canSort && model.hasNext
             && model.rows.allSatisfy { $0.kind == .regularFile }
             && model.rows.map(\.title) == Array(largestNames.prefix(256)), "Largest-size native page or tie order differs")
@@ -113,7 +121,7 @@ import StorageAnalysis
         tool.close(); await coordinator.stopAndDrain(); await result.waitUntilReadersDrained()
         try require(!model.hasWork && result.activeReaderCount == 0 && ApplicationFileActivity.gate.activeCount == 0,
             "Sorted close retained query work")
-        return ["passed": true, "checks": ["largest logical default", "global size/name tie order", "opaque next cursor", "cached Previous without child", "native header changes sort", "cursor reset", "sorted row target", "superseded sort rejection", "legacy/sorted cache isolation", "no source rescan/access", "close and actual query drain"],
+        return ["passed": true, "checks": ["indexed name default", "explicit logical sort", "global size/name tie order", "opaque next cursor", "cached Previous without child", "native header changes sort", "cursor reset", "sorted row target", "superseded sort rejection", "legacy/sorted cache isolation", "no source rescan/access", "close and actual query drain"],
             "presentation_checks": ["hidden tail retains exact opaque continuation", "entire hidden page can continue", "Previous retains removals", "known restoration uses recorded rows without a query"],
             "first_page_seconds": firstSeconds, "sorted_parent_entries": 999, "source_corpus_entries": 100000,
             "ordinary_helper": ordinary, "source_body_reads": false, "activity_count": ApplicationFileActivity.gate.activeCount]

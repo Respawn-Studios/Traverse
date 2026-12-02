@@ -105,6 +105,23 @@ final class StorageBreakdownChartModel: ObservableObject {
         knownTrashes = [:]
     }
     var hasCurrentLocationActions: Bool { liveLocationResult?.supportsStoredLocations == true }
+    private var currentFolderID: UInt64? {
+        switch current?.target {
+        case .folder(let folder), .filtered(let folder, _, _), .matchingExtension(let folder, _): return folder > 0 ? folder : nil
+        default: return nil
+        }
+    }
+    var offersOpenCurrentFolder: Bool { currentFolderID != nil && hasCurrentLocationActions && onLocationAction != nil }
+    func openCurrentFolder() {
+        guard offersOpenCurrentFolder, !loading, !locationActionRunning,
+              let node = currentFolderID, let result = liveLocationResult else { return }
+        performLocationAction(.showInExplorer, node: node, result: result)
+    }
+    func actOnComparedNode(_ node: UInt64, catalog: UUID, action: StoredLocationAction) {
+        guard action != .reviewTrash, node != 0, catalog == resultID, !locationActionRunning,
+              hasCurrentLocationActions, onLocationAction != nil, let result = liveLocationResult else { return }
+        performLocationAction(action, node: node, result: result)
+    }
     func reset() {
         cancelLocationAction()
         selectedPurposeLocationID = nil
@@ -217,8 +234,11 @@ final class StorageBreakdownChartModel: ObservableObject {
     }
     func actOnPurposeLocation(_ selection: PurposeLocationSelection, action: StoredLocationAction) {
         guard canActOnPurposeLocation(selection, action: action), let result = liveLocationResult else { return }
+        performLocationAction(action, node: selection.location.id, result: result)
+    }
+    private func performLocationAction(_ action: StoredLocationAction, node: UInt64, result: StorageAnalysisResult) {
         let token = UUID(); locationActionID = token; locationActionRunning = true; locationMessage = "Checking the recorded location…"
-        onLocationAction?(result, selection.location.id, action) { [weak self] message in
+        onLocationAction?(result, node, action) { [weak self] message in
             guard let self, self.locationActionID == token else { return }
             self.locationActionID = nil; self.locationActionRunning = false; self.locationMessage = message
         }

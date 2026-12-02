@@ -7,12 +7,24 @@ public enum FileOperationRequest: Sendable {
     case move(sources: [URL], destinationDirectory: URL)
     case moveObserved(selection: FileOperationSelection, destinationDirectory: URL)
     case trash(sources: [URL])
+
+    var renameSource: URL? {
+        if case .rename(let source, _) = self { return source }
+        return nil
+    }
 }
 
 /// Opaque local object observations, including directory/root guards. Not a permission grant.
 public struct FileOperationSelection: Sendable {
     public let urls: [URL]
     internal let identities: [EntrySnapshot]
+    package private(set) var archiveWriteCloudRoots: [URL] = []
+
+    internal init(urls: [URL], identities: [EntrySnapshot]) {
+        self.urls = urls
+        self.identities = identities
+    }
+
     /// Observed filesystem membership for lifecycle coordination only. These
     /// numbers confer no mutation authority and must not be persisted as identity.
     public var observedFileSystemIDs: Set<Int64> { Set(identities.map { Int64($0.device) }) }
@@ -25,9 +37,33 @@ public struct FileOperationSelection: Sendable {
         return UInt64(UInt32(bitPattern: value.device)) == device && value.inode == inode
     }
 
+    /// Exact ordered comparison for a gesture that carries checked observations
+    /// through a fresh preflight. It grants no filesystem access.
+    @_spi(ApplicationOwnership)
+    public func matchesSelection(_ other: Self) -> Bool {
+        urls.count == other.urls.count && identities.count == urls.count
+            && zip(urls, other.urls).allSatisfy { pair in pair.0.path.utf8.elementsEqual(pair.1.path.utf8) }
+            && identities == other.identities
+    }
+
+    package func matchesSnapshot(_ snapshot: EntrySnapshot, at url: URL) -> Bool {
+        guard let index = urls.firstIndex(where: { $0.path.utf8.elementsEqual(url.path.utf8) }),
+              identities.indices.contains(index) else { return false }
+        return identities[index] == snapshot
+    }
+
     /// Combine source and destination observations without replacing either consent token.
     public func combining(_ other: FileOperationSelection) -> FileOperationSelection {
         FileOperationSelection(urls: urls + other.urls, identities: identities + other.identities)
+            .excludingCloudRootsFromArchiveWrites(archiveWriteCloudRoots + other.archiveWriteCloudRoots)
+    }
+
+    /// Keep the caller's chosen sync locations as exclusions through queued work.
+    public func excludingCloudRootsFromArchiveWrites(_ roots: [URL]) -> Self {
+        guard !roots.isEmpty else { return self }
+        var restricted = self
+        restricted.archiveWriteCloudRoots = Array(Set(archiveWriteCloudRoots + roots))
+        return restricted
     }
 
     /// Uses cached observations only; callers must still revalidate before moving.
@@ -41,6 +77,7 @@ public struct FileOperationSelection: Sendable {
     public func excluding(_ skipped: Set<URL>) -> FileOperationSelection {
         let retained = zip(urls, identities).filter { !skipped.contains($0.0) }
         return FileOperationSelection(urls: retained.map { $0.0 }, identities: retained.map { $0.1 })
+            .excludingCloudRootsFromArchiveWrites(archiveWriteCloudRoots)
     }
 }
 
@@ -48,14 +85,30 @@ public enum FileOperationFailure: String, Error, Sendable {
     case invalidRequest, conflict, sourceChanged, destinationChanged, accessDenied, notFound
     case copyContentMismatch, copyMetadataMismatch, copyOwnershipMismatch
     case operationHistoryProtected, protectedLocation
+    case cloudTextSourceUnsupported, cloudTextDestinationUnsupported, cloudRenameUnsupported, cloudOperationUnsupported
     case undoEndedByCheckpoint, textUndoCapacityReached, legacyTextHistoryRequiresReview
     case crossVolumeMoveUnsupported, fatTransferDestinationUnsupported, unsupported, unavailable, outOfSpace, quotaExceeded, ioFailure, recoveryUncertain
+    case copyStorageUnavailable
+
+    /// Pair with proof that no publication or journal mutation was attempted.
+    public var isTransferInputRefusal: Bool {
+        switch self {
+        case .invalidRequest, .conflict, .sourceChanged, .destinationChanged, .accessDenied, .notFound,
+             .operationHistoryProtected, .protectedLocation,
+             .cloudOperationUnsupported, .fatTransferDestinationUnsupported, .crossVolumeMoveUnsupported, .copyStorageUnavailable, .unsupported: true
+        default: false
+        }
+    }
 
     public var userMessage: String {
         switch self {
         case .invalidRequest: "This request contains an unsafe name, location, or selection."
         case .operationHistoryProtected: "This request overlaps Mac Explorer’s live operation history. Choose a different item or destination."
         case .protectedLocation: "This selection overlaps protected application or analysis data. Choose a smaller item or a different location."
+        case .cloudTextSourceUnsupported: "Choose Open in Default App for this cloud file, or use Edit a Local Copy in Preview when available."
+        case .cloudTextDestinationUnsupported: "Choose a local folder outside cloud storage."
+        case .cloudRenameUnsupported: "Use Finder to rename this cloud item."
+        case .cloudOperationUnsupported: "Use Finder for this cloud file operation."
         case .conflict: "An item already exists at the destination. Nothing was replaced."
         case .sourceChanged: "An observed item changed before or during this operation. Review the reported locations."
         case .destinationChanged: "The destination changed during this operation."
@@ -65,7 +118,8 @@ public enum FileOperationFailure: String, Error, Sendable {
         case .accessDenied: "Access was denied."
         case .notFound: "An item or location could not be found."
         case .crossVolumeMoveUnsupported: "Moving between volumes is not supported yet. The source was preserved."
-        case .fatTransferDestinationUnsupported: "Traverse cannot complete this verified transfer on a FAT-formatted destination. Choose another destination."
+        case .fatTransferDestinationUnsupported: "This destination uses FAT. Use Finder for the transfer or choose another destination."
+        case .copyStorageUnavailable: "Private copy storage is unavailable on this drive. Check the volume and its ownership settings in Drives."
         case .undoEndedByCheckpoint: "File Undo for this version ended when a new Undo section was started."
         case .textUndoCapacityReached: "File Undo cannot add another change in this Undo section. Starting a new section ends its remaining file Undo."
         case .legacyTextHistoryRequiresReview: "This document has older text history whose volume identity needs review before another Save. Its saved versions remain protected."

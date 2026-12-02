@@ -1,4 +1,5 @@
 """Live compiler-cache disappearance versus retained-evidence accounting."""
+import importlib.util
 import json
 from pathlib import Path
 import plistlib
@@ -6,6 +7,7 @@ import signal
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import stat
+import sys
 import unittest
 from unittest import mock
 import traverse_packet as packet
@@ -92,6 +94,25 @@ class SharedToolingAccounting(unittest.TestCase):
              mock.patch.object(development, 'charged_tooling', return_value=self.usage((5 << 30)-8192,4096,4097)):
             with self.assertRaisesRegex(RuntimeError, 'Development or isolated tooling limit reached'):
                 development.audit()
+
+    def test_direct_shipping_sftp_audits_live_build_storage_independently(self):
+        path = packet.REPO/'tools/sftp_reader/build_ordinary_worker.py'
+        spec = importlib.util.spec_from_file_location('ordinary_sftp_test', path)
+        worker = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, 'path', [str(path.parent), *sys.path]), mock.patch.dict(sys.modules):
+            sys.modules.pop('packet', None)
+            spec.loader.exec_module(worker)
+        with mock.patch.multiple(worker, RELEASE=True, audit=mock.DEFAULT, audit_release=mock.DEFAULT) as limits, \
+             mock.patch.object(worker.profile_packet, 'audit_tooling') as tooling, \
+             mock.patch.object(worker.profile_packet, 'audit', side_effect=RuntimeError('historical fixture budget')) as historical:
+            worker.audit_build_outputs(direct_shipping=True)
+            limits['audit'].assert_called_once_with()
+            limits['audit_release'].assert_called_once_with()
+            tooling.assert_called_once_with()
+            historical.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, 'historical fixture budget'):
+                worker.audit_build_outputs(direct_shipping=False)
+            historical.assert_called_once_with()
 
     def test_redirected_compiler_root_is_refused(self):
         with TemporaryDirectory(dir=packet.REPO/'.build') as temporary:
@@ -230,8 +251,10 @@ class EditorCacheAccounting(unittest.TestCase):
 class CrashDependencySymbols(unittest.TestCase):
     def test_signed_review_refuses_stale_framework_before_compilation(self):
         import build_crash_reporter as crash
+        import native_build_processes
         from distribution import signed_local_qa as review
         with TemporaryDirectory(dir=packet.REPO/'.build') as temporary, \
+             mock.patch.object(native_build_processes,'observation',return_value={}), \
              mock.patch.object(crash,'verify_prepared',side_effect=RuntimeError('prepared framework stale')), \
              mock.patch.object(review.subprocess,'Popen') as launch:
             inputs=mock.Mock();put=mock.Mock()
@@ -293,6 +316,17 @@ class CrashDependencySymbols(unittest.TestCase):
             copied.assert_called_once_with(crash.FRAMEWORK/'Versions/A/CrashReporter',crash.SYMBOLS,
                 archive/'Products/Applications/Traverse.app/Contents/Frameworks/CrashReporter.framework/Versions/A/CrashReporter',
                 archive/'dSYMs/CrashReporter.framework.dSYM')
+
+    def test_traverse_archive_app_uses_the_main_app_symbol_bound(self):
+        from distribution import helper_symbols as symbols
+        archive = packet.REPO / '.build/Generated.xcarchive'
+        app = archive / 'Products/Applications/Traverse.app'
+        binary = app / 'Contents/MacOS/Traverse'
+        bundle = archive / 'dSYMs/Traverse.app.dSYM'
+        self.assertEqual(symbols.symbol_size_limit(binary, bundle), symbols.MAX_MAIN_APP_SYMBOL_BYTES)
+        self.assertEqual(symbols.symbol_size_limit(app / 'Contents/Helpers/Traverse', bundle), symbols.MAX_SYMBOL_BYTES)
+        self.assertEqual(symbols.symbol_size_limit(binary, archive / 'dSYMs/sftp-metadata-worker.dSYM'), symbols.MAX_SYMBOL_BYTES)
+        self.assertEqual(symbols.symbol_size_limit(binary, bundle.with_name('Mac Explorer.app.dSYM')), symbols.MAX_SYMBOL_BYTES)
 
     def test_archive_inspection_refuses_missing_or_mismatched_crash_symbols(self):
         from distribution import helper_symbols as symbols

@@ -1,4 +1,4 @@
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
 import Foundation
 import Testing
 
@@ -21,6 +21,43 @@ import Testing
     #expect(restored.tabs[1].location == second.location)
     #expect(!restored.tabs[1].canGoBack)
     #expect(restored.tabs[0].id != first.id)
+}
+
+@Test func workspaceSessionRememberedDriveKeepsOnlyTheCheckedRootReference() throws {
+    let child = URL(fileURLWithPath: "/fixture/Drive/Private Folder", isDirectory: true)
+    let reference = WorkspaceSyncedDriveReference(bookmarkID: UUID(), rootDigest: Data(repeating: 1, count: 32))
+    var tab = BrowserTab(location: .directory(child))
+    tab.syncedDriveState = .browsing(reference, provider: .iCloud)
+    tab.filter = "Private Folder"
+    tab.state = .init(selection: [child.appendingPathComponent("draft.txt")], scrollOffset: 8)
+    for snapshot in [try WorkspaceSession.capture([tab], activeID: tab.id),
+                     try WorkspaceSession.captureLaunchTemplate([tab], activeID: tab.id, includeFilters: true)] {
+        let encoded = try JSONEncoder().encode(snapshot)
+        let decoded = try JSONDecoder().decode(WorkspaceSession.self, from: encoded)
+        let saved = try #require(decoded.tabs.first)
+        #expect(saved.location == .init(kind: .computer))
+        #expect(saved.savedSyncedDrive == reference)
+        #expect(saved.selection.isEmpty && saved.filter.isEmpty && saved.scrollOffset == 0)
+        let serialized = String(decoding: encoded, as: UTF8.self)
+        #expect(!serialized.contains("Private") && !serialized.contains("iCloud"))
+        var restored = try #require(decoded.restoredTabs().tabs.first)
+        #expect(restored.syncedDriveState == .restoring(reference))
+        let other = WorkspaceSyncedDriveReference(bookmarkID: UUID(), rootDigest: reference.rootDigest)
+        let acceptedDifferent = restored.replaceSavedDrivePlaceholder(at: child, matching: other, provider: .iCloud)
+        #expect(!acceptedDifferent)
+        let accepted = restored.replaceSavedDrivePlaceholder(at: child, matching: reference, provider: .iCloud)
+        #expect(accepted)
+        #expect(restored.syncedDriveState == .browsing(reference, provider: .iCloud))
+        var invalid = saved
+        invalid.location = .init(kind: .directory, url: child)
+        #expect(throws: WorkspaceSession.ValidationFailure.self) { try WorkspaceSession(tabs: [invalid]).validate() }
+        invalid = saved
+        invalid.savedSyncedDrive = .init(bookmarkID: reference.bookmarkID, rootDigest: Data([1]))
+        #expect(throws: WorkspaceSession.ValidationFailure.self) { try WorkspaceSession(tabs: [invalid]).validate() }
+    }
+    tab.syncedDriveState = .browsing(nil, provider: .googleDriveMirror)
+    let temporary = try #require(WorkspaceSession.capture([tab], activeID: tab.id).tabs.first)
+    #expect(temporary.location == .init(kind: .computer) && temporary.savedSyncedDrive == nil)
 }
 
 @Test func workspaceSessionCaptureBoundsWithoutLosingActiveTab() throws {

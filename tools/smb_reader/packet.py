@@ -23,7 +23,6 @@ TOOLCHAIN = REPO / ".build/b06-toolchain/rust-1.99.1"
 MIB = 1 << 20
 PINS = {
     "smb2": ("vdavid/smb2", "b7e88bdf948e8e99923a40c9c2dcf3cba0f2d4aa"),
-    "smb": ("afiffon/smb-rs", "f4524d032c8951cc288e1c8231ad68588583abda"),
 }
 
 

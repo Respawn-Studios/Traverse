@@ -8,9 +8,10 @@ import AppKit
     private let feedback = NSTextField(wrappingLabelWithString: "")
     private let hint: String
     private let validate: (String) -> String?
+    private var editableValue: String?
 
     init(title: String, confirmTitle: String, message: String, initial: String,
-         fieldLabel: String, hint: String = "", additionalControl: NSView? = nil,
+         fieldLabel: String, hint: String = "", additionalControl: NSView? = nil, cancelTitle: String = "Cancel",
          validate: @escaping (String) -> String?) {
         field = NSTextField(string: initial)
         self.hint = hint
@@ -19,7 +20,8 @@ import AppKit
         alert.messageText = title
         alert.informativeText = message
         alert.addButton(withTitle: confirmTitle)
-        alert.addButton(withTitle: "Cancel")
+        let cancel = alert.addButton(withTitle: cancelTitle)
+        if cancelTitle != "Cancel" { cancel.keyEquivalent = "\u{1b}" }
         field.delegate = self
         field.setAccessibilityLabel(fieldLabel)
         InterfaceMetrics.setFont(field, base: .systemFont(ofSize: NSFont.systemFontSize))
@@ -31,14 +33,30 @@ import AppKit
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 6
+        let controlsHeight = additionalControl.map { max(InterfaceMetrics.points(30), $0.fittingSize.height + InterfaceMetrics.points(6)) } ?? 0
         content.frame = .init(x: 0, y: 0, width: InterfaceMetrics.points(360),
-            height: InterfaceMetrics.points(additionalControl == nil ? 58 : 88))
+            height: InterfaceMetrics.points(58) + controlsHeight)
         field.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         feedback.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         feedback.heightAnchor.constraint(greaterThanOrEqualToConstant: InterfaceMetrics.points(26)).isActive = true
         alert.accessoryView = content
         alert.window.initialFirstResponder = field
-        refresh()
+        refreshValidation()
+    }
+
+    func setFixedInput(_ value: String?) {
+        if let value {
+            if editableValue == nil { editableValue = field.stringValue }
+            field.stringValue = value
+        } else if let previous = editableValue {
+            field.stringValue = previous
+            editableValue = nil
+        }
+        field.isEnabled = value == nil
+    }
+
+    var isReturningKeyFocus: Bool {
+        NSApp.keyWindow === alert.window && !alert.window.isVisible && alert.window.sheetParent == nil
     }
 
     func choose(in parent: NSWindow) async -> String? {
@@ -56,18 +74,18 @@ import AppKit
         }
     }
 
-    private func refresh() {
+    @objc func refreshValidation() {
         let issue = validate(field.stringValue)
         alert.buttons.first?.isEnabled = issue == nil
         feedback.stringValue = issue ?? hint
-        feedback.textColor = issue == nil ? .secondaryLabelColor : .systemRed
+        feedback.textColor = issue == nil ? .secondaryLabelColor : InterfaceStatusTone.error.nativeTextColor
     }
 
-    func controlTextDidChange(_ notification: Notification) { refresh() }
+    func controlTextDidChange(_ notification: Notification) { refreshValidation() }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
         guard command == #selector(NSResponder.insertNewline(_:)) else { return false }
-        refresh()
+        refreshValidation()
         if alert.buttons.first?.isEnabled == true { alert.buttons.first?.performClick(nil) }
         return true
     }

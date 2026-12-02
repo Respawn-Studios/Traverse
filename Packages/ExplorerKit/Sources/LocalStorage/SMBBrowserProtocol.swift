@@ -43,6 +43,7 @@ enum SMBBrowserEvent: Sendable {
     case page(UInt64, SMBDirectoryPage)
     case found(UInt64, SMBDirectoryFindResult), queryUnavailable(UUID)
     case folderSize(UUID, RemoteFolderSizeSummary), folderSizeUnavailable(UUID, RemoteFolderSizeFailure)
+    case shareCapacity(UUID, SMBShareCapacity?)
     case stale(UUID)
     case idle(UInt64, cancelled: Bool)
     case rejected(UInt64, SMBDirectoryRejection)
@@ -100,21 +101,25 @@ struct SMBBrowserDecoder {
     private var pendingPage: (number: UInt64, request: SMBDirectoryPageRequest)?
     private var pendingFind: (number: UInt64, request: SMBDirectoryFindRequest)?
     private var pendingFolderSize: (number: UInt64, selection: SMBFolderSizeSelection)?
+    private var pendingShareCapacity: (request: UUID, number: UInt64, snapshot: SMBDirectorySnapshot)?
+    private var issuedShareCapacity: UInt64 = 0
     private var pendingEditSourceRelease: UUID?
     private(set) var connected = false
+    private(set) var supportsShareCapacity = false
     private(set) var drained = false
     private(set) var closed = false
     private var profileReceived = false
     var snapshot: SMBDirectorySnapshot? { current?.number == issued ? current?.decoder.snapshot : nil }
     var readNumber: UInt64? { current?.number == issued ? current?.number : nil }
-    var hasPendingPage: Bool { pendingPage != nil || pendingFind != nil || pendingFolderSize != nil }
+    var hasPendingPage: Bool { pendingPage != nil || pendingFind != nil || pendingFolderSize != nil || pendingShareCapacity != nil }
     var directoryRejection: SMBDirectoryRejection? { current?.number == issued ? current?.rejection : nil }
 
     init(session: UUID, requireEncryption: Bool, mode: SMBBrowserMode = .metadata) { self.session = session; self.requireEncryption = requireEncryption; self.mode = mode }
 
     mutating func navigate(components: [SMBRemoteName]) throws -> SMBBrowserReadRequest {
         guard connected, !drained, !closed else { throw SMBDirectoryFailure.unavailable }
-        guard desired == nil, download == nil, folder == nil, upload == nil, folderUpload == nil, action == nil, edit == nil, pendingFolderSize == nil else { throw SMBDirectoryFailure.busy }
+        guard desired == nil, download == nil, folder == nil, upload == nil, folderUpload == nil, action == nil, edit == nil,
+              pendingFolderSize == nil, pendingShareCapacity == nil else { throw SMBDirectoryFailure.busy }
         guard issued < UInt64.max, components.count <= 128,
               components.reduce(0, { $0 + $1.wireUTF16.count / 2 }) + max(0, components.count - 1) <= 4096 else {
             throw SMBDirectoryFailure.invalidInput
@@ -150,6 +155,18 @@ struct SMBBrowserDecoder {
         pendingFolderSize = (read.number, selection)
         let snapshot = selection.snapshot
         return "SIZE_FOLDER \(selection.request.uuidString) \(read.number) \(snapshot.readID.uuidString) \(snapshot.revision) \(snapshot.count) \(snapshot.folders) 1 \(selection.observation.id)\n"
+    }
+
+    mutating func requestShareCapacity(_ request: UUID, expecting snapshot: SMBDirectorySnapshot) throws -> String {
+        guard supportsShareCapacity, connected, !closed, !drained else { throw SMBBrowserFailure.unavailable }
+        guard download == nil, folder == nil, upload == nil, folderUpload == nil, action == nil, edit == nil,
+              pendingEditSourceRelease == nil, desired == nil, !hasPendingPage, let read = current,
+              read.number == issued, read.idle, read.rejection == nil else { throw SMBBrowserFailure.busy }
+        guard snapshot.state == .complete, snapshot == read.decoder.snapshot,
+              issuedShareCapacity < .max else { throw SMBBrowserFailure.unavailable }
+        issuedShareCapacity += 1
+        pendingShareCapacity = (request, read.number, snapshot)
+        return "SHARE_CAPACITY \(request.uuidString) \(read.number) \(snapshot.readID.uuidString)\n"
     }
 
     mutating func prepareDownload(_ selection: SMBDownloadSelection, retainingEditSource: Bool = false) throws -> String {
@@ -445,9 +462,11 @@ struct SMBBrowserDecoder {
            !["profile", "networkDrained", "closed"].contains(p[3]) { throw SMBDirectoryFailure.invalidOutput }
         switch p[3] {
         case "connected":
-            guard p.count == 5, !connected, ["encrypted", "signed"].contains(p[4]),
+            guard p.count == 5 || p.count == 6 && p[5] == "share-capacity-v1",
+                  !connected, ["encrypted", "signed"].contains(p[4]),
                   !requireEncryption || p[4] == "encrypted" else { throw SMBDirectoryFailure.invalidOutput }
-            connected = true; return .connected(encrypted: p[4] == "encrypted")
+            connected = true; supportsShareCapacity = p.count == 6
+            return .connected(encrypted: p[4] == "encrypted")
         case "began":
             guard connected, p.count == 6, let desired, try number(p[4], UInt64.self) == desired.number,
                   p[5] == desired.id.uuidString, current == nil || current?.idle == true else { throw SMBDirectoryFailure.invalidOutput }
@@ -484,6 +503,17 @@ struct SMBBrowserDecoder {
             guard p.count == 6, let pending = pendingFolderSize, p[4] == pending.selection.request.uuidString,
                   let failure = RemoteFolderSizeFailure(wireReason: try number(p[5], UInt8.self)) else { throw SMBDirectoryFailure.invalidOutput }
             pendingFolderSize = nil; return .folderSizeUnavailable(pending.selection.request, failure)
+        case "shareCapacity":
+            guard p.count == 7 || p.count == 8, let pending = pendingShareCapacity,
+                  p[4] == pending.request.uuidString, try number(p[5], UInt64.self) == pending.number,
+                  pending.number == issued, pending.snapshot == snapshot else { throw SMBDirectoryFailure.invalidOutput }
+            let value: SMBShareCapacity?
+            if p.count == 7, p[6] == "-" { value = nil }
+            else if p.count == 8, let capacity = try SMBShareCapacity(availableBytes: number(p[6], UInt64.self),
+                    totalBytes: number(p[7], UInt64.self)) { value = capacity }
+            else { throw SMBDirectoryFailure.invalidOutput }
+            pendingShareCapacity = nil
+            return .shareCapacity(pending.request, value)
         case "find", "findStale", "findUnavailable":
             guard let pendingFind, p.count >= 7, p[4] == pendingFind.request.token.uuidString,
                   try number(p[5], UInt64.self) == pendingFind.number else { throw SMBDirectoryFailure.invalidOutput }
@@ -554,7 +584,8 @@ struct SMBBrowserDecoder {
             let counts = try fields.map { try number($0, UInt64.self) }
             let forbidden: [Int]
             if mode == .metadata {
-                forbidden = [7, 8, 9, 10, 11, 15, 16, 17, 18]
+                forbidden = [7, 8, 9, 10, 11, 15, 17, 18]
+                guard counts[16] <= issuedShareCapacity else { throw SMBDirectoryFailure.invalidOutput }
             } else if mode == .selectedUpload && uploadAttempted {
                 forbidden = copyActionBegun ? [10, 15, 18] : [10, 11, 15, 18]
             } else {
@@ -568,7 +599,8 @@ struct SMBBrowserDecoder {
                     || (p[4] == "actionRefused" && actionRefused)) else {
                 throw SMBDirectoryFailure.invalidOutput
             }
-            closed = true; current = nil; retired = nil; desired = nil; pendingPage = nil; pendingFind = nil; pendingFolderSize = nil; pendingEditSourceRelease = nil; download = nil; folder = nil; upload = nil; folderUpload = nil; action = nil; edit = nil
+            closed = true; current = nil; retired = nil; desired = nil; pendingPage = nil; pendingFind = nil; pendingFolderSize = nil
+            pendingShareCapacity = nil; pendingEditSourceRelease = nil; download = nil; folder = nil; upload = nil; folderUpload = nil; action = nil; edit = nil
             return .closed(p[4])
         default: throw SMBDirectoryFailure.invalidOutput
         }

@@ -29,8 +29,7 @@ impl Scanner {
                     #[cfg(b06_parallel_metadata)] eof:false });
             }
         }
-        // Isolated candidate: use the image that just passed the root-relative
-        // open guards. The unchanged close check covers this earlier instant.
+        // Start the change check at the identity read made by the guarded open.
         #[cfg(b06_verified_open_identity)]
         let (directory,before)=self.open_pending_observed(root,&pending)?;
         #[cfg(not(b06_verified_open_identity))]
@@ -105,8 +104,8 @@ impl Scanner {
         {
         let initial = Pending { path: Vec::new(), dev: self.root_identity.dev, ino: self.root_identity.ino, depth: 0 };
         let mut frames = vec![self.dfs_frame(root, initial)?];
-        // Isolated candidate: reuse a closed sibling's bulk allocation. There
-        // is still at most one buffer per reached depth, including this pool.
+        // Reuse a closed sibling's bulk buffer. Open frames and the pool
+        // together retain at most one allocation per reached depth.
         #[cfg(b06_reuse_buffers)]
         let mut buffers: Vec<Vec<u8>> = Vec::new();
         while !frames.is_empty() && !self.stopped() {
@@ -121,7 +120,9 @@ impl Scanner {
                     match self.dfs_frame(root, child) {
                         Ok(mut child) => {
                             #[cfg(b06_reuse_buffers)]
-                            { child.buffer = buffers.pop().unwrap_or_default(); }
+                            if child.cached_parent.is_none() {
+                                child.buffer = buffers.pop().unwrap_or_default();
+                            }
                             #[cfg(not(b06_reuse_buffers))]
                             { let _ = &mut child; }
                             frames.push(child)

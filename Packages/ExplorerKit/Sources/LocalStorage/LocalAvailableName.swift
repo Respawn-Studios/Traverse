@@ -1,4 +1,5 @@
 import Darwin
+import ExplorerCore
 import Foundation
 
 /// A metadata-only local naming hint, never a reservation or permission to replace.
@@ -23,8 +24,10 @@ public enum LocalAvailableName {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async {
                     continuation.resume(with: Result {
-                        try find(in: directory, preferredName: preferredName,
-                                 filenameExtension: filenameExtension, check: cancellation.check)
+                        try DatalessFilePolicy.withoutMaterialization {
+                            try find(in: directory, preferredName: preferredName,
+                                     filenameExtension: filenameExtension, check: cancellation.check)
+                        }
                     })
                 }
             }

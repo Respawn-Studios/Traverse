@@ -104,10 +104,12 @@ struct AnalysisOperationFeedbackView: View {
               operationCoordinator.transfers.isIdleForCopyPreview,
               startOperationPresentation("Undoing selected Trash…") else { return false }
         let tab = activeID, visit = sessionID
+        let cloudRoots = chosenCloudRoots
         operationTask = Task { [self] in
             let access = await accessLifetime(for: roots)
             defer { withExtendedLifetime(access) {} }
-            let outcome = await engine.undo(recordID: recordID, progress: operationProgressSink)
+            let outcome = await engine.undo(recordID: recordID, chosenCloudRoots: cloudRoots + chosenCloudRoots,
+                progress: operationProgressSink)
             completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit)
             completion(outcome)
         }

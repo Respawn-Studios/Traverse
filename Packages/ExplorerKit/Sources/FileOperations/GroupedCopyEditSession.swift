@@ -39,13 +39,11 @@ internal final class GroupedCopyEditSession {
               Set(memberAreaURLs.map { $0.lastPathComponent.precomposedStringWithCanonicalMapping.lowercased() }).count == indices.count,
               memberAreaURLs.allSatisfy({ $0.lastPathComponent.lowercased() != GroupedCopyGroup.markerName }),
               !value.groups.contains(where: { $0.areaURL.lastPathComponent.precomposedStringWithCanonicalMapping.lowercased() == areaURL.lastPathComponent.precomposedStringWithCanonicalMapping.lowercased() }),
-              OperationJournal.sameURLRepresentation(areaURL.deletingLastPathComponent(), value.members[0].manifest.destination.parent),
+              OperationJournal.sameURLRepresentation(areaURL.deletingLastPathComponent(), value.stageParent.url),
               memberAreaURLs.allSatisfy({ OperationJournal.sameURLRepresentation($0.deletingLastPathComponent(), areaURL) }) else { throw FileOperationFailure.recoveryUncertain }
         try OperationJournal.validateLocation(areaURL)
         for url in memberAreaURLs { try OperationJournal.validateLocation(url) }
-        let destination = value.members[0].manifest.destination
-        let areaSlot = GroupedCopySlot(parent: destination.parent, nameBytes: Data(areaURL.lastPathComponent.utf8),
-            parentIdentity: destination.parentIdentity, volume: destination.volume)
+        let areaSlot = value.groupSlot(named: areaURL.lastPathComponent)
         let key = GroupedCopyRecord.namespaceKey(areaSlot)
         guard !value.members.contains(where: { GroupedCopyRecord.namespaceKey($0.manifest.source) == key || GroupedCopyRecord.namespaceKey($0.manifest.destination) == key }) else { throw FileOperationFailure.recoveryUncertain }
         let group = GroupedCopyGroup(owner: value.head.owner, job: id, ordinal: ordinal, members: indices,

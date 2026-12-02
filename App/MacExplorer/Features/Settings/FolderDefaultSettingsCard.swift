@@ -38,7 +38,7 @@ import SwiftUI
                         .interfaceFont(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 if owner.permitsChanges {
-                    Text("Finder remains available. Some apps open Finder directly. Open and Save dialogs keep their usual behavior. Changing the folder app does not grant folder access.")
+                    Text("Manage protected folder access separately in macOS System Settings.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

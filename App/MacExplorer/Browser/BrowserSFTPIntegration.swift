@@ -19,7 +19,7 @@ import ExplorerCore
         loadLocation(animatingTab: true); focusBrowserContent()
     }
     func loadSFTPLocation(_ value: SFTPBrowserLocation, refresh: Bool = false) {
-        guard isViewLoaded else { return }; overlay.isHidden = true; loadingIndicator.stopAnimation(nil)
+        guard isViewLoaded else { return }; overlay.isHidden = true; loadingIndicator.show(false)
         if let owner = sftpTabs[activeID], owner.connectionID == value.connectionID {
             for view in sftpHost.subviews where view !== owner.rows { view.removeFromSuperview() }
             if owner.rows.superview !== sftpHost { owner.rows.removeFromSuperview(); pin(owner.rows, inside: sftpHost) }
@@ -54,7 +54,7 @@ import ExplorerCore
         defer { updateConnectionStatusIndicator() }
         guard isSFTPLocation else { return }; overlay.isHidden = true
         if sftpTabs[activeID] == nil, tabs[activeIndex].connectionBookmark?.isSFTP == true {
-            loadingIndicator.stopAnimation(nil)
+            loadingIndicator.show(false)
             status.stringValue = sftpClosedUploadNotices[activeID]?.message ?? "Saved SFTP location · Not connected"
             status.toolTip = sftpClosedUploadNotices[activeID]?.message
                 ?? "Open this saved server to connect. Saved layouts do not reconnect or resume transfers automatically."
@@ -62,13 +62,13 @@ import ExplorerCore
         }
         if let rows = sftpTabs[activeID]?.rows, rows.cache.retainedCount > 0 || rows.cache.snapshot?.state == .complete && rows.cache.snapshot?.count == 0 { updateCanvasTransition() }
         if sftpTabs[activeID]?.isClosing == true {
-            loadingIndicator.stopAnimation(nil)
+            loadingIndicator.show(false)
             status.stringValue = sftpTabs[activeID]?.operationNotice?.footerMessage(isIdle: false, connectionHasProblem: true)
                 ?? "Closing SFTP connection… Waiting for its actual worker and catalog drain."
             status.toolTip = status.stringValue
             validateNavigationButtons(); return
         }
-        if update?.reading == true, update?.failure == nil { loadingIndicator.startAnimation(nil) } else { loadingIndicator.stopAnimation(nil) }
+        loadingIndicator.show(update?.reading == true && update?.failure == nil, delayingFor: sessionID)
         let state: String
         if let rejected = update?.directoryRejection {
             state = rejected == .denied ? "Folder access denied · connection is open" : rejected == .missing ? "Folder not found · connection is open" : "Folder unavailable · connection is open"

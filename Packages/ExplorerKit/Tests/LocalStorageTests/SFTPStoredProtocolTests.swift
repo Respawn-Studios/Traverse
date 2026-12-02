@@ -10,19 +10,63 @@ final class SFTPStoredProtocolTests: XCTestCase {
     private func summary(_ count: UInt64 = 0, revision: UInt64 = 0, state: UInt8 = 0, folders: UInt64 = 0) -> Data {
         var data = Data(); for value in [1, revision, count, folders] { SFTPWire.number(value, bytes: 8, into: &data) }; data.append(state); return data
     }
-    private func ready() throws -> SFTPWorkerDecoder {
+    private func ready(serverSpace: Bool = false) throws -> SFTPWorkerDecoder {
         var value = try SFTPWorkerDecoder(session: session, canonicalHost: "generated.example", port: 22, mode: .catalog)
         var key = Data(); try SFTPWire.field(Data("ssh-ed25519".utf8), into: &key); try SFTPWire.field(Data(repeating: 1, count: 32), into: &key)
         var data = Data([1]); try SFTPWire.field(Data("generated.example".utf8), into: &data); SFTPWire.number(22, bytes: 2, into: &data)
         try SFTPWire.field(key, into: &data); try SFTPWire.field(Data(), into: &data)
         guard case .challenge(let challenge) = try value.consume(body(0, 100, data)) else { throw SFTPProtocolFailure.phase }
         try value.noteApproval(.connectOnce, challenge: challenge)
-        _ = try value.consume(body(1, 101)); _ = try value.consume(body(2, 102)); _ = try value.consume(body(3, 109)); return value
+        _ = try value.consume(body(1, 101)); _ = try value.consume(body(2, 102))
+        _ = try value.consume(body(3, 109, serverSpace ? Data([1]) : Data()))
+        return value
     }
-    private func opened() throws -> SFTPWorkerDecoder {
-        var value = try ready(); try value.beginDirectory(generation)
+    private func opened(serverSpace: Bool = false) throws -> SFTPWorkerDecoder {
+        var value = try ready(serverSpace: serverSpace); try value.beginDirectory(generation)
         var data = SFTPWire.token(generation); try SFTPWire.field(Data("/generated".utf8), into: &data); data.append(summary())
         _ = try value.consume(body(4, 110, data)); return value
+    }
+    func testStorageSpaceRequiresOptInAndTheExactCompletedDirectory() throws {
+        let sealed = summary(1, revision: 1, state: 1, folders: 1)
+        func complete(_ supported: Bool) throws -> (SFTPWorkerDecoder, SFTPStoredSnapshot) {
+            var value = try opened(serverSpace: supported)
+            try value.beginNext(generation)
+            guard case .storedProgress(_, let snapshot) = try value.consume(body(5, 111, SFTPWire.token(generation) + sealed)) else {
+                throw SFTPProtocolFailure.phase
+            }
+            return (value, snapshot)
+        }
+        var (older, oldSnapshot) = try complete(false)
+        XCTAssertFalse(older.supportsStorageSpace)
+        XCTAssertThrowsError(try older.beginStorageSpace(request, generation: generation, snapshot: oldSnapshot))
+
+        var (value, snapshot) = try complete(true)
+        XCTAssertTrue(value.supportsStorageSpace)
+        XCTAssertThrowsError(try value.beginStorageSpace(request, generation: UUID(), snapshot: snapshot))
+        try value.beginStorageSpace(request, generation: generation, snapshot: snapshot)
+        XCTAssertThrowsError(try value.beginPage(UUID(), generation: generation, snapshot: snapshot, offset: 0, limit: 1))
+        var reply = SFTPWire.token(request) + Data([0]) + SFTPWire.token(generation) + sealed
+        SFTPWire.number(0, bytes: 8, into: &reply)
+        SFTPWire.number(8 << 30, bytes: 8, into: &reply)
+        reply.append(1)
+        guard case .storageSpace(let actual, .some(let report)) = try value.consume(body(6, 222, reply)) else { return XCTFail() }
+        XCTAssertEqual(actual, request)
+        XCTAssertEqual(report.availableBytes, 0)
+        XCTAssertEqual(report.totalBytes, 8 << 30)
+        XCTAssertTrue(report.isReadOnly)
+
+        try value.beginStorageSpace(request, generation: generation, snapshot: snapshot)
+        guard case .storageSpace(let negative, nil) = try value.consume(body(7, 222, SFTPWire.token(request) + Data([2]))) else {
+            return XCTFail()
+        }
+        XCTAssertEqual(negative, request)
+        XCTAssertNoThrow(try value.beginPage(UUID(), generation: generation, snapshot: snapshot, offset: 0, limit: 1))
+
+        for invalid in [SFTPWire.token(UUID()) + reply.dropFirst(16), reply + Data([0])] {
+            var (rejected, snapshot) = try complete(true)
+            try rejected.beginStorageSpace(request, generation: generation, snapshot: snapshot)
+            XCTAssertThrowsError(try rejected.consume(body(6, 222, invalid)))
+        }
     }
     private func observed(_ count: UInt64) throws -> (SFTPWorkerDecoder, SFTPStoredSnapshot) {
         var value = try opened(); try value.beginNext(generation)

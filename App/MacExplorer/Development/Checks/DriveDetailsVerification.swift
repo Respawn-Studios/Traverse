@@ -11,6 +11,7 @@ import SwiftUI
     static func runBenchmark() async {
         let model = ApplicationDriveBenchmark.shared
         let quickMix = ProcessInfo.processInfo.arguments.contains("--quick-mix-benchmark")
+        let allWorkloads = ProcessInfo.processInfo.arguments.contains("--all-workloads-benchmark")
         var owner: BrowserWindowController?, area: URL?, failure: String?, checks: [String] = []
         var generatedBytes: Int64 = 0, motionFrames = 0
         var clips: [[String: String]] = []
@@ -53,12 +54,44 @@ import SwiftUI
             defer { operations.drives = oldDrives }
             drives.startDiscovery(); try await wait { drives.protectionReady && !drives.volumes.isEmpty }
             created.showWindow(nil); created.window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+            browser.navigate(to: .directory(folder))
+            try await wait { !browser.isLoading && browser.summaryBrowsingAccess != nil }
             model.show(from: browser, target: sibling)
             model.window?.title = "Drive Benchmark · generated review"
-            model.chooseForVerification = { _ in await browser.folderAccess.acceptChosenFolder(folder) }
+            var chooserCalls = 0
+            model.chooseForVerification = { _ in
+                chooserCalls += 1
+                return await browser.folderAccess.acceptChosenFolder(folder)
+            }
             defer { model.chooseForVerification = nil }
+            try require(model.browserFolderName == folder.lastPathComponent, "Admitted browser folder was not offered")
+            func browserFolderButton() -> UIVerification.OwnedAccessibilityControl? {
+                model.window?.contentView.flatMap { root in
+                    UIVerification.ownedAccessibilityButtons(in: root).first { $0.accessibilityLabel() == "Use Browser Folder" }
+                }
+            }
+            try await wait { (browserFolderButton()?.accessibilityFrame().width ?? 0) > 0 }
+            if let window = model.window, CGPreflightScreenCaptureAccess() {
+                try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/drive-benchmark-browser-folder.png"))
+                if ProcessInfo.processInfo.arguments.contains("--record-drive-benchmark") {
+                    let frame = window.frame, size = settings.interfaceSize
+                    window.setContentSize(.init(width: 720, height: 700))
+                    settings.interfaceSize = .init(100)
+                    let clip = try await NativeMotionRecorder.record(window: window, root: root, label: "drive-benchmark-reflow",
+                        sampling: .diagnostic(for: window)) { settings.interfaceSize = .init(150) }
+                    motionFrames += clip.frames.count; clips.append(["label": "drive-benchmark-reflow"])
+                    try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/drive-benchmark-stacked.png"))
+                    settings.interfaceSize = size
+                    window.setFrame(frame, display: true)
+                }
+            }
+            try require(browserFolderButton()?.accessibilityPerformPress() == true, "Browser folder control did not accept its action")
+            await model.drain()
+            try require(model.folder == folder && model.canRun && model.history.isEmpty && chooserCalls == 0,
+                "Browser folder selection opened a picker or began a workload")
+            checks.append("Use Browser Folder retains the listed folder and validates the selected drive without a chooser or a test write")
             model.chooseFolder(); await model.drain()
-            try require(model.folder == folder && model.canRun, "Chosen generated folder did not admit benchmark")
+            try require(model.folder == folder && model.canRun && chooserCalls == 1, "Chosen generated folder did not admit benchmark")
             discovery.continuation.yield([volume])
             try await wait { drives.volumes == [volume] }
             try require(!model.canRun, "A vanished selected sibling admitted its previously chosen folder")
@@ -72,8 +105,25 @@ import SwiftUI
             drives.setProtection(.none, for: volume)
             try require(model.canRun, "Cleared generated protection did not restore admission")
             checks.append("Actual folder selection seals its filesystem and accepts an observed sibling volume in the selected storage group; stale selected-drive discovery and protection refuse before the workload")
+            guard let available = model.availableBytesAtSelection else {
+                throw UIVerification.Failure(message: "Generated test folder did not retain a free space reading")
+            }
+            model.configuration.size = .extended
+            model.configuration.preset = .selected
+            try require(model.configuration.minimumAvailableBytes == 1040 << 20, "Extended test space and reserve do not agree")
+            model.configuration.preset = .quickMix
+            try require(model.configuration.minimumAvailableBytes == 80 << 20 && model.availableBytesAtSelection == available
+                && model.history.isEmpty && !model.hasPendingWork, "Quick Mix should use only the largest stage and keep the folder reading")
+            checks.append("Budget prefers the largest Quick Mix stage and displays the folder's observed free space without starting a workload")
+            if let window = model.window, CGPreflightScreenCaptureAccess() {
+                try await Task.sleep(for: .milliseconds(250))
+                try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/drive-benchmark-space.png"))
+            }
             model.configuration.size = .quick
-            model.configuration.workload = ProcessInfo.processInfo.arguments.contains("--random-benchmark") ? .random4K : .sequential
+            let arguments = ProcessInfo.processInfo.arguments
+            if let option = arguments.firstIndex(of: "--random-benchmark") {
+                model.configuration.workload = arguments.dropFirst(option + 1).first == "16" ? .random16K : .random4K
+            } else { model.configuration.workload = .sequential }
             model.configuration.preset = quickMix ? .quickMix : .selected
             let active = ApplicationFileActivity.gate.activeCount
             let oldClipboardWriter = browser.clipboardWriter
@@ -98,7 +148,7 @@ import SwiftUI
                 let clip = try await NativeMotionRecorder.record(window: window, root: root,
                     label: "drive-benchmark-run", sampling: .diagnostic(for: window), action: startChecked)
                 try JSONEncoder().encode(clip).write(to: root.appendingPathComponent("evidence/drive-benchmark-motion.json"), options: .withoutOverwriting)
-                motionFrames = clip.frames.count
+                motionFrames += clip.frames.count
                 clips.append(["label": "drive-benchmark-run"])
             } else {
                 try startChecked()
@@ -107,11 +157,16 @@ import SwiftUI
             guard let result = model.result else { throw UIVerification.Failure(message: "Missing benchmark result") }
             let expectedBytes: Int64 = quickMix ? 16 << 20 : 64 << 20
             let expectedWorkload: DriveBenchmarkWorkload = quickMix ? .random4K : model.configuration.workload
-            let expectedMetric: DriveBenchmarkMetric = expectedWorkload == .random4K ? .operationsPerSecond : .megabytesPerSecond
+            let expectedMetric: DriveBenchmarkMetric = expectedWorkload.isRandom ? .operationsPerSecond : .megabytesPerSecond
             try require(result.outcome == .completed && result.bytesWritten == expectedBytes && result.bytesRead == expectedBytes
-                && result.workload == expectedWorkload && result.preparationBytesWritten == (expectedWorkload == .random4K ? expectedBytes : 0)
+                && result.workload == expectedWorkload && result.preparationBytesWritten == (expectedWorkload.isRandom ? expectedBytes : 0)
                 && result.scratchURL == nil && !model.isWorking && operations.activeOwner == nil
                 && ApplicationFileActivity.gate.activeCount == active, "Actual bounded benchmark did not complete and drain")
+            if expectedWorkload.isRandom {
+                let operations = Int(expectedBytes) / expectedWorkload.blockBytes
+                try require(result.blockBytes == expectedWorkload.blockBytes && result.writeLatency.operations == operations
+                    && result.readLatency.operations == operations, "Random workload used the wrong block size or operation count")
+            }
             try requireLatencyDistributions(result)
             try require(result.workload.primaryMetric == expectedMetric
                 && expectedMetric.completedRate(result, writing: true).map { $0 > 0 } == true
@@ -120,7 +175,7 @@ import SwiftUI
             if CGPreflightScreenCaptureAccess() {
                 try await captureLatencyDetails(result, settings: settings,
                     to: root.appendingPathComponent("evidence/drive-benchmark-latency-150.png"))
-                if expectedWorkload == .random4K, !quickMix, let window = model.window {
+                if expectedWorkload.isRandom, !quickMix, let window = model.window {
                     window.makeKeyAndOrderFront(nil)
                     try await Task.sleep(for: .milliseconds(350))
                     try await GlassVerification.captureOwnedWindow(window,
@@ -226,6 +281,7 @@ import SwiftUI
                 && comparison.contains("Selected P95 (ms)") && comparison.contains("Reference P95 (ms)")
                 && comparison.contains("Write and flush") && comparison.contains("Read and verify")
                 && comparison.contains("Selected (\(expectedMetric.unit))")
+                && comparison.contains(expectedWorkload.title)
                 && (!quickMix || comparison.contains("Sequential") && comparison.contains("Random 4 KiB"))
                 && !comparison.contains(folder.path) && !comparison.contains(volume.name),
                 "The comparison table lost measured phases or included a folder or volume name")
@@ -242,15 +298,49 @@ import SwiftUI
                     "Quick Mix comparison crossed workloads or rejected matching stages")
                 let pair = DriveBenchmarkSuiteComparison(selected: second, reference: first)
                 try require(pair != nil
+                    && pair?.sequential.workloadDescription == "Sequential · 64 MiB"
+                    && pair?.random4K.workloadDescription == "Random 4 KiB · 16 MiB"
                     && pair?.sequential.write.selectedRate?.isFinite == true
                     && pair?.sequential.read.selectedRate?.isFinite == true
                     && pair?.random4K.metric == .operationsPerSecond
                     && pair?.random4K.write.selectedRate?.isFinite == true
                     && pair?.random4K.read.selectedRate?.isFinite == true
                     && model.suiteComparisonCandidates.contains(where: { $0.sequential.suiteID == first.sequential.suiteID })
-                    && DriveBenchmarkSuiteComparison(selected: second,
-                        reference: .init(sequential: first.sequential, random4K: secondRandom)) == nil,
+                    && DriveBenchmarkSuite(runs: [first.sequential, secondRandom]) == nil,
                     "Quick Mix suite comparison crossed workloads, paired a foreign stage or lost measured rates")
+                let individualRuns = (0..<6).map { _ in
+                    DriveBenchmarkRun(date: first.sequential.date, volumeName: first.sequential.volumeName,
+                        fileSystemID: device, result: first.sequential.result, healthSamples: [])
+                }
+                let fullHistory = [secondRandom] + individualRuns + [firstRandom, first.sequential]
+                let trimmed = DriveBenchmarkRun.retainedHistory(fullHistory, keeping: nil)
+                let compared = DriveBenchmarkRun.retainedHistory(fullHistory, keeping: first.sequential.historyGroupID)
+                let expectedComparisonHistory = [secondRandom] + Array(individualRuns.dropLast()) + [firstRandom, first.sequential]
+                try require(trimmed.map(\.id) == ([secondRandom] + individualRuns).map(\.id)
+                    && compared.map(\.id) == expectedComparisonHistory.map(\.id)
+                    && compared.count == DriveBenchmarkRun.historyLimit,
+                    "A full benchmark history split a Quick Mix pair or evicted an explicit Repeat reference")
+                guard let stageWindow = model.window else { throw UIVerification.Failure(message: "Quick Mix stage window unavailable") }
+                let priorSize = settings.interfaceSize
+                if ProcessInfo.processInfo.arguments.contains("--large-interface") { settings.interfaceSize = .init(150) }
+                let sequentialButton = "Review Sequential benchmark", randomButton = "Review Random 4 KiB benchmark"
+                try await wait(seconds: 4) { FolderCompositionOwnedControls.isEnabled(sequentialButton, in: stageWindow) }
+                let activityBeforeStageReview = ApplicationFileActivity.gate.activeCount
+                try require(FolderCompositionOwnedControls.press(sequentialButton, in: stageWindow), "Select the sequential Quick Mix stage")
+                try await wait(seconds: 3) { model.selectedRun?.id == second.sequential.id }
+                try require(model.suiteComparison == nil && model.result?.workload == .sequential,
+                            "Selecting a stage did not open the exact retained result")
+                if CGPreflightScreenCaptureAccess() {
+                    try await GlassVerification.captureOwnedWindow(stageWindow,
+                        to: root.appendingPathComponent("evidence/drive-benchmark-stage-review.png"))
+                }
+                try require(FolderCompositionOwnedControls.press(randomButton, in: stageWindow), "Select the random Quick Mix stage")
+                try await wait(seconds: 3) { model.selectedRun?.id == secondRandom.id }
+                try require(!model.hasPendingWork && model.result?.workload == .random4K
+                    && ApplicationFileActivity.gate.activeCount == activityBeforeStageReview,
+                    "Stage review started I/O or changed the result's workload")
+                settings.interfaceSize = priorSize
+                checks.append("Quick Mix keeps its stages together at the history limit, preserves an explicit Repeat reference, and opens either retained stage through its accessible row without new I/O")
                 let record = ProcessInfo.processInfo.arguments.contains("--record-drive-benchmark") && CGPreflightScreenCaptureAccess()
                 let priorMotion = settings.motion.mode, priorHistory = model.history.map(\.id)
                 let modes: [BrowserMotionMode] = record ? [.full, .reduced, .off] : [priorMotion]
@@ -369,7 +459,9 @@ import SwiftUI
             }
             try require(!model.hasPendingWork && ApplicationFileActivity.gate.activeCount == active,
                 "Reading benchmark comparison history began a device operation")
-            checks.append("Explicit comparisons can choose a matching recorded volume and Quick Mix pair with separate source labels; both preserve the live drive selection and start no I/O")
+            checks.append(quickMix
+                ? "Matching runs and Quick Mix pairs can be compared across volumes without changing the live drive selection or starting I/O"
+                : "Matching runs can be compared across volumes without changing the live drive selection or starting I/O")
             if quickMix {
                 model.stageFinishedForVerification = { stage in
                     if stage == .sequential { model.stop() }
@@ -415,6 +507,89 @@ import SwiftUI
                 try require(model.canRun, "Cleared protection did not restore benchmark admission")
                 checks.append("Protection changed after sequential cleanup prevents Quick Mix random admission without retaining the operation owner")
             }
+            if allWorkloads {
+                let preset = DriveBenchmarkSuitePreset.allWorkloads
+                let steps = preset.steps.map(\.workload)
+                if ProcessInfo.processInfo.arguments.contains("--large-interface") {
+                    settings.interfaceSize = .init(150); settings.appearance = .light
+                }
+                model.configuration.preset = .suite(preset)
+                try require(model.configuration.minimumAvailableBytes == 80 << 20, "All Workloads needs the largest stage plus reserve")
+                guard let window = model.window else { throw UIVerification.Failure(message: "All Workloads window unavailable") }
+                window.makeKeyAndOrderFront(nil)
+                let runTitle = "Run All Workloads"
+                var executed: [DriveBenchmarkWorkload] = []
+                model.stageFinishedForVerification = { executed.append($0) }
+                defer { model.stageFinishedForVerification = nil }
+                try await wait(seconds: 4) { FolderCompositionOwnedControls.isEnabled(runTitle, in: window) }
+                try require(FolderCompositionOwnedControls.press(runTitle, in: window) && model.hasPendingWork,
+                    "The native All Workloads button did not start the suite")
+                await model.drain()
+                guard let suite = model.selectedSuite else { throw UIVerification.Failure(message: "All Workloads history missing") }
+                try require(executed == steps && suite.preset == preset && suite.isComplete && !model.hasPendingWork,
+                    "All Workloads did not complete three separate stages in order")
+                for (run, step) in zip(suite.runs, preset.steps) {
+                    let value = run.result
+                    try require(value.bytesWritten == step.size.bytes && value.bytesRead == step.size.bytes
+                        && value.blockBytes == step.workload.blockBytes && value.scratchURL == nil,
+                        "A measured suite stage used the wrong request or left scratch data")
+                    try requireLatencyDistributions(value)
+                    generatedBytes += value.bytesWritten + value.preparationBytesWritten
+                }
+                model.copyResults(.suiteMetricsTable)
+                try require(copiedResults.last?.split(separator: "\n").count == 7
+                    && copiedResults.last?.contains("\trandom16K\t") == true
+                    && copiedResults.last?.contains(folder.path) == false, "The full-suite table lost stages or included a private path")
+                model.copyResults(.suiteJSON)
+                let json = try JSONSerialization.jsonObject(with: Data((copiedResults.last ?? "").utf8)) as? [String: Any]
+                try require(json?["schemaVersion"] as? Int == 2 && json?["preset"] as? String == preset.rawValue
+                    && (json?["random16K"] as? [String: Any])?["blockBytes"] as? Int == 16 << 10,
+                    "The full-suite report did not preserve independent 16 KiB measurements")
+                if CGPreflightScreenCaptureAccess() {
+                    try await Task.sleep(for: .milliseconds(350))
+                    try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/drive-all-workloads.png"))
+                }
+                checks.append("The native All Workloads preset runs exact sequential, 4 KiB and 16 KiB stages with separate reports, verified cleanup and path-free export")
+
+                executed = []
+                model.repeatSelected(); await model.drain()
+                guard let comparison = model.suiteComparison else { throw UIVerification.Failure(message: "Matched full-suite comparison missing") }
+                try require(executed == steps && comparison.reference.id == suite.id
+                    && comparison.stages.map(\.selected.result.workload) == steps,
+                    "Repeat failed to compare every matching stage")
+                generatedBytes += comparison.selected.runs.reduce(0) { $0 + $1.result.bytesWritten + $1.result.preparationBytesWritten }
+                if CGPreflightScreenCaptureAccess() {
+                    if ProcessInfo.processInfo.arguments.contains("--record-drive-benchmark") {
+                        model.comparisonSuiteID = nil
+                        try await Task.sleep(for: .milliseconds(300))
+                        let label = "drive-benchmark-suite-comparison"
+                        let clip = try await NativeMotionRecorder.record(window: window, root: root, label: label,
+                            sampling: .diagnostic(for: window)) { model.comparisonSuiteID = suite.id }
+                        try JSONEncoder().encode(clip).write(to: root.appendingPathComponent("evidence/drive-all-workloads-comparison.json"), options: .withoutOverwriting)
+                        motionFrames += clip.frames.count; clips.append(["label": label])
+                    }
+                    try await Task.sleep(for: .milliseconds(350))
+                    try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/drive-all-workloads-comparison.png"))
+                }
+                checks.append("Repeating All Workloads compares each measurement against the same stage in the retained reference")
+
+                executed = []
+                model.stageFinishedForVerification = { stage in
+                    executed.append(stage)
+                    if stage == .random4K { model.stop() }
+                }
+                model.run(); await model.drain()
+                guard let stopped = model.selectedSuite else { throw UIVerification.Failure(message: "Partial suite missing") }
+                let partial = try stopped.report()
+                try require(executed == [.sequential, .random4K] && partial.outcome == .partial && partial.random16K == nil
+                    && !model.canRepeat && model.suiteComparison == nil && !model.hasPendingWork
+                    && operations.activeOwner == nil && ApplicationFileActivity.gate.activeCount == active,
+                    "Stop between stages admitted the next file, published completion or retained the owner")
+                generatedBytes += stopped.runs.reduce(0) { $0 + $1.result.bytesWritten + $1.result.preparationBytesWritten }
+                let names = try await Task.detached { try FileManager.default.contentsOfDirectory(atPath: folder.path) }.value
+                try require(names == ["Sentinel.txt"], "The suite left a test file in its generated destination")
+                checks.append("Stopping after the second measured stage leaves the third unstarted, preserves partial results and drains every scratch file")
+            }
             model.chooseFolder(); await model.drain()
             model.review(reference)
             try require(model.canRun && !model.canRepeat, "A different folder selection reused the previous repeat authority")
@@ -436,14 +611,18 @@ import SwiftUI
                 _ = await recorder.export(to: root.appendingPathComponent("evidence/app-logs.json"), retainingAccess: ())
             }
 
-        } catch { failure = (error as? UIVerification.Failure)?.message ?? "Generated benchmark flow failed" }
+        } catch {
+            failure = (error as? UIVerification.Failure)?.message
+                ?? (error as? NativeMotionRecorder.Failure).map { "Benchmark recording: " + $0.rawValue }
+                ?? "Generated benchmark flow failed"
+        }
         model.stop(); await model.drain(); model.window?.performClose(nil)
         owner?.browser.suspendBrowser(); owner?.window?.performClose(nil)
         if let area {
             let report: [String: Any] = ["passed": failure == nil, "failure": failure as Any? ?? NSNull(), "checks": checks,
                 "generatedBytes": generatedBytes, "nativeSandboxGrant": false, "rawDeviceRequests": 0,
                 "networkRequests": 0, "keychainCalls": 0, "motionFrames": motionFrames, "clips": clips, "actualOwnerDrain": !model.hasPendingWork,
-                "workload": quickMix ? "quickMix" : model.configuration.workload.rawValue]
+                "workload": allWorkloads ? "allWorkloads" : quickMix ? "quickMix" : model.configuration.workload.rawValue]
             try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
                 .write(to: area.appendingPathComponent("evidence/native-drive-benchmark.json"), options: .withoutOverwriting)
         }
@@ -457,7 +636,9 @@ import SwiftUI
             && FileManager().fileExists(atPath: root.appendingPathComponent("reservation.json").path), "Details requires its generated packet")
         let reader = Reader(); defer { reader.release() }
         var handoffs = 0
-        let model = ApplicationDriveDetails(reader: reader, utilityHandoff: { handoffs += 1; return true })
+        let model = ApplicationDriveDetails(reader: reader, readSnapshots: reader.inspectSnapshots, readAPFSSpace: reader.inspectSpace,
+            readAPFSResizeLimits: reader.inspectResizeLimits,
+            utilityHandoff: { handoffs += 1; return true })
         let settings = BrowserSettings(persist: false); settings.navigationStyle = .glass; settings.appearance = .dark
         let a = volume("Generated USB"), b = volume("Superseded drive"), c = volume("Latest drive")
         let offscreen = ProcessInfo.processInfo.arguments.contains("--offscreen")
@@ -484,10 +665,18 @@ import SwiftUI
         reader.wrongTarget = nil
         model.refresh(); await model.drain()
         try require(model.inspection?.volume == a && handoffs == 0, "Reading details launched an external app")
+        try require(model.inspection?.space?.available == 192 << 30 && model.inspection?.space?.used == 39 << 30,
+                    "Drive details mixed reported used, free or available capacity")
         model.openDiskUtility(); try require(handoffs == 1, "Explicit utility handoff was not isolated")
         model.refresh(); await model.drain(); handoffs = 0
+        let generatedOnly = ProcessInfo.processInfo.arguments.contains("--drive-details-generated-only")
         if let window = model.window {
             window.title = "Generated Drive Details · no device actions"
+            if generatedOnly {
+                try await verifySnapshots(model, reader: reader, first: a, next: c, settings: settings)
+                try await verifyAPFSSpace(model, reader: reader, first: a, next: c, settings: settings)
+                try await verifyResizeLimits(model, reader: reader, first: a, next: c, settings: settings)
+            }
             try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/drive-details.png"))
         }
         let actualInput = ProcessInfo.processInfo.arguments.contains("--drive-details-input")
@@ -500,6 +689,16 @@ import SwiftUI
         }
         await model.closeAndDrain()
         try require(model.window == nil && !model.isReading && reader.maximumConcurrent == 1, "Final detail lifecycle did not drain")
+        if generatedOnly {
+            return ["passed": true, "nativeFactsObserved": false, "nativeSpaceObserved": false, "actualInputRequired": false,
+                "nativeDeviceActions": 0, "externalAppsOpened": 0,
+                "checks": ["The native Check Snapshots, Check Space and Check Resize Limits controls show current reports",
+                    "APFS shared free capacity, per-volume usage and roles, quota and reserve stay distinct",
+                    "APFS container, physical store partition, and minimum and maximum resize figures stay distinct",
+                    "Wrong-volume replies preserve the previous report and show a refusal",
+                    "Stop retains the in-flight lease until the reader returns; the report survives cancellation",
+                    "Switching drives clears the report and rejects the pending result"]]
+        }
         let backend = VolumeLifecycle.shared
         var observations: [ManagedVolume] = []
         for _ in 0..<100 {
@@ -507,10 +706,11 @@ import SwiftUI
             if !observations.isEmpty { break }
             try await Task.sleep(for: .milliseconds(30))
         }
-        var native = false
+        var native = false, nativeSpace = false
         if let real = observations.first(where: { $0.mediaID != nil && $0.url != nil }) {
             let result = try await backend.inspect(real)
             try require(result.volume == real && !result.deviceName.isEmpty, "Native read returned a different observation")
+            nativeSpace = result.space != nil
             let operations = browser.operationCoordinator, original = operations.drives
             let displayOnly = ApplicationVolumeCoordinator(operations: operations, backend: DiscoveryOnly(values: [real]))
             operations.drives = displayOnly
@@ -526,17 +726,136 @@ import SwiftUI
         var refused = false
         do { _ = try await backend.inspect(a) } catch VolumeLifecycleFailure.changed { refused = true }
         try require(refused, "A fabricated native media observation was accepted")
-        return ["passed": true, "nativeFactsObserved": native, "actualInputRequired": actualInput,
+        return ["passed": true, "nativeFactsObserved": native, "nativeSpaceObserved": nativeSpace, "actualInputRequired": actualInput,
             "nativeDeviceActions": 0, "externalAppsOpened": 0,
             "checks": ["One real reader and one latest target; superseded target never submitted; stale results rejected",
                 "Close and Quit retain actual held reader ownership; no late publication or native-window cycle",
                 "Wrong-target results refuse; explicit Refresh recovers; utility handoff is explicit and injected",
+                "Drive details show bounded filesystem space and independent used bytes in the common accounting view",
                 "Common Glass native controls and shared context menu; actual discovered-device metadata only",
                 "Fabricated/stale native identity refuses without a device action"]]
     }
+
+    private static func verifyAPFSSpace(_ model: ApplicationDriveDetails, reader: Reader, first: ManagedVolume,
+                                      next: ManagedVolume, settings: BrowserSettings) async throws {
+        try await wait {
+            guard let window = model.window else { return false }
+            window.contentView?.layoutSubtreeIfNeeded()
+            return UIVerification.ownedAccessibilityButtons(in: window).first { $0.name == "Check Space" }?
+                .accessibilityPerformPress() == true
+        }
+        await model.drain()
+        let report = model.apfsSpace
+        try require(report?.volume == first && report?.sharedFreeBytes == 140 << 30
+            && report?.containerCapacity == 256 << 30 && report?.quota == 88 << 30
+            && report?.reserve == nil && report?.volumeCount == 3
+            && report?.members.first(where: \.isSelectedVolume)?.bytesInUse == 39 << 30
+            && report?.members.contains(where: { $0.name == "Generated Archive" && $0.roles == ["Data"] }) == true,
+            "The native space control mixed capacity and volume allocation limits or missed a checked member")
+        reader.wrongTarget = next
+        model.checkAPFSSpace(); await model.drain()
+        try require(model.apfsSpace?.capturedAt == report?.capturedAt && !model.apfsSpaceNotice.isEmpty,
+            "The wrong volume replaced a checked APFS space result")
+        reader.wrongTarget = nil
+
+        let activeCount = ApplicationFileActivity.gate.activeCount
+        reader.arm(); model.checkAPFSSpace()
+        try await wait { reader.isHeld }
+        try require(!model.canReadSnapshotInventory && ApplicationFileActivity.gate.activeCount == activeCount + 1,
+            "The snapshot reader competed with a space report")
+        model.prepareForVolumeQuiescence()
+        try require(model.isReadingAPFSSpace && ApplicationFileActivity.gate.activeCount == activeCount + 1,
+            "Volume quiescence released the space reader before it returned")
+        reader.release()
+        await model.drainAPFSInquiry()
+        try require(model.apfsSpace?.capturedAt == report?.capturedAt && model.apfsSpaceNotice == "Space check stopped."
+            && !model.isReadingAPFSSpace && ApplicationFileActivity.gate.activeCount == activeCount,
+            "Stopped space check published or failed to settle")
+
+        reader.arm(); model.checkAPFSSpace()
+        try await wait { reader.isHeld }
+        model.show(next, settings: settings, offscreen: true)
+        try require(model.apfsSpace == nil && model.isReadingAPFSSpace,
+            "Switching volumes retained the previous space report or released its operation")
+        reader.release(); await model.drain()
+        try require(model.apfsSpace == nil && model.inspection?.volume == next, "Stale capacity appeared on the new volume")
+        model.show(first, settings: settings, offscreen: true); await model.drain()
+        model.checkAPFSSpace(); await model.drain()
+    }
+
+    private static func verifyResizeLimits(_ model: ApplicationDriveDetails, reader: Reader, first: ManagedVolume,
+                                           next: ManagedVolume, settings: BrowserSettings) async throws {
+        try await wait {
+            guard let window = model.window else { return false }
+            window.contentView?.layoutSubtreeIfNeeded()
+            return UIVerification.ownedAccessibilityButtons(in: window).first { $0.name == "Check Resize Limits" }?
+                .accessibilityPerformPress() == true
+        }
+        await model.drain()
+        guard let limits = model.apfsResizeLimits else { throw UIVerification.Failure(message: "Missing generated resize limits") }
+        try require(limits.volume == first && limits.currentContainerBytes == 256 << 30
+            && limits.currentPartitionBytes == 260 << 30 && limits.minimumBytes == 120 << 30 && limits.maximumBytes == 512 << 30,
+            "The native resize limit control did not keep the reported sizes distinct")
+        let initialActivity = ApplicationFileActivity.gate.activeCount
+        reader.arm(); model.checkAPFSResizeLimits()
+        try await wait { reader.isHeld }
+        model.stopAPFSResizeLimits()
+        try require(model.isReadingAPFSResizeLimits && ApplicationFileActivity.gate.activeCount == initialActivity + 1,
+            "Stop released the resize inquiry before the reader returned")
+        reader.release(); await model.drain()
+        try require(model.apfsResizeLimits?.capturedAt == limits.capturedAt && model.apfsResizeLimitsNotice == "Resize limits check stopped."
+            && ApplicationFileActivity.gate.activeCount == initialActivity, "A cancelled limits report replaced the earlier check")
+        model.show(next, settings: settings, offscreen: true); await model.drain()
+        try require(model.apfsResizeLimits == nil && model.inspection?.volume == next, "Resize limits followed a different volume")
+        model.show(first, settings: settings, offscreen: true); await model.drain()
+        model.checkAPFSResizeLimits(); await model.drain()
+    }
+
+    private static func verifySnapshots(_ model: ApplicationDriveDetails, reader: Reader, first: ManagedVolume,
+                                        next: ManagedVolume, settings: BrowserSettings) async throws {
+        try await wait {
+            guard let window = model.window else { return false }
+            window.contentView?.layoutSubtreeIfNeeded()
+            return UIVerification.ownedAccessibilityButtons(in: window).first { $0.name == "Check Snapshots" }?
+                .accessibilityPerformPress() == true
+        }
+        await model.drain()
+        try require(model.snapshotInventory?.volume == first && model.snapshotInventory?.entries.count == 1,
+            "Snapshot control did not publish the selected volume's report")
+
+        reader.wrongTarget = next
+        model.checkSnapshotInventory(); await model.drain()
+        try require(model.snapshotInventory?.volume == first && !model.snapshotInventoryNotice.isEmpty,
+            "Wrong-volume reply replaced the original snapshot report")
+        reader.wrongTarget = nil
+
+        let activityCount = ApplicationFileActivity.gate.activeCount
+        reader.arm(); model.checkSnapshotInventory()
+        try await wait { reader.isHeld }
+        model.stopSnapshotInventory()
+        try require(model.isReadingSnapshotInventory && ApplicationFileActivity.gate.activeCount == activityCount + 1,
+            "Stop released the snapshot reader before its result returned")
+        reader.release(); await model.drain()
+        try require(model.snapshotInventory?.volume == first && !model.isReadingSnapshotInventory
+            && ApplicationFileActivity.gate.activeCount == activityCount && model.snapshotInventoryNotice == "Snapshot check stopped.",
+            "Stopping a snapshot check lost its previous result or did not release its lease")
+
+        reader.arm(); model.checkSnapshotInventory()
+        try await wait { reader.isHeld }
+        model.show(next, settings: settings, offscreen: true)
+        try require(model.snapshotInventory == nil && model.isReadingSnapshotInventory,
+            "Switching targets retained the old report or released its outstanding reader")
+        reader.release(); await model.drain()
+        try require(model.snapshotInventory == nil && model.inspection?.volume == next && !model.isReadingSnapshotInventory,
+            "The superseded snapshot reply was published")
+
+        model.show(first, settings: settings, offscreen: true); await model.drain()
+        model.checkSnapshotInventory(); await model.drain()
+    }
+
     private static func volume(_ name: String) -> ManagedVolume {
         .init(id: UUID(), name: name, url: URL(fileURLWithPath: "/generated/" + name), isInternal: false,
-              canMount: false, canUnmount: true, canEject: true, fileSystemID: 42, group: 43, mediaID: 44)
+              canMount: false, canUnmount: true, canEject: true, fileSystemID: 42, group: 43, mediaID: 44, volumeUUID: UUID())
     }
     private struct DiscoveryOnly: VolumeLifecycleManaging {
         let updates: AsyncStream<[ManagedVolume]>
@@ -630,6 +949,28 @@ import SwiftUI
         }
         func arm() { condition.lock(); armed = true; held = false; released = false; condition.unlock() }
         func release() { condition.lock(); released = true; condition.broadcast(); condition.unlock() }
+        func inspectSnapshots(_ target: ManagedVolume) async throws -> APFSSnapshotInventory {
+            let inspected = try await inspect(target)
+            return .init(volume: inspected.volume, entries: [.init(id: UUID(), name: "Before the generated update",
+                transaction: 42, isPurgeable: true, limitsContainerShrink: false)], capturedAt: Date())
+        }
+        func inspectSpace(_ target: ManagedVolume) async throws -> APFSSpaceReport {
+            let inspected = try await inspect(target)
+            return .init(volume: inspected.volume, containerCapacity: 256 << 30, sharedFreeBytes: 140 << 30,
+                volumeCount: 3, volumeBytesInUse: 39 << 30, quota: 88 << 30, reserve: nil, capturedAt: Date(), members: [
+                    .init(id: inspected.volume.id, device: "disk99s1", name: inspected.volume.name,
+                        roles: [], bytesInUse: 39 << 30, isSelectedVolume: true),
+                    .init(id: UUID(), device: "disk99s2", name: "Generated Archive",
+                        roles: ["Data"], bytesInUse: 29 << 30, isSelectedVolume: false),
+                    .init(id: UUID(), device: "disk99s3", name: "Generated Boot",
+                        roles: ["Preboot"], bytesInUse: nil, isSelectedVolume: false)
+                ])
+        }
+        func inspectResizeLimits(_ target: ManagedVolume) async throws -> APFSResizeLimitsReport {
+            let inspected = try await inspect(target)
+            return .init(volume: inspected.volume, currentContainerBytes: 256 << 30, currentPartitionBytes: 260 << 30,
+                minimumBytes: 120 << 30, recommendedMinimumBytes: 150 << 30, maximumBytes: 512 << 30, capturedAt: Date())
+        }
         func inspect(_ target: ManagedVolume) async throws -> VolumeInspection {
             await withCheckedContinuation { continuation in queue.async { [self] in
                 condition.lock(); ids.append(target.id); count += 1; maximum = max(maximum, count)
@@ -637,7 +978,9 @@ import SwiftUI
                 let actual = wrong ?? target; count -= 1; condition.unlock()
                 continuation.resume(returning: .init(volume: actual, deviceName: "generated-disk",
                     fields: .init(fileSystem: "apfs", model: "Generated removable media", vendor: "Fixture", transport: "USB",
-                        mediaBytes: 256 << 30, outerDeviceBytes: 512 << 30, blockBytes: 4096, writable: true, removable: true)))
+                        mediaBytes: 256 << 30, outerDeviceBytes: 512 << 30, blockBytes: 4096, writable: true, removable: true),
+                    space: .observed(blocks: 256 << 18, available: 192 << 18, blockSize: 4096, freeBlocks: 200 << 18,
+                        reportedUsed: .init(bytes: 39 << 30))))
             } }
         }
     }

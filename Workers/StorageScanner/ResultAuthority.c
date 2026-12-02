@@ -4,6 +4,23 @@
  * a custom SQLite VFS or a snapshot against an adversarial same-uid writer. */
 #include <dirent.h>
 #include <sys/file.h>
+/* The parent fills and closes this small pipe before spawning the reader. */
+int b06_result_filename_query(uint8_t *bytes, size_t capacity) {
+    const int descriptor = 7;
+    struct stat status;
+    if (capacity != 129 || fstat(descriptor, &status) || !S_ISFIFO(status.st_mode) ||
+        fcntl(descriptor, F_GETFL) != O_RDONLY || fcntl(descriptor, F_SETFL, O_NONBLOCK)) return -1;
+    size_t used = 0;
+    while (used < capacity) {
+        ssize_t count = read(descriptor, bytes + used, capacity - used);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return -1;
+        if (count == 0) return (int)used;
+        used += (size_t)count;
+    }
+    return -1;
+}
+
 static int result_same(const struct stat *a,const struct stat *b) {
     return a->st_dev==b->st_dev && a->st_ino==b->st_ino;
 }

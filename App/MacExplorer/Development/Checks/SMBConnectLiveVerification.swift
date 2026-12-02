@@ -1266,7 +1266,7 @@ import FileOperations
             current: { true }), "Wrong-parent drop admitted")
         let offer = RemoteDownloadDragOffer(browser: browser, owner: owner,
             rows: owner.rows.table.selectedRowIndexes, selection: .smbFile(selected))
-        try require(offer.admit(to: destination, current: { true }), "SMB file drop refused")
+        try require(offer.admit(to: destination, in: receiver, current: { true }), "SMB file drop refused")
         try await settled()
         guard let single = browser.smbDownload.lastOutcome, let singleID = single.recordID else {
             throw UIVerification.Failure(message: "SMB file drop result missing: " + browser.smbDownload.lastNotice)

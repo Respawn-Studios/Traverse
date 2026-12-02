@@ -27,8 +27,13 @@ import LocalStorage
     }
     enum Mode: Equatable {
         case revisions, index, working, folderHistory
+        case commit(GitObjectID, path: GitSnapshotPath)
 
         var supportsCommitInspection: Bool { self == .revisions || self == .folderHistory }
+        var isSingleCommit: Bool {
+            if case .commit = self { return true }
+            return false
+        }
 
         var primaryRevisionLabel: String {
             switch self {
@@ -36,6 +41,7 @@ import LocalStorage
             case .index: "Base revision"
             case .working: "Committed revision"
             case .folderHistory: "History starting at"
+            case .commit: "Commit"
             }
         }
 
@@ -45,6 +51,7 @@ import LocalStorage
             case .index: "Review Staged Changes"
             case .working: "Compare Working Folder"
             case .folderHistory: "Git Folder History"
+            case .commit: "Git Commit Changes"
             }
         }
 
@@ -54,6 +61,7 @@ import LocalStorage
             case .index: "Reload Staged Changes"
             case .working: "Reload Working Folder"
             case .folderHistory: "Reload Folder History"
+            case .commit: "Reload Commit"
             }
         }
     }
@@ -142,7 +150,8 @@ import LocalStorage
         self.mode = mode
         self.pairedAccess = pairedAccess
         self.showHidden = showHidden
-        if mode == .folderHistory { presentation = .commits }
+        if mode == .folderHistory || mode.isSingleCommit { presentation = .commits }
+        if mode.isSingleCommit { wholeRepository = true }
     }
 
     var report: GitTreeComparison? {
@@ -177,7 +186,7 @@ import LocalStorage
         switch mode {
         case .index: [.changes, .conflicts]
         case .revisions: [.changes, .folders, .commits]
-        case .working, .folderHistory: []
+        case .working, .folderHistory, .commit: []
         }
     }
     func comparisonLabels(stacked: Bool = false) -> (left: String, right: String) {
@@ -466,8 +475,17 @@ import LocalStorage
         return (left, right)
     }
 
-    func load(successNotice: String? = nil, selecting path: GitSnapshotPath? = nil) {
+    func load(successNotice: String? = nil, selecting path: GitSnapshotPath? = nil, comparingBranch branch: GitRevisionOption? = nil) {
         guard !closed, !request.isRunning else { return }
+        if case .commit(let commit, let originalPath) = mode {
+            let preferred = (selected?.right ?? selected?.left)?.path ?? originalPath
+            observe("Reading files in this commit…") { [access] in
+                try await access.firstParentChanges(in: commit)
+            } then: { model, result in
+                model.installCommit(result, preferring: preferred)
+            }
+            return
+        }
         if mode == .working, workingBaseline == .index {
             readWorkingFolder(workingFolder?.path ?? baseFolder, selection: path ?? selectedMember, successNotice: successNotice)
             return
@@ -495,6 +513,16 @@ import LocalStorage
                 model.compare()
                 return
             }
+            if let branch {
+                model.left = current
+                model.right = branch
+                if current != nil { model.compare() }
+                else {
+                    model.clearComparison()
+                    model.notice = "The current checkout has no commit to compare with this branch."
+                }
+                return
+            }
             model.left = oldLeft == nil ? catalog.recentCommits.dropFirst().first.map(GitRevisionOption.commit) : oldLeft?.refreshed(in: model.choices)
             model.right = oldRight == nil ? current : oldRight?.refreshed(in: model.choices)
             if model.left != nil && model.right != nil { model.compare() }
@@ -506,7 +534,7 @@ import LocalStorage
     }
 
     func choose(_ revision: GitRevisionOption, for side: Side) {
-        guard !busy, !closed, mode == .revisions || side == .left else { return }
+        guard !busy, !closed, !mode.isSingleCommit, mode == .revisions || side == .left else { return }
         switch side {
         case .left: left = revision
         case .right: right = revision
@@ -527,7 +555,7 @@ import LocalStorage
     }
 
     func useWholeRepository(_ value: Bool) {
-        guard !busy, !closed, wholeRepository != value else { return }
+        guard !busy, !closed, !mode.isSingleCommit, wholeRepository != value else { return }
         wholeRepository = value
         compare(resetFolder: true)
     }
@@ -541,7 +569,7 @@ import LocalStorage
         if presentation == .commits, commitRange == nil { readCommitRange() }
     }
 
-    var showsCommitList: Bool { presentation == .commits && commitChanges == nil }
+    var showsCommitList: Bool { !mode.isSingleCommit && presentation == .commits && commitChanges == nil }
 
     var commitRows: [CommitRow] {
         if let folderHistory { return folderHistory.commits.map { .init(commit: $0, side: nil) } }
@@ -634,18 +662,25 @@ import LocalStorage
 
     private func inspect(_ entry: GitRangeCommit, parent: GitObjectID?) {
         guard !closed, !request.isRunning, presentation == .commits else { return }
+        let preferred = mode.isSingleCommit ? (selected?.right ?? selected?.left)?.path : nil
         hideChangeFilter()
         selectedChange = nil
         observe("Reading files in this commit…", replacingComparison: false) { [access, wholeRepository] in
             try await access.commitChanges(entry, parent: parent, wholeRepository: wholeRepository)
         } then: { model, result in
-            model.commitChanges = result
-            model.selectedChange = result.summary.changes.first?.id
+            model.installCommit(result, preferring: preferred)
         }
     }
 
+    private func installCommit(_ details: GitCommitChanges, preferring path: GitSnapshotPath?) {
+        commitChanges = details
+        selectedChange = path.flatMap { path in
+            details.summary.changes.first { $0.right?.path == path || $0.left?.path == path }?.id
+        } ?? details.summary.changes.first?.id
+    }
+
     func returnToCommitRange() {
-        guard !busy, presentation == .commits else { return }
+        guard !busy, !mode.isSingleCommit, presentation == .commits else { return }
         hideChangeFilter()
         selectedChange = nil
         commitChanges = nil

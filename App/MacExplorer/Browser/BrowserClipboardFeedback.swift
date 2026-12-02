@@ -1,4 +1,56 @@
 import AppKit
+import ExplorerCore
+import FileOperations
+
+/// One captured local-file copy offer. The worker still observes and verifies
+/// its source files. A workspace drag or pane command carries the checked
+/// selection as well as its URLs.
+@MainActor struct BrowserLocalCopyOffer {
+    struct Changed: Error { let message: String }
+    static let changedMessage = "The clipboard changed. Copy the files again, then choose Paste."
+
+    let urls: [URL]
+    let access: FileAccessLifetimes
+    let observation: FileOperationSelection?
+    private let paneRows: [FileEntry]
+    let changeMessage: String
+    private let remainsCurrent: @MainActor () -> Bool
+
+    init(drop: LocalFileDropSource) {
+        urls = drop.urls
+        access = drop.access
+        observation = drop.observation
+        paneRows = []
+        changeMessage = Self.changedMessage
+        remainsCurrent = { true }
+    }
+
+    fileprivate init(urls: [URL], remainsCurrent: @escaping @MainActor () -> Bool) {
+        self.urls = urls
+        access = .init(leases: [])
+        observation = nil
+        paneRows = []
+        changeMessage = Self.changedMessage
+        self.remainsCurrent = remainsCurrent
+    }
+
+    init(paneRows: [FileEntry], remainsCurrent: @escaping @MainActor () -> Bool) {
+        urls = paneRows.map(\.url)
+        access = .init(leases: [])
+        observation = nil
+        self.paneRows = paneRows
+        changeMessage = "The selection changed. Select the files again to copy them to the receiving pane."
+        self.remainsCurrent = remainsCurrent
+    }
+
+    func listedRow(for url: URL) -> FileEntry? { paneRows.first { $0.url == url } }
+
+    var isCurrent: Bool { remainsCurrent() }
+
+    func requireCurrent() throws {
+        guard isCurrent else { throw Changed(message: changeMessage) }
+    }
+}
 
 /// Feedback belongs to this exact clipboard revision, independent of the open
 /// folder or selection. It describes file references, never a completed transfer.
@@ -10,6 +62,7 @@ struct TransferClipboardFeedback {
     let urls: [URL]
     let changeCount: Int
     var scopedItem: ScopedItems? = nil
+    var requiresFinder = false
     let id = UUID()
     let attention = ClipboardAttention()
     var moveAttemptIncomplete = false
@@ -21,6 +74,7 @@ struct TransferClipboardFeedback {
         case nil: break
         }
         let items = "\(urls.count) item\(urls.count == 1 ? "" : "s")"
+        if requiresFinder { return "Copied \(items) · Paste in Finder" }
         if moveAttemptIncomplete { return "\(items) on clipboard · Move unfinished" }
         return intent == .move ? "Cut \(items) · Ready to move" : "Copied \(items) · Ready to paste"
     }
@@ -50,7 +104,7 @@ struct TransferClipboardFeedback {
         }
         var lines = urls.prefix(6).map { "\($0.lastPathComponent)\nSource: \($0.deletingLastPathComponent().path)" }
         if urls.count > 6 { lines.append("\(urls.count - 6) more items on the clipboard") }
-        lines.append(moveAttemptIncomplete
+        lines.append(requiresFinder ? "Paste these cloud file references in Finder." : moveAttemptIncomplete
             ? "Move unfinished. Review the operation result; select remaining items and Cut again before another move."
             : intent == .move ? "Ready to move. Source items stay in place until the move succeeds."
             : "Ready to paste. These are file references; no transfer has completed yet.")
@@ -61,11 +115,11 @@ struct TransferClipboardFeedback {
 @MainActor
 extension BrowserViewController {
     func showTransferFeedback(_ intent: TransferClipboardFeedback.Intent, urls: [URL],
-                              publication: BrowserClipboard.Publication? = nil, revision: UUID? = nil) {
+                              publication: BrowserClipboard.Publication? = nil, revision: UUID? = nil, requiresFinder: Bool = false) {
         if let publication {
             // Failed/no-op writers cannot borrow equal old native references.
             guard intent == .copy, let revision,
-                  clipboardState.acceptCopy(publication, urls: urls, revision: revision) else {
+                  clipboardState.acceptCopy(publication, urls: urls, revision: revision, requiresFinder: requiresFinder) else {
                 // A reentrant writer may have installed newer local intent.
                 if revision == clipboardRevision {
                     clearCutSelection()
@@ -95,14 +149,34 @@ extension BrowserViewController {
         clipboardState.synchronize()
     }
 
-    /// Local-file Paste into an archive or a server is Copy only. Leave native
+    /// Local-file Paste into an archive, server or provider is Copy only. Leave native
     /// text editing, a pending Cut, and virtual item references with their owners.
     var canPasteLocalCopies: Bool {
         guard hasFileCommandFocus, cutPreparationTask == nil,
               !(view.window?.firstResponder is NSTextView) else { return false }
         synchronizeTransferClipboard()
-        return pendingCut == nil && cutPreparationTask == nil && !hasScopedItemPasteboardType
+        return pendingCut == nil && cutPreparationTask == nil && clipboardState.feedback?.intent != .move
+            && !hasScopedItemPasteboardType
+            && !clipboardState.copyRequiresFinder(changeCount: transferPasteboard.changeCount)
             && transferPasteboard.availableType(from: [.fileURL]) != nil
+    }
+
+    func captureLocalCopyOffer(upTo maximum: Int) -> BrowserLocalCopyOffer? {
+        guard canPasteLocalCopies else { return nil }
+        let state = clipboardState, board = transferPasteboard, revision = state.revision
+        guard let captured = state.readFiles(allowOwnedCopy: false),
+              !state.copyRequiresFinder(changeCount: captured.changeCount),
+              (1...maximum).contains(captured.urls.count), Set(captured.urls).count == captured.urls.count,
+              captured.urls.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath }) else { return nil }
+        let offer = BrowserLocalCopyOffer(urls: captured.urls) { [weak self] in
+            guard let self, clipboardState === state else { return false }
+            @MainActor func currentIntent() -> Bool {
+                state.pasteboard === board && state.revision == revision && state.pendingCut == nil
+                    && state.cutPreparation == nil && state.scopedItem == nil && state.feedback?.intent != .move
+            }
+            return currentIntent() && captured.isCurrent(on: board) && currentIntent()
+        }
+        return offer.isCurrent ? offer : nil
     }
 
     func renderTransferFeedback() {

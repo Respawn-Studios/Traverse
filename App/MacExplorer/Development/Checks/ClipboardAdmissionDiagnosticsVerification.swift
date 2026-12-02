@@ -105,13 +105,15 @@ import LocalStorage
 
             // Use the real file clipboard and ordinary queue, not the direct
             // engine entry point or a simulated success callback.
+            let sourceBytes = try await Task.detached { try Data(contentsOf: file) }.value
+            let target = destination.appendingPathComponent(file.lastPathComponent)
             _ = BrowserClipboard.publish(nil,urls: [file],to: clipboard)
             let paste = #selector(BrowserViewController.pasteFileURLs(_:))
             let sender = NSMenuItem(title: "Paste",action: paste,keyEquivalent: "v")
             try require(NSApplication.shared.sendAction(paste,to: owner,from: sender))
             try await wait { owner.operationCoordinator.transfers.isIdleForCopyPreview && owner.operationCoordinator.transfers.results.count > before }
             try require(owner.operationCoordinator.transfers.results.last?.outcome.result.disposition == .succeeded)
-            let copied = try await Task.detached { try Data(contentsOf: destination.appendingPathComponent(file.lastPathComponent)) == Data(contentsOf: file) }.value
+            let copied = try await Task.detached { try Data(contentsOf: target) == sourceBytes }.value
             try require(copied)
             let copiedEvents = try await events(service)
             guard let command = copiedEvents.last(where: { $0.command == .paste && $0.phase == .requested }) else { throw Failure.scope }
@@ -120,10 +122,21 @@ import LocalStorage
                 && lifetime.contains { $0.context?.checkpoint == .clipboardCapture && $0.phase == .completed && $0.count == 1 }
                 && lifetime.contains { $0.context?.checkpoint == .queueAdmission && $0.phase == .admitted && $0.count == 1 }
                 && lifetime.contains { $0.relatedTrace != nil && $0.action == .fileOperation })
-            owner.inspectOperationRecovery(); try await wait { owner.canUndoFileOperation }
-            owner.undoFileOperation(nil); try await wait { owner.operationTask == nil && owner.operationCoordinator.activeOwner == nil }
+            guard let recordID = owner.operationCoordinator.transfers.results.last?.outcome.recordID else {
+                throw Failure.scope
+            }
+            owner.inspectOperationRecovery()
+            try await wait { owner.canUndoFileOperation && owner.recoveryRecords.first(where: \.canUndo)?.id == recordID }
+            owner.undoFileOperation(nil)
+            try await wait {
+                owner.operationPreparationTask == nil && owner.operationCoordinator.preparationOwner == nil
+                    && owner.operationTask == nil && owner.operationCoordinator.activeOwner == nil
+                    && owner.recoveryRecords.contains { $0.id == recordID && $0.state == "undone" }
+            }
             try require(owner.lastOperationResult?.disposition == .succeeded)
-            try require(await Task.detached { !FileManager().fileExists(atPath: destination.appendingPathComponent(file.lastPathComponent).path) }.value)
+            try require(try await Task.detached {
+                try !FileManager().fileExists(atPath: target.path) && Data(contentsOf: file) == sourceBytes
+            }.value)
             checks.append("Real queued Copy and exact Undo keep their source/destination admission and byte equality")
 
             let permissionCount = owner.operationCoordinator.transfers.results.count

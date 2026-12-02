@@ -162,6 +162,21 @@ existing cask unchanged. Publish and verify both download routes before promotin
 a release to Latest. This tap automation does not replace signed app-feed
 generation, installed acceptance or the user's choice to upgrade.
 
+## Provider marks
+
+The Dropbox glyph comes from **Logos → Dropbox → Glyph → Glyph_32.png** in
+Dropbox's Brand Partner Toolkit. It identifies Dropbox actions and locations
+in the picker, tabs, path and connection shortcuts. [Dropbox developer guidelines](https://docs.dropboxapi.com/dropbox-api/docs/developer-resources/branding-guide)
+· [Official toolkit](https://brand.dropbox.com/logo).
+
+The Google Drive logo identifies Google Drive actions and locations. Traverse
+uses Google's original artwork, proportionally resized without a color tint.
+Google Drive is a trademark of Google. [Google Drive branding](https://developers.google.com/workspace/drive/api/guides/branding).
+
+The light and dark **Sign in with Microsoft** lockups come from Microsoft's
+identity platform guidance. The OneDrive form uses them for new browser
+sign-in. [Microsoft sign-in artwork](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-branding-in-apps).
+
 ## Symbols and crash reports
 
 Retain the app and required helper dSYMs with matching binary UUIDs and

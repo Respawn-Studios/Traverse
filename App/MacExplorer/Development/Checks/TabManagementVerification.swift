@@ -4,19 +4,6 @@ import LocalStorage
 
 #if DEBUG
 @MainActor
-private final class VolumeStartupBarrier {
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var isOpen = false
-    private(set) var entered = false
-    func wait() async {
-        entered = true
-        guard !isOpen else { return }
-        await withCheckedContinuation { continuation = $0 }
-    }
-    func release() { isOpen = true; continuation?.resume(); continuation = nil }
-}
-
-@MainActor
 extension UIVerification {
     static func verifyTabManagement(_ browser: BrowserViewController, fixture: URL, output: URL) async throws -> [String] {
         try await verifyColdStartVolumeHandoff(fixture: fixture)
@@ -41,6 +28,15 @@ extension UIVerification {
         try require(browser.displayedEntries.count == 1, "Tab fixture filter failed")
         browser.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         browser.saveViewState()
+        let rows = browser.displayedEntries, refreshSelection = browser.selectedURLs, refreshVisit = browser.sessionID
+        browser.refresh(nil)
+        try require(browser.isLoading && browser.isBackgroundRefreshing && browser.sessionID != refreshVisit
+            && browser.displayedEntries == rows && browser.selectedURLs == refreshSelection
+            && !browser.commandEnabled(#selector(BrowserViewController.openSelection(_:))),
+            "Refresh cleared the visible rows or admitted Open before verifying their new listing")
+        try await settled(browser)
+        try require(!browser.isBackgroundRefreshing && browser.displayedEntries == rows && browser.selectedURLs == refreshSelection,
+            "Refresh did not restore the exact filtered selection as the new listing settled")
         let source = browser.tabs[browser.activeIndex]
         browser.duplicateTab(id: source.id)
         try await settled(browser)
@@ -112,7 +108,8 @@ extension UIVerification {
             "notExercised": ["Physical tab dragging", "Physical tab context menu", "Native keyboard event delivery"]]
         try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appendingPathComponent("tabs-management.json"), options: .atomic)
-        return ["Tab duplication and reopening preserve current view state with independent identity/history",
+        return ["Refresh keeps the filtered listing and selection visible while the new visit loads and disables Open until it is current",
+                "Tab duplication and reopening preserve current view state with independent identity/history",
                 "Tab reorder retains its visit/selection, closed history stays bounded, busy writes and native text editing remain protected"]
     }
 
@@ -141,7 +138,7 @@ extension UIVerification {
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.isRestorable = false
         window.contentViewController = workspace; window.setContentSize(NSSize(width: 1300, height: 780))
-        let originalBarrier = VolumeStartupBarrier(), peerBarrier = VolumeStartupBarrier(), readBarrier = VolumeStartupBarrier()
+        let originalBarrier = Pause(), peerBarrier = Pause(), readBarrier = Pause()
         var finished: Set<UUID> = [], reads = 0, activeReads = 0, maximumActiveReads = 0
         if scenario == .afterPeerReferences || scenario == .inFlightRead || scenario == .failureRetry { peerBarrier.release() }
         if scenario == .inFlightRead || scenario == .failureRetry { originalBarrier.release() }
@@ -177,10 +174,11 @@ extension UIVerification {
             try await waitForVolumeStartup("Failed bootstrap did not finish") {
                 finished.contains(primary.paneID) && reads == 1 && !workspace.hasInitialVolumeBootstrapForVerification
             }
-            try require(primary.volumes.isEmpty && initialVolumeHint(in: primary) != nil,
+            try require(primary.volumes.isEmpty && initialVolumeHint(in: primary) != nil && hasLocationsSetupMenu(in: primary),
                         "Failed cold-start discovery had no honest Locations-unavailable retry hint")
             primary.rebuildSidebar()
-            try require(initialVolumeHint(in: primary) != nil, "Sidebar rebuild discarded failed startup observation hint")
+            try require(initialVolumeHint(in: primary) != nil && hasLocationsSetupMenu(in: primary),
+                        "Sidebar rebuild discarded the volume hint or Cloud Folder shortcut")
             for _ in 0..<3 { workspace.requestInitialVolumeObservationIfNeeded() }
             try require(reads == 1, "Failed initial observation automatically retried instead of requiring explicit retry")
         }
@@ -204,7 +202,7 @@ extension UIVerification {
             finished.contains(primary.paneID) && finished.contains(peer.paneID) && !workspace.hasInitialVolumeBootstrapForVerification
         }
         if scenario == .failureRetry {
-            try require(reads == 1 && initialVolumeHint(in: peer) != nil,
+            try require(reads == 1 && initialVolumeHint(in: peer) != nil && hasLocationsSetupMenu(in: peer),
                         "Failed initial observation retried on pane handoff or lost its active retry hint")
             try await settled(peer)
             let computer = BrowserTab(location: .computer)
@@ -216,12 +214,13 @@ extension UIVerification {
             try await waitForVolumeStartup("Explicit native Refresh did not recover initial observation") {
                 reads == 2 && peer.volumes == known && !peer.isLoading
             }
-            try require(initialVolumeHint(in: peer) == nil && maximumActiveReads == 1,
+            try require(initialVolumeHint(in: peer) == nil && maximumActiveReads == 1 && hasLocationsSetupMenu(in: peer),
                         "Successful explicit retry retained the unavailable hint or overlapped bootstrap workers")
         } else {
             let expected = scenario == .afterPeerReferences || scenario == .inFlightRead ? 2 : 1
             try require(reads == expected && maximumActiveReads == 1 && peer.volumes == known
-                        && peer.sidebarRoots.first(where: { $0.title == "Locations" })?.children?.count == 1,
+                        && observedVolumeNames(in: peer) == known.map(\.name)
+                        && initialVolumeHint(in: peer) == nil && hasLocationsSetupMenu(in: peer),
                         "Retiring the original primary during remembered-reference startup left survivor Locations unobserved")
         }
     }
@@ -230,6 +229,20 @@ extension UIVerification {
         browser.sidebarRoots.first(where: { $0.title == "Locations" })?.children?.first(where: {
             $0.title.hasPrefix("Locations unavailable") && $0.location == nil && $0.children?.isEmpty == true
         })
+    }
+
+    private static func hasLocationsSetupMenu(in browser: BrowserViewController) -> Bool {
+        guard let locations = browser.sidebarRoots.first(where: { $0.title == "Locations" }) else { return false }
+        return browser.outline.onSidebarLayoutMenu?(locations, nil)?.item(withTitle: "Open Cloud Folder…") != nil
+            && locations.children?.contains { $0.title == "Cloud Folder…" } != true
+    }
+
+    private static func observedVolumeNames(in browser: BrowserViewController) -> [String] {
+        let rows = browser.sidebarRoots.first(where: { $0.title == "Locations" })?.children ?? []
+        return rows.compactMap { node in
+            guard case .directory? = node.location else { return nil }
+            return node.title
+        }
     }
 
     private static func waitForVolumeStartup(_ message: String, condition: () -> Bool) async throws {
@@ -268,7 +281,7 @@ extension UIVerification {
         let peer = workspace.activeBrowser
         peer.permitsBackgroundVerification = true
         try await settled(peer)
-        try require(peer.volumes == known && peer.sidebarRoots.first(where: { $0.title == "Locations" })?.children?.map(\.title) == known.map(\.name),
+        try require(peer.volumes == known && observedVolumeNames(in: peer) == known.map(\.name) && hasLocationsSetupMenu(in: peer),
                     "Directory split lost known mounted Locations when the active sidebar changed panes")
         // Both completions still pass their independent browser token guards:
         // a primary request started first, then a peer request observed unmount.
@@ -288,14 +301,14 @@ extension UIVerification {
                     "Controlled request-order fixture unexpectedly invalidated a browser token")
         try require(!workspace.completeVolumeRefresh(.success(known), from: primary, ticket: earlierRequest)
                     && primary.volumes.isEmpty && peer.volumes.isEmpty
-                    && peer.sidebarRoots.first(where: { $0.title == "Locations" })?.children?.isEmpty == true,
+                    && observedVolumeNames(in: peer).isEmpty && hasLocationsSetupMenu(in: peer),
                     "Older primary refresh completion re-added mounted Locations after newer peer unmount observation")
         try require(!workspace.completeVolumeRefresh(.failure("Generated stale error"), from: primary, ticket: earlierRequest),
                     "Older primary error retained publication authority after newer success")
         // Success with an empty snapshot represents unmount, not unknown data.
         guard let emptyRequest = workspace.beginVolumeRefresh(from: primary) else { throw Failure(message: "Empty observation could not start") }
         try require(workspace.completeVolumeRefresh(.success([]), from: primary, ticket: emptyRequest), "Empty observation was refused")
-        try require(peer.volumes.isEmpty && peer.sidebarRoots.first(where: { $0.title == "Locations" })?.children?.isEmpty == true,
+        try require(peer.volumes.isEmpty && observedVolumeNames(in: peer).isEmpty && hasLocationsSetupMenu(in: peer),
                     "Successful empty volume observation did not clear other pane Locations")
         guard let restoredRequest = workspace.beginVolumeRefresh(from: primary) else { throw Failure(message: "Restored observation could not start") }
         try require(workspace.completeVolumeRefresh(.success(known), from: primary, ticket: restoredRequest), "Restored observation was refused")
@@ -305,7 +318,7 @@ extension UIVerification {
         let later = workspace.activeBrowser
         later.permitsBackgroundVerification = true
         try await settled(later)
-        try require(later.volumes == known && later.sidebarRoots.first(where: { $0.title == "Locations" })?.children?.count == 1,
+        try require(later.volumes == known && observedVolumeNames(in: later) == known.map(\.name) && hasLocationsSetupMenu(in: later),
                     "Known Locations snapshot vanished after its original pane retired")
         try verifyVolumeTerminalOrdering(workspace, computer: peer, source: later, known: known)
     }

@@ -6,6 +6,9 @@ import CoreVideo
 
 @main struct DevelopmentMotionReview {
     enum Failure: Error { case scope, media, pixels, geometry }
+    private static let vividChannelSpan: UInt8 = 96
+    private static let vividChannelPeak: UInt8 = 115
+    private static let broadColorCoverage = 0.70
     @MainActor static func main() async {
         var checkpoint="scope"
         do {
@@ -62,6 +65,8 @@ import CoreVideo
                 let native=try JSONSerialization.jsonObject(with:Data(contentsOf:root.appendingPathComponent(["traverse-command-finder", "traverse-native-help-diagnostics"].contains(captureAction) ? report : "evidence/"+report)))as?[String:Any] else { throw Failure.scope }
             let analyzerNavigation = captureAction == "native-storage-chart-integration"
             let windowLifecycle = captureAction == "motion-audit" && native["surface"] as? String == "window-lifecycle"
+            let neutralScene = captureAction == "native-sidebar-layout" || windowLifecycle
+                || (captureAction == "motion-audit" && ["pane-motion", "appearance", "sidebar-drag"].contains(native["surface"] as? String ?? ""))
             var clips=native["clips"]as?[[String:Any]] ?? []
             if analyzerNavigation {
                 let labels = ["analyzer-folders", "analyzer-drill", "analyzer-back"]
@@ -72,15 +77,19 @@ import CoreVideo
                       motionClips.allSatisfy({ $0["fieldOwnerVerified"] as? Bool == true }) else { throw Failure.scope }
                 clips = motionClips
             } else if windowLifecycle {
-                let labels = ["settings-full", "whats-new-full", "analyzer-full", "settings-reduced", "settings-off"].flatMap {
-                    ["lifecycle-\($0)-open", "lifecycle-\($0)-close"]
+                func labels(for windows: [String]) -> [String] {
+                    windows.flatMap { ["lifecycle-\($0)-open", "lifecycle-\($0)-close"] }
                 }
+                let original = labels(for: ["settings-full", "whats-new-full", "analyzer-full", "settings-reduced", "settings-off"])
+                let expanded = labels(for: ["settings-full", "whats-new-full", "properties-full", "analyzer-full",
+                                            "drives-full", "settings-reduced", "settings-off"])
                 guard marker["packet"] as? String == "traverse-development-v1",
                       let additional = native["additionalChecks"] as? [String: Any],
                       let lifecycle = additional["windowLifecycle"] as? [String: Any],
                       lifecycle["passed"] as? Bool == true, lifecycle["stage"] as? String == "completed",
-                      lifecycle["capturedClips"] as? [String] == labels else { throw Failure.scope }
-                clips = labels.map { ["label": $0] }
+                      let accepted = lifecycle["capturedClips"] as? [String],
+                      accepted == original || accepted == expanded else { throw Failure.scope }
+                clips = accepted.map { ["label": $0] }
             } else if native["clips"] == nil {
                 if captureAction == "traverse-native-help-diagnostics" {
                     guard native["realOSGrants"]as?Int == 0, native["networkRequests"]as?Int == 0,
@@ -96,7 +105,8 @@ import CoreVideo
                     let comparisonLabels = ["editor-comparison-stack", "editor-comparison-pair"]
                     clips = comparisonLabels.contains { FileManager.default.fileExists(atPath: root.appendingPathComponent("evidence/\($0).mov").path) }
                         ? comparisonLabels.map { ["label": $0] } : []
-                    for label in ["editor-open-search-entrance", "editor-sidebar-open", "editor-sidebar-close", "editor-outline-mode"] {
+                    for label in ["editor-open-search-entrance", "editor-sidebar-open", "editor-sidebar-close", "editor-outline-mode",
+                                  "editor-preview-open", "editor-preview-close"] {
                         if FileManager.default.fileExists(atPath: root.appendingPathComponent("evidence/\(label).mov").path) {
                             clips.append(["label": label])
                         }
@@ -114,11 +124,13 @@ import CoreVideo
             let includesBenchmarkNavigation = captureAction == "motion-audit"
                 && native["surface"] as? String == "tools"
                 && (native["additionalChecks"] as? [String: Any])?["deviceRootBenchmarkNavigation"] as? Bool == true
-            let directionLabels = Set(["pane-stack", "pane-side-by-side"])
-            let paneDirectionCount = captureAction == "motion-audit" && native["surface"] as? String == "pane-motion"
+            let extraPaneLabels = Set(["pane-stack", "pane-side-by-side", "pane-swap-adjacent",
+                                       "this-mac-drive-cards-split", "this-mac-drive-cards-close"])
+            let extraPaneCount = captureAction == "motion-audit" && native["surface"] as? String == "pane-motion"
                 && marker["packet"] as? String == "traverse-development-v1"
-                ? Set(clips.compactMap { $0["label"] as? String }).intersection(directionLabels).count : 0
-            guard clips.count <= (includesBenchmarkNavigation ? 13 : 12) + paneDirectionCount else { throw Failure.scope }
+                ? Set(clips.compactMap { $0["label"] as? String }).intersection(extraPaneLabels).count : 0
+            let clipLimit = windowLifecycle ? 14 : (includesBenchmarkNavigation ? 13 : 12) + extraPaneCount
+            guard clips.count <= clipLimit else { throw Failure.scope }
             let failedCapture = args.contains("--forensic-settings") || args.contains("--forensic-analysis") || args.contains("--forensic-help")
             let forensic = failedCapture || diagnosticRegion != nil
             if diagnosticRegion != nil {
@@ -209,22 +221,47 @@ import CoreVideo
                 let provider=reader.outputProvider(for:output)
                 try reader.start()
                 let region=(clip["fieldRegion"]as?[String:Double]).map{CGRect(x:$0["x"] ?? 0,y:$0["y"] ?? 0,width:$0["width"] ?? 0,height:$0["height"] ?? 0)}
+                let paneRegion: CGRect?
+                if captureAction == "motion-audit", native["surface"] as? String == "pane-motion",
+                   let crop = clip["paneBodyRegion"] as? [Int], crop.count == 4, crop[2] > 0, crop[3] > 0 {
+                    paneRegion = CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3])
+                } else { paneRegion = nil }
+                let pageRegion: CGRect?
+                if captureAction == "settings-sidebar-v1", !forensic, let measured = clip["toolPageRegion"] {
+                    guard let crop = measured as? [Int], crop.count == 4, crop[2] > 3, crop[3] > 3,
+                          geometryVerified else { throw Failure.geometry }
+                    pageRegion = CGRect(x: crop[0], y: crop[1], width: crop[2], height: crop[3])
+                } else { pageRegion = nil }
+                let appearanceRegions = (clip["appearanceSamples"] as? [[Double]] ?? []).compactMap { bounds -> CGRect? in
+                    guard bounds.count == 4, bounds.allSatisfy(\.isFinite) else { return nil }
+                    return CGRect(x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3]).integral
+                }
+                if clip["appearanceSamples"] != nil {
+                    guard captureAction == "motion-audit", native["surface"] as? String == "appearance",
+                          [2, 3].contains(appearanceRegions.count) else { throw Failure.scope }
+                }
+                var appearanceSamples: [[Double]] = []
                 let actionOffset=action-firstPTS
                 var values:[[String:Any]]=[];var pictures:[(Double,CGImage)]=[];var fieldPictures:[(Double,CGImage)]=[]
                 // Evidence only: do not add fields to revision6 metrics or
                 // retain full-window arrays. One actual delivered frame can
                 // satisfy several nominal targets when delivery skips ahead.
                 let driveSelectionDetail = captureAction == "motion-audit" && label == "tool-drive-selection"
-                let interfaceSizeDetail = captureAction == "native-drive-benchmark" && label == "drive-benchmark-comparison-size"
+                let interfaceSizeDetail = captureAction == "native-drive-benchmark"
+                    && ["drive-benchmark-reflow", "drive-benchmark-comparison-size"].contains(label)
+                let sidebarDetail = captureAction == "motion-audit" && native["surface"] as? String == "sidebar-drag"
+                let browserDetail = sidebarDetail || (captureAction == "motion-audit" && native["surface"] as? String == "appearance")
                 let folderSizeDetail = captureAction == "remote-item-properties" && label.hasPrefix("remote-folder-size-")
-                let detailEnabled=analyzerNavigation || folderSizeDetail || driveSelectionDetail || interfaceSizeDetail || ["inline-archive-native","plain-tar-native","native-zip-rename-copy","tar-preview-native","selection-group-native","settings-sidebar-v1","native-sidebar-layout","help-form-motion-v1","traverse-native-help-diagnostics","native-analysis-persistence","native-sftp-drop-upload","native-editor-preferences","smb-selected-download-ordinary-native"].contains(captureAction)
+                let detailEnabled=analyzerNavigation || folderSizeDetail || driveSelectionDetail || interfaceSizeDetail || browserDetail || paneRegion != nil || ["inline-archive-native","plain-tar-native","native-zip-rename-copy","tar-preview-native","selection-group-native","settings-sidebar-v1","native-sidebar-layout","help-form-motion-v1","traverse-native-help-diagnostics","native-analysis-persistence","native-sftp-drop-upload","native-editor-preferences","smb-selected-download-ordinary-native"].contains(captureAction)
                 let detailTargets:[Double]=interfaceSizeDetail ? [0.035,0.070,0.140,0.260,0.360,0.480,0.600] : folderSizeDetail ? [0.280,0.360,0.450,0.600] : driveSelectionDetail ? [0.008,0.020,0.035,0.260,0.500,0.540,0.650] : ["settings-sidebar-v1", "native-sidebar-layout", "help-form-motion-v1","traverse-native-help-diagnostics","native-analysis-persistence"].contains(captureAction)
                     ? [0.008,0.016,0.035,0.070,0.140,0.260]
-                    : detailEnabled ? [0.035,0.070,0.140,0.260]:[]
-                let maximumDetailFrames = driveSelectionDetail || interfaceSizeDetail ? 7 : ["settings-sidebar-v1", "native-sidebar-layout", "help-form-motion-v1","traverse-native-help-diagnostics","native-analysis-persistence"].contains(captureAction) ? 6 : 4
+                    : sidebarDetail ? [0.100,0.155,0.205,0.265,0.325,0.375,0.425,0.485,0.550]
+                    : browserDetail ? [0.060,0.120,0.180,0.260,0.450] : detailEnabled ? [0.035,0.070,0.140,0.260]:[]
+                let maximumDetailFrames = detailTargets.count
                 var nextDetail=0,detailFrames=[[String:Any]]()
                 checkpoint="decode \(label)"
-                var movieStart:Double?;var decoded=0;var visualSamples:[[Double]]=[];var settledImage:CGImage?
+                var movieStart:Double?;var decoded=0;var visualSamples:[[Double]]=[];var windowSamples:[[Double]]=[];var settledImage:CGImage?
+                var paneBaseline: [Double]?, maxPaneDelta = 0.0
                 while let ready=try await provider.next() {
                     try ready.withUnsafeSampleBuffer { sample in
                     try autoreleasepool {
@@ -233,17 +270,23 @@ import CoreVideo
                         let relative=pts-(movieStart ?? 0)-actionOffset;decoded+=1
                         var dueTargets=[Double]()
                         while nextDetail<detailTargets.count,relative>=detailTargets[nextDetail]{dueTargets.append(detailTargets[nextDetail]);nextDetail+=1}
-                        CVPixelBufferLockBaseAddress(buffer,.readOnly);defer{CVPixelBufferUnlockBaseAddress(buffer,.readOnly)}
+                        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { throw Failure.pixels }
+                        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
                         let width=CVPixelBufferGetWidth(buffer),height=CVPixelBufferGetHeight(buffer),stride=CVPixelBufferGetBytesPerRow(buffer)
                         if let diagnosticRegion {
                             guard CGRect(x: 0, y: 0, width: width, height: height).contains(diagnosticRegion) else { throw Failure.geometry }
                         }
-                        guard width <= (captureAction != "motion-audit" ? 1280 : 1152),height<=800,width*height<=1152*800,
-                            let base=CVPixelBufferGetBaseAddress(buffer),let context=CGContext(data:base,width:width,height:height,bitsPerComponent:8,bytesPerRow:stride,space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGBitmapInfo.byteOrder32Little.rawValue|CGImageAlphaInfo.premultipliedFirst.rawValue),context.makeImage() != nil else{throw Failure.pixels}
+                        if let pageRegion, !CGRect(x: 0, y: 0, width: width, height: height).contains(pageRegion) {
+                            throw Failure.geometry
+                        }
+                        guard width > 40, height > 80,
+                              width <= (captureAction != "motion-audit" ? 1280 : 1152), height <= 800,
+                              width * height <= 1152 * 800, stride >= width * 4,
+                              let base = CVPixelBufferGetBaseAddress(buffer) else { throw Failure.pixels }
                         let retainedImage: CGImage?
                         if ((relative >= -0.025 && relative <= 0.30) || decoded == recorded.count || !dueTargets.isEmpty),
-                           let bytes=CVPixelBufferGetBaseAddress(buffer),
-                           let data=CGDataProvider(data:Data(bytes:bytes,count:stride*height) as CFData) {
+                           let data=CGDataProvider(data:Data(bytes:base,count:stride*height) as CFData) {
                             retainedImage=CGImage(width:width,height:height,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:stride,
                                 space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGBitmapInfo(rawValue:CGBitmapInfo.byteOrder32Little.rawValue|CGImageAlphaInfo.premultipliedFirst.rawValue),
                                 provider:data,decode:nil,shouldInterpolate:false,intent:.defaultIntent)
@@ -271,15 +314,62 @@ import CoreVideo
                             row["fieldMeanLuminance"]=sum/Double(count);row["fieldBlackFraction"]=Double(black)/Double(count)
                             if relative >= -0.025 && relative<=0.30,let part=retainedImage?.cropping(to:region.integral){fieldPictures.append((relative,try thumbnail(part,width:480,height:58)))}
                         }
-                        var grid:[Double]=[];let bytes=base.assumingMemoryBound(to:UInt8.self);var sy=60
-                        while sy<height-20{var sx=20;while sx<width-20{
-                            if diagnosticRegion.map({ $0.contains(CGPoint(x: sx, y: sy)) }) ?? true {
-                                let i=sy*stride+sx*4;grid.append((0.2126*Double(bytes[i+2])+0.7152*Double(bytes[i+1])+0.0722*Double(bytes[i]))/255)
+                        var grid: [Double] = []
+                        var pageGrid: [Double] = []
+                        var vividSamples = 0
+                        let bytes = base.assumingMemoryBound(to: UInt8.self)
+                        if !appearanceRegions.isEmpty {
+                            let viewport = CGRect(x: 0, y: 0, width: width, height: height)
+                            guard appearanceRegions.allSatisfy({ !$0.isEmpty && viewport.contains($0) }) else { throw Failure.geometry }
+                            appearanceSamples.append(appearanceRegions.map { region in
+                                var lightness = 0.0
+                                for y in Int(region.minY)..<Int(region.maxY) {
+                                    for x in Int(region.minX)..<Int(region.maxX) {
+                                        let i = y * stride + x * 4
+                                        lightness += (0.2126 * Double(bytes[i + 2]) + 0.7152 * Double(bytes[i + 1])
+                                                      + 0.0722 * Double(bytes[i])) / 255
+                                    }
+                                }
+                                return lightness / (region.width * region.height)
+                            })
+                        }
+                        for y in Swift.stride(from: 60, to: height - 20, by: 8) {
+                            for x in Swift.stride(from: 20, to: width - 20, by: 8) {
+                                if let diagnosticRegion, !diagnosticRegion.contains(CGPoint(x: x, y: y)) { continue }
+                                let index = y * stride + x * 4
+                                let b = bytes[index], g = bytes[index + 1], r = bytes[index + 2]
+                                let luminance = (0.2126 * Double(r) + 0.7152 * Double(g) + 0.0722 * Double(b)) / 255
+                                grid.append(luminance)
+                                if let pageRegion, pageRegion.contains(CGPoint(x: x, y: y)) { pageGrid.append(luminance) }
+                                let peak = max(r, g, b)
+                                if peak >= vividChannelPeak, peak - min(r, g, b) >= vividChannelSpan {
+                                    vividSamples += 1
+                                }
                             }
-                            sx+=8
-                        };sy+=8}
+                        }
                         guard !grid.isEmpty else { throw Failure.geometry }
-                        visualSamples.append(grid)
+                        row["vividSampleFraction"] = Double(vividSamples) / Double(grid.count)
+                        if let paneRegion {
+                            guard CGRect(x: 0, y: 0, width: width, height: height).contains(paneRegion) else { throw Failure.geometry }
+                            var sample: [Double] = []
+                            for y in Swift.stride(from: Int(paneRegion.minY), to: Int(paneRegion.maxY), by: 4) {
+                                for x in Swift.stride(from: Int(paneRegion.minX), to: Int(paneRegion.maxX), by: 4) {
+                                    let offset = y * stride + x * 4
+                                    sample.append((0.2126 * Double(bytes[offset + 2]) + 0.7152 * Double(bytes[offset + 1])
+                                                   + 0.0722 * Double(bytes[offset])) / 255)
+                                }
+                            }
+                            if let paneBaseline {
+                                let distance = zip(sample, paneBaseline).reduce(0.0) { $0 + abs($1.0 - $1.1) } / Double(sample.count)
+                                maxPaneDelta = max(maxPaneDelta, distance)
+                                row["unaffectedPaneLuminanceDelta"] = distance
+                            } else { paneBaseline = sample }
+                        }
+                        if pageRegion != nil {
+                            guard !pageGrid.isEmpty else { throw Failure.geometry }
+                            windowSamples.append(grid)
+                            visualSamples.append(pageGrid)
+                        } else { visualSamples.append(grid) }
                         values.append(row)
                         if relative >= -0.025 && relative<=0.25 {if let retainedImage{pictures.append((relative,try thumbnail(retainedImage,width:240,height:181)))}}
                     }
@@ -297,12 +387,9 @@ import CoreVideo
                     try JSONSerialization.data(withJSONObject:detail,options:[.prettyPrinted,.sortedKeys])
                         .write(to:root.appendingPathComponent("evidence/\(label)-detail-\(suffix).json"),options:.withoutOverwriting)
                 }
-                let finalPixels=visualSamples.last ?? []
-                let distances=visualSamples.map{pixels in zip(pixels,finalPixels).reduce(0.0){$0+abs($1.0-$1.1)}/Double(max(1,pixels.count))}
-                let startingDistance=distances.first ?? 0
-                let progress=distances.map{startingDistance>0.001 ? max(0,min(1,1-$0/startingDistance)) : 1}
-                var largestStep=0.0
-                for index in values.indices{values[index]["settledProgress"]=progress[index];if index>0,(values[index]["actionSeconds"]as?Double ?? -1)>=0{largestStep=max(largestStep,progress[index]-progress[index-1])}}
+                let actionSeconds = values.map { $0["actionSeconds"] as? Double ?? -1 }
+                let (progress, startingDistance, largestStep) = pageProgress(visualSamples, at: actionSeconds)
+                for index in values.indices { values[index]["settledProgress"] = progress[index] }
                 let timed=values.filter{($0["actionSeconds"]as?Double ?? -1)>=0 && ($0["actionSeconds"]as?Double ?? 1)<=0.35}
                 let means=timed.compactMap{$0["fieldMeanLuminance"]as?Double},blacks=timed.compactMap{$0["fieldBlackFraction"]as?Double}
                 let settled=values.suffix(3).compactMap{$0["fieldMeanLuminance"]as?Double};let finalMean=settled.reduce(0,+)/Double(max(1,settled.count))
@@ -330,18 +417,78 @@ import CoreVideo
                      (native["surface"]as?String == "tools" &&
                       (label.hasPrefix("tool-trust-") || (label == "tool-drive-selection" && (native["additionalChecks"]as?[String:Any])?["actualDriveSelectionChanged"]as?Bool == true))))
                 var summary:[String:Any]=["clip":label,"decodedFrames":decoded,"actionOffsetSeconds":actionOffset,"decodedActionFrames":pictures.count,"blackSpike":spike,"largestContentProgressStep":largestStep,"startingContentDistance":startingDistance,"pageStepApplicable":pageStepApplicable,"captureGeometryVerified":geometryVerified,"perFrame":values]
+                if let pageRegion {
+                    summary["toolPageRegion"] = [pageRegion.minX, pageRegion.minY, pageRegion.width, pageRegion.height]
+                    summary["largestWindowProgressStep"] = pageProgress(windowSamples, at: actionSeconds).largestStep
+                }
+                // A broad tint is only a gate in the known neutral generated
+                // workspaces. Charts and strong user colors still have metrics.
+                let colorGate = neutralScene && geometryVerified && !forensic
+                var peakColor = 0.0
+                var broadColorFrames: [Int] = []
+                for (index, frame) in values.enumerated() {
+                    let coverage = frame["vividSampleFraction"] as? Double ?? 0
+                    peakColor = max(peakColor, coverage)
+                    if coverage >= broadColorCoverage { broadColorFrames.append(index) }
+                }
+                summary["broadColorGateApplicable"] = colorGate
+                summary["peakVividSampleFraction"] = peakColor
+                summary["broadColorFrames"] = broadColorFrames
+                if let initial = appearanceSamples.first, let final = appearanceSamples.last {
+                    let deltas = zip(final, initial).map(-)
+                    guard deltas.allSatisfy({ abs($0) >= 0.12 }) else { throw Failure.pixels }
+                    func mixedAppearance(comparedToBody index: Int) -> [Double] {
+                        zip(actionSeconds, appearanceSamples).compactMap { (time, sample) -> Double? in
+                            guard time >= 0 else { return nil }
+                            let foreground = (sample[index] - initial[index]) / deltas[index]
+                            let body = (sample[1] - initial[1]) / deltas[1]
+                            return (foreground <= 0.2 && body >= 0.8) || (body <= 0.2 && foreground >= 0.8) ? time : nil
+                        }
+                    }
+                    let mixed = mixedAppearance(comparedToBody: 0)
+                    summary["mixedAppearanceFrameCount"] = mixed.count
+                    summary["firstMixedAppearanceSeconds"] = mixed.first
+                    summary["lastMixedAppearanceSeconds"] = mixed.last
+                    summary["appearanceSampleEndpoints"] = [initial, final]
+                    if deltas.count == 3 {
+                        let address = mixedAppearance(comparedToBody: 2)
+                        summary["mixedAddressFrameCount"] = address.count
+                        summary["firstMixedAddressSeconds"] = address.first
+                        summary["lastMixedAddressSeconds"] = address.last
+                    }
+                }
                 if let visibility=clip["fieldVisibility"]{summary["fieldVisibility"]=visibility}
                 summary["fieldBlackGateApplicable"]=fieldBlackGateApplicable
                 summary["rawFieldDarkDip"]=rawFieldDarkDip
+                if mode == "full", label == "pane-swap-adjacent", startingDistance >= 0.02 {
+                    let actionProgress = timed.compactMap { $0["settledProgress"] as? Double }
+                    if let destination = actionProgress.firstIndex(where: { $0 >= 0.85 }) {
+                        summary["paneSwapFlashedDestination"] = actionProgress[(destination + 1)...].contains { $0 < 0.35 }
+                    } else {
+                        summary["paneSwapFlashedDestination"] = false
+                    }
+                }
                 if clip["fieldPresentBeforeAction"]as?Bool == false {
                     summary["fieldBlackAssessment"]="Visual review only: field was absent before action"
                 }
                 if !intervals.isEmpty{summary["medianFrameSeconds"]=intervals[intervals.count/2];summary["maximumFrameSeconds"]=intervals.last!}
+                if let paneRegion {
+                    summary["unaffectedPaneRegion"] = [paneRegion.minX, paneRegion.minY, paneRegion.width, paneRegion.height]
+                    summary["maximumUnaffectedPaneLuminanceDelta"] = maxPaneDelta
+                }
                 if region != nil{summary["settledFieldMean"]=finalMean;summary["minimumFieldMean"]=means.min() ?? 0;summary["maximumBlackFraction"]=blacks.max() ?? 0;summary["settledBlackFraction"]=finalBlack}
                 results.append(summary)
             }
             let abrupt=results.contains{$0["pageStepApplicable"]as?Bool==true && ($0["largestContentProgressStep"]as?Double ?? 0)>0.30}
-            var result:[String:Any]=["passed":!forensic && !results.contains{$0["blackSpike"]as?Bool==true},"smoothPageStepsPassed":!forensic && !abrupt,"forensicOnly":forensic,"nativeQualificationPassed":native["passed"]as?Bool==true,"allDeliveredFramesDecoded":true,"clips":results,"synthesizedFrames":0,"veryDarkRGBThreshold":48,"algorithmRevision":7]
+            let broadColor = results.contains {
+                $0["broadColorGateApplicable"] as? Bool == true
+                    && ($0["broadColorFrames"] as? [Int])?.isEmpty == false
+            }
+            let darkFieldPassed = !forensic && !results.contains { $0["blackSpike"] as? Bool == true }
+            var result:[String:Any]=["passed":darkFieldPassed && !broadColor,"smoothPageStepsPassed":!forensic && !abrupt,"forensicOnly":forensic,"nativeQualificationPassed":native["passed"]as?Bool==true,"allDeliveredFramesDecoded":true,"clips":results,"synthesizedFrames":0,"veryDarkRGBThreshold":48,"algorithmRevision":9]
+            result["broadColorCheckPassed"] = !forensic && !broadColor
+            result["broadColorThresholds"] = ["channelSpan": Double(vividChannelSpan),
+                "peakChannel": Double(vividChannelPeak), "coverage": broadColorCoverage]
             if let diagnosticRegion {
                 result["diagnosticRegion"] = [diagnosticRegion.minX, diagnosticRegion.minY, diagnosticRegion.width, diagnosticRegion.height]
                 result["regionAssessment"] = "Caller-selected crop; original whole-window result unchanged"
@@ -349,10 +496,22 @@ import CoreVideo
             try JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:root.appendingPathComponent("evidence/dense-review-\(suffix).json"),options:.withoutOverwriting)
             let compact=results.map{value in value.filter{$0.key != "perFrame"}}
             print(String(decoding:try JSONSerialization.data(withJSONObject:compact,options:[.sortedKeys]),as:UTF8.self))
-            if args.contains("--assert-no-black"),result["passed"]as?Bool != true{exit(2)}
+            if args.contains("--assert-no-black"),!darkFieldPassed{exit(2)}
             if args.contains("--assert-smooth-pages"),abrupt{exit(3)}
         } catch {FileHandle.standardError.write(Data("Generated motion review failed at \(checkpoint): \((error as? Failure).map { String(describing:$0) } ?? "media error")\n".utf8));exit(1)}
     }
+    static func pageProgress(_ samples: [[Double]], at seconds: [Double]) -> (progress: [Double], startingDistance: Double, largestStep: Double) {
+        let final = samples.last ?? []
+        let distances = samples.map { pixels in
+            zip(pixels, final).reduce(0.0) { $0 + abs($1.0 - $1.1) } / Double(max(1, pixels.count))
+        }
+        let start = distances.first ?? 0
+        let progress = distances.map { start > 0.001 ? max(0, min(1, 1 - $0 / start)) : 1 }
+        let largestStep = progress.indices.dropFirst().filter { seconds[$0] >= 0 }
+            .reduce(0.0) { max($0, progress[$1] - progress[$1 - 1]) }
+        return (progress, start, largestStep)
+    }
+
     // Keep full-resolution metrics and the final source frame, but retain only
     // contact-sheet-sized evidence between frames. Crops must also be copied:
     // a small CGImage crop can otherwise retain its entire large source bitmap.

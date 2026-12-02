@@ -69,6 +69,8 @@ private enum BrowserCommandVocabulary {
         case .splitRight: "dual pane split vertical side by side"
         case .swapPaneSides: "swap exchange flip reverse split pane sides"
         case .balancePaneSizes: "even equal reset split resize divide equally"
+        case .enlargePane: "resize divider larger wider taller increase size"
+        case .shrinkPane: "resize divider smaller narrower shorter decrease size"
         case .rotatePaneSplit: "rotate stack horizontal vertical side by side panes"
         case .linkPaneNavigation: "sync synchronize mirror linked folder navigation comparison panes"
         case .selectMatchingPaneItem: "select reveal counterpart matching name other split pane"
@@ -93,12 +95,14 @@ private enum BrowserCommandVocabulary {
         case .gitFolderHistory: "git log folder directory history timeline commits ancestry branch previous changes"
         case .moveOnServer: "move remote smb server folder destination transfer"
         case .copyOnServer: "copy duplicate remote smb server folder destination"
+        case .copyLocalFilesToICloud: "upload send local files apple icloud drive"
+        case .copyLocalFolderToICloud: "upload send local folder apple icloud drive"
         case .namesAndLabels: "nickname alias tags labels remember"
         case .rememberedItems: "private names labels library nicknames aliases"
         case .connectServer: "smb sftp ssh network connect connection"
         case .disconnectServer: "smb sftp network disconnect connection"
         case .launchProfiles, .switchLaunchProfile: "startup layouts workspace profiles"
-        case .createZIP: "compress archive zip pack"
+        case .createZIP: "create archive zip tar tar.gz tar.bz2 tar.xz gzip bzip2 xz pack options"
         case .extractArchive: "unzip archive extract unpack"
         case .browseArchive: "archive zip explore compressed"
         case .batchRename: "bulk multiple rename"
@@ -123,8 +127,9 @@ private enum BrowserCommandVocabulary {
         switch command {
         case .newTab, .closeTab, .duplicateTab, .reopenTab, .tabLeft, .tabRight, .nextTab, .previousTab,
              .splitRight, .splitBelow, .closePane, .nextPane, .swapPaneSides, .balancePaneSizes, .rotatePaneSplit,
-             .linkPaneNavigation, .selectMatchingPaneItem, .launchProfiles, .switchLaunchProfile: "Workspace"
+             .enlargePane, .shrinkPane, .linkPaneNavigation, .selectMatchingPaneItem, .launchProfiles, .switchLaunchProfile: "Workspace"
         case .connectServer, .disconnectServer, .moveOnServer, .copyOnServer: "Connections"
+        case .copyLocalFilesToICloud, .copyLocalFolderToICloud: "Cloud storage"
         case .storageAnalysis, .drives, .driveManagement, .driveBenchmark: "Storage"
         case .namesAndLabels, .rememberedItems: "Private names"
         case .back, .forward, .up, .computer, .home, .refresh, .address, .filter, .search,

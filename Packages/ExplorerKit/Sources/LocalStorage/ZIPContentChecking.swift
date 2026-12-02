@@ -127,11 +127,13 @@ internal enum ZIPContentDecoder {
 }
 
 internal enum ZIPContentVerifier {
-    static func verify(_ records: [ZIPPayloadRecord], limits: ZIPContentLimits, check: () throws -> Void,
+    static func verify(_ records: [ZIPPayloadRecord], selecting selection: ZIPExtractionSelection? = nil,
+                       limits: ZIPContentLimits, check: () throws -> Void,
                        read: (UInt64, Int) throws -> Data,
                        progress: (@Sendable (ZIPContentProgress) -> Void)?) throws -> ZIPContentReport {
         let started = ProcessInfo.processInfo.systemUptime
-        let layout = try prepare(records, limits: limits, check: check, read: read)
+        let full = try prepare(records, limits: limits, check: check, read: read)
+        let layout = try selection.map { try full.selecting($0, check: check) } ?? full
         let extents = layout.extents, logical = layout.logical, packed = layout.packed
         let files = layout.files, folders = layout.folders
         var done: UInt64 = 0, completed = 0, lastProgress = -Double.infinity
@@ -160,6 +162,45 @@ internal enum ZIPContentVerifier {
         let extents: [ZIPPayloadExtent]
         let logical: UInt64, packed: UInt64
         let files: Int, folders: Int
+
+        /// Resolve the captured selection against already-checked extents.
+        /// Checking and extraction keep the same implied and explicit folders.
+        func selecting(_ selection: ZIPExtractionSelection, check: () throws -> Void) throws -> Self {
+            guard !selection.roots.isEmpty, selection.roots.count <= 1_024 else { throw ZIPArchiveFailure.invalidFolder }
+            let requested = Dictionary(selection.roots.map { ($0.path, $0.kind) }, uniquingKeysWith: { first, _ in first })
+            guard requested.count == selection.roots.count else { throw ZIPArchiveFailure.invalidFolder }
+            let directories = Set(selection.roots.filter { $0.kind == .directory }.map(\.path))
+            var found = Set<String>(), outputFolders = Set<String>(), selected: [ZIPPayloadExtent] = []
+            var logical: UInt64 = 0, packed: UInt64 = 0, files = 0
+            for extent in extents {
+                try check()
+                let record = extent.record
+                let path = record.name.hasSuffix("/") ? String(record.name.dropLast()) : record.name
+                var included = requested[path] != nil
+                var prefix = ""
+                let parts = path.split(separator: "/")
+                for (index, part) in parts.enumerated() {
+                    prefix = prefix.isEmpty ? String(part) : prefix + "/" + part
+                    let kind: ZIPMemberKind = index == parts.count - 1 ? record.kind : .directory
+                    if let expected = requested[prefix] {
+                        guard expected == kind else { throw ZIPArchiveFailure.invalidFolder }
+                        found.insert(prefix)
+                    }
+                    if directories.contains(prefix) { included = true }
+                }
+                if included {
+                    prefix = ""
+                    for part in (record.kind == .directory ? parts[...] : parts.dropLast()) {
+                        prefix = prefix.isEmpty ? String(part) : prefix + "/" + part
+                        outputFolders.insert(prefix)
+                    }
+                    selected.append(extent); logical += record.logical; packed += record.packed
+                    if record.kind == .file { files += 1 }
+                }
+            }
+            guard found.count == requested.count, !selected.isEmpty else { throw ZIPArchiveFailure.invalidFolder }
+            return .init(extents: selected, logical: logical, packed: packed, files: files, folders: outputFolders.count)
+        }
     }
     static func prepare(_ records: [ZIPPayloadRecord], limits: ZIPContentLimits, check: () throws -> Void,
                         read: (UInt64, Int) throws -> Data) throws -> Layout {

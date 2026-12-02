@@ -43,7 +43,7 @@ fn open_rejection(error:&smb2::Error)->Option<Rejection>{
         },_=>None,
     }
 }
-struct End{number:u64,reason:&'static str,rejected:Option<(String,Rejection)>}
+struct End{number:u64,generation:String,reason:&'static str,rejected:Option<Rejection>}
 async fn read(request:Request,conn:Connection,tree:Tree,store:mpsc::Sender<store::Command>,stop:Stop,cancel:Stop)->Result<End,Issue>{
     let number=request.number;
     // The catalog retains SMB wire separators. This high-level Tree API takes
@@ -66,7 +66,7 @@ async fn read(request:Request,conn:Connection,tree:Tree,store:mpsc::Sender<store
         Err(error)=>{
             if let Some(reason)=open_rejection(&error){
                 finish(number,State::Stopped,&store,&stop).await?;
-                return Ok(End{number,reason:"rejected",rejected:Some((generation,reason))});
+                return Ok(End{number,generation,reason:"rejected",rejected:Some(reason)});
             }
             return Err(remote(error));
         },
@@ -77,11 +77,11 @@ async fn read(request:Request,conn:Connection,tree:Tree,store:mpsc::Sender<store
             _=stop.wait()=>return Err(Issue::Stop),
             _=cancel.wait()=>{
                 tokio::time::timeout(Duration::from_secs(2),reader.close()).await.map_err(|_|Issue::Close)?.map_err(|_|Issue::Close)?;
-                finish(number,State::Stopped,&store,&stop).await?;return Ok(End{number,reason:"cancelled",rejected:None});
+                finish(number,State::Stopped,&store,&stop).await?;return Ok(End{number,generation,reason:"cancelled",rejected:None});
             },
             value=operation(reader.next_batch(),&stop)=>value,
         };
-        let entries=match value{Ok(Some(entries))=>entries,Ok(None)=>{finish(number,State::Complete,&store,&stop).await?;return Ok(End{number,reason:"complete",rejected:None});},Err(e)=>return Err(e)};
+        let entries=match value{Ok(Some(entries))=>entries,Ok(None)=>{finish(number,State::Complete,&store,&stop).await?;return Ok(End{number,generation,reason:"complete",rejected:None});},Err(e)=>return Err(e)};
         if entries.len()>700{return Err(Issue::Invalid);}
         let mut rows=Vec::with_capacity(entries.len());
         let mut parent_in_batch=None;
@@ -114,6 +114,7 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
     let transport_stop=tokio::spawn({let conn=conn.clone();let stop=stop.clone();async move{stop.wait().await;conn.mark_dead();}});
     let mut active:Option<(u64,Stop,tokio::task::JoinHandle<Result<End,Issue>>)>=None;
     let mut next:Option<Request>=None;let mut last_number=0u64;let mut page_pending=false;
+    let mut completed_read:Option<(u64,String)>=None;
     let mut download:Option<(mpsc::Sender<super::download_wire::Command>,tokio::task::JoinHandle<Result<super::download_network::End,Issue>>,bool)>=None;
     let mut download_events:Option<mpsc::Receiver<super::download_network::Event>>=None;let mut last_download=0u64;
     let mut edit_sources=super::edit_source::Sources::default();
@@ -131,7 +132,7 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
         let tree=operation(Tree::connect(&mut conn,&hello.share),stop).await?;
         if tree.is_dfs||tree.dfs_origin.is_some(){return Err(Issue::Security);}if tree.encrypt_data{encrypt(&mut conn,&session)?;}
         if mode==wire::Mode::Upload&&!conn.should_encrypt(){return Err(Issue::Security);}
-        output.event(if conn.should_encrypt(){"connected encrypted"}else{"connected signed"}).await?;
+        output.event(if conn.should_encrypt(){"connected encrypted share-capacity-v1"}else{"connected signed share-capacity-v1"}).await?;
         loop{
             if active.is_none(){if let Some(request)=next.take(){
                 let cancel=Stop::new();let number=request.number;
@@ -261,9 +262,14 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
                     // A completed JoinHandle must be taken even on error: it
                     // cannot be polled a second time by whole-session drain.
                     active=None;let ended=result.map_err(|_|Issue::Remote)??;
-                    if let Some((generation,reason))=ended.rejected{
-                        output.event(&format!("rejected {} {generation} {}",ended.number,reason.name())).await?;
-                    }else{output.event(&format!("idle {} {}",ended.number,ended.reason)).await?;}
+                    if let Some(reason)=ended.rejected{
+                        output.event(&format!("rejected {} {} {}",ended.number,ended.generation,reason.name())).await?;
+                    }else{
+                        if ended.number==last_number&&ended.reason=="complete"{
+                            completed_read=Some((ended.number,ended.generation));
+                        }
+                        output.event(&format!("idle {} {}",ended.number,ended.reason)).await?;
+                    }
                 },
                 command=commands.recv()=>{
                     let command=command.ok_or(Issue::IPC)?;
@@ -271,6 +277,17 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
                     if action.is_some()&&!matches!(&command,wire::Command::Action(action_wire::Command::Begin{..})){return Err(Issue::Invalid);}
                     if edit.is_some()&&!matches!(&command,wire::Command::Edit(_)){return Err(Issue::Invalid);}
                     match command{
+                    wire::Command::ShareCapacity{request,number,generation}=>{
+                        if folder.is_some()||download.is_some()||upload.is_some()||active.is_some()||next.is_some()
+                            ||page_pending||completed_read.as_ref()!=Some(&(number,generation)){return Err(Issue::Invalid);}
+                        let result=tokio::select!{biased;
+                            _=stop.wait()=>return Err(Issue::Stop),
+                            value=tokio::time::timeout(Duration::from_secs(6),tree.read_share_capacity(&conn))=>
+                                value.map_err(|_|Issue::Deadline)?.map_err(remote)?,
+                        };
+                        let fields=result.map_or_else(||"-".to_owned(),|space|format!("{} {}",space.available_bytes,space.total_bytes));
+                        output.event(&format!("shareCapacity {request} {number} {fields}")).await?;
+                    },
                     wire::Command::SizeFolder(selection)=>{
                         if folder.is_some()||download.is_some()||upload.is_some()
                             ||active.is_some()||next.is_some()||page_pending||selection.number!=last_number{return Err(Issue::Invalid);}
@@ -478,6 +495,7 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
                     wire::Command::Read{number,generation,path}=>{
                         if download.is_some()||folder.is_some()||upload.is_some(){return Err(Issue::Invalid);}
                         if Some(number)!=last_number.checked_add(1)||next.is_some(){return Err(Issue::Invalid);}
+                        completed_read=None;
                         last_number=number;next=Some(Request{number,generation,path});
                         if let Some((_,cancel,_))=active.as_ref(){cancel.set();}
                     },
@@ -542,7 +560,8 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
     use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::{TcpListener,TcpStream}};
     async fn receive(socket:&mut TcpStream)->Vec<u8>{
         let n=socket.read_u32().await.unwrap()as usize;assert!((64..=common::FRAME_CAP).contains(&n));
-        let mut bytes=vec![0;n];socket.read_exact(&mut bytes).await.unwrap();assert!(common::permitted_frame(&bytes));bytes
+        let mut bytes=vec![0;n];socket.read_exact(&mut bytes).await.unwrap();
+        assert!(common::permitted_frame(&bytes)||smb2::client::tree::permits_share_capacity_query(&bytes));bytes
     }
     async fn send(socket:&mut TcpStream,bytes:&[u8]){socket.write_u32(bytes.len()as u32).await.unwrap();socket.write_all(bytes).await.unwrap();}
     fn header(request:&[u8],length:usize)->Vec<u8>{
@@ -590,6 +609,84 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
     }
     fn status_reply(request:&[u8],status:u32)->Vec<u8>{
         let mut response=header(request,72);response[8..12].copy_from_slice(&status.to_le_bytes());response[64]=9;response
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn share_capacity_closes_the_exact_root_handle_before_returning_a_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = receive(&mut socket).await;
+            send(&mut socket, &negotiation(&request)).await;
+            let request = receive(&mut socket).await;
+            assert_eq!(request[12], 3);
+            let mut response = header(&request, 80);
+            response[36] = 7;
+            response[64] = 16;
+            response[66] = 1;
+            signed(&mut socket, &request, response).await;
+
+            for attempt in 0u8..4 {
+                let request = receive(&mut socket).await;
+                assert_eq!(request[12], 5);
+                assert_eq!(request[110..112], [0, 0], "The open is for the share root");
+                let mut response = header(&request, 152);
+                response[64] = 89;
+                response[68] = 1;
+                response[120] = 16;
+                response[128] = 11;
+                response[136] = 12 + attempt;
+                let file_id = response[128..144].to_vec();
+                signed(&mut socket, &request, response).await;
+
+                let request = receive(&mut socket).await;
+                assert!(smb2::client::tree::permits_share_capacity_query(&request));
+                assert_eq!(request[88..104], file_id);
+                let response = if attempt == 1 {
+                    status_reply(&request, 0xc000000d)
+                } else {
+                    let mut response = header(&request, 96);
+                    response[64] = 9;
+                    response[66] = 72;
+                    response[68] = 24;
+                    let total = if attempt == 2 { i64::MAX } else { 64 };
+                    response[72..80].copy_from_slice(&total.to_le_bytes());
+                    response[80..88].copy_from_slice(&16i64.to_le_bytes());
+                    response[88..92].copy_from_slice(&8u32.to_le_bytes());
+                    response[92..96].copy_from_slice(&512u32.to_le_bytes());
+                    response
+                };
+                signed(&mut socket, &request, response).await;
+
+                let request = receive(&mut socket).await;
+                assert_eq!(request[12], 6);
+                assert_eq!(request[72..88], file_id);
+                let mut response = header(&request, 124);
+                response[64] = if attempt == 3 { 0 } else { 60 };
+                signed(&mut socket, &request, response).await;
+            }
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+        });
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let mut conn = connection(port).await;
+            let tree = Tree::connect(&mut conn, "Shared").await.unwrap();
+            let space = tree.read_share_capacity(&conn).await.unwrap().unwrap();
+            assert_eq!((space.total_bytes, space.available_bytes), (262144, 65536));
+            assert!(tree.read_share_capacity(&conn).await.unwrap().is_none());
+            assert!(tree.read_share_capacity(&conn).await.unwrap().is_none());
+            assert!(!conn.is_disconnected());
+            assert!(tree.read_share_capacity(&conn).await.is_err());
+            assert!(conn.is_disconnected());
+            let counts = conn.b10_command_counts();
+            assert_eq!((counts[5], counts[16], counts[6]), (4, 4, 4));
+            assert_eq!((counts[8], counts[9], counts[17]), (0, 0, 0));
+            assert_eq!(conn.qualification_stop_and_join().await.unwrap(), 4);
+            drop(conn);
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
     async fn open_failure_peer(listener:TcpListener,statuses:Vec<u32>,query_failure:bool){
         let(mut socket,_)=listener.accept().await.unwrap();let request=receive(&mut socket).await;send(&mut socket,&negotiation(&request)).await;
@@ -643,7 +740,7 @@ pub async fn execute_policy(hello:&wire::Hello,credentials:wire::Credentials,out
             let ended=read(request,conn.clone(),tree.clone(),owner.commands.clone(),stop.clone(),Stop::new()).await.unwrap();
             if number<=5{
                 let expected=if number==1{Rejection::Denied}else if number==5{Rejection::Unavailable}else{Rejection::Missing};
-                assert_eq!(ended.rejected,Some((generation,expected)));assert_eq!(ended.reason,"rejected");
+                assert_eq!(ended.generation,generation);assert_eq!(ended.rejected,Some(expected));assert_eq!(ended.reason,"rejected");
             }else{assert!(ended.rejected.is_none());assert_eq!(ended.reason,"complete");}
         }
         let counts=conn.b10_command_counts();assert_eq!(counts[5],6);assert_eq!(counts[6],1);assert_eq!(counts[14],1);

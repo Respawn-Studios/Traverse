@@ -22,6 +22,7 @@ enum FolderDefaultFailure: Error, Sendable {
 /// Actual AppStorageLocations independently selects the private namespace.
 enum FolderDefaultIdentityPolicy {
     static let previewIdentifier = DevelopmentReviewProfile.identifier
+    static let systemFinderURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app", isDirectory: true)
     static var distributionBuild: Bool {
         #if MAC_EXPLORER_DISTRIBUTION
         true
@@ -54,7 +55,7 @@ enum FolderDefaultIdentityPolicy {
         // Finder is a system application with its own historical package type.
         // Do not broaden this exception to other bundles or Finder copies.
         return type == "FNDR" && identifier == "com.apple.finder"
-            && url.path == "/System/Library/CoreServices/Finder.app"
+            && url.path == systemFinderURL.path
     }
     static func previewCase(identifier: String, info: [String: Any], applicationParent: URL) throws -> String? {
         guard identifier == FolderDefaultFeature.shippingBundleIdentifier || identifier == previewIdentifier else { return nil }

@@ -5,6 +5,16 @@ import LocalStorage
 
 @MainActor
 final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSSearchFieldDelegate {
+    struct CloudSelection {
+        let allowsFolder: @MainActor (URL) -> Bool
+        let chooseWithSystem: @MainActor (NSWindow, URL?, Bool) async -> FolderAccessChoice?
+        var nicknameRow: NSView? = nil
+    }
+
+    private let heading: String
+    private let cloudSelection: CloudSelection?
+    private(set) var systemCloudChoice: FolderAccessChoice?
+    var remembersFolder: Bool { remember.isEnabled && remember.state == .on }
     let model: AnalysisFolderPickerModel
     private let settings: BrowserSettings
     private var style: AnalysisFolderPickerStyle
@@ -51,14 +61,18 @@ final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate
     #endif
 
     init(model: AnalysisFolderPickerModel, settings: BrowserSettings, style: AnalysisFolderPickerStyle,
-         title: String = "Choose a Folder to Analyze") {
+         title: String = "Choose a Folder to Analyze", cloudSelection: CloudSelection? = nil, rememberChoice: Bool = false) {
         self.model = model; self.settings = settings; self.style = style == .columns ? .columns : .explorer
+        heading = cloudSelection == nil ? "Choose a folder to analyze" : title
+        self.cloudSelection = cloudSelection
         let panel = AnalysisPickerPanel(contentRect: NSRect(x: 0, y: 0, width: 880, height: 540),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = title
         panel.minSize = NSSize(width: 740, height: 460); panel.isReleasedWhenClosed = false
         panel.tabbingMode = .disallowed
         super.init(window: panel); panel.delegate = self
+        remember.state = rememberChoice ? .on : .off
+        if cloudSelection?.nicknameRow != nil { cancelButton.title = "Back" }
         panel.locate = { [weak self] in
             guard let self else { return }
             self.window?.makeFirstResponder(self.pathField); self.pathField.selectText(nil)
@@ -139,7 +153,7 @@ final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate
         layoutControl.target = self; layoutControl.action = #selector(layoutChanged)
         layoutControl.setAccessibilityIdentifier("analysis-picker-layout")
         let spacer = NSView(); spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let header = stack([label("Choose a folder to analyze", size: 15), spacer, layoutControl], orientation: .horizontal)
+        let header = stack([label(heading, size: 15), spacer, layoutControl], orientation: .horizontal)
         let sidebar = NSStackView(); sidebar.orientation = .vertical; sidebar.alignment = .leading; sidebar.spacing = 3
         sidebar.widthAnchor.constraint(equalToConstant: 144).isActive = true
         func location(_ name: String, symbol: String, target: BrowserLocation) {
@@ -175,12 +189,18 @@ final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate
         cancelButton.target = self; cancelButton.action = #selector(cancelPressed)
         cancelButton.keyEquivalent = "\u{1b}"; cancelButton.bezelStyle = .rounded
         remember.isEnabled = model.access.canRememberFolders
-        let grant = AnalysisPickerButton("Grant Access…") { [weak self] in self?.chooseSystem() }
+        let grant = AnalysisPickerButton(cloudSelection == nil ? "Grant Access…" : "Use System Picker…") { [weak self] in
+            self?.chooseSystem()
+        }
         let footer = stack([selectedPath, grant, cancelButton, chooseButton], orientation: .horizontal)
         state.font = .systemFont(ofSize: 12); state.textColor = .secondaryLabelColor
-        let disclaimer = NSTextField(wrappingLabelWithString: "Metadata only. Choosing a path here does not grant access; the system picker remains available. Remembering is explicit and local.")
+        let disclaimer = NSTextField(wrappingLabelWithString: cloudSelection == nil
+            ? "Metadata only. Choosing a path here does not grant access; the system picker remains available. Remembering is explicit and local."
+            : "Browse available folders without downloading file contents. Use the system picker if you need to grant access.")
         disclaimer.font = .systemFont(ofSize: 11); disclaimer.textColor = .secondaryLabelColor
-        let body = stack([header, navigation, browser, state, remember, footer, disclaimer], orientation: .vertical, spacing: 10)
+        let nickname = cloudSelection?.nicknameRow.map { [$0] } ?? []
+        let body = stack([header, navigation, browser, state] + nickname + [remember, footer, disclaimer],
+            orientation: .vertical, spacing: 10)
         pin(body, inside: content, inset: 16)
         for view in [header, navigation, browser, state, footer, disclaimer] { view.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true }
         contentHost.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -201,7 +221,7 @@ final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate
         up.isEnabled = model.location.parent != nil
         layoutControl.selectedSegment = style == .columns ? 1 : 0
         let target = model.confirmationURL
-        chooseButton.isEnabled = target != nil && !hasUnsubmittedPath
+        chooseButton.isEnabled = target.map { cloudSelection?.allowsFolder($0) != false } == true && !hasUnsubmittedPath
         selectedPath.stringValue = "Selected: " + (target?.path ?? "Choose an available folder")
         selectedPath.toolTip = target?.path
         chooseButton.setAccessibilityLabel(target.map { "Choose folder \($0.path)" } ?? "Choose Folder")
@@ -258,11 +278,15 @@ final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate
     @objc private func goBack() { hasUnsubmittedPath = false; cancelCompletion(); window?.makeFirstResponder(nil); model.goBack() }
     @objc private func goForward() { hasUnsubmittedPath = false; cancelCompletion(); window?.makeFirstResponder(nil); model.goForward() }
     @objc private func goUp() { hasUnsubmittedPath = false; cancelCompletion(); window?.makeFirstResponder(nil); model.goUp() }
-    @objc private func confirm() { guard !hasUnsubmittedPath, let url = model.confirmationURL else { return }; finish(url) }
+    @objc private func confirm() {
+        guard !hasUnsubmittedPath, let url = model.confirmationURL, cloudSelection?.allowsFolder(url) != false else { return }
+        finish(url)
+    }
     @objc private func cancelPressed() { cancel() }
     @objc private func layoutChanged() {
         style = layoutControl.selectedSegment == 1 ? .columns : .explorer
-        settings.analysisFolderPicker = style; cancelCompletion(); render()
+        if cloudSelection == nil { settings.analysisFolderPicker = style }
+        cancelCompletion(); render()
     }
 
     private func chooseSystem() {
@@ -270,9 +294,14 @@ final class AnalysisFolderPickerController: NSWindowController, NSWindowDelegate
         cancelCompletion()
         nativeTask = Task { [weak self] in
             guard let self else { return }
-            let choice = await self.model.access.chooseFolder(in: window,
-                initialDirectory: self.model.confirmationURL ?? self.model.location.directoryURL,
-                remember: self.remember.state == .on)
+            let directory = self.model.confirmationURL ?? self.model.location.directoryURL
+            let choice: FolderAccessChoice?
+            if let cloudSelection = self.cloudSelection {
+                choice = await cloudSelection.chooseWithSystem(window, directory, self.remembersFolder)
+                self.systemCloudChoice = choice
+            } else {
+                choice = await self.model.access.chooseFolder(in: window, initialDirectory: directory, remember: self.remembersFolder)
+            }
             self.nativeTask = nil
             if self.cancellationRequested { self.finish(nil) }
             else if let choice { self.finish(choice.selection.url) }
@@ -472,8 +501,9 @@ final class AnalysisPickerTable: NSObject, NSTableViewDataSource, NSTableViewDel
         guard entries.indices.contains(row) else { return nil }
         let entry = entries[row], id = tableColumn?.identifier.rawValue ?? "name"
         if id == "name" {
-            let image = NSImageView(image: NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil) ?? NSImage())
-            image.contentTintColor = .systemYellow; image.imageScaling = .scaleProportionallyDown
+            let image = NSImageView(image: BrowserCellSymbols.image(.directory) ?? NSImage())
+            image.contentTintColor = FileOpeningSymbol.tint(.ordinary, directory: true)
+            image.imageScaling = .scaleProportionallyDown
             image.widthAnchor.constraint(equalToConstant: 18).isActive = true
             image.heightAnchor.constraint(equalToConstant: 16).isActive = true
             let name = label(entry.name); name.lineBreakMode = .byTruncatingMiddle

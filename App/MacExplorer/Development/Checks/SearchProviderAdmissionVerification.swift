@@ -43,6 +43,8 @@ import ExplorerCore
             for (index, location) in remote.enumerated() {
                 checkpoint = "remote-show-\(index)"; current.navigate(to: location)
                 try require(current.isRemoteLocation && current.smbTabs.isEmpty && current.sftpTabs.isEmpty)
+                try require(current.statusContext.stringValue == (index == 0 ? "SMB" : "SFTP") + " · Disconnected"
+                    && controller.workspace.footerHeight?.constant == current.statusFooterHeight(showsOperation: false))
                 search.show(); try require(!search.hasActiveSession && !search.isShowingResults)
                 checks.append("Remote Show refuses without a connection")
                 for source in [PrivateNameSources.files, .saved, .both] {

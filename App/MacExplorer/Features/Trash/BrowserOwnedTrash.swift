@@ -1,6 +1,6 @@
 import AppKit
-import FileOperations
-import LocalStorage
+@_spi(ApplicationOwnership) import FileOperations
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// One tool owner per browser. Passive history inspection, modal consent and
 /// mutation retain their existing coordinator/access lifetimes independently.
@@ -13,7 +13,15 @@ final class BrowserOwnedTrash {
     private var nextCursor: UUID?
     private var generation = UUID()
     private var inspection: Task<Void, Never>?
+    private var homeInspection: Task<Void, Never>?
+    private var homeReveal: Task<Void, Never>?
+    private var recordedLocationLookup: Task<Void, Never>?
+    private var homeGeneration = UUID()
+    private let homeWatchID = UUID()
+    private var reloadHomeAfterDrain = false
+    private var nextAutomaticHomeCheck: ContinuousClock.Instant?
     private var deletionPreparation: Task<Void, Never>?
+    private var restoreNamePrompt: Task<Void, Never>?
     private var actionPending = false
     private var metadataUsable = false
     private var failedGroupID: UUID?
@@ -24,16 +32,45 @@ final class BrowserOwnedTrash {
         guard OwnedTrashFeature.browseReady, let browser, !browser.isBrowserSuspended, !browser.isReadOnlyFileSession,
               browser.recoverableFileOperations != nil else { return }
         if tool == nil {
-            let tool = OwnedTrashWindow(settings: browser.settings)
-            tool.onRefresh = { [weak self] in self?.refresh() }
+            let tool = OwnedTrashWindow(settings: browser.settings, startsAtHome: !browser.isVerificationSession)
+            tool.onRefresh = { [weak self, weak tool] in
+                guard let self, let tool else { return }
+                self.browser?.refreshTrashIndicator(afterChange: true)
+                if tool.isShowingHome { refreshHome() }
+                else { refresh() }
+            }
+            tool.onOpenHomeTrash = { [weak self] in self?.openHomeTrashInFinder() ?? false }
+            tool.onReviewHomeAccess = { [weak browser] in
+                guard let browser, !browser.isBrowserSuspended, !browser.isVerificationSession else { return false }
+                return browser.folderAccess.openFullDiskAccessSettings()
+            }
+            tool.onHomeItemAction = { [weak self] item, context, action in self?.actOnHomeItem(item, context: context, action: action) }
+            tool.onHomeSectionChanged = { [weak self] showing in
+                if showing { self?.refreshHome() }
+                else {
+                    self?.hideHome()
+                    self?.refresh()
+                }
+            }
+            tool.onHomeActivated = { [weak self] in
+                guard let self, let next = nextAutomaticHomeCheck, ContinuousClock.now >= next else { return }
+                refreshHome(keepingVisibleRows: true)
+            }
             tool.onLoadMore = { [weak self] in self?.refresh(loadMore: true) }
-            tool.onRestore = { [weak self] in self?.restore($0) }
+            tool.onRestore = { [weak self] in self?.restore($0, entryID: $1) }
+            tool.onRestoreAs = { [weak self] in self?.promptForRestoreName($0, entryID: $1) }
+            tool.onCheckRestore = { [weak self] in self?.checkRestore(groupID: $0) }
             tool.onDelete = { [weak self] in self?.prepareDelete($0) }
             tool.onReview = { [weak self] in self?.review($0) }
+            tool.onOpenOriginalFolder = { [weak self] in self?.openRecordedLocation($0, entryID: $1, location: .originalFolder) }
+            tool.onRevealTrashedItem = { [weak self] in self?.openRecordedLocation($0, entryID: $1, location: .trashedItem) }
             tool.onClose = { [weak self] in self?.didClose() }
             self.tool = tool
         }
+        browser.refreshTrashIndicator()
+        updateHomeTrashStatus()
         tool?.present(relativeTo: browser.view.window)
+        if tool?.isShowingHome == true { refreshHome(); return }
         if deletionPreparation != nil { return }
         if actionPending {
             tool?.setBusy(true, message: "The operation on this group is still finishing.", locksSelection: true)
@@ -41,17 +78,149 @@ final class BrowserOwnedTrash {
         }
         refresh()
     }
+    @discardableResult func openHomeTrashInFinder() -> Bool {
+        guard TrashIndicator.isAvailable, let browser, !browser.isVerificationSession, !browser.isBrowserSuspended else { return false }
+        return NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: URL.trashDirectory.path)
+    }
+    func updateHomeTrashStatus() {
+        if let browser { tool?.showHomeTrashStatus(browser.operationCoordinator.trashIndicator.status) }
+    }
     func close() {
         if tool?.isOpen == true { tool?.close() }
         else { didClose() }
     }
     private func didClose() {
         generation = UUID()
-        inspection?.cancel(); deletionPreparation?.cancel()
+        hideHome()
+        inspection?.cancel(); deletionPreparation?.cancel(); recordedLocationLookup?.cancel()
+        restoreNamePrompt?.cancel()
         inspection = nil; deletionPreparation = nil
         groups = []; nextCursor = nil; listedEngine = nil; metadataUsable = false; failedGroupID = nil
         // A mutation belongs to browser.operationTask and continues to retain
         // its actual worker/access through completion, even if this tool closes.
+    }
+    private func hideHome() {
+        browser?.operationCoordinator.trashIndicator.setHomeListingVisible(false, owner: homeWatchID)
+        homeGeneration = UUID()
+        reloadHomeAfterDrain = false
+        nextAutomaticHomeCheck = nil
+        homeInspection?.cancel()
+        homeReveal?.cancel()
+        tool?.showHomeContents(nil, message: "")
+    }
+    func homeContentsDidChange() {
+        guard tool?.isOpen == true, tool?.isShowingHome == true else { return }
+        homeGeneration = UUID()
+        homeReveal?.cancel()
+        if let homeInspection {
+            reloadHomeAfterDrain = true
+            homeInspection.cancel()
+        } else { refreshHome(keepingVisibleRows: true) }
+    }
+    private func actOnHomeItem(_ item: NativeTrashContents.Item, context: OwnedTrashWindow.HomeRevealContext,
+        action: OwnedTrashWindow.HomeItemAction) {
+        guard homeReveal == nil, let browser, !browser.isVerificationSession, !browser.isBrowserSuspended,
+              let tool, tool.acceptsHomeReveal(context), !actionPending else { return }
+        let coordinator = browser.operationCoordinator
+        guard let lease = coordinator.beginInspection() else {
+            tool.setHomeRevealNotice("Finish the current file operation, then try again.")
+            return
+        }
+        tool.setHomeRevealNotice(nil)
+        let engine = browser.recoverableFileOperations
+        homeReveal = Task { [weak self, weak tool, fileSystem = browser.fileSystem] in
+            defer {
+                coordinator.finishInspection(lease)
+                self?.homeReveal = nil
+            }
+            guard let self, let tool else { return }
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && self.tool === tool && tool.acceptsHomeReveal(context)
+                    && self.browser?.isBrowserSuspended == false
+            }
+            do {
+                switch action {
+                case .reveal:
+                    let location = try await fileSystem.finderURL(forHomeTrashItem: item)
+                    guard isCurrent() else { return }
+                    NSWorkspace.shared.activateFileViewerSelecting([location])
+                case .findRecordedItem:
+                    guard let engine else { throw FileOperationFailure.unavailable }
+                    let selection = try await fileSystem.checkedHomeTrashLocation(for: item)
+                    guard isCurrent(), self.browser?.recoverableFileOperations === engine else { return }
+                    let match = try await engine.findRecentOwnedTrashItem(matching: selection)
+                    guard isCurrent(), self.browser?.recoverableFileOperations === engine else { return }
+                    guard let match else {
+                        tool.setHomeRevealNotice("No matching item was found in recent Traverse Trash history.")
+                        return
+                    }
+                    self.inspection?.cancel()
+                    self.inspection = nil
+                    self.generation = UUID()
+                    self.groups = match.groups
+                    self.nextCursor = match.nextCursor
+                    self.listedEngine = engine
+                    self.metadataUsable = true
+                    self.hideHome()
+                    self.render(message: "Found the selected item in Traverse Trash history.", busy: false)
+                    tool.showRecordedItem(groupID: match.groupID, entryID: match.entryID)
+                }
+            } catch {
+                guard isCurrent() else { return }
+                let message = (error as? FileOperationFailure) == .sourceChanged || error is LocalStorageError
+                    ? "That Home Trash item could not be checked. Refresh the list and try again."
+                    : "Traverse couldn’t check its Trash history. Try again after the current operation finishes."
+                tool.setHomeRevealNotice(message)
+            }
+        }
+    }
+    private func refreshHome(keepingVisibleRows: Bool = false) {
+        guard TrashIndicator.isAvailable, let browser, !browser.isVerificationSession, !browser.isBrowserSuspended,
+              let tool, tool.isOpen && tool.isShowingHome else { return }
+        browser.operationCoordinator.trashIndicator.setHomeListingVisible(true, owner: homeWatchID)
+        if homeInspection != nil {
+            if homeInspection?.isCancelled == true { reloadHomeAfterDrain = true }
+            return
+        }
+        let coordinator = browser.operationCoordinator
+        guard let lease = coordinator.beginInspection() else {
+            if keepingVisibleRows { tool.deferHomeRefresh() }
+            else { tool.showHomeContents(nil, message: "Finish the current file operation, then refresh Home Trash.") }
+            return
+        }
+        let expected = homeGeneration
+        if keepingVisibleRows { tool.beginHomeRefresh() }
+        else { tool.showHomeContents(nil, message: "Checking Home Trash…", loading: true) }
+        homeInspection = Task { [weak self, weak tool, fileSystem = browser.fileSystem] in
+            let observation: Result<NativeTrashContents, Error>
+            do { observation = .success(try await fileSystem.readHomeTrashContents()) }
+            catch { observation = .failure(error) }
+            coordinator.finishInspection(lease)
+            guard let self else { return }
+            homeInspection = nil
+            if !Task.isCancelled, homeGeneration == expected, self.tool === tool, tool?.isOpen == true,
+               tool?.isShowingHome == true, self.browser?.isBrowserSuspended == false {
+                switch observation {
+                case .success(let contents):
+                    let count = contents.items.count
+                    let message = if !contents.isComplete { "Showing \(count.formatted()) observed items. Open in Finder to see more." }
+                        else if count == 0 { "Home Trash is empty." }
+                        else { "\(count.formatted()) \(count == 1 ? "item" : "items")" }
+                    tool?.showHomeContents(contents, message: message)
+                case .failure(let error):
+                    let denied = (error as? FileOperationFailure) == .accessDenied
+                        || FolderAccessDiagnostic.describe(error).kind == .deniedCauseUnknown
+                    let message = denied ? "Access to Home Trash was denied. You can use Finder or review macOS privacy settings."
+                        : "Home Trash could not be read. Try refreshing or opening it in Finder."
+                    tool?.showHomeContents(nil, message: message, reviewAccess: denied)
+                }
+                nextAutomaticHomeCheck = .now + .seconds(3)
+            }
+            if reloadHomeAfterDrain {
+                reloadHomeAfterDrain = false
+                refreshHome(keepingVisibleRows: true)
+            }
+        }
     }
     private func current(_ expected: UUID, engine: RecoverableFileOperations) -> Bool {
         generation == expected && tool?.isOpen == true && browser?.isBrowserSuspended == false
@@ -124,21 +293,28 @@ final class BrowserOwnedTrash {
     private static func presentation(_ group: OwnedTrashGroup, actionsEnabled: Bool) -> OwnedTrashGroupPresentation {
         .init(id: group.id, createdAt: group.createdAt, entries: group.entries.map {
             .init(id: $0.id, originalURL: $0.originalURL, isDirectory: $0.isDirectory,
-                recordedByteCount: $0.recordedByteCount, stateTitle: stateTitle($0.state))
+                recordedByteCount: $0.recordedByteCount, stateTitle: stateTitle($0), isRetained: $0.state == .retained)
         }, canRestore: actionsEnabled && OwnedTrashFeature.permitsRestore(group),
+        canRestoreSelected: actionsEnabled && OwnedTrashFeature.singleItemRestoreAvailable && group.canRestoreSelectedEntry,
+        canCheckRestore: actionsEnabled && OwnedTrashFeature.singleItemRestoreAvailable && group.canCheckRestoreOutcome,
         canDelete: actionsEnabled && OwnedTrashFeature.permitsDelete(group),
         needsReview: group.reviewRequired,
-        explanation: group.reviewRequired
-            ? "This group needs review. Its recorded outcomes are shown above; no additional item has been changed by opening this window."
+        explanation: group.canCheckRestoreOutcome
+            ? "Traverse couldn’t confirm this item’s restore. Check Restore Outcome looks for the recorded item in both folders."
+            : group.reviewRequired
+                ? "This group needs review. The result of each item is shown above."
             : group.confirmedDeletionCount == group.entries.count
                 ? "These recorded items were permanently deleted. This group can no longer be restored."
                 : !group.canRestoreWholeGroup && !group.canDeleteWholeGroup
                     ? "This recorded group is for review only. Restore and permanent Delete are unavailable here."
-                : "Restore returns this entire group to its original folders. An occupied name or changed item stops the action for review.")
+                : "Restore returns items to their original folders and keeps any existing file in place.",
+        canOpenOriginalFolder: actionsEnabled)
     }
-    private static func stateTitle(_ state: OwnedTrashEntryState) -> String {
-        switch state {
+    private static func stateTitle(_ entry: OwnedTrashEntry) -> String {
+        switch entry.state {
         case .retained: "Moved to Trash"
+        case .restored: entry.restoreDestinationURL.map { "Restored as \($0.lastPathComponent)" } ?? "Restored"
+        case .restoreUnconfirmed: "Restore needs checking"
         case .deleteIntent, .uncertain: "Needs review"
         case .deleteConfirmed: "Permanently deleted"
         }
@@ -153,34 +329,187 @@ final class BrowserOwnedTrash {
         if let id { browser.openOperationRecovery(recordID: id) }
         else { browser.showOperationRecovery(nil) }
     }
-    private func restore(_ id: UUID) {
+
+    private func openRecordedLocation(_ id: UUID, entryID: Int, location: OwnedTrashWindow.RecordedLocation) {
+        guard recordedLocationLookup == nil, !actionPending, metadataUsable, let browser, !browser.isBrowserSuspended,
+              let tool, let engine = browser.recoverableFileOperations, engine === listedEngine,
+              let entry = groups.first(where: { $0.id == id })?.entries.first(where: { $0.id == entryID })
+        else { return }
+        guard location == .originalFolder ? browser.canOpenBrowserTab : entry.state == .retained else { return }
+        let url = location == .originalFolder ? entry.originalURL : entry.trashedURL
+        let revision = tool.originalFolderSelectionRevision
+        guard tool.acceptsRecordedLocation(group: id, entryID: entryID, revision: revision, location: location),
+              let permit = browser.operationCoordinator.beginInspection() else { return }
+        let coordinator = browser.operationCoordinator, expected = generation
+        let roots = browser.chosenCloudRoots
+        tool.showRecordedLocationCheck(true, location: location)
+        recordedLocationLookup = Task { [weak self, weak browser, weak tool] in
+            var message: String?
+            defer {
+                coordinator.finishInspection(permit)
+                self?.recordedLocationLookup = nil
+                tool?.showRecordedLocationCheck(false, location: location, message: message)
+            }
+            guard let self, let browser, let tool else { return }
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && current(expected, engine: engine) && self.tool === tool
+                    && tool.acceptsRecordedLocation(group: id, entryID: entryID, revision: revision, location: location)
+            }
+            let access = await browser.accessLifetime(for: [url])
+            defer { withExtendedLifetime(access) {} }
+            guard isCurrent() else { return }
+            let currentRoots = roots + browser.chosenCloudRoots
+            let checked = if location == .originalFolder {
+                try? await engine.checkedOriginalTrashFolder(recordID: id, entryID: entryID, expecting: url, excluding: currentRoots)
+            } else {
+                try? await engine.checkedRecordedTrashItem(recordID: id, entryID: entryID, expecting: url, excluding: currentRoots)
+            }
+            guard isCurrent() else { return }
+            if let checked, !browser.ordinaryOperationRequiresFinder([checked]) {
+                if location == .trashedItem {
+                    NSWorkspace.shared.activateFileViewerSelecting([checked])
+                    return
+                }
+                if browser.openNewTab(at: .directory(checked)) {
+                    message = "The original folder opened in a new tab."
+                    browser.viewIfLoaded?.window?.makeKeyAndOrderFront(nil)
+                    return
+                }
+            }
+            if location == .trashedItem {
+                message = "Traverse couldn’t confirm the recorded Trash item. It may have been restored, emptied, or replaced."
+            } else {
+                message = "Traverse couldn’t verify and open the original folder. It may have moved or become unavailable."
+            }
+        }
+    }
+    private func promptForRestoreName(_ id: UUID, entryID: Int) {
+        guard restoreNamePrompt == nil, !actionPending, metadataUsable,
+              let browser, !browser.isBrowserSuspended, !browser.isReadOnlyFileSession, browser.canRunExclusiveFileCommand,
+              let engine = browser.recoverableFileOperations, engine === listedEngine,
+              let tool, !tool.isBusy, let window = tool.window, window.isKeyWindow, window.attachedSheet == nil,
+              let group = groups.first(where: { $0.id == id }), OwnedTrashFeature.permitsRestore(group),
+              OwnedTrashFeature.singleItemRestoreAvailable, group.canRestoreSelectedEntry,
+              let entry = group.entries.first(where: { $0.id == entryID && $0.state == .retained }) else { return }
+        let expected = generation, revision = tool.originalFolderSelectionRevision
+        guard tool.stillShowsRestoreSelection(group: id, entryID: entryID, revision: revision) else { return }
+        let original = entry.originalURL.lastPathComponent as NSString
+        let stem = entry.isDirectory ? original as String : original.deletingPathExtension
+        let ext = entry.isDirectory ? "" : original.pathExtension
+        let suggested = stem + " Restored" + (ext.isEmpty ? "" : "." + ext)
+        let initial = OwnedTrashRestorePlan.acceptsAlternateName(suggested, originalName: original as String) ? suggested : ""
+        let sheet = NativeTextInputSheet(title: "Restore As…", confirmTitle: "Restore",
+            message: "Choose a different name in the original folder. Existing items stay in place.",
+            initial: initial, fieldLabel: "Name") { name in
+            OwnedTrashRestorePlan.acceptsAlternateName(name, originalName: original as String) ? nil : "Enter a different, valid name."
+        }
+        actionPending = true
+        tool.setBusy(true, locksSelection: true)
+        restoreNamePrompt = Task { [weak self, weak tool] in
+            let choice: String?
+            if let self, self.current(expected, engine: engine), self.tool === tool, window.isKeyWindow,
+               window.attachedSheet == nil, tool?.stillShowsRestoreSelection(group: id, entryID: entryID, revision: revision) == true {
+                choice = await sheet.choose(in: window)
+            } else { choice = nil }
+            guard let self else { return }
+            self.restoreNamePrompt = nil
+            self.actionPending = false
+            guard !Task.isCancelled, self.current(expected, engine: engine), let tool, self.tool === tool,
+                  tool.stillShowsRestoreSelection(group: id, entryID: entryID, revision: revision), window.attachedSheet == nil else {
+                if self.tool?.isOpen == true && self.tool?.isShowingHome == false { self.refresh() }
+                return
+            }
+            tool.setBusy(false)
+            if let choice { self.restore(id, entryID: entryID, alternateName: choice) }
+        }
+    }
+
+    private func restore(_ id: UUID, entryID: Int?, alternateName: String? = nil) {
         guard !actionPending, metadataUsable, let browser, !browser.isBrowserSuspended, !browser.isReadOnlyFileSession,
               browser.view.window != nil, browser.view.window?.attachedSheet == nil,
               browser.canRunExclusiveFileCommand, browser.recoverableFileOperations === listedEngine,
               let group = groups.first(where: { $0.id == id }), OwnedTrashFeature.permitsRestore(group),
               (!GeneratedSandboxReview.ownedTrashRequested ||
                   GeneratedSandboxReview.ownedTrashGroupAllowed(group.entries.map(\.originalURL))),
-              let record = group.recoveryRecord else { return }
+              let record = group.recoveryRecord, alternateName == nil || entryID != nil else { return }
+        if let entryID {
+            guard OwnedTrashFeature.singleItemRestoreAvailable, group.canRestoreSelectedEntry,
+                  group.entries.contains(where: { $0.id == entryID && $0.state == .retained }) else { return }
+        }
         actionPending = true
         ApplicationDiagnostics.shared.event(.fileOperation, .requested, context: .init(.ownedTrashRestore))
-        tool?.setBusy(true, message: "Checking and restoring this group…", locksSelection: true)
+        tool?.setBusy(true, message: entryID == nil ? "Checking and restoring this group…" : "Checking and restoring the selected item…",
+                      locksSelection: true)
         browser.startRecoveryOperation(record, rollback: false, presentsResult: false,
-            qaOwnedTrashOriginals: GeneratedSandboxReview.ownedTrashRequested ? group.entries.map(\.originalURL) : nil) { [weak self, weak browser] outcome in
+            qaOwnedTrashOriginals: GeneratedSandboxReview.ownedTrashRequested ? group.entries.map(\.originalURL) : nil,
+            ownedTrashEntryID: entryID, ownedTrashAlternateName: alternateName) { [weak self, weak browser] outcome in
             guard let self else { return }
             self.actionPending = false
-            self.failedGroupID = outcome.result.disposition == .succeeded ? nil : id
+            self.failedGroupID = outcome.result.items.contains { !$0.recoveryURLs.isEmpty } ? id : nil
             if let browser { Self.recordResult(outcome, browser: browser) }
             if OwnedTrashFeature.browseReady {
-                self.refresh(resultMessage: Self.resultMessage(outcome.result, success: "The group was restored to its original folders."))
+                let success = if alternateName != nil { "The item was restored under its new name in the original folder." }
+                    else if entryID != nil { "The item was restored to its original folder." }
+                    else { "The group was restored to its original folders." }
+                let hasNameConflict = outcome.result.items.contains { $0.status == .failed(.conflict) }
+                let message = hasNameConflict && group.canRestoreSelectedEntry && OwnedTrashFeature.singleItemRestoreAvailable
+                    ? "That name is in use. Select the item and choose Restore As… to use a different name."
+                    : Self.resultMessage(outcome.result, success: success)
+                self.refresh(resultMessage: message)
             } else {
                 self.metadataUsable = false
                 self.render(message: "QA stopped after Restore. Review the recorded result and container count.", busy: false, offersReview: true)
             }
         }
-        if browser.operationTask == nil {
+        if browser.operationTask == nil && browser.operationPreparationTask == nil {
             actionPending = false
             metadataUsable = false
-            render(message: "Finish the current file work, then Refresh before restoring this group.", busy: false)
+            render(message: "Finish the current file work, then refresh before restoring.", busy: false)
+        }
+    }
+
+    private func checkRestore(groupID: UUID) {
+        guard metadataUsable, let group = groups.first(where: { $0.id == groupID }),
+              group.canCheckRestoreOutcome, let record = group.recoveryRecord else { return }
+        checkRestore(record, fromTrash: true)
+    }
+
+    func checkRestore(_ record: OperationRecoveryRecord, fromTrash: Bool = false) {
+        guard OwnedTrashFeature.singleItemRestoreAvailable, !actionPending,
+              let entryID = record.selectedTrashRestoreEntryID,
+              let browser, !browser.isBrowserSuspended, browser.canRunExclusiveFileCommand,
+              let engine = browser.recoverableFileOperations,
+              !fromTrash || engine === listedEngine, let permit = browser.operationCoordinator.beginInspection() else { return }
+        actionPending = true
+        let coordinator = browser.operationCoordinator, expected = generation
+        let roots = browser.chosenCloudRoots
+        let recovery = browser.recoveryWindow
+        if fromTrash { tool?.setBusy(true, message: "Checking the recorded item…", locksSelection: true) }
+        else { recovery?.showTrashRestoreCheck("Checking the recorded item…") }
+        Task { [weak self, weak browser, weak recovery] in
+            let message: String
+            var didSettle = false
+            do {
+                let location = try await engine.checkOwnedTrashRestore(recordID: record.id, entryID: entryID,
+                    chosenCloudRoots: roots + (browser?.chosenCloudRoots ?? []))
+                didSettle = location != .unconfirmed
+                message = switch location {
+                case .restored: "The recorded item is in its original folder."
+                case .stillInTrash: "The recorded item is still in Trash. You can choose Restore again."
+                case .stillInTrashWithNameConflict: "The recorded item is still in Trash. That name is in use. Choose Restore As… to keep both items."
+                case .unconfirmed: "Traverse couldn’t verify the item in either location. Both locations have been kept for review."
+                }
+            } catch {
+                message = (error as? FileOperationFailure)?.userMessage ?? "The restore outcome could not be checked."
+            }
+            coordinator.finishInspection(permit)
+            guard let self else { return }
+            self.actionPending = false
+            guard let browser, !browser.isBrowserSuspended, browser.recoverableFileOperations === engine else { return }
+            if didSettle && self.failedGroupID == record.id { self.failedGroupID = nil }
+            if self.current(expected, engine: engine) { self.refresh(resultMessage: message) }
+            if recovery?.selectedRecordID == record.id { recovery?.showTrashRestoreCheck(message) }
+            browser.inspectOperationRecovery()
         }
     }
     private func prepareDelete(_ id: UUID) {
@@ -275,6 +604,7 @@ final class BrowserOwnedTrash {
                 }
             }
             browser.completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit, presentsResult: false)
+            browser.noteTrashContentsChanged()
             Self.recordResult(outcome, browser: browser)
             guard let self else { return }
             self.actionPending = false

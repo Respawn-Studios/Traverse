@@ -35,6 +35,150 @@ from build_architecture import ARCHITECTURES, host, named
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / ".build"
 APP = BUILD / "xcode/Build/Products/Debug/Mac Explorer.app"
+NATIVE_OPERATION_CASES = (
+    "drive-browser", "drive-version-download", "drive-version-retention", "drive-version-copy", "drive-workspace-history", "drive-workspace-pdf", "drive-folder-color", "drive-sharing-details", "drive-comments", "drive-media-properties", "drive-file-shortcut", "shared-drives", "shared-drive-trash", "drive-trash", "drive-folder-trash", "drive-pane-move",
+    "drive-folder-download", "drive-folder-pane-copy", "drive-child-folder-drop", "drive-nextcloud-folder-copy", "nextcloud-drive-folder-copy",
+    "drive-onedrive-pane-copy", "drive-onedrive-nested-pane-copy", "onedrive-drive-pane-copy", "onedrive-drive-nested-pane-copy",
+    "disk-image-create", "disk-image-create-mbr", "disk-image-create-4kn", "disk-image-create-files",
+    "disk-image-create-fat32-4kn", "disk-image-create-fat16-files", "disk-image-create-exfat-files",
+    "disk-image-create-exfat-4kn", "disk-image-create-efi-files", "disk-image-create-udif-files",
+    "disk-image-create-hfs", "disk-image-create-apfs", "disk-image-create-apfs-allocation", "disk-image-create-apfs-pair",
+    "disk-image-create-two-apfs", "disk-image-create-apfs-fat32",
+    "disk-image-create-hfs-files", "disk-image-create-ext4-files", "disk-image-copy-ext4-partition",
+    "disk-image-copy-qcow2-partition", "disk-image-copy-mbr-qcow2-partition", "disk-image-copy-fat32-partition-4kn",
+    "disk-image-copy-ntfs-partition", "disk-image-create-apple-map", "disk-image-create-iso-files",
+    "disk-image-rebuild-guid-backup", "disk-image-rebuild-guid-primary", "disk-image-repair-guid-checksum",
+    "disk-image-relocate-guid-backup", "disk-image-rebuild-protective-mbr", "disk-image-rebuild-fat",
+    "disk-image-rebuild-fat-4kn", "disk-image-rebuild-fat32-boot", "disk-image-rebuild-fat32-boot-4kn",
+    "disk-image-rebuild-fat32-information", "disk-image-rebuild-fat32-information-4kn",
+    "disk-image-rebuild-exfat-backup", "disk-image-rebuild-exfat-main", "disk-image-rebuild-exfat-4kn",
+    "disk-image-rename-exfat-volume", "disk-image-rename-exfat-4kn", "disk-image-rename-exfat-vhd",
+    "disk-image-rename-exfat-vhdx", "disk-image-rename-exfat-dmg", "disk-image-rename-fat-volume", "disk-image-rename-fat-4kn",
+    "disk-image-rename-fat-vhdx", "disk-image-rename-ext4-4kn", "disk-image-rename-ext4-dmg", "disk-image-resize-ext4",
+    "disk-image-rename-hfsx-4kn", "disk-image-rename-hfsx-dmg", "disk-image-rename-apfs-volume", "disk-image-rename-apfs-partition",
+    "disk-image-rename-apfs-vhd", "disk-image-rename-apfs-vhdx", "disk-image-rename-apfs-dmg", "disk-image-rename-ntfs-volume", "disk-image-rename-ntfs-partition",
+    "disk-image-rebuild-apfs", "disk-image-rebuild-apple-formatted-apfs", "disk-image-rebuild-hfs",
+    "disk-image-rebuild-ext4", "disk-image-rebuild-ext4-wrapped", "disk-image-grow-guid", "disk-image-shrink-guid",
+    "disk-image-shrink-dmg",
+    "disk-image-grow-apple-map", "disk-image-shrink-apple-map", "disk-image-shrink-apple-map-vhd",
+    "disk-image-shrink-mbr", "disk-image-shrink-mbr-raw", "disk-image-shrink-mbr-vhd", "disk-image-shrink-mbr-vhdx",
+    "disk-image-shrink-mbr-qcow2", "disk-image-grow-vhd", "disk-image-shrink-vhd", "disk-image-shrink-qcow2",
+    "disk-image-shrink-fat16", "disk-image-grow-fat16", "disk-image-shrink-fat32-4kn", "disk-image-grow-fat32-4kn",
+    "disk-image-shrink-exfat", "disk-image-shrink-exfat-4kn", "disk-image-grow-exfat", "disk-image-grow-exfat-4kn",
+    "disk-image-grow-exfat-partition", "disk-image-grow-exfat-partition-4kn", "disk-image-shrink-exfat-partition",
+    "disk-image-shrink-exfat-partition-4kn", "disk-image-shrink-exfat-partition-dmg", "disk-image-grow-fat32-partition",
+    "disk-image-grow-fat32-partition-4kn", "disk-image-grow-fat32-partition-qcow2",
+    "disk-image-grow-ext4-partition-4kn", "disk-image-shrink-ext4-partition-mbr",
+    "disk-image-shrink-ext4-partition-qcow2", "disk-image-shrink-ext4-partition-vhd",
+    "disk-image-shrink-fat16-partition", "disk-image-grow-fat16-partition", "disk-image-shrink-fat32-partition",
+    "disk-image-shrink-fat32-partition-4kn", "disk-image-grow-fat32-partition-mbr",
+    "disk-image-shrink-fat32-partition-mbr", "disk-image-grow-exfat-partition-mbr",
+    "disk-image-shrink-exfat-partition-mbr", "disk-image-change-guid-sector-size", "disk-image-convert-mbr",
+    "disk-image-convert-mbr-qcow2", "disk-image-convert-mbr-dmg", "disk-image-convert-extended-mbr", "disk-image-convert-apple-map",
+    "disk-image-guid-to-mbr", "disk-image-guid-to-mbr-vhd",
+    "disk-image-guid-to-mbr-qcow2", "disk-image-guid-to-mbr-dmg", "disk-image-convert-to-vhd", "disk-image-convert-to-raw",
+    "disk-image-convert-to-dmg", "disk-image-convert-from-dmg", "disk-image-convert-vhdx",
+    "disk-image-qcow2-round-trip", "disk-image-write-vhdx", "disk-image-write-vhdx-512", "disk-image-wrap-volume",
+    "disk-image-wrap-fat32", "disk-image-wrap-fat32-4kn", "disk-image-wrap-exfat", "disk-image-wrap-exfat-4kn",
+    "disk-image-add-exfat", "disk-image-add-fat32", "disk-image-add-ext4", "disk-image-add-apfs", "disk-image-add-apfs-from-dmg",
+    "disk-image-add-apfs-4kn", "disk-image-add-gap", "disk-image-add-4kn", "disk-image-add-exfat-4kn", "disk-image-add-efi",
+    "disk-image-add-efi-vhdx",
+    "disk-image-add-fat32-4kn", "disk-image-add-mbr", "disk-image-format-partition",
+    "disk-image-initialize-vhd-partition", "disk-image-initialize-vhdx-partition",
+    "disk-image-remove-empty-partition", "disk-image-format-exact-partition", "disk-image-format-apfs",
+    "disk-image-format-apfs-4kn", "disk-image-rename-partition", "disk-image-rename-vhd-partition",
+    "disk-image-rename-vhdx-partition", "disk-image-rename-qcow2-partition",
+    "disk-image-rename-apple-qcow2-partition", "disk-image-move-vhd-partition", "disk-image-move-vhdx-partition",
+    "disk-image-move-dmg-partition", "disk-image-move-qcow2-partition",
+    "disk-image-move-mbr-partition", "disk-image-move-apple-partition", "disk-image-move-apple-vhd-partition",
+    "disk-image-move-apple-qcow2-partition", "disk-image-verify-vhdx-apfs", "disk-image-format-vhd-partition",
+    "disk-image-format-vhdx-partition", "disk-image-format-qcow2-partition", "disk-image-add-vhd-partition",
+    "disk-image-format-dmg-partition", "disk-image-remove-dmg-partition", "disk-image-rename-dmg-partition",
+    "disk-image-add-vhdx-partition", "disk-image-add-vhdx-mbr-partition", "disk-image-remove-vhd-partition",
+    "disk-image-remove-vhdx-partition", "disk-image-format-apple-partition",
+    "disk-image-format-apple-vhd-partition", "disk-image-format-apple-vhdx-partition", "disk-image-format-volume",
+    "disk-image-format-zero-filled-raw", "disk-image-format-zero-filled-vhd", "disk-image-format-ntfs-volume",
+    "disk-image-format-vhdx-volume", "disk-image-format-vhd-volume", "disk-image-format-dmg-volume",
+    "disk-image-format-fixed-vhdx-output", "disk-image-format-qcow2-output", "disk-image-edit-apple-slots",
+    "disk-image-remove-partition", "binary-plist-copy", "nextcloud-file-copy", "nextcloud-rename",
+    "nextcloud-original-save", "nextcloud-version-restore", "owncloud-original-save", "opencloud-original-save", "drive-sign-in",
+    "drive-starred", "nextcloud-browser", "nextcloud-recent-files", "nextcloud-incoming-shares",
+    "nextcloud-public-links", "nextcloud-comments", "nextcloud-comment-post", "nextcloud-item-activity", "owncloud-public-links", "owncloud-incoming-shares", "nextcloud-read-only",
+    "nextcloud-preview-folders", "owncloud-browser", "owncloud-version", "owncloud-trash", "owncloud-rename",
+    "owncloud-duplicate", "owncloud-chunked-upload", "owncloud-large-upload", "owncloud-folder-upload",
+    "owncloud-name-search", "owncloud-empty-file", "owncloud-pane-copy", "owncloud-pane-move",
+    "owncloud-preview-folders", "infinite-scale-browser", "infinite-scale-trash", "infinite-scale-name-search",
+    "infinite-scale-folder-create", "infinite-scale-nested-folder-create", "infinite-scale-folder-tab",
+    "infinite-scale-large-download", "infinite-scale-large-folder", "infinite-scale-project-download",
+    "infinite-scale-project-folder-tab", "infinite-scale-large-version", "opencloud-browser",
+    "opencloud-private-links", "opencloud-project-links", "opencloud-incoming-shares", "opencloud-name-search",
+    "opencloud-project-name-search", "opencloud-trash", "opencloud-folder-create", "opencloud-large-download",
+    "opencloud-large-folder", "opencloud-project-download", "opencloud-project-folder-tab",
+    "opencloud-large-version", "owncloud-large-download", "nextcloud-large-folder", "owncloud-large-folder",
+    "webdav-browser", "webdav-folder-tab", "webdav-folder-pane-copy", "webdav-large-download",
+    "webdav-large-folder", "pydio-cells-browser", "dropbox-browser", "dropbox-file-lock", "dropbox-checksum", "dropbox-deleted-entries",
+    "dropbox-deleted-copy", "dropbox-large-upload", "dropbox-personal", "dropbox-personal-folder",
+    "dropbox-personal-file", "dropbox-personal-save", "dropbox-personal-folder-save", "dropbox-version-copy", "dropbox-stored-version-restore",
+    "dropbox-folder-upload", "dropbox-folder-row-upload", "dropbox-folder-download",
+    "dropbox-folder-pane-copy", "dropbox-duplicate-folder", "dropbox-nested-save", "dropbox-nested-rename", "dropbox-pane-move",
+    "dropbox-pane-move-activity", "dropbox-folder-pane-move", "dropbox-folder-rename", "onedrive-browser",
+    "onedrive-large-upload", "onedrive-large-download", "onedrive-thumbnail", "onedrive-large-version", "onedrive-stored-version-restore",
+    "onedrive-sharing", "onedrive-media-details", "onedrive-checksum", "onedrive-folder-rename", "onedrive-folder-trash", "onedrive-create-text",
+    "onedrive-folder-upload", "onedrive-folder-download", "onedrive-folder-pane-copy", "onedrive-sibling-copy",
+    "onedrive-sibling-move", "onedrive-sibling-folder-move", "onedrive-sibling-folder-copy", "onedrive-duplicate-folder",
+    "onedrive-version-copy", "onedrive-version-report", "connected-folder-tabs", "network-connection-wizard", "synced-drive-pane-copy", "icloud-drive-pane-copy",
+    "folder-comparison-editor",
+    "icloud-pane-drop", "icloud-group-remove-downloads", "seafile-browser", "seafile-star-changes", "seafile-create-library",
+    "seafile-rename-library", "seafile-read-only", "seafile-trash-download", "seafile-trash-folder-download",
+    "seafile-trash-former-folder", "seafile-trash-comparison", "seafile-library-history", "seafile-trash-copy",
+    "seafile-refresh-folder", "seafile-subfolder-upload", "seafile-subfolder-creation",
+    "seafile-subfolder-duplicate", "seafile-folder-upload", "seafile-folder-download", "seafile-large-download",
+    "seafile-large-version", "seafile-folder-pane-copy", "seafile-folder-tab", "seafile-pane-copy",
+    "seafile-library-folder-copy", "seafile-version-copy", "seafile-version-draft", "s3-browser", "s3-versions",
+    "s3-deleted-objects", "s3-deleted-large", "s3-bucket-versioning", "s3-version-copy", "s3-large-upload",
+    "cloudflare-single-upload", "cloudflare-local-import", "s3-large-download", "s3-large-selection",
+    "s3-name-search", "s3-new-items", "s3-folder-upload", "s3-folder-download", "s3-folder-pane-copy",
+    "s3-archive-availability", "s3-archive-restore", "cloud-copy-review", "cloud-pane-copy", "nextcloud-pane-copy",
+    "nextcloud-sibling-copy", "nextcloud-folder-pane-copy", "nextcloud-onedrive-folder-copy",
+    "nextcloud-dropbox-folder-copy", "nextcloud-to-dropbox-folder-copy", "onedrive-nextcloud-folder-copy",
+    "nextcloud-pane-move", "nextcloud-large-sibling-copy", "nextcloud-s3-copy", "s3-nextcloud-copy",
+    "s3-nextcloud-large-copy", "s3-sibling-copy", "s3-checksummed-duplicate", "s3-checksummed-pane-copy",
+    "nextcloud-dropbox-copy", "cloud-local-pane-upload", "nextcloud-version-copy", "owncloud-version-copy",
+    "nextcloud-version-label", "nextcloud-version-draft", "owncloud-version-draft", "nextcloud-folder-upload",
+    "nextcloud-large-download", "nextcloud-large-selection", "nextcloud-chunked-upload", "nextcloud-large-version",
+    "nextcloud-edit-tags", "nextcloud-folder-tab", "nextcloud-trash-copy", "nextcloud-trash-large-copy",
+    "nextcloud-trash-former-folder", "nextcloud-trash-folder-copy", "nextcloud-trash-pane-copy", "cloud-sorting",
+    "recovery-location-check", "recovery-folder-link", "trash-sidebar-drop",
+)
+
+HEADLESS_EDITOR_CASES = frozenset({"yaml-reference-model", "yaml-block-keys-model", "bazel-target-model", "swift-call-parameters-model", "go-call-parameters-model", "ninja-syntax-model", "windows-batch-syntax-model", "webassembly-text-model", "wgsl-syntax-model", "tcl-syntax-model", "system-verilog-syntax-model", "vhdl-syntax-model", "pkl-syntax-model", "fortran-syntax-model", "prisma-syntax-model", "prisma-type-reference-model",
+                                   "go-manifest-model", "visual-studio-solution-model", "xcode-project-source-model", "cargo-feature-reference-model", "opening-choice-storage-model",
+                                   "fortran-project-declarations",
+                                   "indentation-conversion-model", "toolchain-syntax-model", "zsh-draft-syntax-model", "python-receiver-declaration-model",
+                                   "clang-draft-syntax-model", "javascript-draft-syntax-model", "ruby-draft-syntax-model", "module-map-model",
+                                   "rust-call-parameters-model", "java-call-parameters-model", "kotlin-argument-template-model", "dart-call-arguments-model",
+                                   "csharp-call-parameters-model",
+                                   "c-family-call-parameters-model", "code-name-search-model", "markdown-heading-link-model",
+                                   "delimited-column-move-model", "delimited-column-edit-model", "delimited-heading-model",
+                                   "delimited-cell-matches-model", "delimited-row-edit-model",
+                                   "json-repeated-property-model", "json5-syntax-model", "json-pointer-references-model", "swift-argument-template-model",
+                                   "python-argument-template-model", "python-type-alias-model", "python-docstring-model", "html-fragment-model",
+                                   "css-custom-property-model", "javascript-call-parameters-model", "xml-xpath-model", "xml-references-model", "xml-project-outline-model", "toml-key-path-model", "toml-definition-diagnostics-model",
+                                   "document-statistics-model",
+                                   "hcl-reference-model",
+                                   "component-syntax-model", "zig-syntax-model", "editorconfig-model", "ruby-syntax-model", "gdscript-model",
+                                   "dart-syntax-model", "lua-syntax-model", "lua-call-parameters", "dart-lua-code-names-model",
+                                   "elixir-syntax-model", "csharp-syntax-model",
+                                   "powershell-syntax-model", "fsharp-syntax-model", "haskell-syntax-model", "ocaml-syntax-model",
+                                   "latex-syntax-model", "bibtex-syntax-model", "prose-markup-model", "gettext-syntax-model",
+                                   "php-syntax-model", "ssh-config-model", "systemd-unit-model", "desktop-entry-model", "git-config-model", "java-properties-model",
+                                   "http-request-model", "hurl-model", "dotenv-model", "nginx-model", "r-syntax-model", "julia-syntax-model",
+                                   "notebook-source-model", "typst-syntax-model", "fish-syntax-model", "cue-syntax-model", "subtitle-syntax-model", "calendar-syntax-model", "contact-card-syntax-model",
+                                   "deduplicate-lines-model", "draft-change-origins-model", "docker-stage-model", "sql-cte-model",
+                                   "graphql-fragments-model", "string-catalog-variants-model", "justfile-syntax-model",
+                                   "taskfile-navigation-model", "cmake-command-model", "meson-syntax-model", "kdl-syntax-model",
+                                   "dotenv-reference-model", "makefile-navigation-model", "gherkin-syntax-model", "protobuf-reference-model",
+                                   "nushell-syntax-model", "groovy-syntax-model", "scala-syntax-model", "clojure-syntax-model", "starlark-syntax-model"})
 MARKER = ".mac-explorer-fixture.json"
 FIXTURE_VERSION = 1
 
@@ -565,16 +709,17 @@ def verify_grouped_recovery(fixture_path: str, record: str, items: int, skip_bui
 def verify_ui(count: int, fixture_path: str | None, skip_build: bool, offscreen: bool = False,
               launcher: str = "direct", qualify_permissions: str | None = None,
               qualify_trash: bool = False, qualify_folder_access: bool = False,
-              qualify_glass: bool = False, check_presentation: bool = False,
+              qualify_glass: str | None = None, check_presentation: bool = False,
               qualify_trash_fixture: bool = False, restore_trash_fixture: str | None = None,
               check_chrome: bool = False, check_workspace: bool = False, qualify_permission_retry: bool = False,
               check_everyday: bool = False, check_sidebar: bool = False, layout_matrix: bool = False, check_substantial: bool = False,
               check_tabs: bool = False, check_rename: bool = False, check_polish: bool = False,
               qualify_search_index: str | None = None, profile_rename: bool = False, check_queue: bool = False,
               check_drag_tracking: bool = False, check_address: bool = False, check_analysis: bool = False,
-              check_git: bool = False, git_index_only: bool = False) -> None:
+              check_git: bool = False, git_index_only: bool = False, git_commit_only: bool = False, check_preview: bool = False,
+              check_search: bool = False) -> None:
     focused = sum((check_tabs, check_rename, check_polish, bool(qualify_search_index), profile_rename,
-                   check_queue, check_drag_tracking, check_address, check_analysis, check_git))
+                   check_queue, check_drag_tracking, check_address, check_analysis, check_git, check_preview, check_search))
     if focused:
         if focused != 1 or any((qualify_permissions, qualify_trash, qualify_trash_fixture, restore_trash_fixture,
                                                qualify_folder_access, qualify_glass, check_presentation, check_chrome, check_workspace,
@@ -582,10 +727,13 @@ def verify_ui(count: int, fixture_path: str | None, skip_build: bool, offscreen:
             raise ValueError("Focused workflow checks require one separate generated-fixture mode.")
     if check_git and offscreen:
         raise ValueError("The Git review check needs a visible generated window.")
-    if git_index_only and not check_git:
-        raise ValueError("Git index checks require --check-git.")
+    if ((git_index_only or git_commit_only) and not check_git) or (git_index_only and git_commit_only):
+        raise ValueError("A focused Git check requires --check-git and one focus option.")
     if check_substantial and (qualify_permissions or qualify_trash or qualify_trash_fixture or restore_trash_fixture or qualify_folder_access or qualify_glass or check_presentation or check_chrome or check_workspace or qualify_permission_retry or check_everyday or check_sidebar or layout_matrix):
         raise ValueError("Substantial workflow checks require their own generated-fixture mode.")
+    if qualify_glass and any((qualify_permissions, qualify_trash, qualify_trash_fixture, restore_trash_fixture,
+                             qualify_folder_access, qualify_permission_retry, qualify_search_index, profile_rename)):
+        raise ValueError("Run the foreground Glass check on its own.")
     if layout_matrix and not check_sidebar:
         raise ValueError("Layout matrix requires --check-sidebar.")
     if check_sidebar and (qualify_permissions or qualify_trash or qualify_trash_fixture or restore_trash_fixture
@@ -670,12 +818,18 @@ def verify_ui(count: int, fixture_path: str | None, skip_build: bool, offscreen:
         command.append("--qualify-folder-access")
     if qualify_glass:
         command.append("--qualify-glass")
+        if qualify_glass == "in-window":
+            command.append("--glass-in-window")
     if check_presentation:
         command.append("--check-presentation")
     if check_chrome:
         command.append("--check-chrome")
     if check_substantial:
         command.append("--check-substantial")
+    if check_preview:
+        command.append("--check-preview")
+    if check_search:
+        command.append("--check-search")
     if check_tabs:
         command.append("--check-tabs")
     if check_rename:
@@ -694,6 +848,8 @@ def verify_ui(count: int, fixture_path: str | None, skip_build: bool, offscreen:
         command.append("--check-git")
         if git_index_only:
             command.append("--git-index-only")
+        if git_commit_only:
+            command.append("--git-commit-only")
     if qualify_search_index:
         command.extend(["--qualify-search-index", str(Path(qualify_search_index).absolute())])
     if profile_rename:
@@ -712,7 +868,8 @@ def verify_ui(count: int, fixture_path: str | None, skip_build: bool, offscreen:
     # A full 100k-entry regression revisits the large folder throughout tab,
     # filter and presentation checks. Keep a finite larger whole-run budget;
     # individual native wait conditions retain their own bounded deadlines.
-    log = execute(command, "verify-ui", timeout=900 if interactive_qualification or count >= 100000 else 300,
+    timeout = 100 if qualify_glass else 900 if interactive_qualification or count >= 100000 else 300
+    log = execute(command, "verify-ui", timeout=timeout,
                   tooling=False, awaits_report=True)
     diagnostics = inspect_runtime_diagnostics(log)
     if use_launch_services:
@@ -819,20 +976,27 @@ class ValidationSection(NamedTuple):
     browser: tuple[str, ...] = ()
 
 
-# Existing routes only. Candidate reuses the integrated workspace/Git journey
-# and a single ordinary build. No release or live-hardware actions here.
+# Candidate reuses the integrated generated workflows and a single ordinary
+# build. Release and live-hardware actions have their own entry points.
 VALIDATION_SECTIONS = {
     "workspace": ValidationSection("ExplorerCoreTests|SearchTests|FolderComparisonTests",
         ("sidebar-layout", "pane-motion"), ("check_address", "check_chrome", "check_tabs")),
     "git": ValidationSection("GitRevisionTests", browser=("check_git",)),
     "git-index": ValidationSection("guardedIndex|guardedStage|guardedWorkingReview", browser=("check_git",)),
-    "editor": ValidationSection("TextAlignmentTests|TextPersistentIdentityTests|projectTextReadKeepsItsRootPrivacyAndByteBounds|confinedTextScopeRetainsAllExclusions",
+    "editor": ValidationSection("LocalJSONCheckTests|TextAlignmentTests|TextPersistentIdentityTests|"
+        "projectTextReadKeepsItsRootPrivacyAndByteBounds|confinedTextScopeRetainsAllExclusions",
         ("local-editor", "editor-preferences", "editor-lines")),
     "editor-comparison": ValidationSection("TextAlignmentTests", ("editor-comparison",)),
+    "preview": ValidationSection("localThumbnailUsesPinnedMetadata|iconAndAVIFThumbnails|officeThumbnailUsesOnly|"
+        "inlineSourcePreview|inlineICloudDownload|inlineProvider",
+        browser=("check_preview",)),
+    "cloud": ValidationSection("LocalCloudAvailabilityTests|GoogleDrivePickerTests|inlineICloudDownload|"
+        "iCloudTextCopy|iCloudLocalCopy|iCloudDocumentCopy|iCloudPaneMove|iCloudRename|iCloudDraftComparison",
+        ("operation-access",), ("check_search",)),
     "settings": ValidationSection("BrowserBehaviorTests|BrowserShortcutTests|FolderViewPresetsTests", ("settings-motion",)),
     "operations": ValidationSection("FileOperationsTests", ("selection-group", "operation-access"), ("check_rename", "check_queue")),
     "archives": ValidationSection("ZIP.*Tests|TAR.*Tests|Archive.*Tests",
-        ("create-zip", "create-tar", "compressed-tar", "archive-export", "zip-editor-native", "tar-editor")),
+        ("create-zip", "create-tar", "compressed-tar", "archive-export", "zip-editor-native", "tar-editor", "zip-update-copy")),
     "analyzer": ValidationSection("StorageAnalysisTests", ("analysis-persistence", "storage-chart")),
     "drives": ValidationSection("Drive.*Tests|APFS.*Tests", ("drive-status", "drive-benchmark")),
     "connections": ValidationSection("SMB.*Tests|SFTP.*Tests|SSHConfigurationTests",
@@ -854,7 +1018,7 @@ def validate(tier: str, *, sections: tuple[str, ...] = (), filter_expression: st
         if "editor-preferences" in native and "editor-comparison" in native:
             native.remove("editor-comparison")
         if tier == "candidate":
-            browser.remove("check_git")
+            browser = [mode for mode in browser if mode not in ("check_git", "check_preview", "check_search")]
             browser.append("check_substantial")
     index_only = "git-index" in sections and "git" not in sections
     steps = [("test", "--serial") + (("--filter", package_filter) if package_filter else ())]
@@ -862,8 +1026,11 @@ def validate(tier: str, *, sections: tuple[str, ...] = (), filter_expression: st
         steps.append(("build", "--preserve-project"))
         for mode in browser:
             index_flags = ("--git-index-only",) if index_only and mode == "check_git" else ()
-            steps.append(("verify-ui", "--skip-build", "--count", "160", "--" + mode.replace("_", "-")) + index_flags)
-        steps.extend(("native-check", feature, "--skip-build") for feature in native)
+            visibility = ("--offscreen",) if mode == "check_search" else ()
+            steps.append(("verify-ui", "--skip-build", "--count", "160", "--" + mode.replace("_", "-")) + index_flags + visibility)
+        for feature in native:
+            visibility = ("--offscreen",) if feature == "operation-access" else ()
+            steps.append(("native-check", feature, "--skip-build") + visibility)
     for step in steps:
         print(shlex.join(("python3", "-B", "tools/dev.py", *step)), flush=True)
     if plan_only:
@@ -872,9 +1039,9 @@ def validate(tier: str, *, sections: tuple[str, ...] = (), filter_expression: st
     if native or browser:
         build(preserve_project=True)
     for mode in browser:
-        verify_ui(160, None, True, git_index_only=index_only and mode == "check_git", **{mode: True})
+        verify_ui(160, None, True, offscreen=mode == "check_search", git_index_only=index_only and mode == "check_git", **{mode: True})
     for feature in native:
-        native_check(feature, skip_build=True, interactive=False, motion=False)
+        native_check(feature, skip_build=True, interactive=False, motion=False, offscreen=feature == "operation-access")
 
 
 def main() -> int:
@@ -908,12 +1075,18 @@ def main() -> int:
     for choice in (unit, section, candidate):
         choice.add_argument("--plan", action="store_true", help="Print exact commands without building or running anything.")
     focused = subcommands.add_parser("native-check", help="Run an existing feature check using the ordinary app and generated files.")
-    focused.add_argument("feature", choices=("startup-analysis", "sidebar-layout", "local-editor", "operation-access", "external-tools", "archive-pane", "archive-export", "trash-command", "remote-properties", "support-details", "transfer-diagnostics", "clipboard-admission", "connection-fields", "server-prompts", "sftp-profiles", "editor-preferences", "editor-comparison", "drive-benchmark", "drive-status", "editor-lines", "tar-archive", "compressed-tar", "create-zip", "create-tar", "create-targz", "create-tarbz2", "batch-rename", "selection-group", "zip-add-copy", "zip-rename-copy", "zip-rename-folder-copy", "zip-remove-copy", "zip-remove-folder-copy", "zip-update-rename", "zip-update-tracked", "zip-update-native", "zip-editor-native", "zip-editor-native-recovery", "tar-editor", "tar-gzip-editor", "tar-bzip2-editor", "zip-update-new-folder", "zip-update-duplicate", "zip-update-move", "zip-update-copy", "zip-new-folder-copy", "zip-update-folder", "zip-update-remove", "zip-update-empty", "zip-update-add", "analysis-persistence", "settings-motion", "help-motion", "tool-windows", "window-lifecycle", "pane-motion", "storage-chart", "storage-chart-integration", "folder-default", "hover-summary", "connection-metadata", "sftp-batch-download", "sftp-group-upload", "smb-transfer-menus", "connect-model", "smb-connected-uploads", "sftp-connected-actions"))
-    focused.add_argument("--archive-format", choices=("zip", "tar", "tar.gz", "tar.bz2"), default="zip",
-                         help="Concrete format for the shared archive-export callback/Finder flow.")
+    focused.add_argument("feature", choices=("startup-analysis", "sidebar-layout", "local-editor", "operation-access", "external-tools", "archive-pane", "archive-export", "trash-command", "remote-properties", "support-details", "transfer-diagnostics", "clipboard-admission", "connection-fields", "server-prompts", "sftp-profiles", "editor-preferences", "editor-comparison", "drive-benchmark", "drive-status", "editor-lines", "tar-archive", "compressed-tar", "create-zip", "create-tar", "create-targz", "create-tarbz2", "batch-rename", "selection-group", "zip-add-copy", "zip-rename-copy", "zip-rename-folder-copy", "zip-remove-copy", "zip-remove-folder-copy", "zip-update-rename", "zip-update-tracked", "zip-update-native", "zip-editor-native", "zip-editor-native-recovery", "tar-editor", "tar-gzip-editor", "tar-bzip2-editor", "zip-update-new-folder", "zip-update-duplicate", "zip-update-move", "zip-update-copy", "zip-new-folder-copy", "zip-update-folder", "zip-update-remove", "zip-update-empty", "zip-update-add", "analysis-persistence", "largest-direct-folders", "largest-expanded", "settings-motion", "help-motion", "tool-windows", "window-lifecycle", "pane-motion", "appearance-motion", "sidebar-motion", "storage-chart", "storage-chart-integration", "folder-default", "hover-summary", "connection-metadata", "sftp-batch-download", "sftp-group-upload", "smb-transfer-menus", "connect-model", "smb-connected-uploads", "sftp-connected-actions"))
+    focused.add_argument("--archive-format", choices=("zip", "tar", "tar.gz", "tar.bz2", "tar.xz"), default="zip",
+                         help="Archive format for archive-export. TAR.xz also works with compressed-tar, create-tar and tar-editor.")
     focused.add_argument("--skip-build", action="store_true")
+    focused.add_argument("--typing-only", action="store_true",
+                         help="Run only the native editor-lines typing, pairing and Return checks.")
+    focused.add_argument("--editor-case", action="append", help="Run an exact named editor-lines case. Repeat to share one build and launch.")
+    focused.add_argument("--operation-case", choices=NATIVE_OPERATION_CASES,
+                         help="Run one offscreen, generated journey within operation-access.")
     focused.add_argument("--offscreen", action="store_true",
-                         help="Supported generated functional flows without visual, motion or foreground-input qualification.")
+                         help="Functional coverage where supported. Some native journeys still display generated windows. "
+                              "Use verify-ui --offscreen for supported hidden-window checks.")
     focused.add_argument("--interactive", action="store_true", help="Keep a supported generated review open for native interaction.")
     focused.add_argument("--motion", action="store_true", help="Use the existing native motion recorder.")
     focused.add_argument("--promise-flow", action="store_true",
@@ -930,7 +1103,7 @@ def main() -> int:
                          help="Use generated marked ZIP/TAR sources in the ordinary app with a second-process cold Undo.")
     focused.add_argument("--incremental-analysis", action="store_true",
                          help="Use the exact older successful generated tree for changed-folder refresh and cold reopen; no network or personal files.")
-    focused.add_argument("--connection-phase", choices=("address", "find", "selection", "persistence", "completion", "escape", "viewport", "pin-readiness"), default="persistence",
+    focused.add_argument("--connection-phase", choices=("address", "find", "selection", "persistence", "completion", "escape", "viewport", "pin-readiness", "storage-space"), default="persistence",
                          help="Reuse the existing connection-metadata flow for a focused native browser phase; no real server.")
     focused.add_argument("--large-interface", action="store_true", help="Check supported archive, connection, Settings and Help surfaces at 150%% in Light appearance.")
     focused.add_argument("--motion-mode", choices=("full", "reduced", "off"), default="full",
@@ -941,9 +1114,12 @@ def main() -> int:
     focused.add_argument("--generated-flow", choices=("uploads", "uploads-folders", "uploads-new-items", "file-actions", "directory-actions", "file-actions-move", "file-actions-cut", "file-actions-copy", "editor-original", "download-drops", "download-drops-gestures", "download-drops-folder", "remote-moves", "remote-cut"), default="uploads",
                          help="Run Upload, folder/New Item or selected-file actions; none starts a server.")
     focused.add_argument("--sample-health", action="store_true", help="Add at most five read-only internal-drive readings to drive-status.")
-    focused.add_argument("--random-benchmark", action="store_true", help="Exercise the 4 KiB random workload in drive-benchmark.")
+    focused.add_argument("--random-benchmark", nargs="?", const=4, type=int, choices=(4, 16),
+                         help="Exercise the 4 KiB or 16 KiB random workload in drive-benchmark. Omit the size for 4 KiB.")
     focused.add_argument("--quick-mix-benchmark", action="store_true",
                          help="Exercise the fixed sequential plus 4 KiB random Quick Mix in the existing generated drive-benchmark flow.")
+    focused.add_argument("--all-workloads-benchmark", action="store_true",
+                         help="Also run, repeat and stop the three-stage suite in the generated drive-benchmark flow.")
     stopped_archive = subcommands.add_parser("verify-stopped-marked-archive-create",
         help="Finish only the independent final check of an existing generated marked ZIP/TAR case; no build or App launch.")
     stopped_archive.add_argument("case", type=Path)
@@ -1009,8 +1185,11 @@ never enables ordinary grouped-copy routing, and retains all fixture data.
                     help="Offscreen-only recovery of an exact prior owned Trash fixture receipt; creates no new Trash payload.")
     ui.add_argument("--qualify-folder-access", action="store_true",
                     help="Explicit human folder-panel/bookmark qualification using the owned fixture only.")
-    ui.add_argument("--qualify-glass", action="store_true",
-                    help="Explicit interactive compositor capture of this verification window only.")
+    glass = ui.add_mutually_exclusive_group()
+    glass.add_argument("--qualify-glass", action="store_const", const="external",
+                       help="Compare the generated browser and its separate neutral backdrop.")
+    glass.add_argument("--qualify-glass-in-window", dest="qualify_glass", action="store_const", const="in-window",
+                       help="Test navigation material against a neutral stimulus inside one generated window.")
     ui.add_argument("--check-presentation", action="store_true",
                     help="Quick native presentation regression loop; supported interactive or offscreen.")
     ui.add_argument("--check-chrome", action="store_true",
@@ -1023,6 +1202,10 @@ never enables ordinary grouped-copy routing, and retains all fixture data.
                     help="Focused native outline disclosure/label alignment measurement and render.")
     ui.add_argument("--check-substantial", action="store_true",
                     help="Native pane, preview, behavior, pins, scoped metadata search and snapshot integrity checks.")
+    ui.add_argument("--check-preview", action="store_true",
+                    help="Check only the generated inline Preview and Icons thumbnails.")
+    ui.add_argument("--check-search", action="store_true",
+                    help="Check generated filename and Saved Names search, cloud availability, and checked Open.")
     ui.add_argument("--check-tabs", action="store_true",
                     help="Focused native tab-close, management and drag geometry regression checks.")
     ui.add_argument("--check-rename", action="store_true",
@@ -1039,6 +1222,8 @@ never enables ordinary grouped-copy routing, and retains all fixture data.
                     help="Native Git review and index actions on generated repositories only.")
     ui.add_argument("--git-index-only", action="store_true",
                     help="With --check-git, check only Stage and Unstage through the browser, review and editor.")
+    ui.add_argument("--git-commit-only", action="store_true",
+                    help="With --check-git, check only the whole-commit view from File History.")
     ui.add_argument("--check-drag-tracking", action="store_true",
                     help="Isolated native eventTracking-mode drag preparation checks; no physical Finder delivery.")
     ui.add_argument("--qualify-search-index", metavar="FIXTURE_RECEIPT",
@@ -1058,22 +1243,36 @@ never enables ordinary grouped-copy routing, and retains all fixture data.
             validate(args.tier, sections=tuple(args.sections), filter_expression=args.filter_expression, plan_only=args.plan)
         elif args.command == "native-check":
             zip_edit = args.feature.startswith("zip-")
-            if args.offscreen and not zip_edit and args.feature not in ("archive-export", "tar-archive", "compressed-tar", "create-zip", "create-tar", "create-targz", "create-tarbz2", "tar-editor", "tar-gzip-editor", "tar-bzip2-editor", "batch-rename", "editor-preferences", "editor-comparison", "smb-transfer-menus", "connect-model", "sftp-group-upload", "transfer-diagnostics", "clipboard-admission", "support-details", "analysis-persistence", "operation-access"):
-                parser.error("Offscreen functional checks apply only to archive, editor, saved-analysis, diagnostics and connection menu/model flows")
+            if args.typing_only and args.feature != "editor-lines":
+                parser.error("--typing-only is available for editor-lines")
+            if args.editor_case and (args.feature != "editor-lines" or args.typing_only):
+                parser.error("--editor-case selects named cases for editor-lines without --typing-only")
+            if args.operation_case and args.feature != "operation-access":
+                parser.error("--operation-case selects a named operation-access journey")
+            editor_cases = tuple(args.editor_case or ())
+            model_only = bool(editor_cases) and HEADLESS_EDITOR_CASES.issuperset(editor_cases)
+            connection_model = args.feature == "connection-metadata" and args.connection_phase == "storage-space"
+            if args.offscreen and args.feature == "editor-lines" and not model_only:
+                parser.error("Native editor-line checks require a foreground window")
+            if args.offscreen and not (zip_edit or model_only or connection_model) and args.feature not in ("archive-export", "tar-archive", "compressed-tar", "create-zip", "create-tar", "create-targz", "create-tarbz2", "tar-editor", "tar-gzip-editor", "tar-bzip2-editor", "batch-rename", "editor-preferences", "editor-comparison", "smb-transfer-menus", "connect-model", "sftp-group-upload", "transfer-diagnostics", "clipboard-admission", "support-details", "analysis-persistence", "largest-direct-folders", "largest-expanded", "operation-access", "drive-status"):
+                parser.error("Use --offscreen with a supported generated functional check")
+            if args.offscreen and args.feature == "drive-status" and (args.motion or args.sample_health or args.large_interface):
+                parser.error("Offscreen drive-status checks only the generated Format Review")
             if args.interactive and (args.feature not in ("sidebar-layout", "external-tools", "smb-transfer-menus", "sftp-group-upload", "zip-update-move", "tar-editor") or args.offscreen):
                 parser.error("Interactive review requires a supported visible native workflow")
             if args.motion and args.feature not in ("sidebar-layout", "connection-fields", "analysis-persistence", "storage-chart-integration", "sftp-batch-download", "drive-benchmark", "drive-status", "editor-preferences", "editor-comparison", "remote-properties", "selection-group"):
                 parser.error("Motion recording applies to supported sidebar, rename, connection, analysis, transfer, benchmark and editor checks")
-            if args.large_interface and not zip_edit and args.feature not in ("archive-pane", "tar-archive", "compressed-tar", "create-zip", "create-tar", "create-targz", "create-tarbz2", "tar-editor", "tar-gzip-editor", "tar-bzip2-editor", "batch-rename", "selection-group", "settings-motion", "help-motion", "tool-windows", "pane-motion", "sftp-profiles", "storage-chart", "storage-chart-integration", "sftp-batch-download", "sftp-group-upload", "drive-benchmark", "drive-status", "editor-preferences", "editor-comparison"):
-                parser.error("Large-interface review applies to supported archive, connection, Settings and Help checks")
-            if args.motion_mode != "full" and args.feature not in ("settings-motion", "help-motion", "tool-windows", "pane-motion", "sftp-profiles", "storage-chart", "selection-group", "editor-comparison"):
+            if args.large_interface and not zip_edit and args.feature not in ("archive-pane", "tar-archive", "compressed-tar", "create-zip", "create-tar", "create-targz", "create-tarbz2", "tar-editor", "tar-gzip-editor", "tar-bzip2-editor", "batch-rename", "selection-group", "settings-motion", "help-motion", "tool-windows", "window-lifecycle", "pane-motion", "appearance-motion", "sidebar-motion", "sftp-profiles", "storage-chart", "storage-chart-integration", "sftp-batch-download", "sftp-group-upload", "drive-benchmark", "drive-status", "editor-preferences", "editor-comparison"):
+                parser.error("Large-interface review is unavailable for the selected native check")
+            if args.motion_mode != "full" and args.feature not in ("settings-motion", "help-motion", "tool-windows", "pane-motion", "appearance-motion", "sidebar-motion", "sftp-profiles", "storage-chart", "selection-group", "editor-comparison"):
                 parser.error("The motion preference applies to supported native motion and comparison checks")
             native_check(args.feature, skip_build=args.skip_build, interactive=args.interactive, motion=args.motion,
                          large_interface=args.large_interface, motion_mode=args.motion_mode, offscreen=args.offscreen,
+                         typing_only=args.typing_only, editor_case=editor_cases, operation_case=args.operation_case,
                          generated_port=args.generated_port, generated_fingerprint=args.generated_fingerprint,
                          private_input=sys.stdin.buffer.readline(130) if args.feature == "smb-connected-uploads" else None,
                          generated_flow=args.generated_flow, sample_health=args.sample_health, random_benchmark=args.random_benchmark,
-                         quick_mix_benchmark=args.quick_mix_benchmark,
+                         quick_mix_benchmark=args.quick_mix_benchmark, all_workloads_benchmark=args.all_workloads_benchmark,
                          promise_flow=args.promise_flow, folder_flow=args.folder_flow,
                          external_promise_receiver=args.external_promise_receiver,
                          public_tree=args.public_tree, public_archive=args.public_archive,
@@ -1095,7 +1294,8 @@ never enables ordinary grouped-copy routing, and retains all fixture data.
             verify_ui(args.count, args.fixture_root, args.skip_build, args.offscreen, args.launcher,
                       args.qualify_permissions, args.qualify_trash, args.qualify_folder_access,
                       args.qualify_glass, args.check_presentation, args.qualify_trash_fixture, args.restore_trash_fixture, args.check_chrome, args.check_workspace, args.qualify_permission_retry, args.check_everyday, args.check_sidebar, args.layout_matrix, args.check_substantial, args.check_tabs, args.check_rename, args.check_polish, args.qualify_search_index, args.profile_rename, args.check_queue, args.check_drag_tracking, args.check_address, args.check_analysis,
-                      check_git=args.check_git, git_index_only=args.git_index_only)
+                      check_git=args.check_git, git_index_only=args.git_index_only, git_commit_only=args.git_commit_only, check_preview=args.check_preview,
+                      check_search=args.check_search)
         elif args.command == "run":
             if not args.skip_build:
                 build()

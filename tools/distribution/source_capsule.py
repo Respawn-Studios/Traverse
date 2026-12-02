@@ -9,10 +9,10 @@ import stat
 import tarfile
 from build_crash_reporter import reviewed_sources as reviewed_crash_sources
 
-MAX_FILES = 2048
+MAX_FILES = 2304
 MAX_FILE_BYTES = 1 << 20
 MAX_LARGE_FILE_BYTES = 2 << 20
-MAX_SOURCE_BYTES = 32 << 20
+MAX_SOURCE_BYTES = 48 << 20
 MAX_ARCHIVE_BYTES = 32 << 20
 ROOTS = {'App', 'Packages', 'Workers', 'Distribution', 'tools'}
 SUFFIXES = {'.swift', '.rs', '.c', '.h', '.m', '.py', '.toml', '.lock', '.plist', '.entitlements', '.xcconfig', '.xcfilelist'}
@@ -34,6 +34,13 @@ RELEASE_INPUTS.update({
 EXACT_BUILD_RESOURCES = {
     'LICENSE',
     'App/MacExplorer/Resources/AppIcon.icns',
+    'App/MacExplorer/Resources/DropboxMark.png',
+    'App/MacExplorer/Resources/GoogleDriveMark.png',
+    'App/MacExplorer/Resources/KoofrMark.png',
+    'App/MacExplorer/Resources/MicrosoftSignInDark.png',
+    'App/MacExplorer/Resources/MicrosoftSignInLight.png',
+    'App/MacExplorer/Resources/OwnCloudCompatibilityMark.png',
+    'App/MacExplorer/Resources/SynologyCompatibilityMark.png',
     'Distribution/PrivacyInfo.xcprivacy',
     'Distribution/ThirdPartyManifest.json',
     'Distribution/ThirdPartyNotices.txt',
@@ -43,7 +50,11 @@ EXACT_BUILD_RESOURCES = {
     'Vendor/smb2/PROVENANCE.json',
     'Vendor/smb2/DOWNSTREAM.patch',
 }
-LARGE_INPUTS = {'App/MacExplorer/Resources/AppIcon.icns', 'Distribution/ThirdPartyNotices.txt'}
+LARGE_INPUTS = {
+    'App/MacExplorer/Resources/AppIcon.icns': MAX_LARGE_FILE_BYTES,
+    'Distribution/ThirdPartyNotices.txt': MAX_LARGE_FILE_BYTES,
+    'App/MacExplorer/Development/Checks/OperationAccessRecoveryVerification.swift': 3 << 20,
+}
 WORKER_INPUTS = {'Workers/StorageScanner/'+name for name in (
     'README.md', 'classification-v3-vectors.tsv', 'frozen-origin.json',
     'policy-app-data-vectors.tsv', 'policy-vectors.tsv', 'result.sql')}
@@ -51,7 +62,7 @@ IDENTITY = ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns',
 
 
 def file_limit(name):
-    return MAX_LARGE_FILE_BYTES if name in LARGE_INPUTS else MAX_FILE_BYTES
+    return LARGE_INPUTS.get(name, MAX_FILE_BYTES)
 
 
 def manifest(value):

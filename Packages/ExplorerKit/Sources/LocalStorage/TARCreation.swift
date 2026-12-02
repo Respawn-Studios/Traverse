@@ -30,26 +30,36 @@ public enum TARCreationFailure: Error, Sendable, Equatable {
 }
 
 public enum TARCompression: String, CaseIterable, Sendable {
-    case none, gzipFast, gzipBalanced, gzipSmallest, bzip2Fast, bzip2Balanced, bzip2Smallest
+    case none, gzipFast, gzipBalanced, gzipSmallest, bzip2Fast, bzip2Balanced, bzip2Smallest, xz
     public var displayName: String {
         switch self {
         case .none: "Uncompressed TAR"
         case .gzipFast: "gzip · Fast"; case .gzipBalanced: "gzip · Balanced"; case .gzipSmallest: "gzip · Smallest"
         case .bzip2Fast: "bzip2 · Fast"; case .bzip2Balanced: "bzip2 · Balanced"; case .bzip2Smallest: "bzip2 · Smallest"
+        case .xz: "XZ"
         }
     }
-    public var fileExtension: String { authoredFormat == .strictPortableTAR ? "tar" : authoredFormat == .strictPortableTARGzip ? "tar.gz" : "tar.bz2" }
+    public var fileExtension: String {
+        switch self {
+        case .none: "tar"
+        case .gzipFast, .gzipBalanced, .gzipSmallest: "tar.gz"
+        case .bzip2Fast, .bzip2Balanced, .bzip2Smallest: "tar.bz2"
+        case .xz: "tar.xz"
+        }
+    }
     internal var authoredFormat: AuthoredArchiveFormat {
         switch self {
         case .none: .strictPortableTAR
         case .gzipFast, .gzipBalanced, .gzipSmallest: .strictPortableTARGzip
         case .bzip2Fast, .bzip2Balanced, .bzip2Smallest: .strictPortableTARBzip2
+        case .xz: .strictPortableTARXZ
         }
     }
     internal var level: Int32? {
-        switch self { case .none: nil; case .gzipFast, .bzip2Fast: 1; case .gzipBalanced, .bzip2Balanced: 6; case .gzipSmallest, .bzip2Smallest: 9 }
+        switch self { case .none, .xz: nil; case .gzipFast, .bzip2Fast: 1; case .gzipBalanced, .bzip2Balanced: 6; case .gzipSmallest, .bzip2Smallest: 9 }
     }
     internal var encoding: TAROutputStream.Encoding {
+        if self == .xz { return .xz }
         guard let level else { return .plain }
         return authoredFormat == .strictPortableTARGzip ? .gzip(level) : .bzip2(level)
     }
@@ -61,18 +71,19 @@ public enum TARCompression: String, CaseIterable, Sendable {
 internal final class PreparedTARCreation: TARCreationSourceWitness, Sendable {
     let preview: ArchiveProductionPreview
     var hasMarkedSource: Bool { inventory.hasMarkedSource }
+    var xzCreationSource: TARXZCreationSource { .selectedItems }
     var authoredArchiveFormat: AuthoredArchiveFormat { compression.authoredFormat }
     private let inventory: ZIPCreationInventory
     private let headers: [TARCreationHeader]
     private let hooks: ZIPCreationHooks
     private let compression: TARCompression
 
-    init(_ sources: [URL], compression: TARCompression = .none, allowNativeMarkedSources: Bool = false,
+    init(_ sources: [URL], compression: TARCompression = .none, allowNativeMarkedSources: Bool = false, chosenCloudRoots: [URL] = [],
          check: @Sendable () throws -> Void, hooks: ZIPCreationHooks = .init()) throws {
         self.hooks = hooks; self.compression = compression
         do {
             let inventory = try ZIPCreationInventory(sources,
-                allowNativeMarkedSources: allowNativeMarkedSources, check: check)
+                allowNativeMarkedSources: allowNativeMarkedSources, chosenCloudRoots: chosenCloudRoots, check: check)
             var headers: [TARCreationHeader] = [], encodedBytes: UInt64 = 1024, physicalRecords = 0
             var metadataBytes = 1024, nameBytes = 0
             let limits = TARReadLimits()
@@ -197,25 +208,22 @@ internal final class PreparedTARCreation: TARCreationSourceWitness, Sendable {
 
 extension RecoverableFileOperations {
     public func prepareTARCreation(sources: [URL], parent: URL, name: String, compression: TARCompression = .none,
-        observing selection: FileOperationSelection) async throws -> ArchiveCreationPlan {
-        try await prepareTARCreation(sources: sources, parent: parent, name: name, compression: compression, observing: selection, hooks: .init())
+        observing selection: FileOperationSelection, chosenCloudRoots: [URL] = []) async throws -> ArchiveCreationPlan {
+        try await prepareTARCreation(sources: sources, parent: parent, name: name, compression: compression,
+            observing: selection, chosenCloudRoots: chosenCloudRoots, hooks: .init())
     }
     internal func prepareTARCreation(sources: [URL], parent: URL, name: String, compression: TARCompression = .none,
-        observing selection: FileOperationSelection, hooks: ZIPCreationHooks) async throws -> ArchiveCreationPlan {
+        observing selection: FileOperationSelection, chosenCloudRoots: [URL] = [],
+        hooks: ZIPCreationHooks) async throws -> ArchiveCreationPlan {
         guard compression.authoredFormat.acceptsFilename(name) else {
             throw FileOperationFailure.invalidRequest
         }
-        let allowNativeMarkedSources: Bool
-        switch compression.authoredFormat {
-        case .strictPortableTAR: allowNativeMarkedSources = nativeTARCreationAcceptsMarkedSources
-        case .strictPortableTARGzip: allowNativeMarkedSources = nativeTARGzipCreationAcceptsMarkedSources
-        case .strictPortableTARBzip2: allowNativeMarkedSources = nativeTARBzip2CreationAcceptsMarkedSources
-        case .zip: throw FileOperationFailure.invalidRequest
-        }
+        let allowNativeMarkedSources = nativeTARCreationAcceptsMarkedSources(compression.authoredFormat)
+        let selection = selection.excludingCloudRootsFromArchiveWrites(chosenCloudRoots)
         return try await prepareArchiveCreation(sources: sources, parent: parent, name: name,
             observing: selection, authoredFormat: compression.authoredFormat) { check in
             try PreparedTARCreation(sources, compression: compression, allowNativeMarkedSources: allowNativeMarkedSources,
-                check: check, hooks: hooks)
+                chosenCloudRoots: selection.archiveWriteCloudRoots, check: check, hooks: hooks)
         }
     }
 }

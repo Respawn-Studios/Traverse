@@ -3,16 +3,20 @@
 const PAGE_ORDER_NAMES:[&str;6]=["name_ascending","name_descending","logical_descending","logical_ascending","allocated_descending","allocated_ascending"];
 #[derive(Debug,Clone,PartialEq,Eq)]
 struct PageKey {mode:u8,amount:Option<u64>,name:Vec<u8>,id:u64}
-impl Ord for PageKey {
-    fn cmp(&self,other:&Self)->std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let mode=self.mode.cmp(&other.mode);if mode!=Ordering::Equal{return mode;}
-        if self.mode<2 {
-            return (if self.mode==0{self.name.cmp(&other.name)}else{other.name.cmp(&self.name)}).then_with(||self.id.cmp(&other.id));
+impl PageKey {
+    fn compare_row(&self, amount: Option<u64>, name: &[u8], id: u64) -> std::cmp::Ordering {
+        if self.mode < 2 {
+            let title = if self.mode == 0 { self.name.as_slice().cmp(name) } else { name.cmp(&self.name) };
+            return title.then_with(|| self.id.cmp(&id));
         }
-        self.amount.is_none().cmp(&other.amount.is_none()).then_with(||{
-            if self.mode==2 || self.mode==4 {other.amount.cmp(&self.amount)}else{self.amount.cmp(&other.amount)}
-        }).then_with(||self.name.cmp(&other.name)).then_with(||self.id.cmp(&other.id))
+        self.amount.is_none().cmp(&amount.is_none()).then_with(|| {
+            if self.mode == 2 || self.mode == 4 { amount.cmp(&self.amount) } else { self.amount.cmp(&amount) }
+        }).then_with(|| self.name.as_slice().cmp(name)).then_with(|| self.id.cmp(&id))
+    }
+}
+impl Ord for PageKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.mode.cmp(&other.mode).then_with(|| self.compare_row(other.amount, &other.name, other.id))
     }
 }
 impl PartialOrd for PageKey {fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}}
@@ -21,11 +25,14 @@ impl PartialEq for PageRow {fn eq(&self,other:&Self)->bool{self.key==other.key}}
 impl Eq for PageRow {}
 impl Ord for PageRow {fn cmp(&self,other:&Self)->std::cmp::Ordering{self.key.cmp(&other.key)}}
 impl PartialOrd for PageRow {fn partial_cmp(&self,other:&Self)->Option<std::cmp::Ordering>{Some(self.cmp(other))}}
+fn valid_page_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.iter().any(|byte| matches!(byte, 0 | 47))
+}
 impl PageRow {
     fn read(row:&Statement,parent:u64,mode:u8)->Result<Self> {
         let id=row.integer(0)?;let name=row.bytes(1,255)?.ok_or("store_row")?;let kind=row.integer(2)?;
-        if id<=parent || id>=i64::MAX as u64 || name.is_empty() || name.contains(&0) || name.contains(&47) || name==b"." || name==b".." || kind>4{return Err("store_row");}
-        let payload:[u8;52]=decode_payload(&row.bytes(3,52)?.ok_or("store_row")?)?.try_into().map_err(|_|"store_row")?;
+        if id<=parent || id>=i64::MAX as u64 || !valid_page_name(&name) || kind>4{return Err("store_row");}
+        let payload=decode_payload(&row.bytes(3,52)?.ok_or("store_row")?)?;
         let own=filtered_value(&payload)?; // validates all field states even for non-regular objects
         let aggregate=row.bytes(4,175)?.map(|v|decode_value(&v)).transpose()?;
         if (kind==1)!=aggregate.is_some(){return Err("store_row");}

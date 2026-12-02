@@ -234,7 +234,46 @@ import Darwin
         try await Task.sleep(for: .milliseconds(300))
         try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/connect-light.png"))
         settings.appearance = .dark
+        controller.setSidebarVisible(true)
+        try await wait { abs(window.frame.width - 826) < 1 }
+        let fullyOpen = window.frame
+        try require(abs(fullyOpen.width - 826) < 1, "Saved Servers changed the compact form's width")
+        controller.windowWillStartLiveResize(Notification(name: NSWindow.willStartLiveResizeNotification, object: window))
+        func resize(to width: CGFloat) -> SidebarCollapseAppearance {
+            let frame = NSRect(x: fullyOpen.maxX - width, y: fullyOpen.minY, width: width, height: fullyOpen.height)
+            window.setFrame(frame, display: true)
+            window.contentView?.layoutSubtreeIfNeeded()
+            return .init(visibleWidth: window.frame.width - controller.model.editorWidth, readableWidth: 226,
+                motion: .init(), reduceMotion: false, reduceTransparency: false)
+        }
+        let readable = resize(to: 810), partlyCollapsed = resize(to: 710), nearEdge = resize(to: 625)
+        let reversed = resize(to: 710)
+        try require(controller.model.editorWidth == 600 && controller.model.showServers
+            && readable.blurRadius == 0 && readable.opacity == 1
+            && nearEdge.blurRadius > partlyCollapsed.blurRadius && partlyCollapsed.blurRadius > 0
+            && nearEdge.opacity < partlyCollapsed.opacity && partlyCollapsed.opacity < readable.opacity
+            && partlyCollapsed.blurRadius == reversed.blurRadius && partlyCollapsed.opacity == reversed.opacity,
+            "Saved Servers lost the form width or changed its blur when reversing the resize")
+        let systemReduction = SidebarCollapseAppearance(visibleWidth: 25, readableWidth: 226,
+            motion: .init(), reduceMotion: true, reduceTransparency: true)
+        let transparencyReduction = SidebarCollapseAppearance(visibleWidth: 25, readableWidth: 226,
+            motion: .init(), reduceMotion: false, reduceTransparency: true)
+        try require(systemReduction.opacity == 1 && systemReduction.blurRadius == 0
+            && transparencyReduction.opacity < 1 && transparencyReduction.blurRadius == 0,
+            "Saved Servers ignored accessibility motion or blur reduction")
+        try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/connect-sidebar-partial.png"))
+        _ = resize(to: 625)
+        let priorMotion = settings.motion
+        settings.motion.mode = .off
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification, object: window))
+        try require(!controller.model.showServers && abs(window.frame.width - 600) < 1,
+            "Saved Servers stayed partly visible after releasing near the edge")
         controller.setSidebarVisible(true, animated: false)
+        _ = resize(to: 760)
+        controller.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification, object: window))
+        settings.motion = priorMotion
+        try require(controller.model.showServers && abs(window.frame.width - 826) < 1,
+            "Saved Servers did not return to full width after release")
         controller.model.choose(servers[0].id); controller.model.showAdvanced = true
         try await Task.sleep(for: .milliseconds(350))
         window.contentView?.layoutSubtreeIfNeeded()
@@ -270,6 +309,7 @@ import Darwin
         else { window.close() }
         let savedReconnect = try await SFTPTrustVerification.savedReconnectChecks()
         return ["passed": true, "sftpTypedSetup": sftpCalls == 1 && sftpOpened == 1, "exactAccountEdit": true,
+            "savedServersSidebarResizeChecked": true,
             "savedReconnectChecks": savedReconnect, "checks": ["Compact form plus optional server sidebar", "Independent remembering defaults",
             "Typed input before admission", "Endpoint edit clears password", "Success handoff once", "Cancel retains owner through discard",
             "Authentication failure remains inline", "Shared Glass/Solid chrome", "Cancelled remembering reports actual outcomes before dismissal"],

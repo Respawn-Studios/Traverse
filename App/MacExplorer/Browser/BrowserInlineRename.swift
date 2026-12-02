@@ -1,5 +1,5 @@
 import AppKit
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 import QuartzCore
 @_spi(Qualification) import LocalStorage
@@ -34,10 +34,13 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
     private var observations: [BrowserNotificationObservation] = []
     private var interactionMonitor: Any?
     private var creation: CreatedFolder? { didSet { updateSelectionAppearance() } }
+    private var handingOffCreation = false
+    private weak var enteringFolderRow: NSView?
     private weak var hiddenLabel: NSTextField?
     private var previousLabelHidden = false
     private weak var submittedLabel: NSTextField?
     private var submittedName: SubmittedName? { didSet { updateSelectionAppearance() } }
+    private var listedRename: ListedRename?
     private let reflowLayers = NSHashTable<CALayer>.weakObjects()
     private static let reflowKey = "traverse.inlineRenameReflow"
     var isEditing: Bool { session != nil }
@@ -73,10 +76,16 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
         var destination: URL?
     }
 
+    private struct ListedRename {
+        let source: FileEntry
+        let destination: URL
+        let tab: UUID, visit: UUID, presentation: UUID
+    }
+
     private struct CreatedFolder {
         enum Phase { case preparing, refreshPermitted, listing }
         let id: UUID, parent: URL, tab: UUID, presentation: UUID
-        let selection: Set<URL>, filter: String
+        let selection: Set<URL>, filter: String, availabilityFilter: BrowserTab.AvailabilityFilter
         var visit: UUID
         var destination: URL?
         var phase: Phase = .preparing
@@ -92,7 +101,8 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
         let id = UUID()
         creation = CreatedFolder(id: id, parent: parent, tab: browser.activeID,
             presentation: browser.filePresentationID, selection: browser.selectedURLs,
-            filter: browser.tabs[browser.activeIndex].filter, visit: browser.sessionID)
+            filter: browser.tabs[browser.activeIndex].filter, availabilityFilter: browser.fileAvailabilityFilter,
+            visit: browser.sessionID)
         observeContext(requestID: id, guardingCreation: true)
         return id
     }
@@ -131,6 +141,7 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
     func prepareForLocationChange(preservingCreatedFolder id: UUID?, preservingVisibleRows: Bool) {
         endReflow()
         cancelEditing()
+        if !preservingVisibleRows { listedRename = nil }
         if let submittedName,
            !preservingVisibleRows || submittedName.destination == nil || browser?.activeID != submittedName.tab
             || browser?.location.directoryURL?.path != submittedName.source.deletingLastPathComponent().path {
@@ -149,9 +160,10 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
     func prepareForRender() {
         endReflow()
         cancelEditing()
-        clearSubmittedName()
         if let creation, creation.phase != .listing || !creationIsCurrent(creation) { cancel() }
     }
+
+    func finishRender() { clearSubmittedName() }
 
     func orderingWillChange() {
         if let creation, !creationIsCurrent(creation) { cancel() }
@@ -161,22 +173,30 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
         guard let creation, creation.phase == .listing, let browser,
               !browser.isLoading, browser.orderingTask == nil,
               browser.operationTask == nil, browser.operationPreparationTask == nil else { return }
-        let destination = creation.destination
-        let current = creationIsCurrent(creation)
-        cancel()
-        guard current, browser.loadError == nil, browser.issueCount == 0, let destination else { return }
+        guard creationIsCurrent(creation), browser.loadError == nil, browser.issueCount == 0,
+              let destination = creation.destination else { cancel(); return }
         let matches = browser.displayedEntries.filter { $0.url.path == destination.path }
         guard matches.count == 1, let entry = matches.first, entry.kind == .directory,
               browser.selectedURLs.count == 1, browser.selectedURLs.first?.path == entry.url.path else {
             browser.status.stringValue = "Folder created. It is not available in this filtered view for renaming."
+            cancel()
             return
         }
         // Result/listing DTOs expose no journal after-image identity. Do not
         // treat this URL as authority: ordinary Rename freshly observes/seals
         // its current source, then the engine revalidates it at mutation time.
+        handingOffCreation = true
+        defer { handingOffCreation = false; updateSelectionAppearance() }
         browser.revealFile(entry.url)
         browser.activeFileView.layoutSubtreeIfNeeded()
         browser.renameCreatedFolderSelection()
+        guard request?.target == .local(entry.url),
+              let view = browser.fileViewsForRenameMotion().first(where: { $0.0 == entry.url })?.1 else {
+            if self.creation != nil { cancel() }
+            return
+        }
+        ToolContentMotion.reveal(view, effect: .folders, motion: browser.settings.motion)
+        enteringFolderRow = view
     }
 
     private var hasContentFocus: Bool {
@@ -191,6 +211,7 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
             && !browser.metadataSearch.isShowingResults && browser.location.directoryURL?.path == value.parent.path
             && browser.activeID == value.tab && browser.sessionID == value.visit
             && browser.filePresentationID == value.presentation && browser.tabs[browser.activeIndex].filter == value.filter
+            && browser.fileAvailabilityFilter == value.availabilityFilter
     }
 
     /// Reserve before off-main source observation. An away-and-back focus or
@@ -208,7 +229,7 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
             revision: value.snapshot.revision, observation: value.row.id))
     }
     private func reserve(target: Target, requiresContentFocus: Bool = false) -> UUID {
-        cancel()
+        cancel(preservingReflow: handingOffCreation)
         let id = UUID()
         guard let browser else { return id }
         request = Request(id: id, target: target, tab: browser.activeID, visit: browser.sessionID,
@@ -330,15 +351,17 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
 
     func selectionDidChange() {
         endReflow()
+        listedRename = nil
         if creation != nil { cancel(); return }
         if let submittedName, browser?.selectedURLs != [submittedName.source] { clearSubmittedName() }
         guard let request, let browser else { return }
         if !targetIsCurrent(request.target, browser: browser) { cancel() }
     }
 
-    func cancel() {
-        endReflow()
+    func cancel(preservingReflow: Bool = false) {
+        if !preservingReflow { endReflow() }
         creation = nil
+        listedRename = nil
         clearSubmittedName()
         cancelEditing()
     }
@@ -379,6 +402,33 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
            let destination = item.destination, destination.lastPathComponent.utf8.elementsEqual(submittedName.name.utf8) {
             self.submittedName?.destination = destination
         } else { clearSubmittedName() }
+    }
+
+    /// The provider verified a name change of the same native item. Wait for
+    /// the listing to confirm that identity before transferring the selection.
+    func preserveListedRename(from source: FileEntry, to destination: URL) {
+        guard let browser, source.hasListedFileIdentity || source.hasListedDirectoryIdentity,
+              browser.selectedURLs == [source.url],
+              browser.location.directoryURL?.path.utf8.elementsEqual(destination.deletingLastPathComponent().path.utf8) == true
+        else { return }
+        listedRename = .init(source: source, destination: destination, tab: browser.activeID,
+                             visit: browser.locationVisitID, presentation: browser.filePresentationID)
+    }
+
+    func consumeListedRename(in rows: OrderedRows) -> (source: URL, destination: URL?)? {
+        guard let browser, let rename = listedRename, !browser.isLoading, browser.isBackgroundRefreshing else { return nil }
+        defer { listedRename = nil }
+        guard browser.activeID == rename.tab, browser.locationVisitID == rename.visit,
+              browser.filePresentationID == rename.presentation, !browser.metadataSearch.isShowingResults,
+              browser.selectedURLs == [rename.source.url] else { return nil }
+        let destination = rows.rowsByURL[rename.destination].flatMap { index -> URL? in
+            guard browser.loadError == nil, browser.issueCount == 0 else { return nil }
+            let entry = rows.entries[index]
+            guard entry.url.path.utf8.elementsEqual(rename.destination.path.utf8),
+                  entry.identifiesSameListedItem(as: rename.source) else { return nil }
+            return entry.url
+        }
+        return (rename.source.url, destination)
     }
 
     func consumeRemote(requestID: UUID) -> Bool {
@@ -455,29 +505,37 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
 
     private func updateSelectionAppearance() {
         guard let browser else { return }
-        let quiet = creation?.phase == .listing || request?.requiresContentFocus == true || submittedName != nil
+        let quiet = handingOffCreation || creation?.phase == .listing
+            || (request?.requiresContentFocus == true && submittedName == nil)
         let style: NSTableView.SelectionHighlightStyle = quiet ? .none : .regular
         if browser.table.selectionHighlightStyle != style { browser.table.selectionHighlightStyle = style }
         browser.iconBrowser.emphasizesSelection = !quiet
     }
 
-    /// The listing remains authoritative. These frames only describe the
-    /// visible items that can follow a confirmed rename to their new positions.
-    func reflowOrigins(for selection: Set<URL>) -> [URL: NSRect]? {
-        guard let browser, let submittedName, let destination = submittedName.destination,
-              browser.activeID == submittedName.tab, browser.hasFileCommandFocus,
-              browser.selectedURLs == [submittedName.source], selection.count == 1,
-              let target = selection.first, target.path == destination.path, !browser.isLoading,
+    /// The listing remains authoritative. Retain only the visible frames
+    /// affected by a confirmed creation or rename in the same folder visit.
+    func reflowOrigins(for selection: Set<URL>, matching listedSource: URL? = nil) -> [URL: NSRect]? {
+        guard let browser, browser.hasFileCommandFocus, selection.count == 1,
+              let target = selection.first, !browser.isLoading,
               browser.canvasTransition == nil, browser.settings.motion.mode == .full,
               browser.settings.motion.allows(.folders), browser.view.window?.isVisible == true,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return nil }
+        let renamedSource: URL?
+        if let listedSource { renamedSource = listedSource }
+        else if let submittedName, submittedName.destination?.path == target.path,
+           browser.activeID == submittedName.tab, browser.selectedURLs == [submittedName.source] {
+            renamedSource = submittedName.source
+        } else if let creation, creation.phase == .listing, creation.destination?.path == target.path,
+                  creationIsCurrent(creation), browser.loadError == nil, browser.issueCount == 0 {
+            renamedSource = nil
+        } else { return nil }
         let clip = browser.activeFileScrollView.contentView
         var origins: [URL: NSRect] = [:]
         for (url, view) in browser.fileViewsForRenameMotion() {
-            let key = url == submittedName.source ? target : url
+            let key = url == renamedSource ? target : url
             origins[key] = clip.convert(view.bounds, from: view)
         }
-        return origins[target] == nil ? nil : origins
+        return renamedSource != nil && origins[target] == nil ? nil : origins
     }
 
     func animateReflow(from origins: [URL: NSRect]) {
@@ -488,17 +546,13 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
             guard let origin = origins[url], let parent = view.superview else { continue }
             let destination = clip.convert(view.bounds, from: view)
             guard origin.size == destination.size, origin.intersects(visible), destination.intersects(visible),
-                  origin.origin != destination.origin else { continue }
+                  abs(origin.minX - destination.minX) >= 0.5 || abs(origin.minY - destination.minY) >= 0.5 else { continue }
             view.wantsLayer = true
             guard let layer = view.layer else { continue }
             let before = parent.convertToLayer(parent.convert(origin.origin, from: clip))
             let after = parent.convertToLayer(parent.convert(destination.origin, from: clip))
-            let move = CABasicAnimation(keyPath: "position")
-            move.isAdditive = true
-            move.fromValue = NSValue(point: NSPoint(x: before.x - after.x, y: before.y - after.y))
-            move.toValue = NSValue(point: .zero)
-            move.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            move.duration = 0.18
+            let move = LayerPositionAnimation.offset(from: .init(x: before.x - after.x, y: before.y - after.y),
+                duration: 0.18, timing: CAMediaTimingFunction(name: .easeInEaseOut))
             if selected.contains(url) {
                 // Keep the named item readable as it crosses its neighbours.
                 // The temporary elevation retires with the same owned move.
@@ -518,7 +572,15 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
         }
     }
 
+    #if DEBUG
+    func hasReflowForVerification(in view: NSView) -> Bool {
+        view.layer?.animation(forKey: Self.reflowKey) != nil
+    }
+    #endif
+
     private func endReflow() {
+        if let enteringFolderRow { ToolContentMotion.finishEntrance(in: enteringFolderRow) }
+        enteringFolderRow = nil
         for layer in reflowLayers.allObjects { layer.removeAnimation(forKey: Self.reflowKey) }
         reflowLayers.removeAllObjects()
     }
@@ -527,7 +589,7 @@ final class BrowserInlineRenameController: NSObject, NSTextFieldDelegate {
         switch NSStringFromSelector(commandSelector) {
         case "insertNewline:":
             if let message = session?.validation?(textView.string) {
-                field?.textColor = .systemRed; field?.toolTip = message
+                field?.textColor = InterfaceStatusTone.error.nativeTextColor; field?.toolTip = message
                 browser?.status.stringValue = message; NSSound.beep(); return true
             }
             finish(textView.string, restoreFocus: true); return true

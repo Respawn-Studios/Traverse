@@ -220,6 +220,16 @@ enum IndexedResultGate {
         if scope?.showHidden != true && relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) {
             state.issue(url, .hidden); return
         }
+        do {
+            try DatalessFilePolicy.withoutMaterialization {
+                observeMetadata(url, request: request, includeExternalVolumes: includeExternalVolumes,
+                                state: state, showHidden: scope?.showHidden == true)
+            }
+        } catch { state.issue(url, .unavailable) }
+    }
+
+    private static func observeMetadata(_ url: URL, request: SearchRequest, includeExternalVolumes: Bool,
+                                        state: SearchSessionState, showHidden: Bool) {
         // Check package/provider boundaries before opening any ancestor. The
         // descriptor is directory-only and every component is no-follow.
         let parent = MetadataObservation.openPermittedDirectory(url.deletingLastPathComponent(), reporting: url, state: state)
@@ -233,7 +243,7 @@ enum IndexedResultGate {
             state.issue(url, MetadataObservation.failure(errno)); return
         }
         guard !MetadataObservation.isDataless(observed) else { state.issue(url, .cloudItem); return }
-        if scope?.showHidden != true && observed.st_flags & UInt32(UF_HIDDEN) != 0 { state.issue(url, .hidden); return }
+        if !showHidden && observed.st_flags & UInt32(UF_HIDDEN) != 0 { state.issue(url, .hidden); return }
         var kind = MetadataObservation.kind(observed)
         if kind == .symbolicLink {
             do {

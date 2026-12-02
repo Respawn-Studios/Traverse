@@ -211,7 +211,7 @@ extension RecoverableFileOperations {
             return try await prepareArchiveOriginalUpdate(sources: [selection.archiveURL] + sources,
                 original: selection.archiveURL, observing: observation) { check in
                 try PreparedZIPCopyEdit(.add(selection, sources, compression, collisions), check: check,
-                                        hooks: hooks, updateOriginal: true)
+                    hooks: hooks, updateOriginal: true, chosenCloudRoots: observation.archiveWriteCloudRoots)
             }
         } catch { throw ZIPMemberAdditionFailure.project(error) }
     }
@@ -239,7 +239,8 @@ extension RecoverableFileOperations {
             return try await prepareArchiveCreation(sources: [selection.archiveURL] + sources,
                 parent: selection.archiveURL.deletingLastPathComponent(), name: outputName,
                 observing: observation) { check in
-                try PreparedZIPCopyEdit(.add(selection, sources, compression, collisions), check: check, hooks: hooks)
+                try PreparedZIPCopyEdit(.add(selection, sources, compression, collisions), check: check,
+                    hooks: hooks, chosenCloudRoots: observation.archiveWriteCloudRoots)
             }
         } catch { throw ZIPMemberAdditionFailure.project(error) }
     }

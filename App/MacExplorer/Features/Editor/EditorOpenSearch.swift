@@ -2,11 +2,11 @@ import AppKit
 import ExplorerCore
 
 /// Searches only existing native editor buffers. No file/session, persistence,
-/// diagnostic, Save, replacement or export authority belongs to this feature.
+/// repair, Save, replacement or export authority belongs to this feature.
 @MainActor final class EditorOpenSearch: NSObject, NSWindowDelegate,
     NSTableViewDataSource, NSTableViewDelegate {
-    enum Purpose { case find, compare, symbols, documentSymbols }
-    struct Reference: Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    enum Purpose { case find, compare, codeNames, symbols, documentSymbols, tasks, problems }
+    struct Reference: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
         let id: UUID, generation: UUID
         let name: String, context: String
         let isEdited: Bool
@@ -27,6 +27,9 @@ import ExplorerCore
         let name: String, context: String, excerpt: String
         let line: Int, range: NSRange
         var symbol: Symbol?
+        var codeLanguage: TextSyntaxLanguage?
+        var location: ReportedLocation?
+        var task: EditorTaskComments.Entry? { if case .task(let entry) = location { entry } else { nil } }
         var description: String { "<open editor match>" }
         var debugDescription: String { description }
     }
@@ -34,27 +37,56 @@ import ExplorerCore
         let entry: EditorDocumentOutline.Entry
         let language: TextSyntaxLanguage
     }
+    struct CodeBuffer: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        let reference: Reference
+        let text: String
+        let index: EditorCodeNameSearch.Index
+        var description: String { "<open editor code buffer>" }
+        var debugDescription: String { description }
+    }
     private struct Outline: Sendable {
         let id: UUID, generation: UUID
         let name: String, context: String
         let language: TextSyntaxLanguage
         let entries: [EditorDocumentOutline.Entry]
     }
+    enum ReportedLocation: Sendable {
+        case task(EditorTaskComments.Entry)
+        case problem(EditorDiagnostic)
+
+        nonisolated var row: (message: String, line: Int, offset: Int) {
+            switch self {
+            case .task(let entry):
+                return ([entry.marker, entry.excerpt].filter { !$0.isEmpty }.joined(separator: " · "),
+                        entry.line, entry.range.location)
+            case .problem(let issue): return (issue.message, issue.line, issue.offset)
+            }
+        }
+    }
+    struct ReportedLocations: Sendable {
+        let reference: Reference
+        let entries: [ReportedLocation]
+        let hasMore: Bool
+    }
     private enum Scope: Sendable {
         case text([Buffer], EditorFindOptions)
+        case codeNames([CodeBuffer])
         case symbols([Outline])
+        case locations([ReportedLocations])
 
         var count: Int {
             switch self {
             case .text(let buffers, _): buffers.count
+            case .codeNames(let buffers): buffers.count
             case .symbols(let outlines): outlines.count
+            case .locations(let lists): lists.count
             }
         }
     }
     private struct Input: Sendable {
         let epoch: UUID, scope: Scope, omitted: Int, query: String
     }
-    private struct Output: Sendable {
+    struct Output: Sendable {
         var matches: [Match] = []
         var limited = false
         var failure: EditorFindFailure?
@@ -119,6 +151,11 @@ import ExplorerCore
                 title: "Find in Open Editors", scope: "Search text already open in Traverse",
                 searchLabel: "Find text in open editors", placeholder: "Find in open editors",
                 resultsLabel: "Matching text in open editors", accessory: controls, settings: owner.commandDiscoverySettings)
+        case .codeNames:
+            panel = CommandDiscoveryPresentation.makePanel(query: query, table: table, status: status,
+                title: "Find Code Name in Open Editors", scope: "Find exact names in open code, excluding comments and strings",
+                searchLabel: "Find a code name in open editors", placeholder: "Exact identifier",
+                resultsLabel: "Matching code names", accessory: controls, settings: owner.commandDiscoverySettings)
         case .compare:
             panel = CommandDiscoveryPresentation.makePanel(query: query, table: table, status: status,
                 title: "Compare with Open Editor", scope: "Compare \(owner.openEditorReference.name) with another open buffer",
@@ -133,12 +170,27 @@ import ExplorerCore
                 placeholder: "Find a symbol",
                 resultsLabel: thisFile ? "Matching symbols in this file" : "Matching symbols in open editors", accessory: controls,
                 settings: owner.commandDiscoverySettings)
+        case .tasks:
+            panel = CommandDiscoveryPresentation.makePanel(query: query, table: table, status: status,
+                title: "Task Comments in Open Editors", scope: "Find TODO and FIXME in open drafts",
+                searchLabel: "Filter task comments in open editors", placeholder: "Filter by comment or filename",
+                resultsLabel: "Matching task comments in open editors", accessory: controls,
+                settings: owner.commandDiscoverySettings)
+        case .problems:
+            panel = CommandDiscoveryPresentation.makePanel(query: query, table: table, status: status,
+                title: "Problems in Open Editors", scope: "Review reported issues in open drafts",
+                searchLabel: "Filter reported issues in open editors", placeholder: "Filter by issue or filename",
+                resultsLabel: "Reported issues in open editors", accessory: controls,
+                settings: owner.commandDiscoverySettings)
         }
         window = panel; panel.delegate = self
         closeObservation = BrowserNotificationObservation(name: NSWindow.willCloseNotification, object: parent) { [weak self] _ in
             MainActor.assumeIsolated { self?.dismiss(restoringFocus: false) }
         }
-        query.stringValue = purpose == .find ? (owner.surface.find.selectedQuery(maximumUnits: 256) ?? "") : ""
+        if purpose == .find { query.stringValue = owner.surface.find.selectedQuery(maximumUnits: 256) ?? "" }
+        else if purpose == .codeNames, let selected = owner.surface.codeNameSearch() {
+            query.stringValue = (owner.surface.textView.string as NSString).substring(with: selected.origin)
+        } else { query.stringValue = "" }
         updateMatches()
         CommandDiscoveryPresentation.position(panel, relativeTo: parent)
         panel.makeKeyAndOrderFront(nil); panel.makeFirstResponder(query)
@@ -167,6 +219,10 @@ import ExplorerCore
         }
         table.reloadData()
         let current = Array(open.prefix(Self.maximumBuffers))
+        if purpose == .codeNames && query.stringValue.isEmpty {
+            status.stringValue = "Type an exact, case-sensitive code name."
+            return
+        }
         guard purpose != .find || !query.stringValue.isEmpty else {
             status.stringValue = "Type to search \(current.count) open editor\(current.count == 1 ? "" : "s")."
             return
@@ -176,12 +232,25 @@ import ExplorerCore
         }
         documents = Dictionary(uniqueKeysWithValues: current.map { ($0.openSearchID, WeakDocument($0)) })
         let scope: Scope
+        var omitted = max(0, open.count - current.count)
         switch purpose {
         case .find:
             let buffers = current.compactMap { $0.captureOpenSearchBuffer() }
             let options = EditorFindOptions(matchesCase: matchesCase.state == .on,
                 matchMode: EditorFindMatchMode.allCases[max(0, matchMode.indexOfSelectedItem)])
             scope = .text(buffers, options)
+        case .codeNames:
+            let code = current.filter { EditorCodeNameSearch.supports($0.surface.textView.indentationLanguage) }
+            let buffers = code.compactMap { document -> CodeBuffer? in
+                guard let index = document.surface.codeNameIndex() else { return nil }
+                return .init(reference: document.openEditorReference, text: document.surface.textView.string, index: index)
+            }
+            guard !buffers.isEmpty else {
+                status.stringValue = "No open code editors are ready. Choose Refresh to check again."
+                return
+            }
+            omitted += code.count - buffers.count
+            scope = .codeNames(buffers)
         case .symbols, .documentSymbols:
             let outlines = current.compactMap { document -> Outline? in
                 guard let outline = document.surface.currentOutlineForSymbols else { return nil }
@@ -195,10 +264,19 @@ import ExplorerCore
                 return
             }
             scope = .symbols(outlines)
+        case .tasks, .problems:
+            let lists = Self.captureReportedLocations(from: current, purpose: purpose)
+            guard !lists.isEmpty else {
+                status.stringValue = purpose == .tasks
+                    ? "No task comment lists are ready. Choose Refresh to check again."
+                    : "No issue reports are ready. Check a draft, then choose Refresh."
+                return
+            }
+            scope = .locations(lists)
         case .compare:
             return
         }
-        pending = .init(epoch: epoch, scope: scope, omitted: max(0, open.count - current.count), query: query.stringValue)
+        pending = .init(epoch: epoch, scope: scope, omitted: omitted, query: query.stringValue)
         status.stringValue = "Finding in \(scopeName(scope.count))…"
         startNext()
     }
@@ -215,6 +293,12 @@ import ExplorerCore
     private nonisolated static func search(_ input: Input, cancelled: @Sendable () -> Bool) -> Output {
         if case .symbols(let outlines) = input.scope {
             return searchSymbols(outlines, query: input.query, omitted: input.omitted, cancelled: cancelled)
+        }
+        if case .locations(let lists) = input.scope {
+            return searchLocations(lists, query: input.query, omitted: input.omitted, cancelled: cancelled)
+        }
+        if case .codeNames(let buffers) = input.scope {
+            return searchCodeNames(buffers, query: input.query, omitted: input.omitted, cancelled: cancelled)
         }
         guard case .text(let buffers, let options) = input.scope else { return .init() }
         var output = Output()
@@ -239,6 +323,64 @@ import ExplorerCore
             }
         }
         if input.omitted > 0 { output.limited = true }
+        return output
+    }
+
+    nonisolated static func searchCodeNames(_ buffers: [CodeBuffer], query: String, omitted: Int,
+                                            cancelled: @Sendable () -> Bool) -> Output {
+        var output = Output(limited: omitted > 0)
+        for buffer in buffers {
+            if cancelled() { return .init(failure: .cancelled) }
+            let limit = min(EditorCodeNameSearch.maximumMatches, maximumResults - output.matches.count)
+            guard limit > 0 else { output.limited = true; break }
+            guard let matches = EditorCodeNameSearch.occurrences(of: query, in: buffer.text, using: buffer.index,
+                limit: limit, cancelled: cancelled) else { continue }
+            let reference = buffer.reference
+            let length = query.utf16.count
+            for match in matches.matches {
+                output.matches.append(.init(id: reference.id, generation: reference.generation, name: reference.name,
+                    context: reference.context, excerpt: match.excerpt, line: match.line,
+                    range: .init(location: match.offset, length: length), codeLanguage: buffer.index.language))
+            }
+            output.limited = output.limited || matches.isPartial
+        }
+        return cancelled() ? .init(failure: .cancelled) : output
+    }
+
+    static func captureReportedLocations(from documents: [NativeTextEditorWindow], purpose: Purpose) -> [ReportedLocations] {
+        documents.prefix(maximumBuffers).compactMap { document in
+            switch purpose {
+            case .tasks:
+                guard let comments = document.surface.currentTaskComments else { return nil }
+                return .init(reference: document.openEditorReference, entries: comments.entries.map(ReportedLocation.task),
+                             hasMore: comments.hasMore)
+            case .problems:
+                guard let reports = document.surface.currentReportedIssues else { return nil }
+                return .init(reference: document.openEditorReference, entries: reports.issues.map(ReportedLocation.problem),
+                             hasMore: reports.hasMore)
+            default: return nil
+            }
+        }
+    }
+
+    nonisolated static func searchLocations(_ lists: [ReportedLocations], query: String, omitted: Int,
+                                            cancelled: @Sendable () -> Bool) -> Output {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var output = Output(limited: omitted > 0)
+        for list in lists {
+            let reference = list.reference
+            output.limited = output.limited || list.hasMore
+            let matchesFile = term.isEmpty || reference.name.localizedStandardContains(term)
+            for entry in list.entries {
+                if cancelled() { output.failure = .cancelled; return output }
+                let row = entry.row
+                guard matchesFile || row.message.localizedStandardContains(term) else { continue }
+                guard output.matches.count < maximumResults else { output.limited = true; return output }
+                output.matches.append(.init(id: reference.id, generation: reference.generation, name: reference.name,
+                    context: reference.context, excerpt: row.message, line: row.line,
+                    range: .init(location: row.offset, length: 0), location: entry))
+            }
+        }
         return output
     }
 
@@ -271,7 +413,13 @@ import ExplorerCore
             } else {
                 let count = matches.count
                 let scope = scopeName(input.scope.count)
-                let kind = purpose == .find ? "text" : "symbols"
+                let kind = switch purpose {
+                case .find: "text"
+                case .codeNames: "code names"
+                case .tasks: "task comments"
+                case .problems: "reported issues"
+                default: "symbols"
+                }
                 let limitedScope = purpose == .documentSymbols ? scope : "up to \(Self.maximumBuffers) editors"
                 status.stringValue = output.limited
                     ? "Showing \(count) matches in \(limitedScope) · refine your search."
@@ -283,7 +431,9 @@ import ExplorerCore
         startNext()
     }
     private func scopeName(_ count: Int) -> String {
-        purpose == .documentSymbols ? "this file" : "\(count) open editor\(count == 1 ? "" : "s")"
+        if purpose == .documentSymbols { return "this file" }
+        let label = purpose == .codeNames ? "code editor" : "editor"
+        return "\(count) open \(label)\(count == 1 ? "" : "s")"
     }
     private func reloadResults() {
         table.reloadData()
@@ -331,7 +481,7 @@ import ExplorerCore
         }
         let match = matches[table.selectedRow]
         guard let owner, owner.canSearchOpenBuffer, let document = documents[match.id]?.value, document.canSearchOpenBuffer,
-              document.surface.generation == match.generation, matchesCurrentSymbol(match, in: document) else {
+              Self.matchIsCurrent(match, in: document) else {
             updateMatches(); status.stringValue = "That editor changed or closed. Updating the matches…"; return
         }
         let origin = searchOrigin.flatMap { $0.buffer == owner.openBufferIdentity ? $0 : nil }
@@ -339,7 +489,14 @@ import ExplorerCore
         _ = document.revealOpenSearchMatch(match.range, generation: match.generation, returningTo: origin)
     }
 
-    private func matchesCurrentSymbol(_ match: Match, in document: NativeTextEditorWindow) -> Bool {
+    static func matchIsCurrent(_ match: Match, in document: NativeTextEditorWindow) -> Bool {
+        guard document.openSearchID == match.id, document.surface.generation == match.generation else { return false }
+        switch match.location {
+        case .task(let task): return document.surface.currentTaskComments?.entries.contains(task) == true
+        case .problem(let issue): return document.surface.currentReportedIssues?.issues.contains(issue) == true
+        case nil: break
+        }
+        if let codeLanguage = match.codeLanguage { return document.surface.codeNameIndex()?.language == codeLanguage }
         guard let symbol = match.symbol else { return true }
         guard let outline = document.surface.currentOutlineForSymbols, outline.language == symbol.language else { return false }
         return outline.value.entries.contains(symbol.entry)
@@ -379,7 +536,7 @@ import ExplorerCore
         }
         guard matches.indices.contains(row) else { return nil }
         let match = matches[row]
-        if match.symbol != nil {
+        if match.symbol != nil || match.location != nil {
             let line = "Line \(match.line)"
             let category = purpose == .documentSymbols ? line : "\(match.name) · \(line)"
             let cell = CommandDiscoveryPresentation.row(title: match.excerpt, category: category,

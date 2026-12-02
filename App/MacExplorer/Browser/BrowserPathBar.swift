@@ -206,9 +206,11 @@ class CollapsingPathControl: NSPathControl {
             return sum + ((index != 0 && index != last) ? natural[index] : 0)
         }
         let flexible = max(0, available - fixed)
+        // Keep the current name's reservation through the final allocation.
+        // A fitting parent can be wide enough to consume the estimate's slack.
         let rootBudget = mapping.contains(where: { $0 == 0 }) && last > 0
-            ? min(natural[0], max(rootMinimum, flexible * 0.3)) : 0
-        let currentBudget = last == 0 ? available : max(currentMinimum, flexible - rootBudget)
+            ? min(natural[0], max(rootMinimum, min(flexible * 0.3, flexible - protectedCurrent))) : 0
+        let currentBudget = last == 0 ? available : max(protectedCurrent, flexible - rootBudget)
         let displayed = mapping.map { index -> NSPathControlItem in
             let item = NSPathControlItem()
             guard let index else { item.title = "…"; return item }

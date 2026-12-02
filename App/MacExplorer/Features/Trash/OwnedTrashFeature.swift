@@ -21,8 +21,8 @@ enum OrdinaryNativeTrashFeature {
         #endif
     }
     static let moveHoldMessage = "Move to Trash is unavailable in this beta. Use Finder for this item."
-    static let recoveryHoldMessage = "Restore this item in Finder for this beta. You can still review its Traverse history."
-    static let retirementHoldMessage = "Moving retained copies to Trash is unavailable in this beta. Your copies and history remain available."
+    static let recoveryHoldMessage = "Use Finder to restore this item. Its record is available in Traverse’s history."
+    static let retirementHoldMessage = "Traverse can’t move these recovery copies to Trash. Your copies are still available for review."
 }
 
 /// The selected local contract can be adopted without granting the broader
@@ -36,7 +36,7 @@ enum NativeLocalProtectionPolicy {
         #if MAC_EXPLORER_DISTRIBUTION && (TRAVERSE_PRIVATE_UPDATER || TRAVERSE_PUBLIC_UPDATER) && !DEBUG && !TRAVERSE_SFTP_EDITOR_QA
         return AppFeatureAvailability.policy.edition.isDeveloperID
         #elseif !MAC_EXPLORER_DISTRIBUTION && !DEBUG && !TRAVERSE_SFTP_EDITOR_QA
-        return OwnedTrashFeature.previewIdentity
+        return AppFeatureAvailability.hasReleasePreviewProfile
         #else
         return false
         #endif
@@ -138,17 +138,8 @@ enum OwnedTrashFeature {
     // and cold outcomes. Current-source packaging/install remain separate.
     private static let releasePreviewAdditiveRootAccepted = true
 
-    fileprivate static var previewIdentity: Bool {
-        #if DEBUG || TRAVERSE_SFTP_EDITOR_QA || MAC_EXPLORER_DISTRIBUTION
-        false
-        #else
-        Bundle.main.bundleIdentifier == DevelopmentReviewProfile.identifier
-            && Bundle.main.object(forInfoDictionaryKey: "MacExplorerDistributionChannel") as? String == DevelopmentReviewProfile.channel
-            && AppStorageLocations.layout != nil
-        #endif
-    }
     private static var releasePreviewIdentity: Bool {
-        releasePreviewAdditiveRootAccepted && previewIdentity
+        releasePreviewAdditiveRootAccepted && AppFeatureAvailability.hasReleasePreviewProfile
     }
 
     static func releasePreviewAdditiveRootEnabled(at directory: URL) -> Bool {
@@ -198,6 +189,11 @@ enum OwnedTrashFeature {
               record.kind == .ordinary, record.operation == "Move to Trash",
               NativeLocalProtectionPolicy.permitsTrashRecovery(record) else { return false }
         return canMutate || NativeLocalProtectionPolicy.narrowNativeTrashSelected
+    }
+
+    static var singleItemRestoreAvailable: Bool {
+        !TraverseAccessPolicy.requiresFolderSelection && !GeneratedSandboxReview.ownedTrashRequested
+            && (canMutate || NativeLocalProtectionPolicy.narrowNativeTrashSelected)
     }
 
     static var canPermanentlyDelete: Bool {

@@ -1,7 +1,9 @@
 #if DEBUG
 import AppKit
+import Combine
 import Darwin
 import FileOperations
+import LocalStorage
 import SQLite3
 
 /// Native lifecycle and persistence checks, using only this run's generated root.
@@ -125,6 +127,19 @@ enum CopyPreviewActivationVerification {
         try require(before == (try await Task.detached { try snapshot(journal) }.value), "Saved-on native lifecycle changed history")
         checks.append("Saved-on startup binds its original existing history without writes")
 
+        let ordinary = RecoverableFileOperations(journalDirectory: journal)
+        let ordinarySettings = BrowserSettings(persist: false, restoredData: try settings.encodedSnapshot())
+        let ordinaryCoordinator = ApplicationOperationCoordinator()
+        var heldFileWork = false
+        let workObserver = ordinaryCoordinator.$copyPreviewOwner.sink { if $0 != nil { heldFileWork = true } }
+        defer { workObserver.cancel() }
+        await ordinaryCoordinator.restoreCopyPreviewIfNeeded(engine: ordinary, settings: ordinarySettings)
+        try require(!heldFileWork && !ordinary.isCopyPreviewEnabled && !ordinarySettings.groupedCopyPreview
+            && ordinarySettings.copyPreviewReceipt == receipt,
+            "An unavailable Copy preview took startup ownership or discarded its saved receipt")
+        try require(before == (try await Task.detached { try snapshot(journal) }.value), "An unavailable Copy preview changed history")
+        checks.append("An unavailable Copy preview leaves normal startup and history untouched")
+
         try await verifyPreferenceOrdering(root: active, receipt: receipt)
         checks.append("Queued ordinary snapshots cannot overwrite acknowledged preview state; failed commits retain the previous state")
         try await verifyIdleOwnership(root: active, engine: engine)
@@ -179,10 +194,29 @@ enum CopyPreviewActivationVerification {
         coordinator.cancelCopyPreviewSetup(settings: setupSettings)
         try require(work.isCancelled && coordinator.copyPreviewStopRequested && coordinator.copyPreviewOwner == owner,
                     "Cancel setup released ownership before its worker drained")
-        try require(setupSettings.copyPreviewStatus.contains("Stopping setup"), "Delayed setup did not explain cancellation")
+        try require(setupSettings.copyPreviewStatus.contains("Stopping"), "Delayed setup did not explain cancellation")
         setupGate.release(); await work.value; delay.cancel()
         coordinator.finishCopyPreview(owner: owner); coordinator.copyPreviewTask = nil
         try require(!coordinator.copyPreviewStopRequested, "Drained setup retained a stale Stop state")
+        try require(coordinator.beginCopyPreview(owner: owner), "History setup fixture did not reserve ownership")
+        coordinator.isPreparingOperationHistory = true
+        let unmounted = ManagedVolume(id: UUID(), name: "Generated drive", url: nil, isInternal: false,
+            canMount: true, canUnmount: false, canEject: false, fileSystemID: nil, group: nil)
+        coordinator.drives.request(unmounted, action: .mount, policy: .requireCancel)
+        try require(coordinator.drives.message == "Finish or stop preparing operation history before starting a drive request."
+            && !coordinator.drives.isBusy, "A drive request must explain the visible history work without starting a device job")
+        let historyGate = AdmissionGate()
+        let historyWork = Task { await historyGate.wait() }
+        coordinator.copyPreviewTask = historyWork
+        let historyDelay = coordinator.watchCopyPreviewDelay(owner: owner, settings: setupSettings, delay: .milliseconds(5))
+        defer { historyGate.release(); historyDelay.cancel() }
+        try await wait { setupSettings.recoveryMaintenanceStatus.contains("Waiting for macOS") }
+        coordinator.cancelCopyPreviewSetup(settings: setupSettings)
+        try require(historyWork.isCancelled && setupSettings.recoveryMaintenanceStatus.contains("Stopping"),
+            "History setup did not report cancellation through its visible status")
+        historyGate.release(); await historyWork.value
+        coordinator.finishCopyPreview(owner: owner); coordinator.copyPreviewTask = nil
+        coordinator.isPreparingOperationHistory = false
     }
 
     private static func verifyPreferenceOrdering(root: URL, receipt: CopyPreviewActivationReceipt) async throws {

@@ -42,6 +42,13 @@ enum RememberedReferenceVerification {
         let restored = await reopened.resolveRememberedFolders()
         try require(restored.count == 1 && restored[0].id == id && restored[0].url == replacement,
                     "Reference replacement created duplicates or retained the wrong URL")
+        let child = replacement.appendingPathComponent("child")
+        let lease = await reopened.acquireAccess(to: child)
+        let prepared = reopened.prepareAccess(to: [child])
+        let preparedLeases = try await Task.detached { try prepared.acquire() }.value
+        try require(lease?.url == replacement && preparedLeases.map(\.url) == [replacement]
+            && backend.protectedCalls == ["access", "bookmark", "resolve"] && !backend.sawUnprotectedCall,
+            "A recorded folder could not be remembered, restored or used under the no-materialization policy")
         let references = restored + [
             FolderAccessRestoreResult(id: UUID(), url: original, state: .needsRenewal),
             FolderAccessRestoreResult(id: UUID(), url: nil, state: .unavailable(.missing)),
@@ -57,6 +64,7 @@ enum RememberedReferenceVerification {
         try require(await reopened.acceptChosenFolder(original, remember: true, replacingReference: id) == nil,
                     "Forgotten renewal lookup remained active")
         return ["Controlled unavailable-reference renewal preserves the selected ID without granting access or accumulating duplicates",
+                "Remembering, restoring and acquiring a folder use a no-materialization scope on the actual worker",
                 "Remembered sidebar shows fresh/stale/unavailable references without expandable target nodes; Forget removes renewal lookup"]
     }
 
@@ -69,19 +77,38 @@ private final class ReferenceVerificationBackend: FolderAccessBackend, @unchecke
     enum Mode: Sendable { case fresh, missing }
     private let lock = NSLock()
     private var value: Mode = .fresh
+    private var protected: Set<String> = []
+    private var unprotected = false
+    var protectedCalls: Set<String> { lock.withLock { protected } }
+    var sawUnprotectedCall: Bool { lock.withLock { unprotected } }
     var mode: Mode {
         get { lock.lock(); defer { lock.unlock() }; return value }
         set { lock.lock(); value = newValue; lock.unlock() }
     }
-    func startAccess(to url: URL) -> Bool { false }
+    func startAccess(to url: URL) -> Bool {
+        inspectMaterializationPolicy("access")
+        return false
+    }
     func stopAccess(to url: URL) {}
-    func bookmark(for url: URL) throws -> Data { Data(url.absoluteString.utf8) }
+    func bookmark(for url: URL) throws -> Data {
+        inspectMaterializationPolicy("bookmark")
+        return Data(url.absoluteString.utf8)
+    }
     func resolve(_ bookmark: Data) throws -> FolderBookmarkResolution {
+        inspectMaterializationPolicy("resolve")
         if case .missing = mode { throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
         guard let text = String(data: bookmark, encoding: .utf8), let url = URL(string: text), url.isFileURL else {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadCorruptFileError)
         }
         return FolderBookmarkResolution(url: url, isStale: false)
+    }
+
+    private func inspectMaterializationPolicy(_ call: String) {
+        lock.withLock {
+            if getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF {
+                protected.insert(call)
+            } else { unprotected = true }
+        }
     }
 }
 #endif

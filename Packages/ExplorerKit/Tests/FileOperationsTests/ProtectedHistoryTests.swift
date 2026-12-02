@@ -140,7 +140,8 @@ private struct ProtectedHistoryFixture {
     #expect(!conflict.canMerge && !conflict.canReplace && plan.entries.first?.children == nil)
     let before = try fixture.historyBytes()
     let rejected = await engine.perform(plan, resolutions: [conflict.id: .replace])
-    #expect(rejected.recordID == nil && rejected.result.items.contains { $0.status == .failed(.operationHistoryProtected) })
+    #expect(rejected.recordID == nil && rejected.transferIsSettled)
+    #expect(rejected.result.items.contains { $0.status == .failed(.operationHistoryProtected) })
     #expect(try fixture.historyBytes() == before)
     let kept = await engine.perform(plan, resolutions: [conflict.id: .keepBoth])
     #expect(kept.result.disposition == .succeeded)
@@ -251,7 +252,8 @@ private struct ProtectedHistoryFixture {
     let plan = try await engine.prepareTransfer(sources: [source], destinationDirectory: fixture.root, move: false)
     let conflict = try #require(plan.conflicts.first)
     let result = await engine.perform(plan, resolutions: [conflict.id: .keepBoth])
-    #expect(result.recordID == nil && result.result.items.contains { $0.status == .failed(.operationHistoryProtected) })
+    #expect(result.recordID == nil && result.transferIsSettled)
+    #expect(result.result.items.contains { $0.status == .failed(.operationHistoryProtected) })
     #expect(!FileManager().fileExists(atPath: journal.path))
     #expect(try Data(contentsOf: target) == original && Data(contentsOf: source) == original)
 }
@@ -296,6 +298,7 @@ private struct ProtectedHistoryFixture {
     #expect(try Data(contentsOf: file) == Data("Generated history-protection fixture".utf8))
     // The injected callback moved this parent, not the engine. Its own retained
     // staged payload is honestly reported; the test does not claim a clean store.
+    #expect(!result.transferIsSettled)
     #expect(result.recordID != nil && result.result.items.contains { !$0.recoveryURLs.isEmpty })
 }
 

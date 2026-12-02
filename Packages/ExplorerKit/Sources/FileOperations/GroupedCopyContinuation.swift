@@ -6,6 +6,7 @@ internal struct GroupedCopyContinuationRecord: Sendable {
     let id: UUID
     let revision: Int
     let memberOrdinals: [Int]
+    let privateStage: GroupedCopyPrivateStage?
 }
 
 extension RecoverableFileOperations {
@@ -29,21 +30,28 @@ extension RecoverableFileOperations {
             isMove: false, metadataPolicy: plan.metadataPolicy, session: continuationSession, units: units,
             records: [], containers: [], roots: roots, use: ContinuationUse(),
             groupedRecords: [GroupedCopyContinuationRecord(owner: record.head.owner, id: record.head.id,
-                revision: record.head.revision, memberOrdinals: ordinals)])
+                revision: record.head.revision, memberOrdinals: ordinals, privateStage: record.head.privateStage)],
+            cloudAccess: plan.cloudAccess)
     }
 
     internal func validateGroupedContinuationDependencies(_ token: TransferContinuation, journal: OperationJournal?,
-                                                          cancellation: OperationCancellation) throws {
+                                                          cloud: OrdinaryCloudAccess, cancellation: OperationCancellation) throws {
         guard token.records.count + token.groupedRecords.count <= OperationJournal.maximumInputs else { throw FileOperationFailure.unsupported }
         for dependency in token.groupedRecords {
             try cancellation.check()
             guard let journal, case .groupedCopyV1(let record)? = try journal.inspectCatalogRecord(dependency.id),
+                  record.head.privateStage == dependency.privateStage,
                   record.head.owner == dependency.owner, record.head.revision == dependency.revision,
                   record.head.state == .stoppedSettled, !record.head.undoInvalidated, record.head.reviewIntent == nil,
                   !dependency.memberOrdinals.isEmpty, dependency.memberOrdinals.count <= OperationJournal.maximumInputs,
                   Set(dependency.memberOrdinals).count == dependency.memberOrdinals.count,
                   dependency.memberOrdinals.allSatisfy({ record.members.indices.contains($0) && record.members[$0].progress.phase == "notDeclared" }) else { throw FileOperationFailure.recoveryUncertain }
-            let observed = try GroupedCopyFilesystemEvidence.inspect(record, cancellation: cancellation)
+            if dependency.privateStage != nil {
+                guard prefersPrivateTransferStorage else { throw FileOperationFailure.copyStorageUnavailable }
+                let parent = try GroupedCopyFilesystemEvidence.checkedParent(record.members[0].manifest.destination)
+                try cloud.requireDirectory(parent)
+            }
+            let observed = try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: journal.anchor.url, cancellation: cancellation)
             guard try GroupedCopyRecoveryClassifier.classify(record, observed: observed).fullyAccounted else { throw FileOperationFailure.recoveryUncertain }
             // Original admitted guards remain authoritative even after a later
             // ordinary continuation narrows this set to its still-untouched tail.

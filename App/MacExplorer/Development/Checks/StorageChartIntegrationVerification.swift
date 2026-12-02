@@ -403,10 +403,14 @@ enum StorageChartIntegrationVerification {
             throw UIVerification.Failure(message: "Properties handoff root was not visible")
         }
         properties.model.openFullAnalysis()
-        try await wait("Same-result full analysis handoff") { coordinator.toolWindow?.pagedReadyForVerification == true }
+        try await wait("Same-result full analysis handoff") { coordinator.toolWindow?.pagedResultReadyForVerification == true }
         guard let tool = coordinator.toolWindow, let window = tool.window else { throw StorageScanFailure.invalidOutput }
         window.setContentSize(.init(width: 960, height: recordMotion ? 710 : 800)); window.makeKeyAndOrderFront(nil)
-        if tool.compactBreakdownForVerification { tool.expandBreakdownButton.performClick(nil) }
+        try require(tool.overviewVisibleForVerification && tool.pagedModelForVerification?.hasRequestedPage == false,
+            "Opening Overview queried an unselected folder page")
+        tool.selectFoldersForVerification()
+        try await wait("Requested stored folder page") { tool.pagedReadyForVerification && tool.pagedRowCountForVerification > 0 }
+        tool.selectOverviewForVerification()
         try await wait("Full analysis chart unavailable") { StorageDimensionalChartProbe.latest?.window === window }
         guard let full = StorageDimensionalChartProbe.latest else { throw StorageScanFailure.invalidOutput }
         try await settled(full, depth: 1)
@@ -508,10 +512,35 @@ enum StorageChartIntegrationVerification {
             "A capacity/source-accounting update restarted scan or result work")
         if captureEvidence { try await UIVerification.snapshot(window, to: accountingCapture) }
         tool.showStartupAccounting(nil); window.title = "Storage Analysis"
+        if nativeCase != nil {
+            fullDrill.reset(); fullDrill.setMetric(.dataLogical)
+            fullDrill.openPurpose(.projects(role: .steamLibrary), title: "Steam & games")
+            try await wait("Read the generated Steam purpose groups") { !fullDrill.loading && fullDrill.current?.purposeProjects != nil }
+            fullDrill.openPurpose(.locations(role: .steamLibrary, project: 0), title: "Shared or outside projects")
+            try await wait("Read exact Steam purpose folders") { !fullDrill.loading && fullDrill.current?.purposeLocations != nil }
+            guard let folder = fullDrill.visiblePurposeLocations.first(where: { !$0.isSourceRoot }),
+                  let model = tool.pagedModelForVerification else { throw StorageScanFailure.invalidOutput }
+            fullDrill.selectPurposeLocation(folder.id)
+            func rankButton() -> UIVerification.OwnedAccessibilityControl? {
+                UIVerification.ownedAccessibilityButtons(in: window).first { $0.name == "Largest Files in This Folder" }
+            }
+            try await wait("Find the contextual purpose-folder ranking action") { rankButton() != nil }
+            try require(rankButton()?.accessibilityPerformPress() == true, "The purpose-folder ranking action did not dispatch")
+            try await wait("Rank the exact recorded folder without a new scan") {
+                model.isRankingFolder && !model.loading && !model.rows.isEmpty
+            }
+            try require(UInt64(model.rows.count) == folder.wholeRecordedValue.counts.regularFiles
+                && model.rows.reduce(UInt64(0)) { $0 + ($1.value.bytes.dataLogical.knownBytes ?? 0) }
+                    == folder.wholeRecordedValue.bytes.dataLogical.knownBytes
+                && accesses == scanAccesses && !coordinator.hasWork,
+                "Purpose-folder ranking escaped its scope or reread the source")
+            applicationChecks.append("The native Purpose action ranks the exact recorded folder without another scan")
+            tool.selectOverviewForVerification()
+        }
         // A separate new surface must not replace the weak global probe while
         // the preceding same-surface accounting assertion is still pending.
         if applicationLayouts || result.supportsApplicationLayouts {
-            applicationChecks = try await StorageApplicationLayoutVerification.run(result: result, report: handoffReport, capture: captureEvidence ? applicationCapture : nil)
+            applicationChecks += try await StorageApplicationLayoutVerification.run(result: result, report: handoffReport, capture: captureEvidence ? applicationCapture : nil)
             try require(accesses == scanAccesses && !coordinator.hasWork, "Application Layouts started source scan/access work")
         }
         if let nativeCase {

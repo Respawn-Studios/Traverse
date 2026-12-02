@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import SQLite3
-@testable import FileOperations
+@_spi(ApplicationOwnership) @testable import FileOperations
 import Testing
 
 private struct HistoryFixture {
@@ -64,6 +64,193 @@ private struct HistoryFixture {
     #expect(try FileManager().contentsOfDirectory(atPath: fixture.root.path).isEmpty)
 }
 
+@Test func dismissalSnapshotIncludesEarlierPagesWithoutChangingTheirRecords() async throws {
+    let fixture = try HistoryFixture(); defer { fixture.remove() }
+    var unfinished = Set<UUID>()
+    do {
+        let journal = try OperationJournal(fixture.journal)
+        for index in 0...70 {
+            var record = JournalRecord(version: 1, owner: journal.owner, id: UUID(), operation: "Copy")
+            record.createdAt = Date(timeIntervalSinceReferenceDate: Double(index))
+            record.state = index == 70 ? "committed" : "needsReview"
+            if index < 70 { unfinished.insert(record.id) }
+            try journal.saveSnapshot(&record)
+        }
+        try journal.upgradeForGroupedCopy()
+    }
+    let before = try fixture.observe()
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let first = try await engine.inspectExistingHistory(limit: 4, page: .attention)
+    let current = try #require(first.records.first?.acknowledgement)
+    let stale = OperationReviewAcknowledgement(recordID: current.recordID, catalogOwner: current.catalogOwner,
+        revision: current.revision + 1)
+    let foreign = OperationReviewAcknowledgement(recordID: UUID(), catalogOwner: UUID(), revision: 0)
+    let report = try await engine.inspectExistingHistory(limit: 1, acknowledging: [current, stale, foreign], page: .dismissibleReminders)
+    let batch = try #require(report.reminderBatch)
+    #expect(first.nextCursor != nil && report.records.isEmpty && !report.unfinishedCountIsComplete)
+    #expect(report.currentAcknowledgements == [current] && batch.obsolete == [stale] && !batch.exceedsCapacity)
+    #expect(Set(batch.records.map(\.recordID)) == unfinished.subtracting([current.recordID]))
+
+    let saved = Set((0..<190).map { _ in OperationReviewAcknowledgement(recordID: UUID(), catalogOwner: foreign.catalogOwner, revision: 0) })
+    let full = try await engine.inspectExistingHistory(acknowledging: saved, page: .dismissibleReminders)
+    #expect(full.reminderBatch?.exceedsCapacity == true && full.reminderBatch?.records.isEmpty == true)
+    let after = try await engine.inspectExistingHistory(acknowledging: batch.records.union([current]), page: .attention)
+    #expect(after.records.isEmpty && after.currentAcknowledgements.count == 70 && after.unfinishedCount == 70)
+    #expect(try fixture.observe() == before)
+}
+
+@Test func attentionPagesFindOlderUnresolvedOperationsWithoutPagingThroughHistory() async throws {
+    let fixture = try HistoryFixture(); defer { fixture.remove() }
+    let olderID = UUID(), newerID = UUID(), settledOlderID = UUID(), recentID = UUID()
+    do {
+        let writer = try OperationJournal(fixture.journal)
+        for (offset, id) in [olderID, newerID].enumerated() {
+            var record = JournalRecord(version: 1, owner: writer.owner, id: id, operation: "Copy")
+            record.state = "needsReview"
+            record.createdAt = Date(timeIntervalSinceReferenceDate: Double(offset))
+            try writer.saveSnapshot(&record)
+        }
+        for index in 2...72 {
+            let id = index == 2 ? settledOlderID : index == 72 ? recentID : UUID()
+            var record = JournalRecord(version: 1, owner: writer.owner, id: id, operation: "Copy")
+            record.state = "committed"
+            record.createdAt = Date(timeIntervalSinceReferenceDate: Double(index))
+            try writer.saveSnapshot(&record)
+        }
+    }
+    let before = try fixture.observe()
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let latest = try await engine.inspectExistingHistory(page: .historyWithAttention(
+        keeping: [settledOlderID, olderID, recentID, UUID()]))
+    #expect(latest.records.count == 64 && latest.records.allSatisfy { !$0.requiresReviewAttention })
+    #expect(latest.nextCursor != nil && latest.unfinishedCount == 2)
+    #expect(latest.attentionRecords.map(\.id) == [newerID, olderID] && latest.nextAttentionCursor == nil)
+    #expect(latest.retainedSelections.map(\.id) == [olderID, settledOlderID])
+    #expect(latest.retainedSelections.last?.state == "committed")
+    await #expect(throws: FileOperationFailure.invalidRequest) {
+        try await engine.inspectExistingHistory(page: .historyWithAttention(keeping: Set((0..<5).map { _ in UUID() })))
+    }
+    let page = try await engine.inspectExistingHistory(limit: 1, page: .attention)
+    #expect(page.records.map(\.id) == [newerID] && page.nextCursor == newerID)
+    let following = try await engine.inspectExistingHistory(after: page.nextCursor, limit: 1, page: .attention)
+    #expect(following.records.map(\.id) == [olderID] && following.nextCursor == nil)
+    let acknowledgement = try #require(page.records.first?.acknowledgement)
+    let filtered = try await engine.inspectExistingHistory(limit: 1, acknowledging: [acknowledgement], page: .attention)
+    #expect(filtered.records.map(\.id) == [olderID] && filtered.nextCursor == nil)
+    #expect(filtered.currentAcknowledgements == [acknowledgement])
+    let stale = OperationReviewAcknowledgement(recordID: acknowledgement.recordID,
+        catalogOwner: acknowledgement.catalogOwner, revision: acknowledgement.revision + 1)
+    let obsolete = try await engine.inspectExistingHistory(limit: 1, acknowledging: [stale], page: .attention)
+    #expect(obsolete.records.map(\.id) == [newerID] && obsolete.currentAcknowledgements.isEmpty)
+    let earlierReview = try #require(latest.attentionRecords.last?.acknowledgement)
+    let exact = try await engine.inspectExistingHistory(limit: 64, acknowledging: [acknowledgement, earlierReview],
+        page: .record(olderID))
+    #expect(exact.records.map(\.id) == [olderID] && exact.nextCursor == nil)
+    #expect(exact.attentionRecords.isEmpty && exact.nextAttentionCursor == nil && !exact.unfinishedCountIsComplete)
+    #expect(exact.currentAcknowledgements == [earlierReview])
+    let missing = try await engine.inspectExistingHistory(page: .record(UUID()))
+    #expect(missing.readiness == latest.readiness && missing.records.isEmpty && !missing.unfinishedCountIsComplete)
+    #expect(try fixture.observe() == before)
+}
+
+@Test func exactHistoryReviewDoesNotDecodeAnUnrelatedDamagedSummary() async throws {
+    let fixture = try HistoryFixture(); defer { fixture.remove() }
+    let ids = try fixture.create()
+    try fixture.sql("UPDATE jobs SET checksum='damaged fixture' WHERE id='\(ids[1].uuidString)'")
+    let before = try fixture.observe()
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let recent = try await engine.inspectExistingHistory()
+    #expect(recent.readiness == .unavailable && !recent.refusedEntries.isEmpty)
+    let exact = try await engine.inspectExistingHistory(page: .record(ids[0]))
+    #expect(exact.readiness == .available(catalogVersion: 3) && exact.records.map(\.id) == [ids[0]])
+    let damaged = try await engine.inspectExistingHistory(page: .record(ids[1]))
+    #expect(damaged.readiness == .unavailable && damaged.records.isEmpty)
+    #expect(try fixture.observe() == before)
+}
+
+@Test(arguments: [3, 4]) func historyKeepsInitialCopyAndMoveWithoutReviewingUnsubmittedTransfers(catalogVersion: Int) async throws {
+    let fixture = try HistoryFixture(); defer { fixture.remove() }
+    let empty: Set<UUID>
+    let uncertain: Set<UUID>
+    do {
+        let writer = try OperationJournal(fixture.journal)
+        let copy = try writer.beginEdit(operation: "Copy")
+        try writer.save(copy)
+        let move = try writer.beginEdit(operation: "Move")
+        try writer.save(move)
+        empty = [copy.id, move.id]
+
+        let stageIntent = try writer.beginEdit(operation: "Copy")
+        try stageIntent.appendLocation(fixture.root.appendingPathComponent("Recorded Private Area"))
+        try writer.save(stageIntent)
+        let advanced = try writer.beginEdit(operation: "Move")
+        try writer.save(advanced)
+        try writer.save(advanced)
+        var legacy = JournalRecord(version: 1, owner: writer.owner, id: UUID(), operation: "Copy")
+        try writer.saveSnapshot(&legacy)
+        uncertain = [stageIntent.id, advanced.id, legacy.id]
+        if catalogVersion == 4 { try writer.upgradeForGroupedCopy() }
+    }
+
+    let before = try fixture.observe()
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let inspection = try await engine.inspectExistingHistory(page: .historyWithAttention(keeping: []))
+    #expect(inspection.readiness == .available(catalogVersion: catalogVersion))
+    #expect(inspection.unfinishedCountIsComplete && inspection.unfinishedCount == uncertain.count)
+    #expect(Set(inspection.records.map(\.id)) == empty.union(uncertain))
+    #expect(Set(inspection.records.filter(\.transferPreparationInterrupted).map(\.id)) == empty)
+    #expect(Set(inspection.attentionRecords.map(\.id)) == uncertain)
+    let id = try #require(empty.first)
+    let selected = try await engine.inspectExistingHistory(page: .record(id))
+    let row = try #require(selected.records.first)
+    #expect(row.id == id && !row.requiresReviewAttention && !row.canUndo && !row.canRecover)
+    #expect(try fixture.observe() == before)
+}
+
+@Test func historyKeepsAnUnsubmittedRenameButFlagsADurableForwardIntent() async throws {
+    let fixture = try HistoryFixture(); defer { fixture.remove() }
+    let folder = fixture.root.appendingPathComponent("generated", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let beforeName = folder.appendingPathComponent("Before.txt")
+    let afterName = folder.appendingPathComponent("After.txt")
+    try Data("fixture".utf8).write(to: beforeName, options: .withoutOverwriting)
+    let parent = try DirectoryAnchor(folder, resolve: false)
+    let volume = try #require(try NativeRenameVolume.qualified(in: parent))
+    let entry = try NativeRenameEntry.observe(parent: parent, name: beforeName.lastPathComponent)
+    let selection = JournalNameRename(protocolVersion: 1, parent: folder, parentIdentity: parent.identity, volume: volume,
+        entry: entry, oldName: entry.nameBytes, newName: Data(afterName.lastPathComponent.utf8), phase: .prepared)
+    let preparedID: UUID, submittedID: UUID
+    do {
+        let writer = try OperationJournal(fixture.journal)
+        func savedPreparation() throws -> JournalEditSession {
+            let record = try writer.beginEdit(operation: "Rename", nameRename: selection)
+            try record.bindPersistentVolume(in: parent)
+            try record.appendLocations([beforeName, afterName])
+            try writer.save(record)
+            return record
+        }
+        preparedID = try savedPreparation().id
+        let submitted = try savedPreparation()
+        submittedID = submitted.id
+        try submitted.setNameRenamePhase(.forwardIntent)
+        submitted.setState("mutating")
+        try writer.save(submitted)
+    }
+    let before = try fixture.observe()
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let history = try await engine.inspectExistingHistory(page: .historyWithAttention(keeping: []))
+    let prepared = try #require(history.records.first { $0.id == preparedID })
+    #expect(history.unfinishedCountIsComplete && history.unfinishedCount == 1)
+    #expect(history.attentionRecords.map(\.id) == [submittedID])
+    #expect(prepared.renamePreparationInterrupted && !prepared.requiresReviewAttention && !prepared.canRecover && !prepared.canUndo)
+    let location = try #require(prepared.locationCheck)
+    let check = try await engine.checkRecoveryLocations(location)
+    #expect(check.verification == .keepOriginalName && check.from.status == .recordedItem && check.to.status == .vacant)
+    #expect(try fixture.observe() == before)
+    #expect(try EntrySnapshot(parent: parent.fd, name: beforeName.lastPathComponent) == entry.identity)
+    #expect(!FileManager.default.fileExists(atPath: afterName.path))
+}
+
 @Test func historyInspectionExplicitPreparationReportsTheActualCatalogAndIncompleteCounts() async throws {
     let fixture = try HistoryFixture(); defer { fixture.remove() }
     _ = try fixture.create(version: 4)
@@ -76,6 +263,47 @@ private struct HistoryFixture {
     let unavailable = try await engine.recoveryRecords()
     #expect(unavailable.readiness == .unavailable && !unavailable.unfinishedCountIsComplete)
     #expect(!unavailable.refusedEntries.isEmpty)
+}
+
+@Test(arguments: ["needsReview", "mutating", "undoing"])
+func historyReviewAcknowledgementBindsTheExactCatalogRevisionPastTheFirstPage(_ reviewedState: String) async throws {
+    let fixture = try HistoryFixture(); defer { fixture.remove() }
+    let id = UUID()
+    do {
+        let store = try OperationJournal(fixture.journal)
+        var old = JournalRecord(version: 1, owner: store.owner, id: id, operation: "Copy")
+        old.createdAt = Date(timeIntervalSince1970: 10)
+        old.state = reviewedState
+        try store.saveSnapshot(&old)
+        var later = JournalRecord(version: 1, owner: store.owner, id: UUID(), operation: "New Folder")
+        later.createdAt = Date(timeIntervalSince1970: 20)
+        later.state = "committed"
+        try store.saveSnapshot(&later)
+    }
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let initial = try await engine.inspectExistingHistory(limit: 2)
+    let row = try #require(initial.records.first { $0.id == id })
+    #expect(row.requiresReviewAttention && row.state == reviewedState)
+    let acknowledgement = try #require(row.acknowledgement)
+    let before = try fixture.observe()
+    let cold = RecoverableFileOperations(journalDirectory: fixture.journal)
+    let acknowledged = try await cold.inspectExistingHistory(limit: 1, acknowledging: [acknowledgement])
+    #expect(acknowledged.records.count == 1 && acknowledged.records.first?.id != id)
+    #expect(acknowledged.unfinishedCount == 1 && acknowledged.currentAcknowledgements == [acknowledgement])
+    #expect(try fixture.observe() == before)
+    let wrongOwner = OperationReviewAcknowledgement(recordID: id, catalogOwner: UUID(), revision: acknowledgement.revision)
+    let otherCatalog = try await cold.inspectExistingHistory(limit: 1, acknowledging: [wrongOwner])
+    #expect(otherCatalog.unfinishedCount == 1 && otherCatalog.currentAcknowledgements.isEmpty)
+    do {
+        let store = try OperationJournal(fixture.journal)
+        let edit = try #require(try store.openEdit(id))
+        edit.setFailureStage("new-generated-review-observation")
+        try store.save(edit)
+    }
+    let changed = try await cold.inspectExistingHistory(limit: 2, acknowledging: [acknowledgement])
+    #expect(changed.unfinishedCount == 1 && changed.currentAcknowledgements.isEmpty)
+    let refreshed = try #require(changed.records.first { $0.id == id })
+    #expect(refreshed.state == row.state && refreshed.acknowledgement != acknowledgement)
 }
 
 /// Invoked only by the bounded fresh-process runner. Its fixtures/evidence stay

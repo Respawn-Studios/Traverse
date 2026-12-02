@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Carbon
 import ExplorerCore
+import ObjectiveC
 @_spi(Qualification) import LocalStorage
 import FileOperations
 @_spi(ApplicationOwnership) import StorageAnalysis
@@ -12,8 +13,90 @@ import FileOperations
 @MainActor
 enum UIVerification {
     struct Failure: Error { let message: String }
+    @MainActor final class Pause {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var released = false
+        private(set) var entered = false
+
+        func wait() async {
+            entered = true
+            guard !released else { return }
+            await withCheckedContinuation { continuation = $0 }
+        }
+
+        func release() {
+            released = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
     private static var captureBytesWritten = 0
     private static var rowEventNumber = 1_000_000
+    /// AppKit/SwiftUI can implement the public informal accessibility methods
+    /// without declaring NSAccessibilityButton/NSAccessibility conformance. Walk
+    /// only objects reachable from this owned window; never query another app.
+    @MainActor struct OwnedAccessibilityControl {
+        let object: NSObject
+        var role: String { (UIVerification.accessibilityObjectValue(object, "accessibilityRole") as? String) ?? "none" }
+        var name: String { (UIVerification.accessibilityObjectValue(object, "accessibilityLabel") as? String) ?? (UIVerification.accessibilityObjectValue(object, "accessibilityTitle") as? String) ?? "" }
+        var stringValue: String? { UIVerification.accessibilityObjectValue(object, "accessibilityValue") as? String }
+        func accessibilityLabel() -> String? { name }
+        func accessibilityFrame() -> NSRect {
+            let selector = NSSelectorFromString("accessibilityFrame")
+            guard let method = class_getInstanceMethod(type(of: object), selector), method_getNumberOfArguments(method) == 2 else { return .zero }
+            let encoding = method_copyReturnType(method)
+            defer { free(encoding) }
+            guard String(cString: encoding) == "{CGRect={CGPoint=dd}{CGSize=dd}}" else { return .zero }
+            typealias Function = @convention(c) (AnyObject, Selector) -> CGRect
+            return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector)
+        }
+        func accessibilityPerformPress() -> Bool {
+            let selector = NSSelectorFromString("accessibilityPerformPress")
+            guard let method = class_getInstanceMethod(type(of: object), selector), method_getNumberOfArguments(method) == 2 else { return false }
+            let encoding = method_copyReturnType(method)
+            defer { free(encoding) }
+            guard ["B", "c"].contains(String(cString: encoding)) else { return false }
+            typealias Function = @convention(c) (AnyObject, Selector) -> ObjCBool
+            return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector).boolValue
+        }
+    }
+    private static func accessibilityObjectValue(_ object: NSObject, _ name: String) -> Any? {
+        let selector = NSSelectorFromString(name)
+        guard object.responds(to: selector), let method = class_getInstanceMethod(type(of: object), selector),
+              method_getNumberOfArguments(method) == 2 else { return nil }
+        let encoding = method_copyReturnType(method)
+        defer { free(encoding) }
+        guard String(cString: encoding).hasPrefix("@") else { return nil }
+        return object.perform(selector)?.takeUnretainedValue()
+    }
+    static func ownedAccessibilityButtons(in root: Any) -> [OwnedAccessibilityControl] {
+        ownedAccessibilityControls(in: root, roles: [NSAccessibility.Role.button.rawValue, NSAccessibility.Role.disclosureTriangle.rawValue])
+    }
+
+    static func ownedAccessibilityTexts(in root: Any) -> [String] {
+        ownedAccessibilityControls(in: root, roles: [NSAccessibility.Role.staticText.rawValue, "AXHeading"])
+            .flatMap { [$0.name, $0.stringValue].compactMap { $0 } }
+    }
+
+    static func ownedAccessibilityControls(in root: Any, roles: Set<String>) -> [OwnedAccessibilityControl] {
+        var visited = Set<ObjectIdentifier>(), count = 0
+        func visit(_ element: Any, depth: Int) -> [OwnedAccessibilityControl] {
+            guard depth <= 24, count < 2048, let object = element as? NSObject,
+                  visited.insert(ObjectIdentifier(object)).inserted else { return [] }
+            count += 1
+            var children = (UIVerification.accessibilityObjectValue(object, "accessibilityChildren") as? [Any] ?? []) + (UIVerification.accessibilityObjectValue(object, "accessibilityContents") as? [Any] ?? [])
+            if let view = element as? NSView { children += view.subviews }
+            if let window = element as? NSWindow, let content = window.contentView { children.append(content) }
+            let role = UIVerification.accessibilityObjectValue(object, "accessibilityRole") as? String
+            let own = roles.contains(role ?? "") ? [OwnedAccessibilityControl(object: object)] : []
+            return own + children.flatMap { visit($0, depth: depth + 1) }
+        }
+        return visit(root, depth: 0)
+    }
+
+    static func viewTree(from root: NSView) -> [NSView] {
+        [root] + root.subviews.flatMap { viewTree(from: $0) }
+    }
     @MainActor private final class ClickReceipt { var received = false }
 
     /// Populate an already-owned Git fixture. The generated repository runs
@@ -207,7 +290,7 @@ enum UIVerification {
             try await legacyForegroundActivation(context)
             if try await legacyPermissionRetryMode(context) { return }
             if try await legacyFolderReopenMode(context) { return }
-            try await legacyGlassReview(context)
+            if try await legacyGlassReview(context) { return }
             let plainCount = try await legacyForegroundListing(context)
             try await legacyForegroundFilter(context)
             try await legacyForegroundPartialRows(context)

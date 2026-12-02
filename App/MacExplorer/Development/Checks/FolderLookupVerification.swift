@@ -199,6 +199,9 @@ enum FolderLookupVerification {
         let menu = browser.locationMenu(for: .directory(peer))
         try UIVerification.require(["Open", "Open in New Tab", "Copy", "Copy Path", "Paste Items Here", "Reveal in Finder", "Properties…"].allSatisfy { title in menu.items.contains { $0.title == title } },
             "A normal sidebar folder did not receive meaningful file-manager actions")
+        guard let staleAnalysis = menu.item(withTitle: "Analyze Storage…"), let analysisAction = staleAnalysis.action else {
+            throw UIVerification.Failure(message: "The folder location offers no storage analysis")
+        }
         guard let copyPath = menu.items.first(where: { $0.title == "Copy Path" }),
               let copy = menu.items.first(where: { $0.title == "Copy" }),
               let open = menu.items.first(where: { $0.title == "Open" }) else {
@@ -216,6 +219,14 @@ enum FolderLookupVerification {
         copiedPath = nil
         _ = NSApplication.shared.sendAction(copyPath.action!, to: copyPath.target, from: copyPath)
         try UIVerification.require(copiedPath == nil, "A menu from an old visit retained authority after navigation")
+        let analysis = ApplicationStorageAnalysis.shared
+        let analysisGeneration = analysis.demandStateForSessionReuseVerification.generation
+        _ = NSApplication.shared.sendAction(analysisAction, to: staleAnalysis.target, from: staleAnalysis)
+        try UIVerification.require(analysis.demandStateForSessionReuseVerification.generation == analysisGeneration,
+            "A menu from an old visit submitted storage analysis")
+        let protected = folder.appendingPathComponent(".ssh", isDirectory: true)
+        try UIVerification.require(browser.locationMenu(for: .directory(protected)).item(withTitle: "Analyze Storage…") == nil,
+            "The location menu offered storage analysis of credential metadata")
         let computer = browser.locationMenu(for: .computer)
         try UIVerification.require(["Open", "Open in New Tab", "Refresh This Mac", "Drives…"].allSatisfy { title in computer.items.contains { $0.title == title } },
             "This Mac sidebar entry still has no meaningful context menu")
@@ -322,6 +333,16 @@ enum FolderLookupVerification {
         let legacy = BrowserSettings(persist: false, restoredData: Data("{\"version\":12}".utf8))
         try UIVerification.require(legacy.defaultSearchScope == .folder && legacy.symbolTolerantNames,
             "Old preferences did not migrate to the selected search defaults")
+
+        let menuForPeer = browser.locationMenu(for: .directory(peer))
+        guard let analyze = menuForPeer.item(withTitle: "Analyze Storage…"), analyze.isEnabled else {
+            throw UIVerification.Failure(message: "Storage analysis is missing from the current location menu")
+        }
+        defer { analysis.toolWindow?.close() }
+        _ = NSApplication.shared.sendAction(analysisAction, to: analyze.target, from: analyze)
+        try UIVerification.require(analysis.currentRoot == peer && analysis.toolWindow != nil
+            && browser.location.directoryURL == folder, "Analyze Storage used the current pane instead of the clicked location")
+        await analysis.stopAndDrain()
     }
     private static func settled(_ browser: BrowserViewController) async throws {
         try await UIVerification.waitUntil("Folder lookup native rows") { !browser.isLoading && browser.orderingTask == nil }

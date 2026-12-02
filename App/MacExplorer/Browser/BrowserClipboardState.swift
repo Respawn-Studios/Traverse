@@ -22,9 +22,15 @@ final class BrowserClipboardState {
     var cutPreparation: Task<Void, Never>?
     var observationTask: Task<Void, Never>?
     var pasteboard = NSPasteboard.general {
-        didSet { if pasteboard !== oldValue { clear() } }
+        didSet {
+            if pasteboard !== oldValue {
+                finderOnlyCopyGeneration = nil
+                clear()
+            }
+        }
     }
     private var ownedCopy: BrowserClipboard.OwnedCopy?
+    private var finderOnlyCopyGeneration: Int?
     private var notificationScheduled = false
     private var observers: [UUID: () -> Void] = [:]
 
@@ -45,11 +51,13 @@ final class BrowserClipboardState {
 
     /// Only an explicit successful Copy publication establishes local provenance.
     /// Larger native publications remain usable, without an owned fast path.
-    func acceptCopy(_ publication: BrowserClipboard.Publication, urls: [URL], revision: UUID) -> Bool {
-        acceptCopy(publication, urls: urls, revision: revision, afterNativeValidation: nil)
+    func acceptCopy(_ publication: BrowserClipboard.Publication, urls: [URL], revision: UUID,
+                    requiresFinder: Bool = false) -> Bool {
+        acceptCopy(publication, urls: urls, revision: revision, requiresFinder: requiresFinder, afterNativeValidation: nil)
     }
 
     private func acceptCopy(_ publication: BrowserClipboard.Publication, urls: [URL], revision: UUID,
+                            requiresFinder: Bool = false,
                             afterNativeValidation: (() -> Void)?) -> Bool {
         guard self.revision == revision, pendingCut == nil, scopedItem == nil else { return false }
         let board = pasteboard
@@ -61,7 +69,9 @@ final class BrowserClipboardState {
             // No native IPC follows this final local fence before installation.
             guard pasteboard === board, self.revision == revision, pendingCut == nil,
                   feedback?.id == previousFeedbackID else { return false }
-            let feedback = TransferClipboardFeedback(intent: .copy, urls: urls, changeCount: receipt.changeCount)
+            let feedback = TransferClipboardFeedback(intent: .copy, urls: urls, changeCount: receipt.changeCount,
+                requiresFinder: requiresFinder)
+            finderOnlyCopyGeneration = requiresFinder ? receipt.changeCount : nil
             self.feedback = feedback
             ownedCopy = BrowserClipboard.OwnedCopy(publication: receipt, revision: revision, feedbackID: feedback.id)
             return true
@@ -72,13 +82,19 @@ final class BrowserClipboardState {
             afterNativeValidation?()
             guard pasteboard === board, self.revision == revision, pendingCut == nil,
                   feedback?.id == previousFeedbackID else { return false }
-            feedback = TransferClipboardFeedback(intent: .copy, urls: urls, changeCount: capture.changeCount)
+            finderOnlyCopyGeneration = requiresFinder ? capture.changeCount : nil
+            feedback = TransferClipboardFeedback(intent: .copy, urls: urls, changeCount: capture.changeCount,
+                requiresFinder: requiresFinder)
             ownedCopy = nil
             return true
         case .text, .failed:
             return false
         }
     }
+
+    /// Keep the refusal through navigation and dismissal while the same native
+    /// reference generation remains on this workspace's pasteboard.
+    func copyRequiresFinder(changeCount: Int) -> Bool { finderOnlyCopyGeneration == changeCount }
 
     func readFiles(allowOwnedCopy: Bool) -> BrowserClipboard.FileRead? {
         readFiles(allowOwnedCopy: allowOwnedCopy, afterOwnedValidation: nil)

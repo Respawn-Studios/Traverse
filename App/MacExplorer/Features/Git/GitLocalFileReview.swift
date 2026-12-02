@@ -28,7 +28,7 @@ import LocalStorage
             do {
                 let value = try await (source == .disk ? access.workingText(for: url) : access.indexText(for: url))
                 return .init(text: value.text, format: value.format,
-                    language: TextSyntaxLanguage.inferred(extension: EditorOpeningSupport.key(forFilename: url.lastPathComponent) ?? ""))
+                    language: EditorOpeningSupport.syntax(forFilename: url.lastPathComponent))
             } catch is CancellationError { throw CancellationError() }
             catch {
                 if source == .disk, error is FileOperationFailure || error is TextComparisonReadFailure {

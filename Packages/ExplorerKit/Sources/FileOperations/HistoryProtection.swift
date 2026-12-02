@@ -71,6 +71,7 @@ internal final class HistoryProtection {
     }
     func requireDirectory(_ directory: DirectoryAnchor) throws {
         try anchor.validate(); try directory.validate()
+        guard !ExternalCopyStorage.contains(directory.url) else { throw FileOperationFailure.operationHistoryProtected }
         guard try !parentIsInside(directory) else { throw FileOperationFailure.operationHistoryProtected }
         for companion in companions {
             try companion.anchor.validate()
@@ -88,6 +89,7 @@ internal final class HistoryProtection {
         // bounded checks must not consult the earlier cancellable planning token.
         try validateName(name)
         try anchor.validate(); try parent.validate()
+        if ExternalCopyStorage.contains(parent.url.appendingPathComponent(name)) { return true }
         if try parentIsInside(parent) { return true }
         let snapshot: EntrySnapshot?
         if let supplied { snapshot = supplied }

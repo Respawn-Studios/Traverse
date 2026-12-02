@@ -34,18 +34,18 @@ internal final class PreparedTARDirectory: PublicQuarantineTreeProducerV16,@unch
     private var spool: TARCompressedSpoolLease?
     init(_ url:URL,selection:TARExtractionSelection,exportingFolder:Bool = false,
          check:@Sendable()throws->Void,hooks:TARProductionHooks = .init(),
-         publicQuarantineFile: Bool = false, publicQuarantineTree: Bool = false)throws{
+         publicQuarantineFile: Bool = false, publicQuarantineTree: Bool = false, preferRootNamed: String? = nil)throws{
         try check();let source=try PinnedLocalFileSource(url)
         guard !publicQuarantineFile || !publicQuarantineTree else { throw FileOperationFailure.invalidRequest }
         if publicQuarantineFile {
             guard selection.singleFileName != nil, !exportingFolder else { throw TARArchiveFailure.invalidSelection }
         }
         guard source.url==selection.binding.source,source.observed==selection.binding.stamp else{throw FileOperationFailure.sourceChanged}
-        let exportedComponents: [String]
+        var exportedComponents: [String] = []
         if exportingFolder {
             guard selection.singleFolderName != nil, let root = selection.roots.first else { throw TARArchiveFailure.invalidSelection }
             exportedComponents = root.path.split(separator: "/").map(String.init)
-        } else { exportedComponents = [] }
+        }
         let security=try Self.security(source,hooks:hooks,
             publicQuarantine:publicQuarantineFile || publicQuarantineTree)
         let started=ProcessInfo.processInfo.systemUptime
@@ -67,6 +67,13 @@ internal final class PreparedTARDirectory: PublicQuarantineTreeProducerV16,@unch
             catalog=try TARSourceCatalog.read(source,limits:.init(),check:checkpoint)
         }
         guard catalog.witness==selection.binding.witness else{throw FileOperationFailure.sourceChanged}
+        if !exportingFolder, selection.wholeArchive, let preferRootNamed, let children = catalog.nodes.first?.children,
+                  children.count == 1, let child = children.first {
+            let folder = catalog.nodes[child]
+            if folder.kind == .directory, folder.name.utf8.elementsEqual(preferRootNamed.utf8) {
+                exportedComponents = [folder.name]
+            }
+        }
         var selected=Set<Int>()
         if selection.wholeArchive{
             guard selection.roots.isEmpty else{throw TARArchiveFailure.invalidSelection};selected=Set(catalog.nodes.indices.dropFirst())
@@ -404,18 +411,31 @@ private final class PreparedTARFile: PublicQuarantineTARExtractionFileProducer, 
 }
 
 extension RecoverableFileOperations {
+    private func requireTARExtractionAdmission(_ selection: TARExtractionSelection, publicProtection: Bool) throws {
+        guard selection.binding.usesXZ else { return }
+        switch tarXZExtractionPolicy {
+        case .development: return
+        case .nativePublicStage where publicProtection: return
+        case .held, .nativePublicStage: throw TARArchiveFailure.unsupported
+        }
+    }
+
     public func prepareTARFileExtraction(_ selection: TARExtractionSelection, parent: URL, name: String,
-        observing destination: FileOperationSelection) async throws -> ReceivedFilePlan {
-        try await prepareReceivedFile(parent: parent, name: name, observing: destination, origin: .tarExtraction) { check in
+        observing destination: FileOperationSelection, chosenCloudRoots: [URL] = []) async throws -> ReceivedFilePlan {
+        try requireTARExtractionAdmission(selection, publicProtection: false)
+        return try await prepareReceivedFile(parent: parent, name: name, observing: destination, origin: .tarExtraction,
+            chosenCloudRoots: chosenCloudRoots) { check in
             try PreparedTARFile(selection, check: check)
         }
     }
 
     public func prepareTARFilePublicExtraction(_ selection: TARExtractionSelection, parent: URL, name: String,
-        observing destination: FileOperationSelection) async throws -> ReceivedFilePlan {
+        observing destination: FileOperationSelection, chosenCloudRoots: [URL] = []) async throws -> ReceivedFilePlan {
+        try requireTARExtractionAdmission(selection, publicProtection: true)
         guard selection.singleFileName != nil else { throw TARArchiveFailure.invalidSelection }
         return try await prepareReceivedFile(parent: parent, name: name, observing: destination,
-            origin: .tarExtraction, publicTARExtractionV17: true, archiveSource: selection.archiveURL) { check in
+            origin: .tarExtraction, publicTARExtractionV17: true, archiveSource: selection.archiveURL,
+            chosenCloudRoots: chosenCloudRoots) { check in
             try PreparedTARFile(selection, check: check, publicQuarantineFile: true)
         }
     }
@@ -423,11 +443,14 @@ extension RecoverableFileOperations {
     public func prepareTARExtraction(source:URL,parent:URL,name:String,observing selection:FileOperationSelection,
                                      members:TARExtractionSelection,observingParent expectedParent:FileOperationSelection?=nil,
                                      directly: Bool = false,
-                                     publicQuarantineTreeV16: Bool = false)async throws->ArchiveExtractionPlan{
-        try await prepareArchiveExtraction(source:source,parent:parent,name:name,observing:selection,
-            observingParent:expectedParent,format:.tar,publicQuarantineTreeV16:publicQuarantineTreeV16){check in
+                                     publicQuarantineTreeV16: Bool = false, preferRootNamed: String? = nil,
+                                     chosenCloudRoots: [URL] = [])async throws->ArchiveExtractionPlan{
+        try requireTARExtractionAdmission(members, publicProtection: publicQuarantineTreeV16)
+        return try await prepareArchiveExtraction(source:source,parent:parent,name:name,observing:selection,
+            observingParent:expectedParent,format:.tar,publicQuarantineTreeV16:publicQuarantineTreeV16,
+            chosenCloudRoots:chosenCloudRoots){check in
             try PreparedTARDirectory(source,selection:members,exportingFolder:directly,check:check,
-                publicQuarantineTree:publicQuarantineTreeV16)
+                publicQuarantineTree:publicQuarantineTreeV16,preferRootNamed:preferRootNamed)
         }
     }
 }

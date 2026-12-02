@@ -24,6 +24,16 @@ struct ArchiveMemberObservation: Equatable {
             }
         }
         var describesSize: Bool { self == .file || self == .folder }
+
+        init(tar kind: TARMemberKind) {
+            self = switch kind {
+            case .file: .file
+            case .directory: .folder
+            case .symbolicLink: .symbolicLink
+            case .hardLink: .hardLink
+            case .special: .other
+            }
+        }
     }
 
     let archiveName: String
@@ -34,7 +44,16 @@ struct ArchiveMemberObservation: Equatable {
     let packedBytes: UInt64?
     let compression: String?
     let modification: ArchiveMemberModification?
+    let linkTarget: String?
     let isEncrypted: Bool
+
+    var statusSummary: String {
+        var details = [name, kind.title]
+        if let logicalBytes { details.append(FileSizeText.unsigned(logicalBytes)) }
+        if kind == .file, let packedBytes { details.append(FileSizeText.unsigned(packedBytes) + " packed") }
+        if isEncrypted { details.append("Encrypted") }
+        return details.joined(separator: " · ")
+    }
 
     init(zip item: ZIPArchiveItem, source: URL) {
         archiveName = source.lastPathComponent; name = item.name; path = item.path
@@ -48,22 +67,18 @@ struct ArchiveMemberObservation: Equatable {
         packedBytes = kind.describesSize ? item.packedBytes : nil
         compression = kind == .file && item.method != nil ? item.methodName : nil
         modification = item.modification
+        linkTarget = nil
         isEncrypted = item.isEncrypted
     }
 
     init(tar item: TARArchiveItem, source: URL) {
         archiveName = source.lastPathComponent; name = item.name; path = item.path
-        kind = switch item.kind {
-        case .file: .file
-        case .directory: .folder
-        case .symbolicLink: .symbolicLink
-        case .hardLink: .hardLink
-        case .special: .other
-        }
+        kind = .init(tar: item.kind)
         logicalBytes = kind.describesSize ? item.logicalBytes : nil
         // A compressed TAR is one stream. It has no per-member packed size.
         packedBytes = nil; compression = nil; isEncrypted = false
         modification = item.modification
+        linkTarget = item.linkTarget
     }
 }
 

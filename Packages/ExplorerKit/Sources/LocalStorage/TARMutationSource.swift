@@ -22,14 +22,18 @@ internal final class TARMutationSource: @unchecked Sendable {
                   TARCompressedCodec.filename(binding.source.lastPathComponent) == spool.original.codec,
                   spool.decodedBytes <= TARCompressedDecoder.maximumBytes,
                   UInt64(original.observed.size) <= TARCompressedDecoder.maximumBytes else { throw TARMemberEditFailure.unsupportedArchive }
-            if spool.original.codec == .gzip {
+            switch spool.original.codec {
+            case .gzip:
                 gzipHeader = try GzipArchiveHeader(original.read(0,
                     min(GzipArchiveHeader.maximumBytes, Int(original.observed.size)), maximum: GzipArchiveHeader.maximumBytes, check: check))
                 bzip2BlockSize = nil
-            } else {
+            case .bzip2:
                 let header = try original.read(0, 4, maximum: 4, check: check)
                 guard TARCompressedCodec.bzip2.accepts(header) else { throw TARMemberEditFailure.unsupportedArchive }
                 gzipHeader = nil; bzip2BlockSize = Int32(header[3] - 48)
+            case .xz:
+                gzipHeader = nil
+                bzip2BlockSize = nil
             }
             try spool.verifyDigest(check: check)
             try withoutActuallyEscaping(check) { check in
@@ -71,8 +75,7 @@ internal final class TARMutationSource: @unchecked Sendable {
 }
 
 extension TARSourceBinding {
-    var formatName: String {
-        switch compressed?.original.codec { case .gzip: "TAR.gz"; case .bzip2: "TAR.bz2"; case nil: "TAR" }
-    }
+    var usesXZ: Bool { compressed?.original.codec == .xz }
+    var formatName: String { authoredFormat.displayName }
     var authoredFormat: AuthoredArchiveFormat { compressed?.original.codec.authoredFormat ?? .strictPortableTAR }
 }

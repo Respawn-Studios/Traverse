@@ -51,6 +51,7 @@ internal enum ArchiveFixtureAction: Equatable {
 public final class RecoverableFileOperations: @unchecked Sendable {
     internal let directory: URL
     internal let protectedLocations: [URL]
+    internal let prefersPrivateTransferStorage: Bool
     /// Optional restriction for the one generated signed archive review. It
     /// cannot enable any operation or relax an existing producer policy.
     internal let archiveFixtureRoot: URL?
@@ -96,23 +97,27 @@ public final class RecoverableFileOperations: @unchecked Sendable {
     internal let strictPortableTARCreationPolicy: StrictPortableTARCreationPolicy
     internal let tarGzipCreationPolicy: TARGzipCreationPolicy
     internal let tarBzip2CreationPolicy: TARBzip2CreationPolicy
+    internal let tarXZCreationPolicy: TARXZCreationPolicy
+    package let tarXZExtractionPolicy: TARXZExtractionPolicy
     internal let nativeAuthoredCreatePublicMarkPolicy: NativeAuthoredCreatePublicMarkPolicy
     internal let nativeAuthoredUpdatePublicMarkPolicy: NativeAuthoredUpdatePublicMarkPolicy
     internal let authoredZIPOriginalUpdateNativePolicy: AuthoredZIPOriginalUpdateNativePolicy
     internal let authoredTAROriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy
     internal let authoredTARGzipOriginalUpdatePolicy: AuthoredTARGzipOriginalUpdatePolicy
     internal let authoredTARBzip2OriginalUpdatePolicy: AuthoredTARBzip2OriginalUpdatePolicy
+    internal let authoredTARXZOriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy
     @_spi(ArchiveProduction) public var nativeZIPCreationAcceptsMarkedSources: Bool {
         authoredZIPMetadataPolicy == .nativeCreate
     }
-    @_spi(ArchiveProduction) public var nativeTARCreationAcceptsMarkedSources: Bool {
-        strictPortableTARCreationPolicy == .nativeCreateQualification
-    }
-    @_spi(ArchiveProduction) public var nativeTARGzipCreationAcceptsMarkedSources: Bool {
-        tarGzipCreationPolicy == .developmentNativeCreate
-    }
-    @_spi(ArchiveProduction) public var nativeTARBzip2CreationAcceptsMarkedSources: Bool {
-        tarBzip2CreationPolicy == .developmentNativeCreate
+    @_spi(ArchiveProduction) public func nativeTARCreationAcceptsMarkedSources(_ format: AuthoredArchiveFormat) -> Bool {
+        switch format {
+        case .strictPortableTAR: strictPortableTARCreationPolicy == .nativeCreateQualification
+        case .strictPortableTARGzip: tarGzipCreationPolicy == .developmentNativeCreate
+        case .strictPortableTARBzip2: tarBzip2CreationPolicy == .developmentNativeCreate
+        case .strictPortableTARXZ:
+            tarXZCreationPolicy != .held && nativeAuthoredCreatePublicMarkPolicy == .sourceQualification
+        case .zip: false
+        }
     }
     internal let downloadAdoptionPolicy: DownloadAdoptionPolicy
     internal let receivedDownloadPublicQuarantinePolicy: ReceivedDownloadPublicQuarantinePolicy
@@ -150,16 +155,20 @@ public final class RecoverableFileOperations: @unchecked Sendable {
     #endif
 
     public convenience init(journalDirectory: URL, protecting: [URL] = [], activity: (@Sendable () throws -> any Sendable)? = nil,
+                            prefersPrivateTransferStorage: Bool = false,
                             authoredZIPMetadataPolicy: AuthoredZIPMetadataPolicy = .exactSource,
                             strictPortableTARCreationPolicy: StrictPortableTARCreationPolicy = .held,
                             tarGzipCreationPolicy: TARGzipCreationPolicy = .held,
                             tarBzip2CreationPolicy: TARBzip2CreationPolicy = .held,
+                            tarXZCreationPolicy: TARXZCreationPolicy = .held,
+                            tarXZExtractionPolicy: TARXZExtractionPolicy = .held,
                             nativeAuthoredCreatePublicMarkPolicy: NativeAuthoredCreatePublicMarkPolicy = .held,
                             nativeAuthoredUpdatePublicMarkPolicy: NativeAuthoredUpdatePublicMarkPolicy = .held,
                             authoredZIPOriginalUpdateNativePolicy: AuthoredZIPOriginalUpdateNativePolicy = .held,
                             authoredTAROriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
                             authoredTARGzipOriginalUpdatePolicy: AuthoredTARGzipOriginalUpdatePolicy = .held,
                             authoredTARBzip2OriginalUpdatePolicy: AuthoredTARBzip2OriginalUpdatePolicy = .held,
+                            authoredTARXZOriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
                             downloadAdoptionPolicy: DownloadAdoptionPolicy = .held,
                             receivedDownloadPublicQuarantinePolicy: ReceivedDownloadPublicQuarantinePolicy = .held,
                             zipOneFilePublicExtractionPolicy: ZIPOneFilePublicExtractionPolicy = .held,
@@ -172,18 +181,22 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             archiveFixtureRoot: URL? = nil,
                             archiveFixturePhase: ArchiveFixturePhase? = nil) {
         self.init(journalDirectory: journalDirectory, hooks: RecoveryHooks(), copyExecutionAuthorization: .closed,
-                  protecting: protecting, activity: activity, archiveFixtureRoot: archiveFixtureRoot,
+                  protecting: protecting, activity: activity, prefersPrivateTransferStorage: prefersPrivateTransferStorage,
+                  archiveFixtureRoot: archiveFixtureRoot,
                   archiveFixturePhase: archiveFixturePhase,
                   authoredZIPMetadataPolicy: authoredZIPMetadataPolicy,
                   strictPortableTARCreationPolicy: strictPortableTARCreationPolicy,
                   tarGzipCreationPolicy: tarGzipCreationPolicy,
                   tarBzip2CreationPolicy: tarBzip2CreationPolicy,
+                  tarXZCreationPolicy: tarXZCreationPolicy,
+                  tarXZExtractionPolicy: tarXZExtractionPolicy,
                   nativeAuthoredCreatePublicMarkPolicy: nativeAuthoredCreatePublicMarkPolicy,
                   nativeAuthoredUpdatePublicMarkPolicy: nativeAuthoredUpdatePublicMarkPolicy,
                   authoredZIPOriginalUpdateNativePolicy: authoredZIPOriginalUpdateNativePolicy,
                   authoredTAROriginalUpdatePolicy: authoredTAROriginalUpdatePolicy,
                   authoredTARGzipOriginalUpdatePolicy: authoredTARGzipOriginalUpdatePolicy,
                   authoredTARBzip2OriginalUpdatePolicy: authoredTARBzip2OriginalUpdatePolicy,
+                  authoredTARXZOriginalUpdatePolicy: authoredTARXZOriginalUpdatePolicy,
                   downloadAdoptionPolicy: downloadAdoptionPolicy,
                   receivedDownloadPublicQuarantinePolicy: receivedDownloadPublicQuarantinePolicy,
                   zipOneFilePublicExtractionPolicy: zipOneFilePublicExtractionPolicy,
@@ -219,12 +232,15 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             strictPortableTARCreationPolicy: StrictPortableTARCreationPolicy = .held,
                             tarGzipCreationPolicy: TARGzipCreationPolicy = .held,
                             tarBzip2CreationPolicy: TARBzip2CreationPolicy = .held,
+                            tarXZCreationPolicy: TARXZCreationPolicy = .held,
+                            tarXZExtractionPolicy: TARXZExtractionPolicy = .held,
                             nativeAuthoredCreatePublicMarkPolicy: NativeAuthoredCreatePublicMarkPolicy = .held,
                             nativeAuthoredUpdatePublicMarkPolicy: NativeAuthoredUpdatePublicMarkPolicy = .held,
                             authoredZIPOriginalUpdateNativePolicy: AuthoredZIPOriginalUpdateNativePolicy = .held,
                             authoredTAROriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
                             authoredTARGzipOriginalUpdatePolicy: AuthoredTARGzipOriginalUpdatePolicy = .held,
                             authoredTARBzip2OriginalUpdatePolicy: AuthoredTARBzip2OriginalUpdatePolicy = .held,
+                            authoredTARXZOriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
                             downloadAdoptionPolicy: DownloadAdoptionPolicy = .held,
                             receivedDownloadPublicQuarantinePolicy: ReceivedDownloadPublicQuarantinePolicy = .held,
                             zipOneFilePublicExtractionPolicy: ZIPOneFilePublicExtractionPolicy = .held,
@@ -240,12 +256,15 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                   strictPortableTARCreationPolicy: strictPortableTARCreationPolicy,
                   tarGzipCreationPolicy: tarGzipCreationPolicy,
                   tarBzip2CreationPolicy: tarBzip2CreationPolicy,
+                  tarXZCreationPolicy: tarXZCreationPolicy,
+                  tarXZExtractionPolicy: tarXZExtractionPolicy,
                   nativeAuthoredCreatePublicMarkPolicy: nativeAuthoredCreatePublicMarkPolicy,
                   nativeAuthoredUpdatePublicMarkPolicy: nativeAuthoredUpdatePublicMarkPolicy,
                   authoredZIPOriginalUpdateNativePolicy: authoredZIPOriginalUpdateNativePolicy,
                   authoredTAROriginalUpdatePolicy: authoredTAROriginalUpdatePolicy,
                   authoredTARGzipOriginalUpdatePolicy: authoredTARGzipOriginalUpdatePolicy,
                   authoredTARBzip2OriginalUpdatePolicy: authoredTARBzip2OriginalUpdatePolicy,
+                  authoredTARXZOriginalUpdatePolicy: authoredTARXZOriginalUpdatePolicy,
                   downloadAdoptionPolicy: downloadAdoptionPolicy,
                   receivedDownloadPublicQuarantinePolicy: receivedDownloadPublicQuarantinePolicy,
                   zipOneFilePublicExtractionPolicy: zipOneFilePublicExtractionPolicy,
@@ -332,12 +351,14 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         strictPortableTARCreationPolicy: StrictPortableTARCreationPolicy = .held,
         tarGzipCreationPolicy: TARGzipCreationPolicy = .held,
         tarBzip2CreationPolicy: TARBzip2CreationPolicy = .held,
+        tarXZCreationPolicy: TARXZCreationPolicy = .held,
         nativeAuthoredCreatePublicMarkPolicy: NativeAuthoredCreatePublicMarkPolicy = .held,
         nativeAuthoredUpdatePublicMarkPolicy: NativeAuthoredUpdatePublicMarkPolicy = .held,
         authoredZIPOriginalUpdateNativePolicy: AuthoredZIPOriginalUpdateNativePolicy = .held,
         authoredTAROriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
         authoredTARGzipOriginalUpdatePolicy: AuthoredTARGzipOriginalUpdatePolicy = .held,
         authoredTARBzip2OriginalUpdatePolicy: AuthoredTARBzip2OriginalUpdatePolicy = .held,
+        authoredTARXZOriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
         receivedDownloadPublicQuarantinePolicy: ReceivedDownloadPublicQuarantinePolicy = .held,
         zipOneFilePublicExtractionPolicy: ZIPOneFilePublicExtractionPolicy = .held,
         tarOneFilePublicExtractionPolicy: TAROneFilePublicExtractionPolicy = .held,
@@ -352,12 +373,14 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                   strictPortableTARCreationPolicy: strictPortableTARCreationPolicy,
                   tarGzipCreationPolicy: tarGzipCreationPolicy,
                   tarBzip2CreationPolicy: tarBzip2CreationPolicy,
+                  tarXZCreationPolicy: tarXZCreationPolicy,
                   nativeAuthoredCreatePublicMarkPolicy: nativeAuthoredCreatePublicMarkPolicy,
                   nativeAuthoredUpdatePublicMarkPolicy: nativeAuthoredUpdatePublicMarkPolicy,
                   authoredZIPOriginalUpdateNativePolicy: authoredZIPOriginalUpdateNativePolicy,
                   authoredTAROriginalUpdatePolicy: authoredTAROriginalUpdatePolicy,
                   authoredTARGzipOriginalUpdatePolicy: authoredTARGzipOriginalUpdatePolicy,
                   authoredTARBzip2OriginalUpdatePolicy: authoredTARBzip2OriginalUpdatePolicy,
+                  authoredTARXZOriginalUpdatePolicy: authoredTARXZOriginalUpdatePolicy,
                   downloadAdoptionPolicy: .held,
                   receivedDownloadPublicQuarantinePolicy: receivedDownloadPublicQuarantinePolicy,
                   zipOneFilePublicExtractionPolicy: zipOneFilePublicExtractionPolicy,
@@ -373,6 +396,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                   qualifiedCopyPreview: QualifiedCopyPreviewScope? = nil,
                   protecting: [URL] = [],
                   activity: (@Sendable () throws -> any Sendable)? = nil,
+                  prefersPrivateTransferStorage: Bool = false,
                   archiveFixtureRoot: URL? = nil,
                   archiveFixturePhase: ArchiveFixturePhase? = nil,
                   archiveFixtureOperations: ArchiveFixtureOperations = .authored,
@@ -381,12 +405,15 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                   strictPortableTARCreationPolicy: StrictPortableTARCreationPolicy = .held,
                   tarGzipCreationPolicy: TARGzipCreationPolicy = .held,
                   tarBzip2CreationPolicy: TARBzip2CreationPolicy = .held,
+                  tarXZCreationPolicy: TARXZCreationPolicy = .held,
+                  tarXZExtractionPolicy: TARXZExtractionPolicy = .held,
                   nativeAuthoredCreatePublicMarkPolicy: NativeAuthoredCreatePublicMarkPolicy = .held,
                   nativeAuthoredUpdatePublicMarkPolicy: NativeAuthoredUpdatePublicMarkPolicy = .held,
                   authoredZIPOriginalUpdateNativePolicy: AuthoredZIPOriginalUpdateNativePolicy = .held,
                   authoredTAROriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
                   authoredTARGzipOriginalUpdatePolicy: AuthoredTARGzipOriginalUpdatePolicy = .held,
                   authoredTARBzip2OriginalUpdatePolicy: AuthoredTARBzip2OriginalUpdatePolicy = .held,
+                  authoredTARXZOriginalUpdatePolicy: AuthoredTAROriginalUpdatePolicy = .held,
                   downloadAdoptionPolicy: DownloadAdoptionPolicy = .held,
                   receivedDownloadPublicQuarantinePolicy: ReceivedDownloadPublicQuarantinePolicy = .held,
                   zipOneFilePublicExtractionPolicy: ZIPOneFilePublicExtractionPolicy = .held,
@@ -398,6 +425,11 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                   nativeTrashPolicy: NativeTrashMutationPolicy = .existingVerifiedPaths,
                   localTextRetirementPolicy: LocalTextRetirementPolicy = .legacyVerifiedPaths) {
         directory = journalDirectory
+        // Only a configured, already-protected application state directory may
+        // hold sibling payloads. A bad optional child must not block other work.
+        self.prefersPrivateTransferStorage = prefersPrivateTransferStorage && protecting.contains {
+            OperationJournal.sameURLRepresentation($0, journalDirectory.deletingLastPathComponent())
+        }
         protectedLocations = protecting
         self.archiveFixtureRoot = archiveFixtureRoot
         self.archiveFixturePhase = archiveFixturePhase
@@ -416,12 +448,15 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         self.strictPortableTARCreationPolicy = strictPortableTARCreationPolicy
         self.tarGzipCreationPolicy = tarGzipCreationPolicy
         self.tarBzip2CreationPolicy = tarBzip2CreationPolicy
+        self.tarXZCreationPolicy = tarXZCreationPolicy
+        self.tarXZExtractionPolicy = tarXZExtractionPolicy
         self.nativeAuthoredCreatePublicMarkPolicy = nativeAuthoredCreatePublicMarkPolicy
         self.nativeAuthoredUpdatePublicMarkPolicy = nativeAuthoredUpdatePublicMarkPolicy
         self.authoredZIPOriginalUpdateNativePolicy = authoredZIPOriginalUpdateNativePolicy
         self.authoredTAROriginalUpdatePolicy = authoredTAROriginalUpdatePolicy
         self.authoredTARGzipOriginalUpdatePolicy = authoredTARGzipOriginalUpdatePolicy
         self.authoredTARBzip2OriginalUpdatePolicy = authoredTARBzip2OriginalUpdatePolicy
+        self.authoredTARXZOriginalUpdatePolicy = authoredTARXZOriginalUpdatePolicy
         self.downloadAdoptionPolicy = downloadAdoptionPolicy
         self.receivedDownloadPublicQuarantinePolicy = receivedDownloadPublicQuarantinePolicy
         self.zipOneFilePublicExtractionPolicy = zipOneFilePublicExtractionPolicy
@@ -513,8 +548,8 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         }
     }
 
-    public func observeSelection(_ urls: [URL]) async throws -> FileOperationSelection {
-        try await worker(archiveAction: .read) { cancellation in
+    public func observeSelection(_ urls: [URL], preventingMaterialization: Bool = false) async throws -> FileOperationSelection {
+        try await worker(archiveAction: .read, preventingMaterialization: preventingMaterialization) { cancellation in
             guard !urls.isEmpty, urls.count <= OperationJournal.maximumInputs else { throw FileOperationFailure.invalidRequest }
             try self.requireArchiveFixturePaths(urls)
             let observed = try urls.map { url in try cancellation.check(); return try observeObject(url) }
@@ -534,24 +569,32 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                                 metadataPolicy: TransferMetadataPolicy = .strict,
                                 copyExecution: CopyExecutionRequest = .standard,
                                 requireVacantDestination: Bool = false,
+                                chosenCloudRoots: [URL] = [],
                                 progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> TransferPlan {
         let reporter = OperationProgressReporter(callback: progress)
+        let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
         do {
-            let plan = try await worker(progress: reporter) { cancellation in
+            let plan = try await worker(progress: reporter, preventingMaterialization: true) { cancellation in
                 try self.prepare(sources: sources, destination: destinationDirectory, move: move, observing: selection,
                     metadataPolicy: metadataPolicy, copyExecution: copyExecution,
-                    requireVacantDestination: requireVacantDestination, cancellation: cancellation)
+                    requireVacantDestination: requireVacantDestination, cloudAccess: cloud, cancellation: cancellation)
             }
             reporter.flush(); return plan
         } catch { reporter.finish(success: false); throw error }
     }
 
     public func perform(_ plan: TransferPlan, resolutions: [UUID: TransferConflictResolution] = [:],
+                        chosenCloudRoots: [URL] = [],
                         progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
         let reporter = plan.progressReporter.next(callback: progress)
+        let scopedPlan: TransferPlan = {
+            var value = plan
+            value.cloudAccess = plan.cloudAccess.including(chosenCloudRoots)
+            return value
+        }()
         let result: RecoverableOperationResult
         do {
-            result = try await worker(progress: reporter) { cancellation in
+            result = try await worker(progress: reporter, preventingMaterialization: true) { cancellation in
                 #if DEBUG
                 try self.validateGeneratedResponsivenessCapability(sources: plan.sources,
                     destination: plan.destinationDirectory, move: plan.isMove,
@@ -559,7 +602,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 #endif
                 try self.validateCopyExecutionSession(locations: plan.entries.flatMap { [$0.source, $0.destination] },
                                                       directories: [plan.destinationDirectory])
-                return self.execute(plan, resolutions: resolutions, cancellation: cancellation)
+                return self.execute(scopedPlan, resolutions: resolutions, cancellation: cancellation)
             }
         }
         catch { result = failure(error, sources: plan.sources) }
@@ -569,11 +612,13 @@ public final class RecoverableFileOperations: @unchecked Sendable {
 
     public func perform(_ request: FileOperationRequest, observing selection: FileOperationSelection? = nil,
                         metadataPolicy: TransferMetadataPolicy = .strict,
+                        chosenCloudRoots: [URL] = [],
                         progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
         let reporter = OperationProgressReporter(callback: progress)
+        let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
         let result: RecoverableOperationResult
         do {
-            result = try await worker(progress: reporter) { cancellation in
+            result = try await worker(progress: reporter, preventingMaterialization: true) { cancellation in
                 let locations: [URL]
                 let directories: [URL]
                 switch request {
@@ -593,19 +638,24 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 switch request {
                 case .copy(let sources, let destination), .move(let sources, let destination):
                     let moving: Bool = if case .move = request { true } else { false }
-                    let plan = try self.prepare(sources: sources, destination: destination, move: moving, observing: selection, metadataPolicy: metadataPolicy, cancellation: cancellation)
+                    let plan = try self.prepare(sources: sources, destination: destination, move: moving, observing: selection,
+                        metadataPolicy: metadataPolicy, cloudAccess: cloud, cancellation: cancellation)
                     return self.execute(plan, resolutions: [:], cancellation: cancellation)
                 case .moveObserved(let cut, let destination):
-                    let plan = try self.prepare(sources: cut.urls, destination: destination, move: true, observing: selection.map { cut.combining($0) } ?? cut, metadataPolicy: metadataPolicy, cancellation: cancellation)
+                    let plan = try self.prepare(sources: cut.urls, destination: destination, move: true,
+                        observing: selection.map { cut.combining($0) } ?? cut, metadataPolicy: metadataPolicy,
+                        cloudAccess: cloud, cancellation: cancellation)
                     return self.execute(plan, resolutions: [:], cancellation: cancellation)
                 case .createFolder(let parent, let name):
-                    return self.simple(source: nil, parent: parent, name: name, observing: selection, cancellation: cancellation)
+                    return self.simple(source: nil, parent: parent, name: name, observing: selection, cancellation: cancellation,
+                                       ordinaryCloudAccess: cloud)
                 case .rename(let source, let name):
                     return self.sameParentRename(source: source, name: name, observing: selection, cancellation: cancellation)
                         ?? self.simple(source: source, parent: source.deletingLastPathComponent(), name: name, observing: selection, cancellation: cancellation)
                 case .trash(let sources):
                     guard self.nativeTrashPolicy != .held else { throw FileOperationFailure.unsupported }
-                    return self.trash(sources, observing: selection, cancellation: cancellation)
+                    return self.trash(sources, observing: selection, cancellation: cancellation,
+                                      ordinaryCloudAccess: cloud)
                 }
             }
         } catch { result = failure(error, sources: request.sources) }
@@ -616,7 +666,14 @@ public final class RecoverableFileOperations: @unchecked Sendable {
     }
 
     /// Passive inspection never creates, imports, upgrades or recovers storage.
-    public func inspectExistingHistory(after: UUID? = nil, limit: Int = 64) async throws -> OperationRecoveryInspection {
+    public func inspectExistingHistory(after: UUID? = nil, limit: Int = 64,
+                                       acknowledging: Set<OperationReviewAcknowledgement> = []) async throws -> OperationRecoveryInspection {
+        try await inspectExistingHistory(after: after, limit: limit, acknowledging: acknowledging, page: .history)
+    }
+
+    @_spi(ApplicationOwnership)
+    public func inspectExistingHistory(after: UUID? = nil, limit: Int = 64,
+        acknowledging: Set<OperationReviewAcknowledgement> = [], page: OperationRecoveryPage) async throws -> OperationRecoveryInspection {
         try await worker(archiveAction: .read) { cancellation in
             let adoptionUndoHint: Bool
             switch self.downloadAdoptionPolicy {
@@ -625,16 +682,14 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             }
             return try OperationHistoryInspector.inspect(self.directory, after: after, limit: limit,
                 cancellation: cancellation, allowDownloadAdoptionUndoHint: adoptionUndoHint,
-                allowNativeOriginalUpdateUndoHint: self.authoredZIPOriginalUpdateNativePolicy == .qualifiedNativeStage,
-                allowNativeTARUpdateUndoHint: self.authoredTAROriginalUpdatePolicy == .developmentNativeStage,
-                allowNativeTARGzipUpdateUndoHint: self.authoredTARGzipOriginalUpdatePolicy == .developmentNativeStage,
-                allowNativeTARBzip2UpdateUndoHint: self.authoredTARBzip2OriginalUpdatePolicy == .developmentNativeStage,
+                nativeArchiveUpdateVersions: self.admittedNativeArchiveUpdateVersions,
                 allowPublicDownloadUndoHint: self.receivedDownloadPublicQuarantinePolicy == .sourceQualification,
                 allowPublicZIPExtractionUndoHint: self.zipOneFilePublicExtractionPolicy == .sourceQualification,
                 allowPublicTARExtractionUndoHint: self.tarOneFilePublicExtractionPolicy == .sourceQualification,
                 allowReceivedFolderUndoHint: self.receivedFolderPublicQuarantinePolicy == .sourceQualification,
                 allowZIPTreeUndoHint: self.zipTreePublicExtractionPolicy == .sourceQualification,
-                allowTARTreeUndoHint: self.tarTreePublicExtractionPolicy == .sourceQualification)
+                allowTARTreeUndoHint: self.tarTreePublicExtractionPolicy == .sourceQualification,
+                acknowledging: acknowledging, page: page)
         }
     }
 
@@ -643,10 +698,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         try await worker(archiveAction: .read) { cancellation in
             let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
             let page = try journal.inspectSummaries(after: after, limit: limit,
-                allowNativeOriginalUpdateUndoHint: self.authoredZIPOriginalUpdateNativePolicy == .qualifiedNativeStage,
-                allowNativeTARUpdateUndoHint: self.authoredTAROriginalUpdatePolicy == .developmentNativeStage,
-                allowNativeTARGzipUpdateUndoHint: self.authoredTARGzipOriginalUpdatePolicy == .developmentNativeStage,
-                allowNativeTARBzip2UpdateUndoHint: self.authoredTARBzip2OriginalUpdatePolicy == .developmentNativeStage,
+                nativeArchiveUpdateVersions: self.admittedNativeArchiveUpdateVersions,
                 allowPublicDownloadUndoHint: self.receivedDownloadPublicQuarantinePolicy == .sourceQualification,
                 allowPublicZIPExtractionUndoHint: self.zipOneFilePublicExtractionPolicy == .sourceQualification,
                 allowPublicTARExtractionUndoHint: self.tarOneFilePublicExtractionPolicy == .sourceQualification,
@@ -662,7 +714,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
 
     /// A validated committed single-output record identifies the exact output
     /// parent whose folder scope may be needed for cold Undo. Authored Create
-    /// ZIP/TAR uses only its v3 private-payload publication shape here.
+    /// ZIP/TAR and disk image creation use the v3 checked publication shape.
     /// This passive read neither opens that destination nor changes history;
     /// Undo repeats all live checks.
     public func undoAccessRequirement(recordID: UUID) async throws -> OperationUndoAccessRequirement? {
@@ -671,24 +723,33 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                                                                cancellation: cancellation)
             let record: JournalRecord
             switch catalog {
-            case .treeV3(let value) where ["Create ZIP", "Create TAR", "Create TAR.gz", "Create TAR.bz2"].contains(value.operation):
+            case .treeV3(let value) where value.operation == ReceivedItemOrigin.diskImageCreation.fileHistoryTitle
+                || value.operation == ReceivedItemOrigin.syncedTextCopy.fileHistoryTitle
+                || value.operation == ReceivedItemOrigin.syncedMediaCopy.fileHistoryTitle
+                || AuthoredArchiveFormat.allCases.contains(where: { $0.creationLabel.title == value.operation }):
                 // v3 also records other file work. The title alone is not a
                 // sufficient reason to ask the user for destination access.
                 let prefix = ".mac-explorer-recovery-"
-                guard value.areas.count == 1, value.steps.count == 1,
-                      value.trashIntents.isEmpty,
-                      let area = value.areas.first, area.stagingProof == nil,
+                guard value.areas.count == 1, value.steps.count == 1, let area = value.areas.first,
+                      let step = value.steps.first, let after = step.after else {
+                    throw FileOperationFailure.recoveryUncertain
+                }
+                let stageParent = area.url.deletingLastPathComponent()
+                let besideOutput = OperationJournal.sameURLRepresentation(stageParent, step.destination.deletingLastPathComponent())
+                let inAppState = OperationJournal.sameURLRepresentation(stageParent, PrivateTransferStorage.url(for: self.directory))
+                    && self.protectedLocations.contains {
+                        OperationJournal.sameURLRepresentation($0, self.directory.deletingLastPathComponent())
+                    }
+                guard value.trashIntents.isEmpty, area.stagingProof == nil,
                       area.url.lastPathComponent.hasPrefix(prefix),
                       UUID(uuidString: String(area.url.lastPathComponent.dropFirst(prefix.count)))?.uuidString
                           == String(area.url.lastPathComponent.dropFirst(prefix.count)),
-                      let step = value.steps.first, let after = step.after,
                       step.before.identity.type == S_IFREG, after.identity.type == S_IFREG,
                       step.before.identity.sameObject(as: after.identity),
                       step.sourceParent.sameObject(as: area.identity),
                       step.destinationParent.device == area.identity.device,
                       OperationJournal.sameURLRepresentation(step.source, area.url.appendingPathComponent("payload")),
-                      OperationJournal.sameURLRepresentation(step.destination.deletingLastPathComponent(),
-                          area.url.deletingLastPathComponent()),
+                      besideOutput || inAppState,
                       value.locations.contains(where: { OperationJournal.sameURLRepresentation($0, area.url) }),
                       value.locations.contains(where: { OperationJournal.sameURLRepresentation($0, step.destination) })
                 else { throw FileOperationFailure.recoveryUncertain }
@@ -751,13 +812,23 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                   let step = record.steps.first, step.after != nil, !step.undone else {
                 throw FileOperationFailure.recoveryUncertain
             }
+            if let area = record.areas.first {
+                _ = try PrivateTransferStorage.recordedProductionRoot(for: area, journalDirectory: self.directory,
+                    protecting: self.protectedLocations)
+            }
             return OperationUndoAccessRequirement(recordID: recordID,
                 directory: step.destination.deletingLastPathComponent())
         }
     }
 
-    public func undo(recordID: UUID, progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
-        await reverse(recordID: recordID, recovering: false, progress: progress)
+    public func undo(recordID: UUID, chosenCloudRoots: [URL] = [],
+        progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
+        await reverse(recordID: recordID, recovering: false, chosenCloudRoots: chosenCloudRoots, progress: progress)
+    }
+    public func restoreOwnedTrashEntry(_ plan: OwnedTrashRestorePlan, chosenCloudRoots: [URL] = [],
+        progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
+        await reverse(recordID: plan.recordID, recovering: false, selectedTrashRestore: plan,
+                      chosenCloudRoots: chosenCloudRoots, progress: progress)
     }
     public func recover(recordID: UUID, progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
         await reverse(recordID: recordID, recovering: true, progress: progress)
@@ -777,32 +848,58 @@ public final class RecoverableFileOperations: @unchecked Sendable {
     }
     private func reverse(recordID: UUID, recovering: Bool,
         restoringInterruptedOriginalZIP: Bool = false,
+        selectedTrashRestore: OwnedTrashRestorePlan? = nil,
+        chosenCloudRoots: [URL] = [],
         progress: (@Sendable (OperationProgress) -> Void)?) async -> RecoverableOperationResult {
         let reporter = OperationProgressReporter(callback: progress)
         let result = await reverseWorker(recordID: recordID, recovering: recovering,
-            restoringInterruptedOriginalZIP: restoringInterruptedOriginalZIP, reporter: reporter)
+            restoringInterruptedOriginalZIP: restoringInterruptedOriginalZIP,
+            selectedTrashRestore: selectedTrashRestore, chosenCloudRoots: chosenCloudRoots, reporter: reporter)
         reporter.finish(success: result.result.disposition == .succeeded && result.recordID != nil)
         return result
     }
     private func reverseWorker(recordID: UUID, recovering: Bool,
-        restoringInterruptedOriginalZIP: Bool, reporter: OperationProgressReporter) async -> RecoverableOperationResult {
+        restoringInterruptedOriginalZIP: Bool, selectedTrashRestore: OwnedTrashRestorePlan?,
+        chosenCloudRoots: [URL], reporter: OperationProgressReporter) async -> RecoverableOperationResult {
         do {
-            return try await worker(progress: reporter, archiveAction: .inverse) { cancellation in
+            return try await worker(progress: reporter, archiveAction: .inverse,
+                                    preventingMaterialization: selectedTrashRestore != nil) { cancellation in
                 reporter.begin(.verifying)
+                if let plan = selectedTrashRestore {
+                    guard self.archiveFixtureRoot == nil, plan.engine == self.continuationSession,
+                          plan.claim.consume() else { throw FileOperationFailure.invalidRequest }
+                }
                 let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
                 if case .textRevisionV3(let record)? = try journal.inspectCatalogRecord(recordID) {
-                    guard self.archiveFixtureRoot == nil else { throw FileOperationFailure.unsupported }
+                    guard selectedTrashRestore == nil, self.archiveFixtureRoot == nil else { throw FileOperationFailure.unsupported }
                     guard !recovering else { throw FileOperationFailure.unsupported }
                     return self.reverseLocalTextV2(record, journal: journal, cancellation: cancellation)
                 }
                 if case .groupedCopyV1? = try journal.inspectCatalogRecord(recordID) {
-                    guard self.archiveFixtureRoot == nil else { throw FileOperationFailure.unsupported }
+                    guard selectedTrashRestore == nil, self.archiveFixtureRoot == nil else { throw FileOperationFailure.unsupported }
                     // Restore Original State is the legacy inverse action, never
                     // authority to confirm or replay grouped Copy recovery.
                     guard !recovering, let edit = try journal.openGroupedEdit(recordID) else { throw FileOperationFailure.unsupported }
-                    return self.reverseGroupedCopy(edit, journal: journal, cancellation: cancellation)
+                    return try withoutMaterialization {
+                        self.reverseGroupedCopy(edit, journal: journal, cancellation: cancellation)
+                    }
                 }
                 guard let record = try journal.openEdit(recordID) else { throw FileOperationFailure.recoveryUncertain }
+                guard !record.snapshot.creationDidNotPublish,
+                      !record.snapshot.hasSettledTransferBeforePublication || record.steps.contains(where: { $0.after != nil && !$0.undone })
+                else { throw FileOperationFailure.invalidRequest }
+                if let plan = selectedTrashRestore {
+                    guard record.snapshot.owner == plan.journalOwner, record.revision == plan.revision else {
+                        throw FileOperationFailure.sourceChanged
+                    }
+                    try OwnedTrashPolicy.requireSelectedRestore(record.snapshot, at: plan.entry.id, alternateName: plan.alternateName)
+                }
+                let restoringNativeTrash = !recovering && record.snapshot.operation == "Move to Trash"
+                    && [11, 12].contains(record.snapshot.version)
+                let restoreCloud = restoringNativeTrash ? OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots) : nil
+                let restoreProtection = try selectedTrashRestore.map { _ in
+                    try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
+                }
                 if self.archiveFixtureRoot != nil {
                     let title = record.snapshot.operation
                     switch self.archiveFixtureOperations {
@@ -887,6 +984,21 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                     }
                 }
                 guard ![8, 10].contains(record.snapshot.version) else { throw FileOperationFailure.unsupported }
+                let hasPrivateProduction = record.areas.first?.privateProductionRoot != nil
+                let hasExternalStaging = record.areas.contains { ExternalCopyStorage.contains($0.url) }
+                func readInverse<T>(_ body: () throws -> T) throws -> T {
+                    if hasPrivateProduction || hasExternalStaging || restoringNativeTrash { return try withoutMaterialization(body) }
+                    return try body()
+                }
+                let externalAreas = hasExternalStaging
+                    ? try readInverse { try ExternalCopyStorage.validateRecordedAreas(record.snapshot, journalDirectory: self.directory) }
+                    : [:]
+                if hasPrivateProduction {
+                    try withoutMaterialization {
+                        try PrivateTransferStorage.validateRecordedProductionArea(record.snapshot,
+                            journalDirectory: self.directory, protecting: self.protectedLocations)
+                    }
+                }
                 // V13 generic reconciliation cannot infer an unacknowledged
                 // native mark change; only the explicit one-step action proceeds.
                 guard (record.snapshot.version != 12 || !recovering),
@@ -956,6 +1068,9 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 var activeReverseStep: Int?
                 var activeReverseRenamed = false
                 var inverseIntentAttempted = false
+                var inverseIntentSaved = false
+                var inverseRenameEntered = false
+                var nativeTrashRenameEntered = false
                 do {
                     if record.snapshot.operation == "Move to Trash",
                        record.steps.contains(where: { $0.before.identity.isDirectory &&
@@ -964,7 +1079,9 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         inverseCheckpoint = .nativeTrashInversePreflight
                     }
                     if recovering && !restoringInterruptedOriginalZIP {
-                        try self.reconcile(record, cancellation: cancellation)
+                        if hasExternalStaging {
+                            try readInverse { try self.reconcile(record, cancellation: cancellation) }
+                        } else { try self.reconcile(record, cancellation: cancellation) }
                     }
                     // Check every final occupant before the first reverse mutation. Earlier steps
                     // can share paths with later steps; only currently exposed occupants are checked.
@@ -982,11 +1099,48 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         }
                         throw FileOperationFailure.recoveryUncertain
                     }
-                    for step in record.steps.reversed() where !step.undone {
+                    let selectedOrdinal = selectedTrashRestore?.entry.id
+                    let pending = record.steps.indices.reversed().filter {
+                        !record.steps[$0].undone && (selectedOrdinal == nil || selectedOrdinal == $0)
+                    }
+                    if let restoreCloud {
+                        // A known blocked destination should leave the whole group
+                        // available for Restore. Check all slots before reading
+                        // items in Trash or recording any inverse intent.
+                        for index in pending {
+                            let step = record.steps[index]
+                            let target = selectedTrashRestore?.destinationURL ?? step.source
+                            do {
+                                try readInverse {
+                                    try cancellation.check()
+                                    try restoreCloud.requirePath(target)
+                                    try restoreCloud.requirePath(step.destination)
+                                    let original = try DirectoryAnchor(step.source.deletingLastPathComponent(), resolve: false)
+                                    try restoreCloud.requireDirectory(original)
+                                    guard try record.matchesPersisted(step.sourceParent, original.identity, in: original) else {
+                                        throw FileOperationFailure.destinationChanged
+                                    }
+                                    try requireAbsent(target.lastPathComponent, in: original.fd)
+                                }
+                            } catch {
+                                let refused = FileOperationOutcome(source: step.destination, destination: target,
+                                    status: operationStatus(error), recoveryURLs: [])
+                                return RecoverableOperationResult(result: FileOperationResult(items: [refused],
+                                    cancellationRequested: cancellation.isCancelled), recordID: record.id)
+                            }
+                        }
+                    }
+                    for index in pending {
+                        let step = record.steps[index]
                         if !hidden.contains(step.destination.path) {
                             guard let after = step.after else { throw FileOperationFailure.recoveryUncertain }
                             let location = try currentLocation(step.destination)
-                            let parent = try DirectoryAnchor(location.deletingLastPathComponent(), resolve: false)
+                            let parent = try readInverse {
+                                try restoreCloud?.requirePath(location)
+                                let directory = try DirectoryAnchor(location.deletingLastPathComponent(), resolve: false)
+                                try restoreCloud?.requireDirectory(directory)
+                                return directory
+                            }
                             #if DEBUG
                             let synthetic = (record.snapshot.version == 9 && step.nativeTrashRootAddition != nil
                                 || record.snapshot.version == 12 && step.before.identity.isDirectory)
@@ -996,15 +1150,16 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             #endif
                             let preflightFamilies = record.snapshot.version == 12 && step.before.identity.isDirectory
                                 ? NativeTrashFamilyCollector() : nil
-                            let observed = try verifiedTree(parent: parent.fd, name: location.lastPathComponent,
+                            let observed = try readInverse { try verifiedTree(parent: parent.fd, name: location.lastPathComponent,
                                                             cancellation: cancellation,
                                                             rootURL: location,
-                                                            requiresMaterialized: record.snapshot.version == 12
+                                                            requiresMaterialized: hasPrivateProduction || restoringNativeTrash || record.snapshot.version == 12
                                                                 && step.before.identity.isDirectory,
                                                             nativeTrashFamilyCollector: preflightFamilies,
                                                             nativeTrashSyntheticRootMetadata: synthetic,
                                                             osManagedSecurityV1: [14, 15, 16, 17].contains(record.snapshot.version),
-                                                            publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode)
+                                                            publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode,
+                                                            ordinarySource: restoreCloud.map { OrdinaryCloudSource(root: location, access: $0) }) }
                             if record.snapshot.version == 14 || step.publicZIPExtractionMarkRequired == true
                                 || step.publicTARExtractionMarkRequired == true {
                                 let pin = try pinEntry(parent: parent.fd, name: location.lastPathComponent,
@@ -1024,15 +1179,23 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         hidden.insert(step.source.path)
                         if step.before.identity.isDirectory { relocations.append((step.source, step.destination)) }
                     }
+                    try cancellation.check()
                     if inverseCheckpoint != nil { inverseCheckpoint = .nativeTrashInverseJournal }
                     inverseIntentAttempted = true
-                    record.setState("undoing"); try journal.save(record)
+                    if let selectedOrdinal {
+                        try record.beginSelectedTrashRestore(at: selectedOrdinal, alternateName: selectedTrashRestore?.alternateName)
+                    }
+                    else { record.setState("undoing") }
+                    try journal.save(record)
+                    inverseIntentSaved = true
                     let inverseCancellation = archiveUpdate ? cancellation.segment() : cancellation
-                    for index in record.steps.indices.reversed() where !record.steps[index].undone {
+                    for index in pending {
                         try inverseCancellation.check()
                         activeReverseStep = index
                         activeReverseRenamed = false
                         let step = record.steps[index]
+                        let target = selectedOrdinal == index ? step.trashRestoreDestination : step.source
+                        let targetName = target.lastPathComponent
                         let additiveDirectoryStep = record.snapshot.version == 9
                             && record.snapshot.operation == "Move to Trash"
                             && step.before.identity.isDirectory
@@ -1044,8 +1207,15 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         inverseCheckpoint = additiveDirectoryStep || nativeDirectoryInverse
                             ? .nativeTrashInversePreflight : nil
                         inverseFinding = nil
-                        let source = try DirectoryAnchor(step.destination.deletingLastPathComponent(), resolve: false)
-                        let destination = try DirectoryAnchor(step.source.deletingLastPathComponent(), resolve: false)
+                        let (source, destination) = try readInverse {
+                            try restoreCloud?.requirePath(target); try restoreCloud?.requirePath(step.destination)
+                            let source = try DirectoryAnchor(step.destination.deletingLastPathComponent(), resolve: false)
+                            let destination = try DirectoryAnchor(step.source.deletingLastPathComponent(), resolve: false)
+                            try restoreCloud?.requireDirectory(source); try restoreCloud?.requireDirectory(destination)
+                            return (source, destination)
+                        }
+                        try restoreProtection?.requireEntry(parent: source, name: step.destination.lastPathComponent)
+                        try restoreProtection?.requireEntry(parent: destination, name: targetName)
                         let beforeSecurity = NativeRenameSecurityProjection()
                         let ordinaryTrashInverse = [11, 12].contains(record.snapshot.version)
                             && record.snapshot.operation == "Move to Trash"
@@ -1061,14 +1231,15 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         let beforeFamilies = ordinaryTrashInverse || additiveDirectoryStep || nativeDirectoryInverse
                             ? NativeTrashFamilyCollector() : nil
                         let origin = NativeProcessSecurityOrigin.current
-                        let currentAfter = try verifiedTree(parent: source.fd, name: step.destination.lastPathComponent,
+                        let currentAfter = try readInverse { try verifiedTree(parent: source.fd, name: step.destination.lastPathComponent,
                                                             cancellation: inverseCancellation,
                                                             rootURL: step.destination,
-                                                            requiresMaterialized: nativeDirectoryInverse, nativeRename: beforeSecurity,
+                                                            requiresMaterialized: hasPrivateProduction || restoringNativeTrash || nativeDirectoryInverse, nativeRename: beforeSecurity,
                                                             nativeTrashFamilyCollector: beforeFamilies,
                                                             nativeTrashSyntheticRootMetadata: synthetic,
                                                             osManagedSecurityV1: [14, 15, 16, 17].contains(record.snapshot.version),
-                                                            publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode)
+                                                            publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode,
+                                                            ordinarySource: restoreCloud.map { OrdinaryCloudSource(root: step.destination, access: $0) }) }
                         guard try record.matchesPersisted(step.destinationParent, source.identity, in: source),
                               try record.matchesPersisted(step.sourceParent, destination.identity, in: destination),
                               let after = step.after,
@@ -1094,36 +1265,76 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         }
                         let originalMetadata = archiveUpdate && index == 0
                             ? try ArchiveOriginalRootMetadata.observe(step.destination) : nil
-                        try requireAbsent(step.source.lastPathComponent, in: destination.fd)
+                        try requireAbsent(targetName, in: destination.fd)
                         try source.validate(); try destination.validate()
-                        reporter.begin(.publishing, source: step.destination, destination: step.source)
+                        reporter.begin(.publishing, source: step.destination, destination: target)
                         if additiveDirectoryStep || nativeDirectoryInverse { inverseCheckpoint = .nativeTrashInverseTransition }
                         if archiveUpdate { try inverseCancellation.beginMutation() }
                         self.hooks.beforeRename?()
                         try inverseCancellation.check()
-                        try self.hooks.beforeExclusiveRename?(step.destination, step.source)
+                        try self.hooks.beforeExclusiveRename?(step.destination, target)
+                        if hasPrivateProduction {
+                            try withoutMaterialization {
+                                try PrivateTransferStorage.validateRecordedProductionArea(record.snapshot,
+                                    journalDirectory: self.directory, protecting: self.protectedLocations)
+                                if archiveUpdate {
+                                    guard try EntrySnapshot(fd: pinned) == currentAfter.identity,
+                                          try EntrySnapshot(parent: source.fd, name: step.destination.lastPathComponent) == currentAfter.identity
+                                    else { throw FileOperationFailure.sourceChanged }
+                                    try source.validate()
+                                    try destination.validate()
+                                }
+                            }
+                        }
                         if [14, 15, 16, 17].contains(record.snapshot.version) {
-                            guard currentAfter.matches(try verifiedTree(parent: source.fd,
+                            let lateOutput = try readInverse { try verifiedTree(parent: source.fd,
                                 name: step.destination.lastPathComponent, cancellation: inverseCancellation,
-                                rootURL: step.destination, osManagedSecurityV1: true,
-                                publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode))
-                            else { throw FileOperationFailure.sourceChanged }
+                                rootURL: step.destination, requiresMaterialized: hasPrivateProduction, osManagedSecurityV1: true,
+                                publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode) }
+                            guard currentAfter.matches(lateOutput) else { throw FileOperationFailure.sourceChanged }
                             if record.snapshot.version == 14 || step.publicZIPExtractionMarkRequired == true
                                 || step.publicTARExtractionMarkRequired == true {
                                 try requireReceivedPublicQuarantine(parent: source, name: step.destination.lastPathComponent,
                                     descriptor: pinned, identity: currentAfter.identity)
                             }
                         }
-                        try exclusiveRename(from: source.fd, name: step.destination.lastPathComponent, to: destination.fd, name: step.source.lastPathComponent)
+                        try readInverse {
+                            if hasExternalStaging {
+                                guard let area = externalAreas[step.source] else { throw FileOperationFailure.recoveryUncertain }
+                                try ExternalCopyStorage.validateOwnedArea(area, record: record.snapshot, journalDirectory: self.directory)
+                                let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+                                try cloud.requireItem(in: source, name: step.destination.lastPathComponent, matching: currentAfter.identity)
+                                try cloud.requireDirectory(destination)
+                                guard try EntrySnapshot(fd: pinned) == currentAfter.identity else { throw FileOperationFailure.sourceChanged }
+                                try requireAbsent(targetName, in: destination.fd)
+                            }
+                            if let restoreCloud {
+                                let identity = try EntrySnapshot(fd: pinned)
+                                guard identity == currentAfter.identity else {
+                                    throw FileOperationFailure.sourceChanged
+                                }
+                                try restoreCloud.requireTree(in: source, name: step.destination.lastPathComponent,
+                                    matching: identity, cancellation: inverseCancellation)
+                                try restoreCloud.requireDirectory(destination)
+                                try restoreProtection?.requireEntry(parent: source, name: step.destination.lastPathComponent, snapshot: identity)
+                                try restoreProtection?.requireEntry(parent: destination, name: targetName)
+                                try requireAbsent(targetName, in: destination.fd)
+                            }
+                            try inverseCancellation.check()
+                            if restoreCloud != nil { nativeTrashRenameEntered = true }
+                            inverseRenameEntered = true
+                            try exclusiveRename(from: source.fd, name: step.destination.lastPathComponent,
+                                to: destination.fd, name: targetName)
+                        }
                         activeReverseRenamed = true
                         self.hooks.afterRename?()
-                        if qualifiedDirectoryInverse || nativeDirectoryInverse {
+                        if selectedOrdinal != nil || qualifiedDirectoryInverse || nativeDirectoryInverse {
                             // The inverse moves this same object out of Trash.
                             // No other object may appear under its old name.
                             try requireAbsent(step.destination.lastPathComponent, in: source.fd)
                         }
                         let known = [source.currentURL?.appendingPathComponent(step.destination.lastPathComponent),
-                                     destination.currentURL?.appendingPathComponent(step.source.lastPathComponent),
+                                     destination.currentURL?.appendingPathComponent(targetName),
                                      entryURL(for: pinned, matching: currentAfter.identity)].compactMap { $0 }
                         try record.appendNewLocations(known)
                         let afterSecurity = NativeRenameSecurityProjection()
@@ -1136,17 +1347,18 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         let restoredSynthetic = synthetic
                         #endif
                         if additiveDirectoryStep || nativeDirectoryInverse { inverseCheckpoint = .nativeTrashInversePostWalk }
-                        let restored = try verifiedTree(parent: destination.fd, name: step.source.lastPathComponent,
+                        let restored = try readInverse { try verifiedTree(parent: destination.fd, name: targetName,
                             cancellation: inverseCancellation.draining(),
-                            rootURL: step.source,
-                            requiresMaterialized: nativeDirectoryInverse, nativeRename: afterSecurity,
+                            rootURL: target,
+                            requiresMaterialized: hasPrivateProduction || restoringNativeTrash || nativeDirectoryInverse, nativeRename: afterSecurity,
                             nativeTrashFamilyCollector: afterFamilies,
                             nativeTrashSyntheticRootMetadata: restoredSynthetic,
                             osManagedSecurityV1: [14, 15, 16, 17].contains(record.snapshot.version),
-                            publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode)
+                            publicTreeRequiresEveryNode: record.snapshot.producedTreeV16?.requiresMarkOnEveryNode,
+                            ordinarySource: restoreCloud.map { OrdinaryCloudSource(root: target, access: $0) }) }
                         if record.snapshot.version == 14 || step.publicZIPExtractionMarkRequired == true
                             || step.publicTARExtractionMarkRequired == true {
-                            try requireReceivedPublicQuarantine(parent: destination, name: step.source.lastPathComponent,
+                            try requireReceivedPublicQuarantine(parent: destination, name: targetName,
                                 descriptor: pinned, identity: restored.identity)
                         }
                         if additiveDirectoryStep || nativeDirectoryInverse { try source.validate(); try destination.validate() }
@@ -1195,7 +1407,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             || qualifiedNamespaceMove)
                         else { throw FileOperationFailure.recoveryUncertain }
                         if let adoptedDownload {
-                            try adoptedDownload.security.require(pinned, at: step.source)
+                            try adoptedDownload.security.require(pinned, at: target)
                             guard restored.identity.sameObject(as: adoptedDownload.sourceIdentity) else {
                                 throw FileOperationFailure.recoveryUncertain
                             }
@@ -1212,17 +1424,24 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                                 throw FileOperationFailure.recoveryUncertain
                             }
                         }
-                        try originalMetadata?.requireMatch(step.source)
-                        reporter.begin(.syncing, source: step.destination, destination: step.source)
+                        try originalMetadata?.requireMatch(target)
+                        reporter.begin(.syncing, source: step.destination, destination: target)
                         if additiveDirectoryStep || nativeDirectoryInverse { inverseCheckpoint = .nativeTrashInverseSync }
-                        try source.validate(); try destination.validate(); try self.hooks.beforeSync?(step.source); try syncDirectory(source); try syncDirectory(destination)
+                        try source.validate(); try destination.validate(); try self.hooks.beforeSync?(target); try syncDirectory(source); try syncDirectory(destination)
+                        if restoringNativeTrash {
+                            try requireAbsent(step.destination.lastPathComponent, in: source.fd)
+                            guard try EntrySnapshot(parent: destination.fd, name: targetName) == restored.identity,
+                                  try EntrySnapshot(fd: pinned) == restored.identity else {
+                                throw FileOperationFailure.recoveryUncertain
+                            }
+                        }
                         let settled: VerifiedTree
                         if nativeDirectoryInverse {
                             let syncedFamilies = NativeTrashFamilyCollector()
-                            let synced = try verifiedTree(parent: destination.fd, name: step.source.lastPathComponent,
-                                cancellation: inverseCancellation.draining(), requiresMaterialized: true,
-                                nativeTrashFamilyCollector: syncedFamilies,
-                                nativeTrashSyntheticRootMetadata: restoredSynthetic)
+                            let synced = try readInverse { try verifiedTree(parent: destination.fd, name: targetName,
+                                cancellation: inverseCancellation.draining(), rootURL: target, requiresMaterialized: true,
+                                nativeTrashFamilyCollector: syncedFamilies, nativeTrashSyntheticRootMetadata: restoredSynthetic,
+                                ordinarySource: restoreCloud.map { OrdinaryCloudSource(root: target, access: $0) }) }
                             try source.validate(); try destination.validate()
                             try requireAbsent(step.destination.lastPathComponent, in: source.fd)
                             guard let renamedFamilies = afterFamilies?.snapshot(),
@@ -1238,32 +1457,83 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         try record.bindPersistentVolume(in: destination)
                         try record.setStepOutcome(settled, at: index)
                         try record.markStepUndone(at: index)
+                        if selectedOrdinal != nil { try record.finishSelectedTrashRestore() }
                         if additiveDirectoryStep || nativeDirectoryInverse { inverseCheckpoint = .nativeTrashInverseJournal }
                         try journal.save(record)
                         if (qualifiedDirectoryInverse || nativeDirectoryInverse), let inverseFinding {
                             reporter.observeNativeTrashInverseChange(inverseFinding, recordID: record.id)
                         }
-                        outcomes.append(FileOperationOutcome(source: step.destination, destination: step.source, status: .succeeded, recoveryURLs: []))
+                        outcomes.append(FileOperationOutcome(source: step.destination, destination: target, status: .succeeded, recoveryURLs: []))
                         activeReverseStep = nil
+                        activeReverseRenamed = false
+                        nativeTrashRenameEntered = false
                     }
-                    if inverseCheckpoint != nil { inverseCheckpoint = .nativeTrashInverseJournal }
-                    record.setState("undone"); try journal.save(record)
+                    if selectedOrdinal == nil {
+                        if inverseCheckpoint != nil { inverseCheckpoint = .nativeTrashInverseJournal }
+                        record.setState("undone"); try journal.save(record)
+                    }
                     if outcomes.isEmpty { outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: .succeeded, recoveryURLs: [], role: .job)) }
                 } catch {
                     if let inverseCheckpoint {
                         reporter.observeCaughtFailure(inverseCheckpoint, error: error,
                             recordID: record.id, nativeTrashFinding: inverseFinding)
                     }
-                    let status = operationStatus(error)
+                    var status = operationStatus(error)
+                    let nativeTrashConflict = status == .failed(.conflict)
+                    let stoppedBeforeRename = !recovering && !inverseRenameEntered && status == .cancelled
+                    if let plan = selectedTrashRestore {
+                        let entry = plan.entry
+                        var settled = !inverseIntentAttempted
+                        if inverseIntentSaved && !activeReverseRenamed
+                            && (!nativeTrashRenameEntered || nativeTrashConflict) {
+                            do {
+                                try record.finishSelectedTrashRestore()
+                                try journal.save(record)
+                                settled = true
+                            } catch { /* Cold review can read the durable selected intent. */ }
+                        }
+                        let item = FileOperationOutcome(source: entry.trashedURL, destination: plan.destinationURL,
+                            status: settled ? status : .failed(.recoveryUncertain),
+                            recoveryURLs: settled ? [] : [entry.trashedURL, plan.destinationURL])
+                        return RecoverableOperationResult(result: FileOperationResult(items: [item],
+                            cancellationRequested: cancellation.isCancelled), recordID: record.id)
+                    }
+                    let retryableTrashStop = restoringNativeTrash && !activeReverseRenamed
+                        && (nativeTrashConflict || !nativeTrashRenameEntered && status == .cancelled)
+                    if inverseIntentSaved, record.state == "undoing", stoppedBeforeRename || retryableTrashStop {
+                        // A stopped inverse with no submitted rename can remain
+                        // committed. Native Trash can also retain already restored
+                        // entries after a definite occupied-name refusal.
+                        do {
+                            record.setState("committed")
+                            try journal.save(record)
+                            if let activeReverseStep {
+                                let step = record.steps[activeReverseStep]
+                                outcomes.append(.init(source: step.destination, destination: step.source,
+                                    status: status, recoveryURLs: []))
+                            } else {
+                                outcomes.append(.init(source: nil, destination: nil, status: status,
+                                    recoveryURLs: [], role: .job))
+                            }
+                            outcomes += Self.pendingInverseOutcomes(record, except: activeReverseStep)
+                            return RecoverableOperationResult(result: FileOperationResult(items: outcomes,
+                                cancellationRequested: cancellation.isCancelled), recordID: record.id)
+                        } catch {
+                            // Without the durable transition, keep the inverse in review.
+                            status = .failed(.recoveryUncertain)
+                        }
+                    }
                     // No inverse intent or filesystem change has begun. A cold
                     // public Download or one-file ZIP folder denial must not
                     // strand the committed output before parent reselection.
                     let preflightAccessDenied = [14, 15, 16, 17].contains(record.snapshot.version) && !recovering
                         && !inverseIntentAttempted && status == .failed(.accessDenied)
-                    if !preflightAccessDenied {
+                    let preflightStop = stoppedBeforeRename && !inverseIntentAttempted
+                    if !preflightAccessDenied && !preflightStop {
                         record.setState("needsReview"); try? journal.save(record)
                     }
-                    outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: status, recoveryURLs: record.locations, role: .job))
+                    outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: status,
+                        recoveryURLs: preflightStop ? [] : record.locations, role: .job))
                     if let activeReverseStep {
                         let step = record.steps[activeReverseStep]
                         outcomes.append(FileOperationOutcome(source: step.destination,
@@ -1271,12 +1541,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             status: activeReverseRenamed ? .failed(.recoveryUncertain) : status,
                             recoveryURLs: activeReverseRenamed ? record.locations : []))
                     }
-                    outcomes += record.steps.enumerated().filter {
-                        $0.offset != activeReverseStep && !$0.element.undone
-                    }.map {
-                        FileOperationOutcome(source: $0.element.destination, destination: $0.element.source,
-                            status: .notStarted, recoveryURLs: [])
-                    }
+                    outcomes += Self.pendingInverseOutcomes(record, except: activeReverseStep)
                 }
                 if archiveUpdate {
                     // The two durable renames are one user-visible ZIP update.
@@ -1291,6 +1556,13 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 return RecoverableOperationResult(result: FileOperationResult(items: outcomes, cancellationRequested: cancellation.isCancelled), recordID: record.id)
             }
         } catch { return failure(error) }
+    }
+
+    private static func pendingInverseOutcomes(_ record: JournalEditSession, except active: Int?) -> [FileOperationOutcome] {
+        record.steps.enumerated().compactMap { index, step in
+            guard index != active, !step.undone else { return nil }
+            return .init(source: step.destination, destination: step.source, status: .notStarted, recoveryURLs: [])
+        }
     }
 
     /// Reconciles only an unambiguous last rename intent, or an interrupted reverse rename.
@@ -1358,6 +1630,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
     internal func worker<T: Sendable>(progress: OperationProgressReporter? = nil,
                                       activation: UUID? = nil, ignoringCancellation: Bool = false,
                                       archiveAction: ArchiveFixtureAction? = nil,
+                                      preventingMaterialization: Bool = false,
                                       _ action: @escaping @Sendable (OperationCancellation) throws -> T) async throws -> T {
         if archiveFixtureRoot != nil || archiveFixturePhase != nil || archiveFixtureOperations != .authored
             || archiveFixtureBaselineBytes != 0 {
@@ -1413,7 +1686,9 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         defer { withExtendedLifetime(activity) {} }
                         result = .success(try FileOperationDiagnostics.withScope(progress) {
                             try autoreleasepool(invoking: {
-                                let value = try action(cancellation)
+                                let value = try preventingMaterialization
+                                    ? withoutMaterialization { try action(cancellation) }
+                                    : action(cancellation)
                                 if let outcome = value as? RecoverableOperationResult, let recordID = outcome.recordID {
                                     progress?.observeHistoryRecord(recordID)
                                 }
@@ -1433,8 +1708,11 @@ public final class RecoverableFileOperations: @unchecked Sendable {
 
     private func prepare(sources: [URL], destination: URL, move: Bool, observing selection: FileOperationSelection?, metadataPolicy: TransferMetadataPolicy,
                          copyExecution: CopyExecutionRequest = .standard, requireVacantDestination: Bool = false,
+                         cloudAccess: OrdinaryCloudAccess,
                          cancellation: OperationCancellation) throws -> TransferPlan {
         guard !sources.isEmpty, sources.count <= OperationJournal.maximumInputs else { throw FileOperationFailure.invalidRequest }
+        try cloudAccess.requirePath(destination)
+        try sources.forEach { try cloudAccess.requirePath($0.deletingLastPathComponent()) }
         #if DEBUG
         try validateGeneratedResponsivenessCapability(sources: sources, destination: destination,
             move: move, metadataPolicy: metadataPolicy, cancellation: cancellation)
@@ -1443,6 +1721,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         cancellation.progress?.begin(.planning, destination: destination, count: sources.count, items: sources.count)
         let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
         let target = try DirectoryAnchor(destination)
+        try cloudAccess.requireDirectory(target)
         try protection.requireDirectory(target)
         hooks.afterTransferDestinationObservation?()
         if !move { try CopyDestinationFilesystem.requireVerifiedStagingDestination(in: target, forceFATRefusal: hooks.forceFATCopyDestinationRefusal) }
@@ -1455,6 +1734,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             let parent = try DirectoryAnchor(source.deletingLastPathComponent())
             let source = parent.url.appendingPathComponent(source.lastPathComponent)
             let sourceSnapshot = try EntrySnapshot(parent: parent.fd, name: source.lastPathComponent)
+            try cloudAccess.requireItem(in: parent, name: source.lastPathComponent, matching: sourceSnapshot)
             try protection.requireEntry(parent: parent, name: source.lastPathComponent, snapshot: sourceSnapshot)
             guard [S_IFREG, S_IFDIR, S_IFLNK].contains(sourceSnapshot.type), sourceSnapshot.device == parent.identity.device else { throw FileOperationFailure.unsupported }
             let destination = destinationParent.url.appendingPathComponent(source.lastPathComponent)
@@ -1476,6 +1756,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             let protectedDestination = try protection.protects(parent: destinationParent,
                 name: destination.lastPathComponent, snapshot: destinationSnapshot)
             if let existing = destinationSnapshot {
+                try cloudAccess.requireItem(in: destinationParent, name: destination.lastPathComponent, matching: existing)
                 let kind = try TransferConflictKind.observe(source: source, destination: destination,
                     sourceIdentity: sourceSnapshot, destinationIdentity: existing)
                 let canMerge = !protectedDestination && source != destination && kind == .folders
@@ -1526,7 +1807,8 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         try validateCopyExecutionSession(locations: entries.flatMap { [$0.source, $0.destination] })
         try target.validate()
         let reporter = cancellation.progress ?? OperationProgressReporter(callback: nil)
-        var plan = TransferPlan(jobID: reporter.jobID, progressReporter: reporter, conflicts: conflicts, sources: entries.map(\.source), destinationDirectory: target.url, isMove: move, metadataPolicy: metadataPolicy, entries: entries)
+        var plan = TransferPlan(jobID: reporter.jobID, progressReporter: reporter, conflicts: conflicts, sources: entries.map(\.source),
+            destinationDirectory: target.url, isMove: move, metadataPolicy: metadataPolicy, entries: entries, cloudAccess: cloudAccess)
         if move { plan.moveReservation = MoveRecordReservation(owner: continuationSession) }
         let production = productionCopySession
         let attemptsGrouped: Bool
@@ -1555,7 +1837,8 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         }
         if attemptsGrouped, let qualification {
             plan.groupedCopy = try GroupedCopyAdmission.prepare(entries: entries, move: move, conflicts: conflicts,
-                policy: metadataPolicy, qualification: qualification, journal: directory, cancellation: cancellation)
+                policy: metadataPolicy, qualification: qualification, journal: directory,
+                cloudAccess: cloudAccess, cancellation: cancellation)
             if plan.groupedCopy != nil { plan.executionDecision = .groupedCopy(maximumMembersPerGroup: qualification.groupSize) }
             else if move { plan.executionDecision = .standard(.move) }
             else if !conflicts.isEmpty { plan.executionDecision = .standard(.destinationConflict) }
@@ -1572,9 +1855,22 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 try reservation.claim(owner: continuationSession)
             } catch { return failure(error, sources: plan.sources) }
         }
-        if let admission = plan.groupedCopy { return executeGroupedCopy(plan, admission: admission, resolutions: resolutions, cancellation: cancellation) }
+        let cloud = plan.cloudAccess
+        if let admission = plan.groupedCopy {
+            return executeGroupedCopy(plan, admission: admission, resolutions: resolutions, cancellation: cancellation)
+        }
+        // A plain copy or same-volume rename into a vacant name cannot change
+        // another selected file outside the receiving directory.
+        let independentFiles = plan.continuation == nil && plan.conflicts.isEmpty
+            && resolutions.isEmpty && plan.entries.count > 1 && plan.entries.allSatisfy {
+                $0.sourceIdentity.type == S_IFREG && $0.children == nil && $0.destinationIdentity == nil
+                    && !$0.sourceParent.sameObject(as: $0.destinationParent)
+                    && (!plan.isMove || $0.sourceIdentity.device == $0.destinationParent.device)
+            }
         var current: JournalRecord?
         var journal: OperationJournal?
+        var failedCatalogCheck = false
+        var attemptedRecordSave = false
         var outcomes: [FileOperationOutcome] = []
         var referenceReceipts: [MoveReferenceReceipt] = []
         var referenceReceiptBytes = 0
@@ -1586,6 +1882,8 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         var roots: [UUID: (id: UUID, source: URL)] = [:]
         var resolved = false
         var activeContainer: TransferEntry?
+        var refusedRoots = Set<UUID>()
+        var refusedDuringPreflight = false
         let inheritedContainers = plan.continuation?.containers ?? []
         let inheritedUnits = Dictionary(uniqueKeysWithValues: (plan.continuation?.units ?? []).map { ($0.entry.source.path, $0) })
         func inheritedUnit(for source: URL) -> ContinuationUnit? {
@@ -1615,26 +1913,65 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 outcome($0, .notStarted, role: .mergeContainer)
             }
         }
-        func completed(_ record: JournalRecord?) -> RecoverableOperationResult {
-            let eligible = Set(outcomes.filter { $0.role == .transfer && ($0.status == .skipped || $0.status == .notStarted) }.compactMap(\.itemID))
+        func reportedOutcomes() -> [FileOperationOutcome] {
+            guard refusedDuringPreflight else { return outcomes }
+            let positions = Dictionary(uniqueKeysWithValues: plan.entries.enumerated().map { ($0.element.id, $0.offset) })
+            return outcomes.sorted { first, second in
+                let firstIndex = first.itemID.flatMap { positions[$0] } ?? Int.max
+                let secondIndex = second.itemID.flatMap { positions[$0] } ?? Int.max
+                return firstIndex < secondIndex
+            }
+        }
+        func checkingCatalog<T>(_ action: () throws -> T) rethrows -> T {
+            do { return try action() }
+            catch {
+                failedCatalogCheck = true
+                throw error
+            }
+        }
+        func commit(_ record: JournalEditSession, in store: OperationJournal, stoppedBeforePublication: Bool = false) throws {
+            record.setState("committed")
+            let stage = if stoppedBeforePublication { JournalRecord.transferStoppedStage }
+                else { refusedRoots.isEmpty ? nil : JournalRecord.transferRefusedStage }
+            record.setFailureStage(stage)
+            try store.save(record)
+            current = record.snapshot
+        }
+        func completed(_ record: JournalRecord?, stoppedAt: UUID? = nil) -> RecoverableOperationResult {
+            let eligible = Set(outcomes.filter { item in
+                item.role == .transfer && (item.status == .skipped || item.status == .notStarted
+                    || stoppedAt != nil && item.itemID == stoppedAt && item.status == .cancelled)
+            }.compactMap(\.itemID))
             let units = (entries + skippedEntries).filter { eligible.contains($0.id) }.compactMap { continuationUnits[$0.id] }
             var dependencies = plan.continuation?.records ?? []
             if let record { dependencies.append(ContinuationRecord(id: record.id, revision: record.revision)) }
             let pendingContainers = Set(outcomes.filter { $0.role == .mergeContainer && $0.status != .succeeded }.compactMap(\.itemID))
-            let retained = (mergedContainers + inheritedContainers).filter { pendingContainers.contains($0.id) }
+            let retained = (mergedContainers + inheritedContainers).filter {
+                pendingContainers.contains($0.id) && !refusedRoots.contains(roots[$0.id]?.id ?? $0.id)
+            }
             let token = units.isEmpty || dependencies.count > OperationJournal.maximumInputs ? nil : TransferContinuation(id: UUID(), previousJobID: plan.jobID,
                 previousRecordID: record?.id, remainingSources: units.map { $0.entry.source },
                 destinationDirectory: plan.destinationDirectory, isMove: plan.isMove, metadataPolicy: plan.metadataPolicy,
                 session: continuationSession, units: units, records: dependencies, containers: retained,
                 roots: roots.mapValues { ContinuationRoot(id: $0.id, source: $0.source) }, use: ContinuationUse(),
-                groupedRecords: plan.continuation?.groupedRecords ?? [])
-            return RecoverableOperationResult(result: FileOperationResult(items: outcomes,
-                cancellationRequested: cancellation.isCancelled), recordID: record?.id, continuation: token,
-                referenceReceipts: referenceReceipts)
+                groupedRecords: plan.continuation?.groupedRecords ?? [], cloudAccess: cloud)
+            return RecoverableOperationResult(result: FileOperationResult(items: reportedOutcomes(),
+                cancellationRequested: cancellation.isCancelled || stoppedAt != nil), recordID: record?.id, continuation: token,
+                referenceReceipts: referenceReceipts, transferIsSettled: true)
         }
         do {
-            let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
-            for entry in plan.entries { try protection.requireEntry(entry.source) }
+            let protection = try checkingCatalog { try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations) }
+            func requireUnprotected(_ url: URL) throws {
+                do { try protection.requireEntry(url) }
+                catch {
+                    switch error as? FileOperationFailure {
+                    case .operationHistoryProtected, .protectedLocation: break
+                    default: failedCatalogCheck = true
+                    }
+                    throw error
+                }
+            }
+            for entry in plan.entries { try requireUnprotected(entry.source) }
             let known = Set(plan.conflicts.map(\.id))
             guard resolutions.keys.allSatisfy(known.contains) else { throw FileOperationFailure.invalidRequest }
             let destinationAnchor = try DirectoryAnchor(plan.destinationDirectory, resolve: false)
@@ -1654,7 +1991,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             var resolvedOutcomes: [FileOperationOutcome] = []
             func flatten(_ entry: TransferEntry, root: TransferEntry) throws -> [TransferEntry] {
                 roots[entry.id] = plan.continuation?.roots[root.id].map { (id: $0.id, source: $0.source) } ?? (id: root.id, source: root.source)
-                guard entry.destinationIdentity != nil else { try protection.requireEntry(entry.destination); return [entry] }
+                guard entry.destinationIdentity != nil else { try requireUnprotected(entry.destination); return [entry] }
                 guard let resolution = resolutions[entry.id] else { throw FileOperationFailure.conflict }
                 switch resolution {
                 case .skip:
@@ -1662,20 +1999,20 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                     resolvedOutcomes.append(outcome(entry, .skipped))
                     return []
                 case .replace:
-                    try protection.requireEntry(entry.destination)
+                    try requireUnprotected(entry.destination)
                     guard entry.source != entry.destination else { throw FileOperationFailure.invalidRequest }
                     return [entry]
                 case .keepBoth:
-                    try validate(entry)
+                    try validate(entry, cloudAccess: cloud)
                     let redirected = try DuplicateDestination.choose(entry, reserved: &reservedDestinations,
                         caseSensitive: caseSensitive, cancellation: cancellation)
-                    try protection.requireEntry(redirected.destination)
+                    try requireUnprotected(redirected.destination)
                     keptBoth.insert(entry.id)
                     return [redirected]
                 case .merge:
-                    try protection.requireEntry(entry.destination)
+                    try requireUnprotected(entry.destination)
                     guard let children = entry.children else { throw FileOperationFailure.unsupported }
-                    try validate(entry)
+                    try validate(entry, cloudAccess: cloud)
                     let flattened = try children.flatMap { try flatten($0, root: root) }
                     if plan.isMove { mergedContainers.append(entry) }
                     else if children.isEmpty {
@@ -1692,6 +2029,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             // an ordinary same-volume rename does not need this FAT gate.
             for entry in entries {
                 let parent = try openTransferDestinationParent(entry)
+                try cloud.requireDirectory(parent)
                 if CopyDestinationFilesystem.requiresStaging(move: plan.isMove,
                     sourceDevice: entry.sourceIdentity.device, destinationDevice: parent.identity.device,
                     forceCrossVolumeForTest: hooks.forceCrossVolumeMoveFATRefusal?() == true) {
@@ -1699,12 +2037,41 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         forceFATRefusal: hooks.forceFATCopyDestinationRefusal)
                 }
             }
-            if !entries.isEmpty || !mergedContainers.isEmpty || !(plan.continuation?.records.isEmpty ?? true) {
-                journal = try OperationJournal(directory, hooks: hooks.journalHooks, cancellation: cancellation)
-                try journal?.validateWritableCatalog()
-                if let journal { try protection.historyOpened(journal.anchor) }
+            func openTransferJournal() throws {
+                guard journal == nil, !entries.isEmpty || !mergedContainers.isEmpty
+                    || !(plan.continuation?.records.isEmpty ?? true) else { return }
+                try checkingCatalog {
+                    let store = try OperationJournal(directory, hooks: hooks.journalHooks, cancellation: cancellation)
+                    try store.validateWritableCatalog()
+                    try protection.historyOpened(store.anchor)
+                    journal = store
+                }
             }
-            if let token = plan.continuation { try validateContinuation(token, journal: journal, cancellation: cancellation) }
+            if let token = plan.continuation {
+                try openTransferJournal()
+                try validateContinuation(token, journal: journal, cancellation: cancellation, cloudAccess: cloud)
+            }
+            let originalPrivateStage = plan.continuation?.groupedRecords.compactMap(\.privateStage).first
+            let externalStorage: PrivateTransferStorage?
+            if prefersPrivateTransferStorage, !plan.isMove, plan.continuation == nil || originalPrivateStage != nil, plan.conflicts.isEmpty,
+               !entries.isEmpty, entries.allSatisfy({ entry in
+                   (entry.sourceIdentity.type == S_IFREG || entries.count == 1 && entry.sourceIdentity.isDirectory)
+                       && entry.destinationIdentity == nil && entry.destinationParent.sameObject(as: destinationAnchor.identity)
+               }),
+               let state = try? DirectoryAnchor(directory.deletingLastPathComponent(), resolve: false),
+               state.device != destinationAnchor.device {
+                try openTransferJournal()
+                guard let journal else { throw FileOperationFailure.invalidRequest }
+                externalStorage = try ExternalCopyStorage.prepare(for: destinationAnchor, journal: journal, cloud: cloud)
+            } else { externalStorage = nil }
+            // Continuing a privately staged group needs the original mount's
+            // registered root. It cannot fall back to a recovery area beside the files.
+            if let originalPrivateStage {
+                guard let externalStorage,
+                      OperationJournal.sameURLRepresentation(externalStorage.root.url, originalPrivateStage.url),
+                      externalStorage.root.identity.sameObject(as: originalPrivateStage.identity)
+                else { throw FileOperationFailure.copyStorageUnavailable }
+            }
             cancellation.progress?.begin(.planning, count: entries.count)
             let budget = TraversalBudget()
             var originals: [UUID: VerifiedTree] = [:]
@@ -1713,14 +2080,25 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             var areas = mergedContainers.count
             let transferIDs = Set(entries.map(\.id))
             for entry in entries + skippedEntries {
-                try cancellation.check(); try validate(entry)
+                try cancellation.check()
                 let oldBytes = budget.bytes, oldNodes = budget.nodes
-                let sourceGuard = try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: budget)
+                let sourceGuard: ContinuationGuard
+                do {
+                    try validate(entry, cloudAccess: cloud)
+                    sourceGuard = try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: budget, cloudAccess: cloud)
+                    guard sourceGuard.tree.identity == entry.sourceIdentity else { throw FileOperationFailure.sourceChanged }
+                } catch let failure as FileOperationFailure where independentFiles
+                    && [.sourceChanged, .notFound, .conflict].contains(failure) {
+                    // No staging or operation record exists for this input.
+                    outcomes.append(outcome(entry, .failed(failure)))
+                    refusedRoots.insert(entry.id)
+                    refusedDuringPreflight = true
+                    continue
+                }
                 let tree = sourceGuard.tree
-                guard tree.identity == entry.sourceIdentity else { throw FileOperationFailure.sourceChanged }
                 originals[entry.id] = tree; sizes[entry.id] = (budget.bytes - oldBytes, budget.nodes - oldNodes)
                 let destinationTree = try entry.destinationIdentity.map { _ in
-                    try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: budget)
+                    try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: budget, cloudAccess: cloud)
                 }
                 if let destinationTree, destinationTree.tree.identity != entry.destinationIdentity {
                     throw FileOperationFailure.destinationChanged
@@ -1754,37 +2132,52 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 let needsDestinationArea = !plan.isMove || cross || entry.destinationIdentity != nil
                 areas += (needsDestinationArea ? 1 : 0) + (cross ? 1 : 0)
             }
+            if refusedDuringPreflight { entries.removeAll { refusedRoots.contains($0.id) } }
             guard budget.nodes + 2 * areas + mergedContainers.count <= OperationLimits.maximumNodes else { throw FileOperationFailure.unsupported }
+            try openTransferJournal()
             let pathBytes = (entries + mergedContainers).map { $0.source.path.utf8.count + $0.destination.path.utf8.count }.reduce(0, +)
-            try journal?.reserveCapacity(steps: steps, areas: areas, locations: areas + 2 * steps, trashIntents: 0,
-                estimatedBytes: 16_384 + steps * 4096 + areas * 1024 + pathBytes * 16)
+            try checkingCatalog {
+                try journal?.reserveCapacity(steps: steps, areas: areas, locations: areas + 2 * steps, trashIntents: 0,
+                    estimatedBytes: 16_384 + steps * 4096 + areas * 1024 + pathBytes * 16)
+            }
             hooks.afterAdmission?()
             try cancellation.check()
             for entry in entries + mergedContainers {
-                try protection.requireEntry(entry.source); try protection.requireEntry(entry.destination)
+                try requireUnprotected(entry.source); try requireUnprotected(entry.destination)
             }
-            if let token = plan.continuation { try validateContinuation(token, journal: journal, cancellation: cancellation) }
+            if let token = plan.continuation { try validateContinuation(token, journal: journal, cancellation: cancellation, cloudAccess: cloud) }
             try plan.continuation?.use.claim()
             guard !entries.isEmpty || !mergedContainers.isEmpty else {
                 appendRemaining()
                 return completed(nil)
             }
             guard let store = journal else { throw FileOperationFailure.invalidRequest }
-            let record = try store.beginEdit(operation: plan.isMove ? "Move" : "Copy", reservedID: plan.moveReservation?.recordID)
+            let record = try checkingCatalog {
+                try store.beginEdit(operation: plan.isMove ? "Move" : "Copy", reservedID: plan.moveReservation?.recordID)
+            }
+            attemptedRecordSave = true
             try store.save(record); current = record.snapshot
             for (entryIndex, entry) in entries.enumerated() {
                 if cancellation.isCancelled {
                     appendRemaining()
-                    record.setState("committed"); try store.save(record); current = record.snapshot
+                    try commit(record, in: store)
                     return completed(record.snapshot)
                 }
+                let previousSteps = record.steps.count
+                let previousAreas = record.areas.count
+                let previousLocations = record.locations.count
+                var privateStorage: PrivateTransferStorage?
+                var preparedArea: DirectoryAnchor?
+                var renameRefused = false
+                var publicationSubmitted = false
                 do {
-                    try cancellation.check(); try validate(entry)
+                    try cancellation.check(); try validate(entry, cloudAccess: cloud)
                     guard let original = originals[entry.id], let size = sizes[entry.id],
                           let unit = continuationUnits[entry.id] else { throw FileOperationFailure.invalidRequest }
                     cancellation.progress?.begin(.verifying, source: entry.source, destination: entry.destination,
                         index: entryIndex + 1, count: entries.count, bytes: size.0, items: size.1)
-                    guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: TraversalBudget())) else {
+                    guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation,
+                        budget: TraversalBudget(), cloudAccess: cloud)) else {
                         throw FileOperationFailure.sourceChanged
                     }
                     let destinationParent = try openTransferDestinationParent(entry)
@@ -1795,15 +2188,25 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             forceFATRefusal: hooks.forceFATCopyDestinationRefusal)
                     }
                     let sameVolumeMove = plan.isMove && original.identity.device == destinationParent.identity.device
+                    let needsArea = !sameVolumeMove || entry.destinationIdentity != nil
+                    privateStorage = externalStorage ?? (prefersPrivateTransferStorage && needsArea
+                        ? PrivateTransferStorage.prepare(for: destinationParent, journal: store, cloud: cloud) : nil)
+                    if let externalStorage {
+                        do { try externalStorage.externalRegistration?.requireRoot(externalStorage.root, cloud: cloud) }
+                        catch { throw FileOperationFailure.copyStorageUnavailable }
+                    }
                     // A plain same-volume rename needs no staging or retained original.
-                    let area = try (!sameVolumeMove || entry.destinationIdentity != nil)
-                        ? recoveryArea(in: destinationParent, record: record, journal: store) : nil
+                    let area = try needsArea
+                        ? recoveryArea(in: privateStorage?.root ?? destinationParent, record: record,
+                                       journal: store, ordinaryCloudAccess: cloud) : nil
+                    preparedArea = area
                     var payload: URL = entry.source
                     var payloadTree = original
                     var memberReceipts: [MoveReferenceReceipt] = []
                     if !sameVolumeMove {
                         guard let area else { throw FileOperationFailure.invalidRequest }
                         payload = area.url.appendingPathComponent("payload")
+                        try hooks.beforeTransferStaging?(payload)
                         let sourceParent = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
                         cancellation.progress?.begin(.copying, source: entry.source, destination: entry.destination,
                             index: entryIndex + 1, count: entries.count, bytes: size.0, items: size.1)
@@ -1812,12 +2215,14 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         try copyVerifiedNode(sourceParent: sourceParent.fd, sourceName: entry.source.lastPathComponent, destinationParent: area.fd,
                                      destinationName: "payload", originalDevice: original.identity.device, cancellation: cancellation,
                                      faults: hooks.copyFaults, completed: { try receipts.completed($0, $1) },
-                                     securityReceipt: { try securityReceipts.append($0) })
+                                     securityReceipt: { try securityReceipts.append($0) },
+                                     ordinarySource: .init(root: entry.source, access: cloud))
                         cancellation.progress?.begin(.verifying, source: entry.source, destination: entry.destination,
                             index: entryIndex + 1, count: entries.count, bytes: size.0 * 2, items: size.1 * 2)
                         // Revalidate the source independently before judging copy equivalence.
                         let sourceComparison = CopyComparison(), destinationComparison = CopyComparison()
-                        guard original.matches(try verifiedTree(entry.source, cancellation: cancellation, copyComparison: sourceComparison)) else { throw FileOperationFailure.sourceChanged }
+                        guard original.matches(try verifiedTree(entry.source, cancellation: cancellation,
+                            copyComparison: sourceComparison, ordinaryCloudAccess: cloud)) else { throw FileOperationFailure.sourceChanged }
                         let copy = try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation, copyComparison: destinationComparison)
                         payloadTree = copy
                         try securityReceipts.validate(source: sourceComparison, destination: destinationComparison, policy: plan.metadataPolicy)
@@ -1841,20 +2246,27 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             throw FileOperationFailure.sourceChanged
                         }
                         try record.setStagingProof(proof, at: areaIndex)
-                        record.setFailureStage("staging-proof")
+                        let canVerifyThisCopy = record.snapshot.version == 3 && !plan.isMove && plan.continuation == nil && privateStorage != nil
+                            && plan.entries.count == 1 && plan.entries.first?.source == entry.source
+                            && entries.count == 1 && skippedEntries.isEmpty && mergedContainers.isEmpty
+                            && entry.destinationIdentity == nil && original.identity.type == S_IFREG
+                            && proof.version == 2 && proof.nodeCount == 1
+                        record.setFailureStage(canVerifyThisCopy ? JournalRecord.singlePrivateCopyStage : "staging-proof")
                         try store.save(record)
-                        record.setFailureStage(nil)
+                        if !canVerifyThisCopy { record.setFailureStage(nil) }
                         try hooks.afterStagingProof?()
                     }
-                    hooks.beforeCommit?(); try cancellation.check(); try validate(entry)
+                    hooks.beforeCommit?(); try cancellation.check(); try validate(entry, cloudAccess: cloud)
                     if sameVolumeMove { memberReceipts = Self.memberReceipts(referenceMembers[entry.id] ?? [], entry: entry) }
                     // Recheck the original unit immediately before publication,
                     // after earlier units and this unit's staging have finished.
-                    guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: TraversalBudget())) else {
+                    guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation,
+                        budget: TraversalBudget(), cloudAccess: cloud)) else {
                         throw FileOperationFailure.sourceChanged
                     }
                     if let destination = unit.destination,
-                       !destination.matches(try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: TraversalBudget())) {
+                       !destination.matches(try ContinuationGuard.observe(entry.destination, cancellation: cancellation,
+                           budget: TraversalBudget(), cloudAccess: cloud)) {
                         throw FileOperationFailure.destinationChanged
                     }
                     // Once the first publication rename starts, finish this item as one safe
@@ -1867,11 +2279,21 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         try renameStep(entry.destination, area.url.appendingPathComponent("displaced"), expectedIdentity: entry.destinationIdentity,
                             expectedGuard: unit.destination, guardFailure: .destinationChanged,
                             expectedSourceParent: entry.destinationParent, expectedDestinationParent: area.identity,
-                            record: record, journal: store, cancellation: segment, protection: protection)
+                            record: record, journal: store, cancellation: segment, protection: protection,
+                            ordinaryCloudAccess: cloud, privateTransferRename: privateStorage.map { .init(storage: $0, entry: .displaced) })
                     }
                     try renameStep(payload, entry.destination, expectedTree: payloadTree,
-                        expectedGuard: sameVolumeMove ? unit.source : nil, expectedDestinationParent: entry.destinationParent,
-                        record: record, journal: store, cancellation: segment, protection: protection)
+                        expectedGuard: sameVolumeMove ? unit.source : nil,
+                        expectedSourceParent: sameVolumeMove ? entry.sourceParent : area?.identity,
+                        expectedDestinationParent: entry.destinationParent,
+                        record: record, journal: store, cancellation: segment, protection: protection,
+                        ordinaryCloudAccess: cloud,
+                        privateTransferRename: sameVolumeMove ? nil : privateStorage.map { .init(storage: $0, entry: .payload) },
+                        stagedTransferSource: sameVolumeMove ? nil : entry,
+                        observeRenameSubmission: {
+                            publicationSubmitted = $0
+                            renameRefused = !$0
+                        })
                     if plan.isMove && !sameVolumeMove {
                         // Native publication may add a root security mark. Its saved
                         // after-image, rather than the staged image, guards retention.
@@ -1880,13 +2302,22 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             throw FileOperationFailure.recoveryUncertain
                         }
                         cancellation.progress?.begin(.retaining, source: entry.source, destination: entry.destination)
-                        guard original.matches(try verifiedTree(entry.source, cancellation: segment)) else { throw FileOperationFailure.sourceChanged }
+                        guard original.matches(try verifiedTree(entry.source, cancellation: segment, ordinaryCloudAccess: cloud))
+                        else { throw FileOperationFailure.sourceChanged }
                         let sourceParent = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
-                        let backup = try recoveryArea(in: sourceParent, record: record, journal: store)
-                        guard published.matches(try verifiedTree(entry.destination, cancellation: segment)) else { throw FileOperationFailure.recoveryUncertain }
+                        guard sourceParent.identity.sameObject(as: entry.sourceParent) else { throw FileOperationFailure.sourceChanged }
+                        let sourceStorage = prefersPrivateTransferStorage
+                            ? PrivateTransferStorage.prepare(for: sourceParent, journal: store, cloud: cloud) : nil
+                        let backup = try recoveryArea(in: sourceStorage?.root ?? sourceParent, record: record,
+                                                      journal: store, ordinaryCloudAccess: cloud)
+                        guard published.matches(try verifiedTree(entry.destination, cancellation: segment, ordinaryCloudAccess: cloud))
+                        else { throw FileOperationFailure.recoveryUncertain }
                         try renameStep(entry.source, backup.url.appendingPathComponent("source"), expectedTree: original,
-                            expectedGuard: unit.source, record: record, journal: store, cancellation: segment, protection: protection)
-                        guard published.matches(try verifiedTree(entry.destination, cancellation: segment)) else { throw FileOperationFailure.recoveryUncertain }
+                            expectedGuard: unit.source, expectedSourceParent: entry.sourceParent, expectedDestinationParent: backup.identity,
+                            record: record, journal: store, cancellation: segment, protection: protection,
+                            ordinaryCloudAccess: cloud, privateTransferRename: sourceStorage.map { .init(storage: $0, entry: .retainedSource) })
+                        guard published.matches(try verifiedTree(entry.destination, cancellation: segment, ordinaryCloudAccess: cloud))
+                        else { throw FileOperationFailure.recoveryUncertain }
                     }
                     outcomes.append(outcome(entry, .succeeded))
                     for receipt in memberReceipts {
@@ -1895,21 +2326,56 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                         }
                     }
                 } catch {
-                    outcomes.append(outcome(entry, operationStatus(error), recovery: record.locations))
-                    // Active-item interruption can leave an unpublished staging payload.
-                    // Keep it visible for review; safe between-item Stop commits above.
+                    let status = operationStatus(error)
+                    // Outside the independent file case, a source change
+                    // without staging could have been caused by an earlier item.
+                    let sourceRefused = status == .failed(.sourceChanged)
+                        && (independentFiles || !plan.isMove && record.areas.count > previousAreas)
+                    let refusedPublication = [.failed(.destinationChanged), .failed(.conflict)].contains(status)
+                        || sourceRefused
+                    let stopped = status == .cancelled
+                    let preparationRefused = [.failed(.accessDenied), .failed(.notFound), .failed(.outOfSpace),
+                                              .failed(.quotaExceeded), .failed(.copyStorageUnavailable)].contains(status)
+                    let knownBeforeIntent = record.steps.count == previousSteps && (
+                        ((refusedPublication || stopped) && canSettleTransferWithoutIntent(record, previousAreas: previousAreas,
+                            previousLocations: previousLocations, cloud: cloud, cancellation: cancellation))
+                        || ((preparationRefused || stopped) && canSettleEmptyTransferPreparation(record, previousAreas: previousAreas,
+                            previousLocations: previousLocations, area: privateStorage == nil ? nil : preparedArea, cloud: cloud)))
+                    let lateRefusal = status == .failed(.conflict) && renameRefused
+                        && settleUnappliedPublication(entry, record: record, storage: privateStorage, previousSteps: previousSteps,
+                            previousAreas: previousAreas, occupied: true, cloud: cloud, cancellation: cancellation)
+                    let unappliedStop = stopped && !publicationSubmitted && !knownBeforeIntent
+                        && settleUnappliedPublication(entry, record: record, storage: privateStorage, previousSteps: previousSteps,
+                            previousAreas: previousAreas, occupied: false, cloud: cloud, cancellation: cancellation)
+                    let settled = knownBeforeIntent || lateRefusal || unappliedStop
+                    outcomes.append(outcome(entry, status, recovery: settled ? [] : record.locations))
+                    if settled {
+                        if stopped {
+                            appendRemaining()
+                            try commit(record, in: store, stoppedBeforePublication: true)
+                            return completed(record.snapshot, stoppedAt: entry.id)
+                        }
+                        refusedRoots.insert(roots[entry.id]?.id ?? entry.id)
+                        continue
+                    }
+                    // Intent or unverified staging could still need attention.
                     record.setState("needsReview")
-                    try? store.save(record); current = record.snapshot
+                    try? store.save(record)
+                    current = record.snapshot
                     appendRemaining()
-                    return RecoverableOperationResult(result: FileOperationResult(items: outcomes, cancellationRequested: cancellation.isCancelled),
+                    return RecoverableOperationResult(result: FileOperationResult(items: reportedOutcomes(), cancellationRequested: cancellation.isCancelled),
                         recordID: record.id, referenceReceipts: referenceReceipts)
                 }
             }
             for container in mergedContainers {
                 if cancellation.isCancelled {
                     appendRemaining()
-                    record.setState("committed"); try store.save(record); current = record.snapshot
+                    try commit(record, in: store)
                     return completed(record.snapshot)
+                }
+                if refusedRoots.contains(roots[container.id]?.id ?? container.id) {
+                    outcomes.append(outcome(container, .notStarted, role: .mergeContainer))
+                    continue
                 }
                 activeContainer = container
                 try cancellation.check()
@@ -1933,15 +2399,18 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                     activeContainer = nil
                     continue
                 }
-                let expected = try verifiedTree(container.source, cancellation: cancellation)
+                let expected = try verifiedTree(container.source, cancellation: cancellation, ordinaryCloudAccess: cloud)
                 guard expected.identity == start else { throw FileOperationFailure.sourceChanged }
-                let area = try recoveryArea(in: parent, record: record, journal: store)
+                let sourceStorage = prefersPrivateTransferStorage
+                    ? PrivateTransferStorage.prepare(for: parent, journal: store, cloud: cloud) : nil
+                let area = try recoveryArea(in: sourceStorage?.root ?? parent, record: record, journal: store, ordinaryCloudAccess: cloud)
                 try renameStep(container.source, area.url.appendingPathComponent("merged-source"), expectedTree: expected,
-                               record: record, journal: store, cancellation: cancellation, protection: protection)
+                               record: record, journal: store, cancellation: cancellation, protection: protection,
+                               ordinaryCloudAccess: cloud, privateTransferRename: sourceStorage.map { .init(storage: $0, entry: .mergedSource) })
                 outcomes.append(outcome(container, .succeeded, role: .mergeContainer))
                 activeContainer = nil
             }
-            record.setState("committed"); try store.save(record); current = record.snapshot
+            try commit(record, in: store)
             appendRemaining()
             return completed(record.snapshot)
         } catch {
@@ -1956,28 +2425,147 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                     roots[entry.id] = (id: entry.id, source: entry.source)
                 }
             }
+            let status = operationStatus(error)
             if let activeContainer {
-                outcomes.append(outcome(activeContainer, operationStatus(error), role: .mergeContainer,
+                outcomes.append(outcome(activeContainer, status, role: .mergeContainer,
                     recovery: current?.locations ?? []))
             } else {
-                outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: operationStatus(error),
+                outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: status,
                     recoveryURLs: current?.locations ?? [], role: .job))
             }
             // These are the exact resolved units/retirements, not original roots
             // whose contents may already have moved in a partially completed merge.
             appendRemaining()
-            return RecoverableOperationResult(result: FileOperationResult(items: outcomes, cancellationRequested: cancellation.isCancelled), recordID: current?.id)
+            // A rechecked selection can fail after a conflict sheet. Independent
+            // jobs may continue if this attempt never started a record or mutation.
+            let refusedBeforeSubmission = switch status {
+            case .failed(let failure): failure.isTransferInputRefusal
+            case .cancelled: true
+            default: false
+            }
+            let settled = refusedBeforeSubmission && !attemptedRecordSave && !failedCatalogCheck && plan.continuation == nil
+            return RecoverableOperationResult(result: FileOperationResult(items: reportedOutcomes(), cancellationRequested: cancellation.isCancelled),
+                recordID: current?.id, transferIsSettled: settled)
         }
     }
 
-    private func validate(_ entry: TransferEntry) throws {
-        let source = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
+    private func canSettleTransferWithoutIntent(_ record: JournalEditSession, previousAreas: Int, previousLocations: Int,
+                                                cloud: OrdinaryCloudAccess, cancellation: OperationCancellation) -> Bool {
+        if record.areas.count == previousAreas { return record.locations.count == previousLocations }
+        guard record.areas.count == previousAreas + 1, record.locations.count == previousLocations + 1,
+              let area = record.areas.last else { return false }
+        return (try? verifiedTransferStage(area, record: record, frontier: record.steps.count, cloud: cloud,
+            cancellation: cancellation)) != nil
+    }
+
+    private func canSettleEmptyTransferPreparation(_ record: JournalEditSession, previousAreas: Int, previousLocations: Int,
+        area: DirectoryAnchor?, cloud: OrdinaryCloudAccess) -> Bool {
+        // A failed catalogue write, an adjacent holding folder, or any staged
+        // payload remains reviewable. A private folder containing only its
+        // exact, durably recorded owner marker holds no copies to recover.
+        guard record.snapshot.version == 3, record.changed.allSatisfy(\.isEmpty) else { return false }
+        if record.areas.count == previousAreas { return record.locations.count == previousLocations }
+        guard let area, record.areas.count == previousAreas + 1, record.locations.count == previousLocations + 1,
+              let saved = record.areas.last, saved.url == area.url, record.locations.last == saved.url,
+              saved.stagingProof == nil, saved.identity.sameObject(as: area.identity) else { return false }
+        do {
+            let before = try EntrySnapshot(fd: area.fd)
+            let marker = recoveryMarker(for: record.id)
+            try cloud.requireDirectory(area)
+            guard try OperationJournal.privateDirectoryEntries(in: area, limit: 1) == [recoveryMarkerName],
+                  try OperationJournal.readPrivateRecord(name: recoveryMarkerName, anchor: area, maximumBytes: marker.count) == marker,
+                  try EntrySnapshot(fd: area.fd) == before else { return false }
+            try area.validate()
+            return true
+        } catch { return false }
+    }
+
+    private func settleUnappliedPublication(_ entry: TransferEntry, record: JournalEditSession,
+        storage: PrivateTransferStorage?, previousSteps: Int, previousAreas: Int, occupied: Bool, cloud: OrdinaryCloudAccess,
+        cancellation: OperationCancellation) -> Bool {
+        // A replacement may already have displaced a destination. Accept only
+        // the one unacknowledged publication intent for a formerly vacant name.
+        guard record.snapshot.version == 3, entry.destinationIdentity == nil,
+              record.steps.count == previousSteps + 1, let step = record.steps.last,
+              !step.undone, step.after == nil, step.destination == entry.destination else { return false }
+        do {
+            let destination = try openTransferDestinationParent(entry)
+            guard destination.identity.sameObject(as: step.destinationParent) else { return false }
+            let destinationName = entry.destination.lastPathComponent
+            try cloud.requireDirectory(destination)
+            func checkDestination() throws {
+                if occupied {
+                    let occupant = try EntrySnapshot(parent: destination.fd, name: destinationName)
+                    guard !occupant.sameObject(as: step.before.identity) else { throw FileOperationFailure.sourceChanged }
+                } else { try requireAbsent(destinationName, in: destination.fd) }
+                try destination.validate()
+            }
+            try checkDestination()
+            if record.areas.count == previousAreas {
+                // A same-volume Move has no staged copy. The old name still
+                // binds the exact item that the exclusive rename refused.
+                guard record.snapshot.operation == "Move", step.source == entry.source,
+                      step.sourceParent.device == step.destinationParent.device else { return false }
+                let source = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
+                guard source.identity.sameObject(as: step.sourceParent), source.identity.sameObject(as: entry.sourceParent)
+                else { return false }
+                let name = entry.source.lastPathComponent
+                try cloud.requireItem(in: source, name: name, matching: step.before.identity)
+                guard try EntrySnapshot(parent: source.fd, name: name) == step.before.identity else { return false }
+                try source.validate()
+            } else {
+                guard record.areas.count == previousAreas + 1, let area = record.areas.last,
+                      step.source == area.url.appendingPathComponent("payload"),
+                      area.stagingProof?.payload.matches(step.before) == true else { return false }
+                let staged = try verifiedTransferStage(area, record: record, frontier: previousSteps, cloud: cloud,
+                    cancellation: cancellation)
+                guard staged.identity.sameObject(as: step.sourceParent) else { return false }
+                if let storage {
+                    try PrivateTransferStorage.Rename(storage: storage, entry: .payload).requireEntry(from: staged, sourceName: "payload",
+                        to: destination, destinationName: entry.destination.lastPathComponent, record: record)
+                } else if !OperationJournal.sameURLRepresentation(area.url.deletingLastPathComponent(), destination.url) {
+                    return false
+                }
+            }
+            try checkDestination()
+            // The unset after-image and inverse bit record a proved no-op.
+            try record.markStepUndone(at: previousSteps)
+            return true
+        } catch { return false }
+    }
+
+    private func verifiedTransferStage(_ area: JournalArea, record: JournalEditSession, frontier: Int,
+        cloud: OrdinaryCloudAccess, cancellation: OperationCancellation) throws -> DirectoryAnchor {
+        let anchor = try DirectoryAnchor(area.url, resolve: false)
+        let expected = recoveryMarker(for: record.id)
+        try textRequirePrivateDirectory(anchor)
+        try cloud.requireDirectory(anchor)
+        let check = cancellation.draining()
+        guard let proof = area.stagingProof, proof.stepCount == frontier, anchor.identity.sameObject(as: area.identity),
+              try OperationJournal.readPrivateRecord(name: recoveryMarkerName, anchor: anchor, maximumBytes: expected.count) == expected,
+              try Set(OperationJournal.privateDirectoryEntries(in: anchor, limit: 2)) == [recoveryMarkerName, "payload"],
+              try proof.payload.matches(verifiedTree(parent: anchor.fd, name: "payload", cancellation: check, requiresMaterialized: true,
+                  ordinarySource: .init(root: area.url.appendingPathComponent("payload"), access: cloud)))
+        else { throw FileOperationFailure.recoveryUncertain }
+        try proof.requireIdentities(in: anchor, name: "payload", cancellation: check)
+        try anchor.validate()
+        return anchor
+    }
+
+    private func validate(_ entry: TransferEntry, cloudAccess: OrdinaryCloudAccess) throws {
+        try validateTransferSource(entry, cloudAccess: cloudAccess)
         let destination = try openTransferDestinationParent(entry)
-        guard source.identity.sameObject(as: entry.sourceParent),
-              try EntrySnapshot(parent: source.fd, name: entry.source.lastPathComponent) == entry.sourceIdentity else { throw FileOperationFailure.sourceChanged }
+        try cloudAccess.requireDirectory(destination)
         if let expected = entry.destinationIdentity {
             guard try EntrySnapshot(parent: destination.fd, name: entry.destination.lastPathComponent) == expected else { throw FileOperationFailure.destinationChanged }
+            try cloudAccess.requireItem(in: destination, name: entry.destination.lastPathComponent, matching: expected)
         } else { try requireAbsent(entry.destination.lastPathComponent, in: destination.fd) }
+    }
+
+    private func validateTransferSource(_ entry: TransferEntry, cloudAccess: OrdinaryCloudAccess) throws {
+        let source = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
+        guard source.identity.sameObject(as: entry.sourceParent) else { throw FileOperationFailure.sourceChanged }
+        try cloudAccess.requireItem(in: source, name: entry.source.lastPathComponent, matching: entry.sourceIdentity)
     }
 
     private func openTransferDestinationParent(_ entry: TransferEntry) throws -> DirectoryAnchor {
@@ -1986,24 +2574,28 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         return parent
     }
 
-    internal func recoveryArea(in parent: DirectoryAnchor, record: JournalEditSession, journal: OperationJournal) throws -> DirectoryAnchor {
+    internal func recoveryArea(in parent: DirectoryAnchor, record: JournalEditSession, journal: OperationJournal,
+                               ordinaryCloudAccess: OrdinaryCloudAccess? = nil, privateProduction: Bool = false) throws -> DirectoryAnchor {
         let name = ".mac-explorer-recovery-" + UUID().uuidString
         let url = parent.url.appendingPathComponent(name, isDirectory: true)
         try record.appendLocation(url); try journal.save(record)
         try parent.validate()
+        try ordinaryCloudAccess?.requireDirectory(parent)
         guard mkdirat(parent.fd, name, 0o700) == 0 else { throw posixFailure() }
         let anchor = try DirectoryAnchor(url, resolve: false)
         guard try EntrySnapshot(parent: parent.fd, name: name).sameObject(as: anchor.identity) else {
             throw FileOperationFailure.destinationChanged
         }
         try record.bindPersistentVolume(in: anchor)
-        let fd = openat(anchor.fd, ".mac-explorer-recovery-v1", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = openat(anchor.fd, recoveryMarkerName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw posixFailure() }
         defer { close(fd) }
-        let marker = Data("MacExplorer recovery v1\n\(record.id.uuidString)\nRetained until explicit cleanup.\n".utf8)
+        let marker = recoveryMarker(for: record.id)
         guard marker.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == marker.count, fsync(fd) == 0 else { throw posixFailure() }
         try syncDirectory(anchor); try syncDirectory(parent)
-        try record.appendArea(JournalArea(url: url, identity: anchor.identity)); try journal.save(record)
+        try record.appendArea(JournalArea(url: url, identity: anchor.identity,
+            privateProductionRoot: privateProduction ? parent.identity : nil))
+        try journal.save(record)
         return anchor
     }
 
@@ -2014,10 +2606,16 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             expectedDestinationParent: EntrySnapshot? = nil,
                             record: JournalEditSession, journal: OperationJournal,
                             cancellation: OperationCancellation, protection: HistoryProtection? = nil,
+                            ordinaryRename: Bool = false,
+                            ordinaryCloudAccess: OrdinaryCloudAccess? = nil,
+                            privateTransferRename: PrivateTransferStorage.Rename? = nil,
+                            stagedTransferSource: TransferEntry? = nil,
                             osManagedSecurityV1: Bool = false,
                             publicZIPExtractionMarkRequired: Bool? = nil,
                             publicTARExtractionMarkRequired: Bool? = nil,
-                            publicProducedTreeV16: PublicProducedTreePurposeV16? = nil) throws {
+                            publicProducedTreeV16: PublicProducedTreePurposeV16? = nil,
+                            revalidatePublication: (() throws -> Void)? = nil,
+                            observeRenameSubmission: ((Bool) -> Void)? = nil) throws {
         try cancellation.check()
         guard (!osManagedSecurityV1 && publicZIPExtractionMarkRequired == nil
                 && publicTARExtractionMarkRequired == nil && publicProducedTreeV16 == nil)
@@ -2037,22 +2635,39 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 || publicTARExtractionMarkRequired == true)
         let from = try DirectoryAnchor(source.deletingLastPathComponent(), resolve: false)
         let to = try DirectoryAnchor(destination.deletingLastPathComponent(), resolve: false)
+        if let privateTransferRename {
+            guard privateTransferRename.entry.permits(record.snapshot, transferring: stagedTransferSource != nil,
+                hasTree: expectedTree != nil) else { throw FileOperationFailure.invalidRequest }
+            try privateTransferRename.requireEntry(from: from, sourceName: source.lastPathComponent, to: to,
+                                                    destinationName: destination.lastPathComponent, record: record)
+        }
         if let expectedSourceParent, !from.identity.sameObject(as: expectedSourceParent) { throw guardFailure }
         if let expectedDestinationParent, !to.identity.sameObject(as: expectedDestinationParent) {
             throw FileOperationFailure.destinationChanged
+        }
+        try ordinaryCloudAccess?.requireDirectory(from)
+        try ordinaryCloudAccess?.requireDirectory(to)
+        let ordinarySource = ordinaryCloudAccess.map {
+            OrdinaryCloudSource(root: source, access: $0,
+                allowsPrivateStage: privateTransferRename?.storage.externalRegistration != nil)
+        }
+        if ordinaryRename {
+            guard let expectedIdentity else { throw FileOperationFailure.invalidRequest }
+            try OrdinaryRenameAccess.requireLocalItem(in: from, name: source.lastPathComponent, matching: expectedIdentity)
         }
         let beforeSecurity = NativeRenameSecurityProjection()
         let origin = NativeProcessSecurityOrigin.current
         let before: VerifiedTree
         guard expectedQuarantines == nil || expectedGuard == nil else { throw FileOperationFailure.invalidRequest }
         if let expectedGuard {
-            let observed = try ContinuationGuard.observe(parent: from.fd, name: source.lastPathComponent, cancellation: cancellation, nativeRename: beforeSecurity)
+            let observed = try ContinuationGuard.observe(parent: from.fd, name: source.lastPathComponent,
+                cancellation: cancellation, nativeRename: beforeSecurity, ordinarySource: ordinarySource)
             guard expectedGuard.matches(observed) else { throw guardFailure }
             before = observed.tree
         } else { before = try verifiedTree(parent: from.fd, name: source.lastPathComponent, cancellation: cancellation,
             rootURL: source, expectedQuarantines: expectedQuarantines, nativeRename: beforeSecurity,
             osManagedSecurityV1: osManagedSecurityV1,
-            publicTreeRequiresEveryNode: publicProducedTreeV16?.requiresMarkOnEveryNode) }
+            publicTreeRequiresEveryNode: publicProducedTreeV16?.requiresMarkOnEveryNode, ordinarySource: ordinarySource) }
         if let expectedIdentity, before.identity != expectedIdentity { throw FileOperationFailure.sourceChanged }
         if let expectedTree, !expectedTree.matches(before) { throw FileOperationFailure.sourceChanged }
         let pinned = try pinEntry(parent: from.fd, name: source.lastPathComponent, matching: before.identity)
@@ -2073,13 +2688,14 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         hooks.afterIntent?()
         try cancellation.check(); try from.validate(); try to.validate()
         if let expectedGuard {
-            let observed = try ContinuationGuard.observe(parent: from.fd, name: source.lastPathComponent, cancellation: cancellation)
+            let observed = try ContinuationGuard.observe(parent: from.fd, name: source.lastPathComponent,
+                cancellation: cancellation, ordinarySource: ordinarySource)
             guard expectedGuard.matches(observed) else { throw guardFailure }
         } else {
             guard before.matches(try verifiedTree(parent: from.fd, name: source.lastPathComponent, cancellation: cancellation,
                 rootURL: source, expectedQuarantines: expectedQuarantines,
                 osManagedSecurityV1: osManagedSecurityV1,
-                publicTreeRequiresEveryNode: publicProducedTreeV16?.requiresMarkOnEveryNode))
+                publicTreeRequiresEveryNode: publicProducedTreeV16?.requiresMarkOnEveryNode, ordinarySource: ordinarySource))
             else { throw FileOperationFailure.sourceChanged }
         }
         if publicMarkRequired {
@@ -2087,17 +2703,44 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 descriptor: pinned, identity: before.identity)
         }
         do {
-            hooks.beforeRename?()
             try cancellation.beginMutation()
             try hooks.beforeExclusiveRename?(source, destination)
-            try protection?.requireEntry(parent: from, name: source.lastPathComponent)
-            try protection?.requireEntry(parent: to, name: destination.lastPathComponent)
-            try exclusiveRename(from: from.fd, name: source.lastPathComponent, to: to.fd, name: destination.lastPathComponent)
+            try privateTransferRename?.requireEntry(from: from, sourceName: source.lastPathComponent, to: to,
+                                                    destinationName: destination.lastPathComponent, record: record)
+            if privateTransferRename?.entry.leavesStorage != true {
+                try protection?.requireEntry(parent: from, name: source.lastPathComponent)
+            }
+            if privateTransferRename?.entry.leavesStorage != false {
+                try protection?.requireEntry(parent: to, name: destination.lastPathComponent)
+            }
+            if ordinaryRename {
+                try OrdinaryRenameAccess.requireLocalItem(in: from, name: source.lastPathComponent, matching: before.identity)
+            }
+            if let ordinaryCloudAccess {
+                try ordinaryCloudAccess.requireTree(in: from, name: source.lastPathComponent, matching: before.identity,
+                    cancellation: cancellation)
+                if let stagedTransferSource { try validateTransferSource(stagedTransferSource, cloudAccess: ordinaryCloudAccess) }
+                try ordinaryCloudAccess.requireDirectory(to)
+            }
+            if let revalidatePublication {
+                try revalidatePublication()
+                try from.validate(); try to.validate()
+            }
+            hooks.beforeRename?()
+            observeRenameSubmission?(true)
+            do { try exclusiveRename(from: from.fd, name: source.lastPathComponent, to: to.fd, name: destination.lastPathComponent) }
+            catch FileOperationFailure.conflict {
+                observeRenameSubmission?(false)
+                throw FileOperationFailure.conflict
+            }
             hooks.afterRename?()
+            try ordinaryCloudAccess?.requireDirectory(to)
+            let relocatedOrdinarySource = ordinaryCloudAccess.map { OrdinaryCloudSource(root: destination, access: $0) }
             let afterSecurity = NativeRenameSecurityProjection()
             let after: VerifiedTree
             if let expectedGuard {
-                let observed = try ContinuationGuard.observe(parent: to.fd, name: destination.lastPathComponent, cancellation: cancellation.draining(), nativeRename: afterSecurity)
+                let observed = try ContinuationGuard.observe(parent: to.fd, name: destination.lastPathComponent,
+                    cancellation: cancellation.draining(), nativeRename: afterSecurity, ordinarySource: relocatedOrdinarySource)
                 guard expectedGuard.matchesRelocatedIdentities(observed),
                       expectedGuard.tree.matches(observed.tree) || beforeSecurity.permitsNativeTransition(to: afterSecurity, before: before, after: observed.tree, origin: origin)
                 else { throw FileOperationFailure.recoveryUncertain }
@@ -2105,7 +2748,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             } else { after = try verifiedTree(parent: to.fd, name: destination.lastPathComponent, cancellation: cancellation.draining(),
                 rootURL: destination, expectedQuarantines: expectedQuarantines, nativeRename: afterSecurity,
                 osManagedSecurityV1: osManagedSecurityV1,
-                publicTreeRequiresEveryNode: publicProducedTreeV16?.requiresMarkOnEveryNode) }
+                publicTreeRequiresEveryNode: publicProducedTreeV16?.requiresMarkOnEveryNode, ordinarySource: relocatedOrdinarySource) }
             if publicMarkRequired {
                 try requireReceivedPublicQuarantine(parent: to, name: destination.lastPathComponent,
                     descriptor: pinned, identity: after.identity)
@@ -2247,7 +2890,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
     }
 
     internal func trash(_ sources: [URL], observing selection: FileOperationSelection?, cancellation: OperationCancellation,
-                        guarded: GuardedTrashPolicy? = nil) -> RecoverableOperationResult {
+                        guarded: GuardedTrashPolicy? = nil, ordinaryCloudAccess: OrdinaryCloudAccess? = nil) -> RecoverableOperationResult {
         #if DEBUG
         let requestedMode = hooks.nativeTrashQualificationMode ?? NativeTrashVerificationMode.ordinaryRegularFileNativeMetadata
         // The retained-text directory mode is never an ordinary Trash policy,
@@ -2274,6 +2917,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         var failureStage = "source-observation"
         do {
             guard !sources.isEmpty, sources.count <= OperationJournal.maximumInputs else { throw FileOperationFailure.invalidRequest }
+            try sources.forEach { try ordinaryCloudAccess?.requirePath($0.deletingLastPathComponent()) }
             let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
             for source in sources { try protection.requireEntry(source) }
             // Reuse the legacy batch preflight for overlap/type/access rules, but perform each
@@ -2292,7 +2936,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 let families: NativeTrashFamilyCollector? = needsBoundedProof || cancellation.progress != nil && FileOperationDiagnostics.hasSink
                     ? NativeTrashFamilyCollector() : nil
                 let tree = try verifiedTree(url, cancellation: cancellation, budget: budget, guarded: guarded,
-                                            nativeTrashFamilyCollector: families)
+                                            nativeTrashFamilyCollector: families, ordinaryCloudAccess: ordinaryCloudAccess)
                 return (url, tree.identity, parent.identity, tree, families?.snapshot())
             }
             for a in observations { for b in observations where a.0 != b.0 {
@@ -2365,7 +3009,7 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                             let current = try verifiedTree(url, cancellation: cancellation, guarded: guarded,
                                                            requiresMaterialized: candidateDirectory,
                                                            nativeTrashFamilyCollector: rewalkFamilies,
-                                                           nativeTrashWalkMeter: meter)
+                                                           nativeTrashWalkMeter: meter, ordinaryCloudAccess: ordinaryCloudAccess)
                             #if DEBUG
                             if let meter, let measured {
                                 let proof = meter.snapshot
@@ -2382,6 +3026,12 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                                     throw FileOperationFailure.sourceChanged
                                 }
                             }
+                        }
+                        if let ordinaryCloudAccess {
+                            let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
+                            guard parent.identity.sameObject(as: parentIdentity) else { throw FileOperationFailure.sourceChanged }
+                            try ordinaryCloudAccess.requireTree(in: parent, name: url.lastPathComponent,
+                                matching: identity, cancellation: cancellation)
                         }
                     })
                 guard let item = result.items.first else { throw FileOperationFailure.recoveryUncertain }
@@ -2474,12 +3124,19 @@ public final class RecoverableFileOperations: @unchecked Sendable {
         return RecoverableOperationResult(result: FileOperationResult(items: outcomes, cancellationRequested: cancellation.isCancelled), recordID: active?.id)
     }
 
-    private func simple(source: URL?, parent: URL, name: String, observing: FileOperationSelection?, cancellation: OperationCancellation) -> RecoverableOperationResult {
+    private func simple(source: URL?, parent: URL, name: String, observing: FileOperationSelection?, cancellation: OperationCancellation,
+                        ordinaryCloudAccess: OrdinaryCloudAccess? = nil) -> RecoverableOperationResult {
         var record: JournalRecord?
         var journal: OperationJournal?
+        var edit: JournalEditSession?
+        var verifiedPrivateStage: (area: DirectoryAnchor, tree: VerifiedTree, target: URL)?
+        var mayHavePublished = false
         do {
             try validateName(name)
+            if source != nil { try OrdinaryRenameAccess.requireLocalParentPath(parent) }
+            try ordinaryCloudAccess?.requirePath(parent)
             let destination = try DirectoryAnchor(parent)
+            try ordinaryCloudAccess?.requireDirectory(destination)
             let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
             if let source { try protection.requireEntry(source) }
             try protection.requireEntry(parent: destination, name: name)
@@ -2495,6 +3152,9 @@ public final class RecoverableFileOperations: @unchecked Sendable {
             }
             try requireAbsent(name, in: destination.fd)
             let originalSource = try source.map { try EntrySnapshot(parent: destination.fd, name: $0.lastPathComponent) }
+            if let source, let originalSource {
+                try OrdinaryRenameAccess.requireLocalItem(in: destination, name: source.lastPathComponent, matching: originalSource)
+            }
             if let source, let observing, let originalSource {
                 for (url, identity) in zip(observing.urls, observing.identities) where url.path == source.path {
                     guard identity == originalSource else { throw FileOperationFailure.sourceChanged }
@@ -2509,25 +3169,60 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                 estimatedBytes: 16_384 + parent.path.utf8.count * 16 + name.utf8.count * 8)
             try cancellation.check()
             let value = try store.beginEdit(operation: source == nil ? "New Folder" : "Rename")
+            edit = value
             try store.save(value); record = value.snapshot
-            let input: URL
-            if let source { input = destination.url.appendingPathComponent(source.lastPathComponent) }
+            let input: URL, inputParent: EntrySnapshot
+            var storage: PrivateTransferStorage?
+            if let source {
+                input = destination.url.appendingPathComponent(source.lastPathComponent)
+                inputParent = destination.identity
+            }
             else {
-                let area = try recoveryArea(in: destination, record: value, journal: store)
+                if prefersPrivateTransferStorage, let ordinaryCloudAccess {
+                    storage = PrivateTransferStorage.prepare(for: destination, journal: store, cloud: ordinaryCloudAccess)
+                }
+                let area = try recoveryArea(in: storage?.root ?? destination, record: value, journal: store,
+                                            ordinaryCloudAccess: ordinaryCloudAccess)
+                try ordinaryCloudAccess?.requireDirectory(area)
                 guard mkdirat(area.fd, "payload", 0o755) == 0 else { throw posixFailure() }
-                input = area.url.appendingPathComponent("payload")
+                input = area.url.appendingPathComponent("payload", isDirectory: true)
+                inputParent = area.identity
+                if storage != nil {
+                    let tree = try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation)
+                    let empty = try area.openDescendant(input, requiringResident: true)
+                    guard tree.identity == empty.identity,
+                          try GroupedCopyFilesystemEvidence.children(in: empty, cancellation: cancellation, limit: 1).isEmpty
+                    else { throw FileOperationFailure.sourceChanged }
+                    verifiedPrivateStage = (area, tree, destination.url.appendingPathComponent(name))
+                }
             }
             try destination.validate()
             try renameStep(input, destination.url.appendingPathComponent(name), expectedIdentity: originalSource,
-                record: value, journal: store, cancellation: cancellation, protection: protection)
+                expectedTree: verifiedPrivateStage?.tree,
+                expectedSourceParent: inputParent, expectedDestinationParent: destination.identity,
+                record: value, journal: store, cancellation: cancellation, protection: protection, ordinaryRename: source != nil,
+                ordinaryCloudAccess: ordinaryCloudAccess, privateTransferRename: storage.map { .init(storage: $0, entry: .newFolder) },
+                observeRenameSubmission: { mayHavePublished = $0 })
             value.setState("committed"); try store.save(value); record = value.snapshot
             return RecoverableOperationResult(result: FileOperationResult(items: [FileOperationOutcome(source: source, destination: destination.url.appendingPathComponent(name), status: .succeeded, recoveryURLs: [])], cancellationRequested: cancellation.isCancelled), recordID: value.id)
         } catch {
+            let status = operationStatus(error)
+            if !mayHavePublished, let verifiedPrivateStage, let journal, let edit,
+               settlePrivateCreationWithoutPublication(status, at: verifiedPrivateStage.target,
+                    area: verifiedPrivateStage.area, tree: verifiedPrivateStage.tree,
+                    record: edit, journal: journal, cancellation: cancellation.draining()) {
+                return RecoverableOperationResult(result: FileOperationResult(items: [
+                    FileOperationOutcome(source: nil, destination: verifiedPrivateStage.target, status: status, recoveryURLs: [])
+                ], cancellationRequested: cancellation.isCancelled), recordID: edit.id, transferIsSettled: true)
+            }
             // The newest durable revision remains authoritative even if an inout operation threw.
             if let journal, let id = record?.id, let latest = try? journal.openEdit(id) {
                 latest.setState("needsReview"); try? journal.save(latest); record = latest.snapshot
             }
-            return RecoverableOperationResult(result: FileOperationResult(items: [FileOperationOutcome(source: source, destination: parent.appendingPathComponent(name), status: operationStatus(error), recoveryURLs: record?.locations ?? [])], cancellationRequested: cancellation.isCancelled), recordID: record?.id)
+            let outcome: FileOperationStatus = verifiedPrivateStage != nil && mayHavePublished
+                && (status == .failed(.conflict) || status == .cancelled)
+                ? .failed(.recoveryUncertain) : status
+            return RecoverableOperationResult(result: FileOperationResult(items: [FileOperationOutcome(source: source, destination: parent.appendingPathComponent(name), status: outcome, recoveryURLs: record?.locations ?? [])], cancellationRequested: cancellation.isCancelled), recordID: record?.id)
         }
     }
 
@@ -2542,10 +3237,12 @@ internal struct RecoveryHooks: Sendable {
     var forceFATCopyDestinationRefusal: (@Sendable () -> Bool)?
     /// Test-only extra crossing signal; never makes a real crossing look local.
     var forceCrossVolumeMoveFATRefusal: (@Sendable () -> Bool)?
+    var fat32DataExportBoundary: (@Sendable (FAT32DataExportBoundary) throws -> Void)?
     var afterTransferDestinationObservation: (@Sendable () -> Void)?
     var selectionGroup = SelectionGroupHooks()
     var textEditor = TextEditorHooksV2()
     var archiveProduction = ArchiveProductionHooks()
+    var beforeTransferStaging: (@Sendable (URL) throws -> Void)?
     var beforeStagingProof: (@Sendable (UUID) throws -> Void)?
     var afterStagingProof: (@Sendable () throws -> Void)?
     var beforeSync: (@Sendable (URL) throws -> Void)?
@@ -2592,10 +3289,16 @@ internal func syncDirectory(_ anchor: DirectoryAnchor) throws {
 
 internal func syncTree(_ url: URL, cancellation: OperationCancellation) throws {
     let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
+    try syncTree(parent: parent.fd, name: url.lastPathComponent, cancellation: cancellation)
+}
+
+internal func syncTree(parent: Int32, name: String, expectedRoot: EntrySnapshot? = nil,
+                       cancellation: OperationCancellation) throws {
     let budget = TraversalBudget()
     func visit(_ parent: Int32, _ name: String, _ depth: Int) throws {
         try cancellation.check()
         let value = try EntrySnapshot(parent: parent, name: name)
+        if depth == 0, let expectedRoot, value != expectedRoot { throw FileOperationFailure.sourceChanged }
         try budget.consume(value, depth: depth)
         if value.type == S_IFLNK { cancellation.progress?.advance(items: 1); return }
         let fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (value.isDirectory ? O_DIRECTORY : 0))
@@ -2608,7 +3311,7 @@ internal func syncTree(_ url: URL, cancellation: OperationCancellation) throws {
         guard fsync(fd) == 0 else { throw posixFailure() }
         cancellation.progress?.advance(items: 1)
     }
-    try visit(parent.fd, url.lastPathComponent, 0)
+    try visit(parent, name, 0)
 }
 
 internal func pinEntry(parent: Int32, name: String, matching identity: EntrySnapshot) throws -> Int32 {
@@ -2620,7 +3323,7 @@ internal func pinEntry(parent: Int32, name: String, matching identity: EntrySnap
     } catch { close(fd); throw error }
 }
 
-internal func entryURL(for fd: Int32, matching identity: EntrySnapshot) -> URL? {
+package func entryURL(for fd: Int32, matching identity: EntrySnapshot) -> URL? {
     var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
     guard bytes.withUnsafeMutableBufferPointer({ fcntl(fd, F_GETPATH, UnsafeMutableRawPointer($0.baseAddress!)) }) == 0,
           let terminator = bytes.firstIndex(of: 0),

@@ -1,6 +1,47 @@
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
 import Foundation
 import Testing
+
+@Test func connectionNicknameFollowsOnlyTheExactRootInItsTab() {
+    let id = UUID()
+    let root = BrowserLocation.webDAV(.init(connectionID: id, provider: .nextcloud, path: [], name: "Nextcloud"))
+    let child = BrowserLocation.webDAV(.init(connectionID: id, provider: .nextcloud, path: ["Docs"], name: "Docs"))
+    let other = BrowserLocation.webDAV(.init(connectionID: UUID(), provider: .nextcloud, path: [], name: "Nextcloud"))
+    var tab = BrowserTab(location: root)
+    tab.nameCurrentConnection("Workspace Storage")
+    #expect(tab.location == root && tab.displayName == "Workspace Storage")
+    tab.navigate(to: child)
+    #expect(tab.displayName == child.displayName && tab.connectionName(for: root) == "Workspace Storage")
+    #expect(tab.connectionName(for: other) == nil)
+    tab.goBack()
+    #expect(tab.location == root && tab.displayName == "Workspace Storage")
+    #expect(BrowserTab(location: root).displayName == root.displayName)
+}
+
+@Test func onlineOnlyFolderFilterComposesWithNamesAndStaysInItsVisit() {
+    let folder = URL(fileURLWithPath: "/fixture", isDirectory: true)
+    let local = FileEntry(url: folder.appendingPathComponent("Café.txt"), name: "Café.txt", kind: .file)
+    let online = FileEntry(url: folder.appendingPathComponent("Cafe report.txt"), name: "Cafe report.txt", kind: .file, isDataless: true)
+    let other = FileEntry(url: folder.appendingPathComponent("Presentations"), name: "Presentations", kind: .directory, isDataless: true)
+    #expect(orderedEntries([local, other, online], sort: .init(), filter: "cafe", onlyDataless: true, checkCancellation: {}) == [online])
+    #expect(orderedEntries([local, other, online], sort: .init(), filter: "cafe",
+        availability: .hideOnlineFiles, checkCancellation: {}) == [local])
+    #expect(Set(orderedEntries([local, other, online], sort: .init(),
+        availability: .hideOnlineFiles, checkCancellation: {})) == [local, other])
+    var tab = BrowserTab(location: .directory(folder))
+    tab.onlyOnlineItems = true
+    tab.navigate(to: .directory(other.url))
+    #expect(!tab.onlyOnlineItems)
+    tab.goBack()
+    #expect(tab.onlyOnlineItems)
+    tab.goForward()
+    #expect(!tab.onlyOnlineItems)
+    tab.availabilityFilter = .hideOnlineFiles
+    tab.goBack()
+    #expect(tab.availabilityFilter == .onlineOnly)
+    tab.goForward()
+    #expect(tab.availabilityFilter == .hideOnlineFiles)
+}
 
 private func folder(_ path: String) -> BrowserLocation { .directory(URL(fileURLWithPath: path)) }
 private func entry(_ name: String, kind: FileKind = .file, size: Int64? = nil) -> FileEntry {

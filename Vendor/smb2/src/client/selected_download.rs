@@ -60,7 +60,7 @@ impl SelectedDownloadPolicy {
     }
     pub(crate) fn allows_command(&self,code:usize)->bool {
         match &*self.state.lock().unwrap(){
-            State::Idle=>[0,1,2,3,4,5,6,12,13,14].contains(&code),State::Poisoned=>false,
+            State::Idle=>[0,1,2,3,4,5,6,12,13,14,16].contains(&code),State::Poisoned=>false,
             State::Active{expected,..}=>matches!(code,2|4|12|13)||match expected{
                 Expected::Opening(_)=>code==5,Expected::Query(..)=>code==16,Expected::Read(..)=>code==8,Expected::Close=>code==6,Expected::Held=>false,
             },

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Inspect staging seal boundaries in fresh disposable test processes."""
+"""Check staging seal or publication boundaries in fresh disposable test processes."""
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -13,32 +14,46 @@ from verify_recovery_crashes import read_summary
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--storage", choices=("adjacent", "private"), default="adjacent",
+                        help="Check adjacent staging or the ordinary same-volume private profile.")
+    parser.add_argument("--after-publication", action="store_true",
+                        help="Check explicit Verify Output and Undo of one published private Copy.")
+    args = parser.parse_args()
+    storage, published = args.storage, args.after_publication
+    if published and storage != "private":
+        parser.error("Checking after publication requires --storage private.")
     run = stamp()
     receipt = local_directory("evidence") / f"staging-process-crash-{run}.json"
     cases: list[dict] = []
     report = {
         "passed": False,
+        "storage": storage,
         "cases": cases,
-        "scope": "Dedicated generated-fixture worker exits itself after payload sync before seal, or after durable seal. A fresh process only inspects staging eligibility. No application or shared process is stopped.",
-        "limits": ["Process interruption, not power loss", "Completed staged copy boundaries; half-written leaves remain protected", "No automatic cleanup, resumption or rollback"],
+        "scope": ("One generated private Copy worker exits after the exclusive publication rename. Independent processes explicitly inspect, verify, and undo it."
+                  if published else "Generated Copy workers exit before or after the durable staging seal. A fresh process inspects those retained stages."),
+        "limits": ["Process interruption on generated files", "No application or shared process is stopped",
+                   "No automatic cleanup, resumption or rollback"],
     }
     try:
-        for boundary in ("before-seal", "after-seal"):
+        for boundary in ("after-publication",) if published else ("before-seal", "after-seal"):
             root = local_directory("test-fixtures") / f"staging-crash-{str(uuid.uuid4()).upper()}"
             case: dict = {"boundary": boundary, "fixture": str(root.relative_to(ROOT)), "phases": [], "passed": False}
             cases.append(case)
             summaries: list[dict[str, str]] = []
-            for phase in (boundary, "inspect"):
+            phases = (boundary, "inspect", "verify", "undo") if published else (boundary, "inspect")
+            for phase in phases:
                 env = environment()
                 env["MAC_EXPLORER_STAGING_CRASH_ROOT"] = str(root)
                 env["MAC_EXPLORER_STAGING_CRASH_PHASE"] = phase
                 env["MAC_EXPLORER_STAGING_CRASH_BOUNDARY"] = boundary
+                env["MAC_EXPLORER_STAGING_CRASH_STORAGE"] = storage
                 log = local_directory("logs") / f"staging-process-{run}-{boundary}-{phase}.log"
                 with log.open("xb") as output:
                     result = subprocess.run([sys.executable, str(ROOT / "tools/dev.py"), "test", "--filter", "stagingCrashQualificationWorker"],
                                             cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
                                             timeout=300, check=False)
-                summary = read_summary(root / ("inspect-summary.json" if phase == "inspect" else "termination-summary.json"))
+                summary = read_summary(root / ("termination-summary.json" if phase == boundary else f"{phase}-summary.json"))
                 summaries.append(summary)
                 case["phases"].append({"phase": phase, "wrapperExit": result.returncode,
                                        "log": str(log.relative_to(ROOT)), "worker": summary})
@@ -47,13 +62,27 @@ def main() -> int:
                         raise RuntimeError(f"Worker did not reach requested {boundary} boundary")
                 elif result.returncode != 0:
                     raise RuntimeError(f"Fresh inspection failed after {boundary}; see {log}")
-                if summary.get("phase") != phase or not summary.get("pid", "").isdigit():
+                if summary.get("phase") != phase or summary.get("storage") != storage or not summary.get("pid", "").isdigit():
                     raise RuntimeError("Worker phase/process receipt is invalid")
-            ended, inspected = summaries
+            ended, inspected, *later = summaries
+            if len({record["pid"] for record in summaries}) != len(summaries) or any(
+                    item.get("recordID") != ended.get("recordID") for item in summaries[1:]):
+                raise RuntimeError("The same job was not checked by independent processes")
+            if published:
+                checks = [inspected] + later
+                states = [(observed.get("state"), observed.get("publishedPresent")) for observed in checks]
+                if states != [("mutating", "true"), ("committed", "true"), ("undone", "false")] or any(
+                        observed.get("expectedRoot") != "true" or observed.get("sourcePresent") != "true"
+                        for observed in checks):
+                    raise RuntimeError("The cold Copy procedure lost an exact publication or Undo boundary")
+                case["passed"] = True
+                continue
             expected_seal = "true" if boundary == "after-seal" else "false"
-            if ended["pid"] == inspected["pid"] or ended.get("recordID") != inspected.get("recordID"):
-                raise RuntimeError("Inspection did not use an independent process for the same job")
-            if (inspected.get("hasSeal") != expected_seal or inspected.get("canCleanup") != expected_seal
+            expected_attention = storage != "private" or boundary != "after-seal"
+            if (inspected.get("expectedRoot") != "true"
+                    or inspected.get("hasSeal") != expected_seal or inspected.get("canCleanup") != expected_seal
+                    or inspected.get("requiresAttention") != str(expected_attention).lower()
+                    or inspected.get("attentionCount") != str(int(expected_attention))
                     or inspected.get("payloadPresent") != "true" or inspected.get("sourcePresent") != "true"
                     or inspected.get("publishedPresent") != "false" or inspected.get("trashCount") != "0"):
                 raise RuntimeError("Fresh inspection lost the expected staging proof boundary")

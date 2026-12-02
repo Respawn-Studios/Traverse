@@ -71,7 +71,8 @@ import LocalStorage
         let input = inputs.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let publicPublication = input?["publicPublication"] as? Bool == true
         let format = input?["archiveFormat"] as? String ?? "zip"
-        guard ["zip", "tar", "tar.gz", "tar.bz2"].contains(format), format == "zip" || publicPublication else { exit(2) }
+        guard ["zip", "tar", "tar.gz", "tar.bz2", "tar.xz"].contains(format),
+              format == "zip" || publicPublication, format != "tar.xz" || CompressedTARFeature.xzAvailable else { exit(2) }
         TARPromiseExportFeature.qualifying = format != "zip" && !TARPromiseExportFeature.enabled
         guard format == "zip" || TARPromiseExportFeature.available else { exit(2) }
         ArchivePromiseExportFeature.qualifyingPublications = publicPublication
@@ -153,7 +154,8 @@ import LocalStorage
             let cache = root.appendingPathComponent("state/compressed-cache")
             try await Task.detached { try FileManager().createDirectory(at: cache, withIntermediateDirectories: false,
                 attributes: [.posixPermissions: 0o700]) }.value
-            let pool = TARCompressedPreparationPool(cacheDirectory: cache, activity: ApplicationFileActivity.gate)
+            let pool = TARCompressedPreparationPool(cacheDirectory: cache, activity: ApplicationFileActivity.gate,
+                                                    allowsXZ: format == "tar.xz")
             compressedPool = pool
             session = .tar(try await TARArchiveReader(compressedPool: pool).prepareCompressed(source, publicQuarantineSource: true))
         }
@@ -209,6 +211,38 @@ import LocalStorage
                     try UIVerification.require((format == "zip" ? [15, 16] : [16, 17]).contains(catalog.version), "Promise used a different publication contract")
                 }
             }
+        }
+        do {
+            phase = "chosen-sync-destination"
+            let target = try await destination("ChosenSyncDestination")
+            browser.navigate(to: .directory(root))
+            try await wait { !browser.isLoading && browser.orderingTask == nil && browser.location.directoryURL == root }
+            func chooseRoot() {
+                browser.installCloudFolderVisit(.init(tab: browser.activeID, url: root, observation: nil, iCloudTextFolder: nil))
+            }
+            chooseRoot()
+            let captured = try await offered(["First.txt"]), first = Replies()
+            browser.clearCloudFolderVisit()
+            try send(captured, "First.txt", to: target.appendingPathComponent("Captured.txt"), first, "captured")
+            try await complete(captured, first, keys: ["captured"])
+
+            let late = try await offered(["First.txt"]), second = Replies(), hold = Hold()
+            defer { hold.release(); browser.clearCloudFolderVisit() }
+            late.job.beforeRootForVerification = { _ in await hold.pause() }
+            try send(late, "First.txt", to: target.appendingPathComponent("Late.txt"), second, "late")
+            try await wait { hold.entered }
+            chooseRoot()
+            hold.release()
+            try await complete(late, second, keys: ["late"])
+            let empty = try await Task.detached { try FileManager().contentsOfDirectory(atPath: target.path).isEmpty }.value
+            try UIVerification.require(empty && first.values("captured") == [false] && second.values("late") == [false]
+                && [captured.job, late.job].allSatisfy { $0.failureForVerification == FileOperationFailure.cloudOperationUnsupported.rawValue
+                    && $0.outcomesForVerification.isEmpty }, "A captured or newly chosen sync folder admitted archive promise output")
+            browser.clearCloudFolderVisit()
+            browser.navigate(to: .directory(source.deletingLastPathComponent()))
+            try await wait { !browser.isLoading && browser.orderingTask == nil
+                && browser.location.directoryURL == source.deletingLastPathComponent() }
+            checks.append("A handed-off promise refuses its captured sync destination after the visit ends and a sync destination chosen during callback preflight")
         }
         if format == "zip" {
             phase = "same-selection-rearm"

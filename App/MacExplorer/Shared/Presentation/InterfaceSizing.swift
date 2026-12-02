@@ -33,9 +33,10 @@ final class InterfacePresentation: ObservableObject {
         motionObservation?.cancel()
         motionObservation = settings.$motion.removeDuplicates().sink { [weak self] value in
             guard let self else { return }
+            let stopsPageMotion = self.motion.allows(.pages) && !value.allows(.pages)
             self.motion = value
-            if !value.allows(.pages) {
-                for window in self.registeredWindows { ToolContentMotion.finish(in: window) }
+            if stopsPageMotion {
+                for window in self.registeredWindows { ToolContentMotion.finishContentMotion(in: window) }
             }
         }
         observation = settings.$interfaceSize.removeDuplicates().sink { [weak self] value in
@@ -235,8 +236,7 @@ struct TraverseDisclosureStyle: DisclosureGroupStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.interfaceScale) private var scale
     func makeBody(configuration: Configuration) -> some View {
-        let animation: Animation? = reduceMotion || !presentation.motion.allows(.pages) ? nil
-            : .easeInOut(duration: 0.22 * presentation.motion.mode.durationScale)
+        let animation = ToolPageMotionPolicy.detailAnimation(.disclosure, motion: presentation.motion, reduceMotion: reduceMotion)
         return VStack(alignment: .leading, spacing: 8) {
             Button {
                 withAnimation(animation) { configuration.isExpanded.toggle() }

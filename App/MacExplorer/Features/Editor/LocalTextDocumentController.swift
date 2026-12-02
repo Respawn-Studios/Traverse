@@ -1,6 +1,6 @@
 import AppKit
-import FileOperations
-import LocalStorage
+@_spi(ApplicationOwnership) import FileOperations
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// A chosen *directory* grant is held for the real Save As worker, including
 /// private staging and any interrupted outcome. It is not inferred from a URL.
@@ -8,11 +8,54 @@ struct EditorSaveDestination: Sendable, CustomStringConvertible, CustomDebugStri
     let directory: URL
     let name: String
     let access: any Sendable
+    let chosenCloudRoots: [URL]
+
+    init(directory: URL, name: String, access: any Sendable, chosenCloudRoots: [URL] = []) {
+        self.directory = directory
+        self.name = name
+        self.access = access
+        self.chosenCloudRoots = chosenCloudRoots
+    }
+
     var description: String { "<chosen editor destination>" }
     var debugDescription: String { description }
 }
 
 enum EditorCloseChoice { case save, textCopy, discard, review, cancel }
+
+typealias EditorCloudCopyPublisher = @MainActor (NSWindow, URL, TextDocumentValue, String?) async throws -> String?
+typealias EditorCheckedOriginalSaver = @MainActor (NSWindow, URL, TextDocumentValue, @escaping @MainActor @Sendable () -> Bool) async throws -> String?
+typealias EditorCloudCopyReviewer = @MainActor (NSWindow) async throws -> String?
+
+enum EditorConnectedDraftProvider: String {
+    case oneDrive = "OneDrive", seafile = "Seafile", s3 = "Amazon S3", cloudflare = "Cloudflare R2", nextcloud = "Nextcloud"
+    case ownCloudServer = "ownCloud Server"
+}
+
+struct EditorConnectedDraft {
+    struct Publication {
+        let provider: EditorConnectedDraftProvider
+        let folderName: String
+        let isAvailable: @MainActor () -> Bool
+        let publish: @MainActor (TextDocumentValue, NSWindow, String?) async throws -> String?
+    }
+    struct OriginalSave {
+        let isAvailable: @MainActor () -> Bool
+        let save: @MainActor (TextDocumentValue, NSWindow, @escaping @MainActor @Sendable () -> Bool) async throws -> String?
+    }
+
+    let providerName: String
+    let original: EditorDraftOriginal
+    let publication: Publication?
+    var originalSave: OriginalSave? = nil
+}
+
+struct EditorConnectedDraftCopy {
+    let provider: EditorConnectedDraftProvider
+    let folderName: String
+    let isAvailable: @MainActor (URL) -> Bool
+    let publish: EditorCloudCopyPublisher
+}
 
 /// A closed, input-free observation vocabulary. No text, names, locations or
 /// native error descriptions cross this optional application diagnostic seam.
@@ -35,11 +78,20 @@ struct EditorUnresolvedPublication: Sendable, CustomStringConvertible, CustomDeb
     var debugDescription: String { description }
 }
 
+@MainActor
+struct EditorDraftOriginal {
+    let reference: EditorFileComparisonSource.Reference
+    let name: String
+    let unavailable: String
+    let isAvailable: () -> Bool
+    let read: () async throws -> TextDocumentValue
+}
+
 /// These are presentation/admission decisions only. They cannot manufacture a
 /// filesystem result: the concrete FileSession consumes actual engine receipts.
 @MainActor
 struct EditorDocumentInteractions {
-    var chooseDestination: (NSWindow, URL) async -> EditorSaveDestination?
+    var chooseDestination: (NSWindow, URL, String?) async -> EditorSaveDestination?
     var confirmReload: (NSWindow, Bool) async -> Bool
     var confirmHistoryUpgrade: (NSWindow) async -> Bool
     var chooseClose: (NSWindow, TextDocumentState.CloseDisposition) async -> EditorCloseChoice
@@ -48,8 +100,22 @@ struct EditorDocumentInteractions {
     var finishInspection: (UUID) -> Void
     var acquireMutation: () async throws -> UUID
     var finishMutation: (UUID) -> Void
-    var chooseTextCopyDestination: ((NSWindow, URL) async -> EditorSaveDestination?)? = nil
+    var chooseTextCopyDestination: ((NSWindow, URL, String?) async -> EditorSaveDestination?)? = nil
     var showTextCopyResults: ((UUID) -> Bool)? = nil
+    var publishICloudCopy: EditorCloudCopyPublisher? = nil
+    var canPublishICloudCopy: ((URL) -> Bool)? = nil
+    var iCloudDraftFolder: String? = nil
+    var reviewICloudCopies: EditorCloudCopyReviewer? = nil
+    var publishGoogleDriveCopy: EditorCloudCopyPublisher? = nil
+    var reviewGoogleDriveCopies: EditorCloudCopyReviewer? = nil
+    var googleDriveDraftFolder: String? = nil
+    var canSaveDropboxChanges: ((URL) -> Bool)? = nil
+    var saveDropboxChanges: EditorCheckedOriginalSaver? = nil
+    var connectedDraftCopy: EditorConnectedDraftCopy? = nil
+    var connectedDraftOriginalSave: (provider: String, isAvailable: (URL) -> Bool, save: EditorCheckedOriginalSaver)? = nil
+    var iCloudOriginal: EditorDraftOriginal? = nil
+    var googleDriveOriginal: EditorDraftOriginal? = nil
+    var connectedOriginal: (provider: String, source: EditorDraftOriginal)? = nil
 }
 
 /// One visible document owns one CPU-preparation worker and one real file task.
@@ -63,7 +129,6 @@ final class LocalTextDocumentController {
     let files: LocalEditorFileSession
     private let interactions: EditorDocumentInteractions
     private var state: TextDocumentState?
-    private var pendingEdit: TextEditTicket?
     private var pendingFileJump: (jump: EditorFileJump, generation: UUID, selection: NSRange, viewport: NSPoint)?
     private var language = TextSyntaxLanguage.plain
     private var editorPreferences = EditorPreferences()
@@ -71,6 +136,17 @@ final class LocalTextDocumentController {
     private var wrappingWasOverridden = false
     private var fileTask: Task<Void, Never>?
     private var presentationTask: Task<Void, Never>?
+    private var diskObservationTask: Task<Void, Never>?
+    private enum DiskNotice: Equatable {
+        case changed, unavailable
+        var text: String {
+            switch self {
+            case .changed: "File changed on disk. Your editor text is still here."
+            case .unavailable: "The saved file is unavailable. The editor still has your text."
+            }
+        }
+    }
+    private var diskNotice: (binding: TextDocumentBinding, notice: DiskNotice)?
     private var closeTask: Task<Void, Never>?
     private var closeWaiters: [CheckedContinuation<Bool, Never>] = []
     private var nativeDidClose = false
@@ -92,6 +168,7 @@ final class LocalTextDocumentController {
     private(set) var uncertainRecordID: UUID?
     private(set) var unresolvedPublication: EditorUnresolvedPublication?
     private(set) var initialURL: URL
+    private var openedOriginal: TextDocumentValue?
     var didClose: ((UUID) -> Void)?
     var didChangeURL: ((UUID, URL) -> Void)?
     var observedFileEvent: ((EditorFileEvent, UUID?, UUID?, FileOperationStatus?) -> Void)?
@@ -99,24 +176,94 @@ final class LocalTextDocumentController {
         self?.prepared(input, result)
     }
 
-    init(url: URL, files: LocalEditorFileSession, interactions: EditorDocumentInteractions,
+    init(url: URL, files: LocalEditorFileSession, interactions: EditorDocumentInteractions, openedOriginal: TextDocumentValue? = nil,
          installChrome: (NSWindow) -> Void) {
         initialURL = url; self.files = files; self.interactions = interactions
+        self.openedOriginal = openedOriginal
         window = NativeTextEditorWindow(displayName: url.lastPathComponent, supportsFileSidebar: true, installChrome: installChrome)
         window.onSave = { [weak self] in self?.save() }
         window.onSaveAs = { [weak self] in self?.chooseSaveAs() }
         window.onTextCopy = { [weak self] in self?.chooseTextCopy() }
+        if let publish = interactions.publishICloudCopy {
+            window.onPublishICloudCopy = { [weak self] in self?.publishCloudCopy(using: publish, provider: "iCloud") }
+            if let folder = interactions.iCloudDraftFolder { window.configureICloudDraft(folderName: folder) }
+            if let canPublish = interactions.canPublishICloudCopy {
+                window.canPublishICloudDraft = { [weak self] in
+                    guard let self else { return false }
+                    return canPublish(currentURL)
+                }
+            }
+        }
+        if let review = interactions.reviewICloudCopies {
+            window.onReviewICloudCopies = { [weak self] in self?.reviewCloudCopies(using: review, provider: "iCloud") }
+        }
+        if let publish = interactions.publishGoogleDriveCopy {
+            window.onPublishGoogleDriveCopy = { [weak self] in self?.publishCloudCopy(using: publish, provider: "Google Drive") }
+            if let folder = interactions.googleDriveDraftFolder { window.configureGoogleDriveDraft(folderName: folder) }
+        }
+        if let review = interactions.reviewGoogleDriveCopies {
+            window.onReviewGoogleDriveCopies = { [weak self] in self?.reviewCloudCopies(using: review, provider: "Google Drive") }
+        }
+        if let save = interactions.saveDropboxChanges, let canSave = interactions.canSaveDropboxChanges {
+            window.configureDropboxDraft()
+            window.canSaveDropboxChanges = { [weak self] in
+                guard let self else { return false }
+                return canSave(currentURL)
+            }
+            window.onSaveDropboxChanges = { [weak self] in self?.publishCloudChange(using: save, provider: "Dropbox", updatesOriginal: true) }
+        }
+        if let draft = interactions.connectedDraftCopy {
+            window.configureConnectedDraft(draft.provider, folderName: draft.folderName)
+            window.canPublishConnectedDraft = { [weak self] in
+                guard let self else { return false }
+                return draft.isAvailable(currentURL)
+            }
+            window.onPublishConnectedDraft = { [weak self] in
+                self?.publishCloudCopy(using: draft.publish, provider: draft.provider.rawValue)
+            }
+        }
+        if let draft = interactions.connectedDraftOriginalSave {
+            window.connectedOriginalSaveProvider = draft.provider
+            window.canSaveConnectedOriginal = { [weak self] in
+                guard let self else { return false }
+                return draft.isAvailable(currentURL)
+            }
+            window.onSaveConnectedOriginal = { [weak self] in
+                self?.publishCloudChange(using: draft.save, provider: draft.provider, updatesOriginal: true)
+            }
+        }
         window.onTextCopyResults = { [weak self] record in self?.viewTextCopyResults(record) }
         window.onReload = { [weak self] in self?.reload() }
+        window.onActivate = { [weak self] in self?.observeSavedFile() }
         window.onStop = { [weak self] in self?.stop() }
         window.onRecovery = { [weak self] in self?.reviewVersions() }
         window.captureComparison = { [weak self] in
             guard let self, canCaptureComparison,
                   let state, let baseline = state.comparisonBaseline else { return nil }
             return .init(baseline: baseline, current: window.surface.textView.string,
-                format: state.value.format, language: language, currentEditor: window.editableBufferIdentity)
+                format: state.draftFormat, language: language, currentEditor: window.editableBufferIdentity)
         }
         window.diskComparisonSource = { [weak self] in self?.diskComparison() }
+        if let original = interactions.iCloudOriginal {
+            window.iCloudComparisonSource = { [weak self] in self?.originalComparison(original) }
+        }
+        if let original = interactions.googleDriveOriginal {
+            window.googleDriveComparisonSource = { [weak self] in self?.originalComparison(original) }
+        }
+        if let connected = interactions.connectedOriginal {
+            window.connectedOriginalComparison = (connected.provider, { [weak self] in self?.originalComparison(connected.source) })
+        }
+        window.readReferencedJSONSchema = { [weak self] text, allowsComments in
+            guard let self, canCaptureCurrentText else {
+                return .unavailable("The editor is busy. Try the check again when it’s ready.")
+            }
+            do {
+                let inspection = try interactions.acquireInspection()
+                defer { interactions.finishInspection(inspection) }
+                return try await files.referencedSchema(in: text, allowsComments: allowsComments)
+            } catch is CancellationError { throw CancellationError() }
+            catch { return .unavailable("The current file could not be verified. Reload it or choose a schema manually.") }
+        }
         window.onLanguage = { [weak self] value in
             self?.languageWasOverridden = true; self?.changeLanguage(value)
         }
@@ -125,7 +272,11 @@ final class LocalTextDocumentController {
         window.didClose = { [weak self] in
             self?.nativeDidClose = true
         }
-        window.surface.onEdit = { [weak self] text, generation in self?.edited(text, generation: generation) }
+        window.surface.onEdit = { [weak self] _, _ in self?.edited() }
+        window.surface.onPresentationOptionsChanged = { [weak self] in
+            guard let self, !closing else { return }
+            submitPresentation()
+        }
         window.surface.onRejectedEdit = { [weak self] failure in
             self?.message = Self.failureMessage(failure); self?.refresh()
         }
@@ -147,7 +298,7 @@ final class LocalTextDocumentController {
         }
         if language != oldLanguage || (detectionChanged && !languageWasOverridden)
             || window.surface.needsLineChangePreparation(for: state?.savedTextBaseline) {
-            submitPresentation(ticket: pendingEdit)
+            submitPresentation()
         }
     }
 
@@ -184,30 +335,74 @@ final class LocalTextDocumentController {
 
     func captureCurrentText() -> EditorComparisonCapture.Side? {
         guard canCaptureComparison, let state else { return nil }
-        return .init(text: window.surface.textView.string, format: state.value.format, language: language,
+        return .init(text: window.surface.textView.string, format: state.draftFormat, language: language,
             editor: window.editableBufferIdentity)
     }
 
-    private func diskComparison() -> EditorDiskComparisonSource? {
-        guard canCaptureComparison, state != nil, let source = files.currentURL else { return nil }
-        return .init(url: source) { [weak self] in
-            guard let self, files.currentURL == source, let draft = captureCurrentText() else {
+    private func diskComparison() -> EditorFileComparisonSource? {
+        guard let source = files.currentURL else { return nil }
+        return fileComparison(reference: .local(source), name: source.lastPathComponent,
+            unavailable: "The file on disk could not be read.") { document in
+            try await document.files.diskSnapshot(at: source)
+        }
+    }
+
+    private func originalComparison(_ original: EditorDraftOriginal) -> EditorFileComparisonSource? {
+        guard original.isAvailable() else { return nil }
+        return fileComparison(reference: original.reference, name: original.name, unavailable: original.unavailable,
+                              openedOriginal: openedOriginal) { _ in
+            try await original.read()
+        }
+    }
+
+    private func fileComparison(reference: EditorFileComparisonSource.Reference, name: String, unavailable: String,
+                                openedOriginal: TextDocumentValue? = nil,
+                                read: @escaping @MainActor (LocalTextDocumentController) async throws -> TextDocumentValue)
+        -> EditorFileComparisonSource? {
+        guard canCaptureComparison, state != nil, let editorURL = files.currentURL else { return nil }
+        let binding = files.binding
+        return .init(reference: reference, name: name, draftBinding: binding) { [weak self] in
+            guard let self, files.currentURL == editorURL, files.binding == binding, let draft = captureCurrentText() else {
                 throw EditorComparisonLoadFailure.unavailable("The editor moved to another file or is busy.")
             }
             let generation = window.surface.generation
-            let disk: TextDocumentValue
+            let baseline: TextDocumentValue
             do {
                 let inspection = try interactions.acquireInspection()
                 defer { interactions.finishInspection(inspection) }
-                disk = try await files.diskSnapshot(at: source)
+                baseline = try await read(self)
             } catch is CancellationError { throw CancellationError() }
-            catch {
-                throw EditorComparisonLoadFailure.unavailable("The file on disk could not be read. Your editor text is still here.")
-            }
-            guard canCaptureComparison, generation == window.surface.generation, files.currentURL == source else {
+            catch let failure as EditorComparisonLoadFailure { throw failure }
+            catch { throw EditorComparisonLoadFailure.unavailable(unavailable) }
+            guard canCaptureComparison, generation == window.surface.generation, files.currentURL == editorURL, files.binding == binding else {
                 throw EditorComparisonLoadFailure.unavailable("The editor changed during the read. Refresh to compare the current text.")
             }
-            return .init(left: .init(text: disk.text, format: disk.format, language: draft.language), right: draft)
+            return .init(left: .init(text: baseline.text, format: baseline.format, language: draft.language),
+                right: draft, openedOriginal: openedOriginal)
+        }
+    }
+
+    private func observeSavedFile() {
+        guard diskObservationTask == nil, canCaptureCurrentText, !needsTextRecovery,
+              files.savedTextToken != nil, let binding = files.binding else { return }
+        diskObservationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.diskObservationTask = nil }
+            guard canCaptureCurrentText, files.binding == binding,
+                  let inspection = try? interactions.acquireInspection() else { return }
+            defer { interactions.finishInspection(inspection) }
+            let notice: DiskNotice?
+            do {
+                let differs = try await files.savedMetadataDiffers()
+                notice = differs ? .changed : nil
+            } catch is CancellationError { return }
+            catch is EditorFileSessionFailure { return }
+            catch { notice = .unavailable }
+            guard !Task.isCancelled, canCaptureCurrentText, !needsTextRecovery,
+                  files.binding == binding, window.window?.isKeyWindow == true else { return }
+            let previous = diskNotice?.binding == binding ? diskNotice?.notice : nil
+            diskNotice = notice.map { (binding, $0) }
+            if previous != notice { refresh() }
         }
     }
 
@@ -231,9 +426,10 @@ final class LocalTextDocumentController {
                 self.observedFileEvent?(.opened, nil, nil, .succeeded)
             } catch is CancellationError { self.message = "Opening cancelled" }
             catch let failure as FileOperationFailure {
-                self.message = selection != nil && (failure == .sourceChanged || failure == .notFound)
-                    ? "This file changed after it was selected. Return to the review or picker and choose it again."
-                    : "This file could not be opened in the editor. Use Open in Default App or choose another text file."
+                if failure == .cloudTextSourceUnsupported { self.message = failure.userMessage }
+                else if selection != nil && (failure == .sourceChanged || failure == .notFound) {
+                    self.message = "This file changed after it was selected. Return to the review or picker and choose it again."
+                } else { self.message = "This file could not be opened in the editor. Use Open in Default App or choose another text file." }
                 self.observedFileEvent?(.openFailed, nil, nil, .failed(failure))
             } catch {
                 self.message = "This file could not be opened in the editor. Use Open in Default App or choose another text file."
@@ -245,7 +441,6 @@ final class LocalTextDocumentController {
 
     private func install(_ opened: EditorOpenedDocument) {
         state = TextDocumentState(value: opened.contents, binding: opened.binding)
-        pendingEdit = nil
         pendingFileJump = nil
         window.surface.install(opened.contents)
         if !languageWasOverridden { language = editorPreferences.language(forFilename: opened.url.lastPathComponent) }
@@ -253,7 +448,7 @@ final class LocalTextDocumentController {
         window.surface.textView.isEditable = true
         message = "Ready"; explanation = nil; historyReviewReason = nil
         didChangeURL?(id, opened.url)
-        submitPresentation(ticket: nil)
+        submitPresentation()
     }
 
     private func deferFileJump(_ jump: EditorFileJump) {
@@ -302,42 +497,44 @@ final class LocalTextDocumentController {
         revealFileJump(request.jump)
     }
 
-    private func edited(_ text: String, generation: UUID) {
+    private func edited() {
         pendingFileJump = nil
         guard let state, !closed, !choosing, !closing else { return }
         do {
-            let ticket = try state.beginEdit(); pendingEdit = ticket
-            try preparation.submit(.presentation(ticket: ticket, surfaceGeneration: generation,
-                text: text, format: state.value.format, language: language,
-                detectsLanguage: shouldDetectLanguage,
-                baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline)))
-            message = "Edited"; refresh()
+            try state.beginEdit(format: window.surface.documentFormat)
+            message = "Edited"
+            submitPresentation()
+            refresh()
         } catch { message = "The edit could not be prepared. Your visible text is still here."; refresh() }
     }
-    private func submitPresentation(ticket: TextEditTicket?) {
-        guard let state, !closed else { return }
-        try? preparation.submit(.presentation(ticket: ticket, surfaceGeneration: window.surface.generation,
-            text: window.surface.textView.string, format: state.value.format, language: language,
+    private func submitPresentation() {
+        guard let state, !closed, !closing else { return }
+        try? preparation.submit(.presentation(ticket: state.pendingEdit, surfaceGeneration: window.surface.generation,
+            text: window.surface.textView.string, format: state.draftFormat, language: language,
             detectsLanguage: shouldDetectLanguage,
-            baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline)))
+            baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline),
+            options: window.surface.preparationOptions))
     }
     private var shouldDetectLanguage: Bool {
         !languageWasOverridden && language == .plain
             && editorPreferences.canDetectLanguage(forFilename: currentURL.lastPathComponent)
     }
     private func changeLanguage(_ value: TextSyntaxLanguage) {
-        language = value; submitPresentation(ticket: pendingEdit)
+        language = value; submitPresentation()
     }
     private func prepared(_ input: EditorPreparationInput, _ result: EditorPreparationResult) {
         guard let state, !closed else { return }
         switch input {
         case .presentation(let request):
             let ticket = request.ticket, surfaceGeneration = request.generation
+            guard surfaceGeneration == window.surface.generation else { return }
             switch result {
             case .presentation(let prepared):
-                if let ticket, ticket == pendingEdit {
-                    do { try state.acceptEdit(ticket, value: prepared.value); pendingEdit = nil }
-                    catch { return }
+                if let ticket, ticket == state.pendingEdit {
+                    do {
+                        try state.acceptEdit(ticket, value: prepared.value)
+                        if !state.isDirty && message == "Edited" { message = "Ready" }
+                    } catch { return }
                 }
                 if window.surface.present(prepared, for: surfaceGeneration) {
                     if let detected = prepared.detectedLanguage, shouldDetectLanguage {
@@ -346,8 +543,8 @@ final class LocalTextDocumentController {
                     resolveFileJump(for: surfaceGeneration)
                 }
             case .invalid(let failure):
-                if let ticket, ticket == pendingEdit {
-                    try? state.rejectEdit(ticket, failure: failure); pendingEdit = nil
+                if let ticket, ticket == state.pendingEdit {
+                    try? state.rejectEdit(ticket, failure: failure)
                     message = Self.failureMessage(failure)
                 }
             case .cancelled, .save, .copy: break
@@ -377,6 +574,7 @@ final class LocalTextDocumentController {
                     }
                 }
             } catch { destination = nil; closeAfterSave = false; resolveClose(false); message = "Save preparation needs review. Your visible text is still here." }
+            submitPresentation()
         case .copy(let capture, _):
             guard pendingTextCopy?.id == capture.id else { return }
             if case .copy(let value) = result, state.binding == capture.binding,
@@ -394,7 +592,7 @@ final class LocalTextDocumentController {
             }
             // Copy can supersede an in-flight presentation, never its edit.
             // Revalidate the current visible generation after copy preparation.
-            submitPresentation(ticket: pendingEdit)
+            submitPresentation()
         }
         refresh()
     }
@@ -435,7 +633,7 @@ final class LocalTextDocumentController {
         choosing = true; window.surface.textView.isEditable = false; refresh()
         presentationTask = Task { [weak self] in
             guard let self else { return }
-            let choice = await self.interactions.chooseDestination(nativeWindow, self.currentURL)
+            let choice = await self.interactions.chooseDestination(nativeWindow, self.currentURL, self.language.suggestedFilenameExtension)
             self.choosing = false; self.presentationTask = nil
             self.window.surface.textView.isEditable = true
             if let choice, !Task.isCancelled, !self.closed {
@@ -460,14 +658,14 @@ final class LocalTextDocumentController {
         // Capture by COW before a chooser or task can suspend this owner.
         let raw = window.surface.textView.string
         let capture = TextCopyCapture(binding: binding, surfaceGeneration: window.surface.generation,
-            format: state.value.format)
+            format: state.draftFormat)
         pendingTextCopy = capture; textCopyNotice = "Choose a new file for this text."
         choosing = true; window.surface.textView.isEditable = false
         observedFileEvent?(.textCopyCaptured, capture.id, nil, nil); refresh()
         presentationTask = Task { [weak self] in
             guard let self else { return }
             let picker = self.interactions.chooseTextCopyDestination ?? self.interactions.chooseDestination
-            let target = await picker(native, self.currentURL)
+            let target = await picker(native, self.currentURL, self.language.suggestedFilenameExtension)
             self.choosing = false; self.presentationTask = nil
             self.window.surface.textView.isEditable = true
             guard let target, !Task.isCancelled, !self.closed,
@@ -496,6 +694,77 @@ final class LocalTextDocumentController {
             }
             self.refresh()
         }
+    }
+
+    private func publishCloudCopy(using publish: @escaping EditorCloudCopyPublisher, provider: String) {
+        let suffix = language.suggestedFilenameExtension
+        publishCloudChange(using: { native, source, value, _ in try await publish(native, source, value, suffix) },
+                           provider: provider, updatesOriginal: false)
+    }
+
+    private func publishCloudChange(using publish: @escaping EditorCheckedOriginalSaver, provider: String, updatesOriginal: Bool) {
+        guard let draft = captureCurrentText(),
+              draft.format.encoding == .utf8,
+              let native = window.window, native.isKeyWindow, native.attachedSheet == nil else { return }
+        let source = currentURL
+        textCopyNotice = updatesOriginal ? "Preparing changes for \(provider)…" : "Preparing a copy for \(provider)…"
+        fileTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.fileTask = nil; self.refresh() }
+            do {
+                let value = try await Task.detached(priority: .userInitiated) {
+                    try TextDocumentValue.edited(draft.text, format: draft.format)
+                }.value
+                try Task.checkCancellation()
+                let operation = updatesOriginal ? "Save" : "Copy"
+                self.textCopyNotice = try await publish(native, source, value) { [weak self] in
+                    guard let self else { return false }
+                    return !closing && !closed && currentURL == source && draft.editor != nil && window.editableBufferIdentity == draft.editor
+                } ?? "\(operation) cancelled. Your editor text is still here."
+            } catch is CancellationError {
+                let activity = provider == "Nextcloud" ? "Original Save Activity" : "\(provider) Activity"
+                self.textCopyNotice = updatesOriginal ? "Stopped waiting for \(provider). Check \(activity) before trying again."
+                    : "Copy stopped. Your editor text is still here."
+            } catch let failure as TextDocumentFailure {
+                self.textCopyNotice = Self.failureMessage(failure)
+            } catch let failure as FileOperationFailure {
+                self.textCopyNotice = failure == .unsupported
+                    ? "This folder could not be prepared for a new \(provider) copy."
+                    : failure.userMessage
+            } catch let failure as GoogleDriveFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as DropboxFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as OneDriveFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as SeafileFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as S3Failure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as WebDAVFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch {
+                self.textCopyNotice = updatesOriginal ? "\(provider) couldn’t confirm the save. Your local draft is still here."
+                    : "The \(provider) copy could not be made. Your editor text is still here."
+            }
+        }
+        refresh()
+    }
+
+    private func reviewCloudCopies(using review: @escaping EditorCloudCopyReviewer, provider: String) {
+        guard !hasPendingFileWork, !hasPendingSave,
+              !closing, !closed, let native = window.window, native.isKeyWindow, native.attachedSheet == nil else { return }
+        fileTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.fileTask = nil; self.refresh() }
+            do {
+                if let message = try await review(native) { self.textCopyNotice = message }
+            }
+            catch is CancellationError {}
+            catch let failure as GoogleDriveFailure { self.textCopyNotice = failure.userMessage }
+            catch { self.textCopyNotice = "This \(provider) copy could not be verified. It stays in review." }
+        }
+        refresh()
     }
 
     private func ensureSavingHistory() async throws {
@@ -531,15 +800,19 @@ final class LocalTextDocumentController {
                 self.textCopyNotice = "Saving text copy…"; self.refresh()
                 self.observedFileEvent?(.textCopyStarted, capture.id, nil, nil)
                 let reply = try await self.files.saveTextCopy(value: value, generation: capture.id,
-                    expectedBinding: capture.binding, directory: target.directory, name: target.name, access: target.access)
+                    expectedBinding: capture.binding, destination: target)
                 self.acceptTextCopy(reply, value: value, capture: capture, intended: intended)
             } catch {
                 let status: FileOperationStatus
                 if error is CancellationError { status = .cancelled }
                 else if let failure = error as? FileOperationFailure { status = .failed(failure) }
                 else { status = .failed(.unavailable) }
-                self.textCopyNotice = status == .cancelled ? "Text copy stopped. Your visible text is still here."
-                    : "The text copy was not saved. Check the chosen folder and try a different new filename. Your visible text is still here."
+                switch status {
+                case .cancelled: self.textCopyNotice = "Text copy stopped. Your visible text is still here."
+                case .failed(.cloudTextDestinationUnsupported):
+                    self.textCopyNotice = FileOperationFailure.cloudTextDestinationUnsupported.userMessage
+                default: self.textCopyNotice = "The text copy was not saved. Check the chosen folder and try a different new filename. Your visible text is still here."
+                }
                 self.observedFileEvent?(.textCopyFailed, capture.id, nil, status)
             }
             // The actual worker has returned. Neither cancellation nor a view
@@ -547,7 +820,7 @@ final class LocalTextDocumentController {
             if let permit { self.interactions.finishMutation(permit) }
             withExtendedLifetime(target.access) {}
             self.pendingTextCopy = nil; self.textCopyDestination = nil; self.fileTask = nil
-            self.submitPresentation(ticket: self.pendingEdit); self.refresh()
+            self.submitPresentation(); self.refresh()
         }
     }
 
@@ -581,7 +854,9 @@ final class LocalTextDocumentController {
             let matched = publication.generation == capture.id && publication.intendedURL.standardizedFileURL == intended
             let record = matched ? publication.recordID : nil
             if let record { textCopyRecordID = record }
-            textCopyNotice = "The text copy was not saved. Choose a different new filename or check folder access. Your visible text is still here."
+            textCopyNotice = matched && publication.status == .failed(.cloudTextDestinationUnsupported)
+                ? FileOperationFailure.cloudTextDestinationUnsupported.userMessage
+                : "The text copy was not saved. Choose a different new filename or check folder access. Your visible text is still here."
             observedFileEvent?(.textCopyFailed, capture.id, record,
                 matched ? publication.status : .failed(.recoveryUncertain))
         }
@@ -624,7 +899,7 @@ final class LocalTextDocumentController {
                     reply = await self.files.saveOriginal(snapshot)
                 } else if let target {
                     try self.files.retainAccess(target.access)
-                    reply = await self.files.saveAs(snapshot, directory: target.directory, name: target.name)
+                    reply = await self.files.saveAs(snapshot, destination: target)
                 } else { reply = .refused(.failed(.invalidRequest), recordID: nil) }
             } catch is CancellationError { reply = .refused(.cancelled, recordID: nil) }
             catch let failure as FileOperationFailure { reply = .refused(.failed(failure), recordID: nil) }
@@ -652,6 +927,7 @@ final class LocalTextDocumentController {
             case .confirmed(let generation, let binding, let url, let record, let baselineAdopted):
                 guard generation == snapshot.id else { throw TextDocumentFailure.invalidReceipt }
                 try state.finishSave(snapshot, result: .confirmed(binding))
+                if url != initialURL { openedOriginal = nil }
                 initialURL = url; latestRecordID = record ?? latestRecordID; uncertainRecordID = nil
                 unresolvedPublication = nil; historyReviewReason = nil
                 message = state.isDirty ? "Saved · newer edits remain" : "Saved"
@@ -684,7 +960,14 @@ final class LocalTextDocumentController {
                 latestRecordID = record ?? latestRecordID; closeAfterSave = false
                 resolveClose(false)
                 message = status == .cancelled ? "Save stopped" : "Not saved"
-                explanation = "Your visible text is still here. The file may have changed, access may be unavailable, or its saved versions may need review. You can Reload or Save As a new file."
+                switch status {
+                case .failed(.cloudTextSourceUnsupported):
+                    explanation = "Your edits are still here. Use Save As to keep them in a local folder."
+                case .failed(.cloudTextDestinationUnsupported):
+                    explanation = FileOperationFailure.cloudTextDestinationUnsupported.userMessage
+                default:
+                    explanation = "Your visible text is still here. The file may have changed, access may be unavailable, or its saved versions may need review. You can Reload or Save As a new file."
+                }
                 observedFileEvent?(.saveFailed, snapshot.id, record, status)
                 announcement = status == .cancelled ? .stopped : status == .failed(.sourceChanged) ? .conflict : .notSaved
             case .uncertain(let record, let intendedURL, let isFreshCopy):
@@ -817,6 +1100,8 @@ final class LocalTextDocumentController {
                 self.window.surface.textView.isEditable = true; self.chooseTextCopy()
             case .discard:
                 self.window.surface.textView.isEditable = false
+                self.diskObservationTask?.cancel()
+                await self.diskObservationTask?.value
                 await self.window.closeComparisonAndDrain()
                 await self.preparation.closeAndDrain()
                 self.window.retainPresentationDuringClose = true
@@ -837,7 +1122,7 @@ final class LocalTextDocumentController {
                     guard self.nativeDidClose else { throw TextDocumentFailure.invalidReceipt }
                     try self.state?.discardAndClose()
                     try self.files.closeAfterDrain()
-                    self.closed = true; self.state = nil; self.pendingEdit = nil; self.destination = nil
+                    self.closed = true; self.state = nil; self.destination = nil; self.openedOriginal = nil
                     self.pendingTextCopy = nil; self.textCopyDestination = nil; self.textCopyNotice = nil
                     self.unconfirmedTextCopies = []; self.textCopyRecordID = nil
                     self.observedFileEvent?(.closed, nil, self.latestRecordID, nil)
@@ -874,12 +1159,15 @@ final class LocalTextDocumentController {
 
     private func refresh() {
         if !closed, !closing, window.surface.needsLineChangePreparation(for: state?.savedTextBaseline) {
-            submitPresentation(ticket: pendingEdit)
+            submitPresentation()
         }
         let working = hasPendingFileWork || hasPendingSave || closing
-        let detail = [explanation, textCopyNotice].compactMap { $0 }.joined(separator: "\n")
+        let notice = diskNotice?.binding == files.binding && !files.mustReloadBeforeOriginalSave ? diskNotice?.notice : nil
+        let detail = [explanation, notice?.text, textCopyNotice].compactMap { $0 }.joined(separator: "\n")
+        window.canPublishCloudCopy = canCaptureComparison && state?.draftFormat.encoding == .utf8
+        window.canReviewCloudCopies = !working && !closed
         window.update(displayName: currentURL.lastPathComponent, dirty: state?.isDirty ?? false,
-            status: message, documentFormat: state?.value.format ?? .init(bom: false, lineEnding: .lf),
+            status: message, documentFormat: state?.draftFormat ?? .init(bom: false, lineEnding: .lf),
             canSave: state != nil && !working && state?.unresolvedSave == nil && unresolvedPublication == nil && !files.mustReloadBeforeOriginalSave && historyReviewReason != .checkpointRequired && !closed,
             working: working, canReload: state != nil && !working && !closed,
             needsRecovery: latestRecordID != nil || state?.unresolvedSave != nil || unresolvedPublication != nil || historyReviewReason != nil || files.sectionNeedsReview,
@@ -887,20 +1175,17 @@ final class LocalTextDocumentController {
             canReviewVersions: state != nil && !closed,
             canSaveTextCopy: state != nil && needsTextRecovery && !working && !closed && unconfirmedTextCopies.count < 8,
             hasTextCopyRecovery: needsTextRecovery, canViewTextCopyResults: !textCopyResults.isEmpty && !working && !closed,
-            textCopyResults: textCopyResults, location: .local(currentURL))
+            textCopyResults: textCopyResults, location: .local(currentURL), offersDiskComparison: notice == .changed)
         // The window's generic Save As enablement also needs a successfully read
         // document. Opening failures must never offer a new empty document.
         window.saveAsButton.isEnabled = state != nil && !working && state?.unresolvedSave == nil && unresolvedPublication == nil && !closed
-    }
-    private static func syntax(for url: URL) -> TextSyntaxLanguage {
-        TextSyntaxLanguage.inferred(extension: url.pathExtension)
     }
     static func failureMessage(_ failure: TextDocumentFailure) -> String {
         switch failure {
         case .tooLarge: "This editor supports text up to 1 MiB. The edit was not saved."
         case .tooManyLines: "This editor supports up to 20,000 lines. The edit was not saved."
         case .lineTooLong: "A line is too long for this editor. The edit was not saved."
-        case .embeddedNUL, .invalidUTF8: "This text is not supported. The edit was not saved."
+        case .embeddedNUL, .invalidUTF8, .invalidUTF16, .invalidUTF32: "This text is not supported. The edit was not saved."
         case .mixedLineEndings, .unsupportedLineEnding: "These line endings are not supported. The edit was not saved."
         default: "The text could not be prepared. Your visible text is still here."
         }

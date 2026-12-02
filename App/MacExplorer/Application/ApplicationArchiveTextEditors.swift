@@ -20,7 +20,7 @@ enum TARArchiveEditingFeature {
         guard !GeneratedSandboxReview.admitted, TARBrowseFeature.available else { return false }
         let edition = AppFeatureAvailability.policy.edition
         if edition == .development { return true }
-        return edition == .directPublic && NativeLocalProtectionPolicy.nativeTARCreateAvailable
+        return (edition == .directPublic || edition == .preview) && NativeLocalProtectionPolicy.nativeTARCreateAvailable
             && AppFeatureAvailability.allows(.archiveMemberChanges)
     }
 }
@@ -55,7 +55,7 @@ enum TARArchiveEditingFeature {
 
     func showExisting(source: URL, path: String) -> Bool {
         guard let entry = documents.values.first(where: {
-            $0.document.opened.archiveURL == source && $0.document.opened.archivePath == path
+            $0.document.opened?.archiveURL == source && $0.document.opened?.archivePath == path
         }) else { return false }
         entry.document.show(); return true
     }
@@ -90,13 +90,11 @@ enum TARArchiveEditingFeature {
                     access: access, interactions: interactions, installChrome: {
                         $0.isRestorable = false; ToolWindowChrome.install(in: $0, settings: settings)
                     })
-                document.window.bindKeyboardBehavior(to: settings)
+                document.window.bindPreferences(to: settings)
                 document.window.surface.find.motion = { [weak preferenceOwner = settings] in preferenceOwner?.motion ?? .init() }
-                let observation = settings.$editorPreferences.removeDuplicates().sink { [weak document] preferences in
-                    guard let document else { return }
-                    document.applyPreferences(preferences, pointSize: CGFloat(preferences.basePointSize) * InterfaceMetrics.scale)
-                    InterfaceMetrics.setFont(document.window.surface.textView,
-                        base: .monospacedSystemFont(ofSize: CGFloat(preferences.basePointSize), weight: .regular))
+                let observation = settings.$editorPreferences.removeDuplicates().sink { [weak document, weak preferenceOwner = settings] preferences in
+                    guard let document, let preferenceOwner else { return }
+                    document.applyPreferences(preferences, pointSize: CGFloat(preferences.basePointSize) * preferenceOwner.interfaceSize.scale)
                 }
                 documents[document.id] = .init(document: document, preferences: observation)
                 document.didClose = { [weak self] id in self?.documents.removeValue(forKey: id) }
@@ -124,7 +122,7 @@ enum TARArchiveEditingFeature {
     func resumeAfterCancelledTermination() { reviewingTermination = false }
     #if DEBUG || TRAVERSE_ARCHIVE_DRIVE_QA
     func documentForVerification(source: URL, path: String) -> ArchiveTextDocumentController? {
-        documents.values.first { $0.document.opened.archiveURL == source && $0.document.opened.archivePath == path }?.document
+        documents.values.first { $0.document.opened?.archiveURL == source && $0.document.opened?.archivePath == path }?.document
     }
     #endif
 }

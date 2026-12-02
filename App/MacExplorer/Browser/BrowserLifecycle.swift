@@ -31,6 +31,13 @@ extension BrowserViewController {
     /// a write. The window delegate refuses close while an operation is active.
     func suspendBrowser() {
         nameSelection.cancel()
+        cancelCloudFolderNavigation()
+        iCloudReviewObservation?.task.cancel()
+        clearCloudFolderVisit()
+        let hadSyncedCloudLocations = !syncedCloudLocations.isEmpty
+        syncedCloudLocations.removeAll()
+        savedSyncedCloudVisits.removeAll()
+        iCloudFolderActivity = nil
         gitControls.cancel()
         captureArchiveViewState()
         let archives = Array(archiveTabs.values); archiveTabs = [:]
@@ -38,6 +45,23 @@ extension BrowserViewController {
         table.marquee?.cancel(restore: false)
         let sessions = smbTabs.values; smbTabs = [:]; sessions.forEach { $0.close() }
         let sftp = sftpTabs.values; sftpTabs = [:]; sftp.forEach { $0.close() }
+        let drive = googleDriveTabs.values; googleDriveTabs = [:]; drive.forEach { $0.retire() }
+        let nextcloud = webDAVTabs.values
+        webDAVTabs = [:]
+        nextcloud.forEach { ApplicationWebDAV.shared.disconnect($0) }
+        let dropbox = dropboxTabs.values
+        dropboxTabs = [:]
+        dropbox.forEach { ApplicationDropbox.shared.disconnect($0) }
+        let oneDrive = oneDriveTabs.values
+        oneDriveTabs = [:]
+        oneDrive.forEach { ApplicationOneDrive.shared.disconnect($0) }
+        let seafile = seafileTabs.values
+        seafileTabs = [:]
+        seafile.forEach { ApplicationSeafile.shared.disconnect($0) }
+        let buckets = s3BucketTabs.values
+        s3BucketTabs = [:]
+        buckets.forEach { ApplicationS3Bucket.shared.disconnect($0) }
+        if !drive.isEmpty { refreshGoogleDriveLocations() }
         sftpClosedUploadNotices = [:]
         smbClosedUploadNotices = [:]
         canvasTransition?.finish(); canvasTransition = nil
@@ -58,17 +82,22 @@ extension BrowserViewController {
         saveViewState()
         metadataSearch.locationWillChange()
         isBrowserSuspended = true
+        if hadSyncedCloudLocations { refreshCloudStorageLocations() }
         if workspace == nil || workspace?.isClosing == true { clearCutSelection() }
         workspace?.paneWillSuspend(self)
         operationHistory.cancelRecoveryInspection(owner: paneID)
+        recoveryLookupTask?.cancel()
         ownedTrash.close()
         retentionInspectionTask?.cancel()
+        recoveryWindow?.cancelLocationCheck()
         sessionID = UUID()
         cancelDirectoryObservation()
         summaryBrowsingAccess = nil
         listingTask?.cancel()
         orderingTask?.cancel()
         folderLoadingFeedbackTask?.cancel(); folderLoadingFeedbackTask = nil
+        loadingIndicator.show(false)
+        archiveTabs.values.forEach { $0.hideActivityFeedback() }
         sidebarTasks.forEach { $0.cancel() }
         sidebarTasks.removeAll()
         Task { [weak self] in await self?.flushBrowserSession() }

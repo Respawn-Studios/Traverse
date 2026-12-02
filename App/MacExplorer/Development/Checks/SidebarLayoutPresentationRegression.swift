@@ -105,25 +105,34 @@ import ExplorerCore
                   let computer = browser.sidebarLayout.root(for: .computer),
                   let places = browser.sidebarLayout.root(for: .places),
                   let locations = browser.sidebarLayout.root(for: .locations),
-                  let children = places.children, children.map(\.title) == ["Home", "Desktop", "Documents", "Downloads"],
+                  let children = places.children,
+                  children.map(\.title) == ["Home", "Desktop", "Documents", "Downloads"] + (OwnedTrashFeature.browseAvailable ? ["Trash"] : []),
                   browser.outline.isItemExpanded(places),
                   let window = browser.outline.window else {
                 throw SidebarRowPresentationProbe.Failure(description: "generated-fixture-precondition")
             }
             let outline = browser.outline, adapter = browser.sidebarLayout
+            let locationActions = locations.children ?? []
+            guard locationActions.allSatisfy({ $0.location == nil && $0.action != nil }) else {
+                throw SidebarRowPresentationProbe.Failure(description: "generated-static-location-actions")
+            }
             let previousReconciliation = adapter.didReconcileNativeMoveForQualification
             let previousCompletion = adapter.didFinishNativeMoveForQualification
             defer {
                 adapter.didReconcileNativeMoveForQualification = previousReconciliation
                 adapter.didFinishNativeMoveForQualification = previousCompletion
             }
-            let all = [computer, places] + children + [locations]
+            let all = [computer, places] + children + [locations] + locationActions
             let tokens = Dictionary(uniqueKeysWithValues: all.enumerated().map { (ObjectIdentifier($0.element), $0.offset + 1) })
             var expectedRoots = [computer, places, locations], expectedChildren = children
             let origin = browser.location
             func expected() -> [SidebarRowPresentationProbe.Expected] {
                 expectedRoots.flatMap { root in
-                    ([root] + (root === places ? expectedChildren : [])).map { node in
+                    let visibleChildren: [SidebarNode]
+                    if root === places { visibleChildren = expectedChildren }
+                    else if root === locations && outline.isItemExpanded(locations) { visibleChildren = locationActions }
+                    else { visibleChildren = [] }
+                    return ([root] + visibleChildren).map { node in
                         SidebarRowPresentationProbe.Expected(item: node, token: tokens[ObjectIdentifier(node)]!, title: node.title,
                             group: node.group, height: node.group ? InterfaceMetrics.points(24) : outline.rowHeight)
                     }
@@ -187,7 +196,12 @@ import ExplorerCore
             try await step("places-down-expanded", roots: [computer, places, locations], children: children) {
                 move(.category(.places), .category(.locations))
             }
-            let nextChildren = [children[1], children[2], children[0], children[3]]
+            let nextChildren = [children[1], children[2], children[0]] + children.dropFirst(3)
+            if OwnedTrashFeature.browseAvailable, let trash = children.last {
+                guard trash.action == .openTrash, adapter.subject(for: trash) == nil else {
+                    throw SidebarRowPresentationProbe.Failure(description: "trash-utility-row")
+                }
+            }
             guard let home = adapter.subject(for: children[0]) else {
                 throw SidebarRowPresentationProbe.Failure(description: "home-subject")
             }

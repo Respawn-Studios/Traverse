@@ -86,6 +86,7 @@ struct SFTPWorkerAdmissionFailure: Error, Sendable {
     private let owner: SFTPProcessOwner
     public let review: SFTPHostChallenge
     public var allowsFolderSizeSummary: Bool { owner.allowsFolderSizeSummary }
+    public var supportsStorageSpace: Bool { owner.supportsStorageSpace }
     public var allowsRequestedDownloads: Bool { owner.allowsRequestedDownloads }
     public var allowsRequestedFolderDownloads: Bool { owner.allowsRequestedFolderDownloads }
     public var allowsInPlaceEditing: Bool { owner.allowsInPlaceEditing }
@@ -260,6 +261,10 @@ struct SFTPWorkerAdmissionFailure: Error, Sendable {
     }
     public func summarizeSelectedFolder(_ selection: SFTPFolderSizeSelection) async throws -> RemoteFolderSizeSummary {
         let result = try await perform { try $0.summarizeSelectedFolder(selection) }
+        return try result.get()
+    }
+    func checkStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot) async throws -> SFTPServerStorageSpace? {
+        let result = try await perform { try $0.checkStorageSpace(request, generation: generation, snapshot: snapshot) }
         return try result.get()
     }
     public func page(_ generation: UUID, snapshot: SFTPStoredSnapshot, offset: UInt64,
@@ -712,10 +717,12 @@ private final class SFTPProcessOwner: @unchecked Sendable {
     var allowsInPlaceEditing: Bool { mode.allowsInPlaceEditing || mode.allowsRemoteActions && peer.inPlaceEditingPermit != nil }
     var allowsRemoteActions: Bool { mode.allowsRemoteActions }
     var allowsServerCopy: Bool { lock.withLock { serverCopyNegotiated } }
+    var supportsStorageSpace: Bool { lock.withLock { storageSpaceNegotiated } }
     private var catalog: SMBTemporaryCatalog?, temporaryStoreRemoved: Bool?
     private let session = UUID()
     private var decoder: SFTPWorkerDecoder
     private var serverCopyNegotiated = false
+    private var storageSpaceNegotiated = false
     private var descriptor: Int32 = -1, child: pid_t = 0
     private var inputSequence: UInt64 = 0, startedProtocol = false
     private var stopAt: TimeInterval?, request: UUID?, completed: UUID?
@@ -1639,6 +1646,24 @@ private final class SFTPProcessOwner: @unchecked Sendable {
         default: throw SFTPSessionFailure.output
         }
     }
+    func checkStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot)
+        throws -> Result<SFTPServerStorageSpace?, SFTPProtocolFailure> {
+        try check()
+        guard decoder.supportsStorageSpace else { return .success(nil) }
+        do { try decoder.beginStorageSpace(request, generation: generation, snapshot: snapshot) }
+        catch SFTPProtocolFailure.stale { return .failure(.stale) }
+        var bytes = SFTPWire.token(request)
+        bytes.append(SFTPWire.token(generation))
+        for number in [snapshot.read, snapshot.revision, snapshot.count, snapshot.folders] {
+            SFTPWire.number(number, bytes: 8, into: &bytes)
+        }
+        try send(kind: 33, payload: bytes)
+        switch try waitEvent(timeout: 9) {
+        case .storageSpace(let reply, let space) where reply == request: return .success(space)
+        case .storageSpaceStale(let reply) where reply == request: return .failure(.stale)
+        default: throw SFTPSessionFailure.output
+        }
+    }
     func remoteActionDirectory(_ intent: SFTPRemoteActionIntent) throws -> String {
         try check(); return try decoder.remoteActionDirectory(intent)
     }
@@ -2166,6 +2191,7 @@ private final class SFTPProcessOwner: @unchecked Sendable {
             let frame = Data(buffer.dropFirst(4).prefix(Int(count))); buffer.removeFirst(Int(count) + 4)
             let event = try decoder.consume(frame)
             if decoder.supportsServerCopy { lock.withLock { serverCopyNegotiated = true } }
+            if case .ready? = event, decoder.supportsStorageSpace { lock.withLock { storageSpaceNegotiated = true } }
             if let event { if case .closed(let result) = event { terminal = result }; return event }
         }
         return nil

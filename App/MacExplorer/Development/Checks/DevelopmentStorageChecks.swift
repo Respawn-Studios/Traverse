@@ -33,7 +33,11 @@ import StorageAnalysis
               StorageScanPresentation(value).title == "Scan complete" else { throw Failure.result }
         let scanCalls = accessCalls
         properties.model.openFullAnalysis()
-        try await wait { coordinator.toolWindow?.pagedReadyForVerification == true }
+        try await wait { coordinator.toolWindow?.pagedResultReadyForVerification == true }
+        guard let tool = coordinator.toolWindow, tool.overviewVisibleForVerification,
+              tool.pagedModelForVerification?.hasRequestedPage == false else { throw Failure.handoff }
+        tool.selectFoldersForVerification()
+        try await wait { tool.pagedReadyForVerification }
         guard coordinator.pagedResultForVerification?.id == first, accessCalls == scanCalls,
               coordinator.toolWindow?.summaryLabel.stringValue.contains("2 KB") == true,
               (coordinator.toolWindow?.pagedRowCountForVerification ?? 0) > 0 else { throw Failure.handoff }
@@ -118,7 +122,7 @@ import StorageAnalysis
 
         let calls = accessCalls, identity = result.id
         properties.model.openFullAnalysis()
-        try await wait { coordinator.toolWindow?.pagedReadyForVerification == true }
+        try await wait { coordinator.toolWindow?.pagedResultReadyForVerification == true }
         guard coordinator.pagedResultForVerification?.id == identity, accessCalls == calls else { throw Failure.handoff }
         coordinator.toolWindow?.refreshButton.performClick(nil)
         try await wait { !coordinator.hasWork && coordinator.pagedResultForVerification?.id != identity }
@@ -136,6 +140,7 @@ import StorageAnalysis
         let browser = PagedAnalysisBrowserModel(result: result, title: "Generated deep tree")
         browser.allowsPageMotion = { false }
         defer { browser.close() }
+        browser.start()
         try await wait { !browser.loading && !browser.hasWork }
         guard let rootFolder = browser.rows.first(where: { $0.title == "d000" }) else { throw Failure.result }
         var deepest = 0
@@ -289,6 +294,8 @@ import StorageAnalysis
                   value.bytes?.dataLogical.knownBytes == logical else { throw Failure.result }
         }
         properties.model.openFullAnalysis()
+        try await wait { coordinator.toolWindow?.pagedResultReadyForVerification == true }
+        coordinator.toolWindow?.selectFoldersForVerification()
         try await wait { coordinator.toolWindow?.pagedReadyForVerification == true }
         guard let identity = coordinator.pagedResultForVerification?.id,
               (coordinator.toolWindow?.pagedRowCountForVerification ?? 0) > 0 else { throw Failure.handoff }

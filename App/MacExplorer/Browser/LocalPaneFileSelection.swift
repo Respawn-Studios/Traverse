@@ -22,4 +22,16 @@ import Foundation
         guard isCurrent, let browser else { return .init(leases: []) }
         return await browser.accessLifetime(for: [url])
     }
+
+    /// Group only exact local paths with the same immediate parent. This is a
+    /// presentation hint. Folder access and child identity are checked afresh.
+    nonisolated static func commonParent(of urls: [URL]) -> URL? {
+        guard let first = urls.first, first.isFileURL else { return nil }
+        let parent = first.deletingLastPathComponent()
+        return urls.allSatisfy {
+            $0.isFileURL && ($0.host == nil || $0.host == "" || $0.host == "localhost")
+                && $0.query == nil && $0.fragment == nil && !$0.path.utf8.contains(0)
+                && $0.deletingLastPathComponent().path.utf8.elementsEqual(parent.path.utf8)
+        } ? parent : nil
+    }
 }

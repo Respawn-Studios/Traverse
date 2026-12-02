@@ -83,6 +83,174 @@ private final class BadReceivedProducer: ArchiveFileProducer, @unchecked Sendabl
     func finished() { lock.withLock { finishCount += 1 } }
 }
 final class DownloadedFilePublicationTests: XCTestCase, @unchecked Sendable {
+    func testPublicDownloadStagesInPrivateStorageAndColdUndoRefusesRootReplacement() async throws {
+        let fixture = try ReceivedFixture(privateSource: true)
+        func engine() -> RecoverableFileOperations {
+            .init(journalDirectory: fixture.journal, protecting: fixture.protectedNames,
+                prefersPrivateTransferStorage: true, receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+        }
+        let warm = engine(), bytes = Data("Checked generated download".utf8)
+        let output = fixture.target.appendingPathComponent("Generated.txt")
+        let destination = try await warm.observeLocalPublicationDirectory(output.deletingLastPathComponent(), chosenCloudRoots: [])
+        let plan = try await warm.prepareLocalDownload(destination, name: "Generated.txt") { check in
+            try check()
+            return CloudDownloadProducer(body: bytes, access: true)
+        }
+        let result = await warm.performReceivedFile(plan)
+        XCTAssertEqual(result.result.disposition, .succeeded)
+        let id = try XCTUnwrap(result.recordID)
+        let record = try XCTUnwrap(OperationJournal(fixture.journal).inspectRecord(id))
+        let root = PrivateTransferStorage.url(for: fixture.journal)
+        let stored = try XCTUnwrap(record.areas.first)
+        XCTAssertTrue(stored.privateProductionRoot?.isDirectory == true)
+        XCTAssertEqual(stored.url.deletingLastPathComponent().path, root.path)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.target.path), [plan.destination.lastPathComponent])
+        XCTAssertEqual(try Data(contentsOf: plan.destination), bytes)
+        XCTAssertNotNil(try plan.destination.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+
+        let savedRoot = fixture.journal.deletingLastPathComponent().appendingPathComponent("Held staging", isDirectory: true)
+        try FileManager.default.moveItem(at: root, to: savedRoot)
+        try FileManager.default.copyItem(at: savedRoot, to: root)
+        let rejected = await engine().undo(recordID: id)
+        XCTAssertNotEqual(rejected.result.disposition, .succeeded)
+        XCTAssertEqual(try OperationJournal(fixture.journal).inspectRecord(id)?.state, "committed")
+        XCTAssertEqual(try Data(contentsOf: plan.destination), bytes)
+        try FileManager.default.removeItem(at: root)
+        try FileManager.default.moveItem(at: savedRoot, to: root)
+        let cold = engine()
+        let folder = try await cold.undoAccessRequirement(recordID: id)
+        XCTAssertEqual(folder?.directory.path, fixture.target.path)
+        let undone = await cold.undo(recordID: id)
+        XCTAssertEqual(undone.result.disposition, .succeeded)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.target.path).isEmpty)
+    }
+
+    func testPrivateDownloadLateConflictRequiresAnUnchangedStage() async throws {
+        for changesStage in [false, true] {
+            let fixture = try ReceivedFixture(privateSource: true)
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let bytes = Data("Generated checked bytes".utf8), occupant = Data("Existing item".utf8)
+            let output = fixture.target.appendingPathComponent("Downloaded.txt")
+            var hooks = RecoveryHooks()
+            if changesStage {
+                hooks.beforeExclusiveRename = { staged, destination in
+                    try occupant.write(to: destination, options: .withoutOverwriting)
+                    try Data(repeating: 42, count: bytes.count).write(to: staged)
+                }
+            } else {
+                hooks.beforeRename = { try? occupant.write(to: output, options: .withoutOverwriting) }
+            }
+            let warm = RecoverableFileOperations(journalDirectory: fixture.journal, hooks: hooks, protecting: fixture.protectedNames,
+                prefersPrivateTransferStorage: true, receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+            let directory = try await warm.observeLocalPublicationDirectory(output.deletingLastPathComponent(), chosenCloudRoots: [])
+            let plan = try await warm.prepareLocalDownload(directory, name: output.lastPathComponent) { _ in
+                CloudDownloadProducer(body: bytes, access: true)
+            }
+            let result = await warm.performReceivedFile(plan)
+            let id = try XCTUnwrap(result.recordID)
+            let cold = RecoverableFileOperations(journalDirectory: fixture.journal, protecting: fixture.protectedNames,
+                prefersPrivateTransferStorage: true, receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+            let history = try await cold.inspectExistingHistory()
+            let shown = try XCTUnwrap(history.records.first { $0.id == id })
+            XCTAssertEqual(shown.state, changesStage ? "needsReview" : "committed")
+            XCTAssertEqual(shown.creationRefusedBeforePublication, !changesStage)
+            XCTAssertFalse(shown.canUndo || shown.canRecover)
+            XCTAssertEqual(result.result.items.first?.recoveryURLs.isEmpty, !changesStage)
+            if !changesStage { XCTAssertEqual(result.result.items.first?.status, .failed(.conflict)) }
+            let rejected = await cold.undo(recordID: id)
+            XCTAssertNotEqual(rejected.result.disposition, .succeeded)
+            XCTAssertEqual(try Data(contentsOf: output), occupant)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.target.path), [output.lastPathComponent])
+        }
+    }
+
+    func testPrivateDownloadStopRequiresAnUnchangedUnpublishedStage() async throws {
+        enum Scenario: CaseIterable { case stoppedAtIntent, changedStage, alreadyPublished }
+        for scenario in Scenario.allCases {
+            let fixture = try ReceivedFixture(privateSource: true)
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let bytes = Data("Generated checked download".utf8)
+            let output = fixture.target.appendingPathComponent("Stopped.txt")
+            let barrier = ReceivedBarrier()
+            var hooks = RecoveryHooks()
+            switch scenario {
+            case .stoppedAtIntent:
+                hooks.afterIntent = {
+                    barrier.entered.signal()
+                    _ = barrier.release.wait(timeout: .now() + 8)
+                }
+            case .changedStage:
+                hooks.beforeExclusiveRename = { stage, _ in
+                    try Data(repeating: 42, count: bytes.count).write(to: stage)
+                    throw CancellationError()
+                }
+            case .alreadyPublished:
+                hooks.beforeSync = { url in
+                    if url == output { throw CancellationError() }
+                }
+            }
+            func engine(_ hooks: RecoveryHooks = .init()) -> RecoverableFileOperations {
+                .init(journalDirectory: fixture.journal, hooks: hooks, protecting: fixture.protectedNames,
+                    prefersPrivateTransferStorage: true, receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+            }
+            let warm = engine(hooks)
+            let target = try await warm.observeLocalPublicationDirectory(output.deletingLastPathComponent(), chosenCloudRoots: [])
+            let plan = try await warm.prepareLocalDownload(target, name: output.lastPathComponent) { _ in
+                CloudDownloadProducer(body: bytes, access: true)
+            }
+            let task = Task { await warm.performReceivedFile(plan) }
+            if scenario == .stoppedAtIntent {
+                let entered = await Task.detached { barrier.waitForEntry() }.value
+                task.cancel()
+                barrier.release.signal()
+                XCTAssertTrue(entered)
+            }
+            let result = await task.value
+            let id = try XCTUnwrap(result.recordID)
+            let cold = engine()
+            let history = try await cold.inspectExistingHistory()
+            let shown = try XCTUnwrap(history.records.first { $0.id == id })
+            let settled = scenario == .stoppedAtIntent
+            XCTAssertEqual(shown.state, settled ? "committed" : "needsReview", "\(scenario)")
+            XCTAssertEqual(shown.creationStoppedBeforePublication, settled, "\(scenario)")
+            XCTAssertFalse(shown.canUndo || shown.canRecover, "\(scenario)")
+            XCTAssertEqual(result.result.items.first?.recoveryURLs.isEmpty, settled, "\(scenario)")
+            XCTAssertEqual(result.result.items.first?.status, scenario == .alreadyPublished ? .failed(.recoveryUncertain) : .cancelled)
+            if scenario == .alreadyPublished {
+                let request = try XCTUnwrap(shown.locationCheck)
+                let first = try await cold.checkRecoveryLocations(request)
+                XCTAssertEqual(first.from.status, .vacant)
+                XCTAssertTrue(first.from.isRecoveryStorage)
+                XCTAssertEqual(first.to.url, output)
+                XCTAssertEqual(first.to.status, .recordedItem)
+                let privateRoot = PrivateTransferStorage.url(for: fixture.journal)
+                try FileManager.default.moveItem(at: privateRoot, to: fixture.root.appendingPathComponent("Held Private Root"))
+                try FileManager.default.createDirectory(at: privateRoot, withIntermediateDirectories: false)
+                let withReplacement = try await cold.checkRecoveryLocations(request)
+                XCTAssertEqual(withReplacement.from.status, .unavailable)
+                XCTAssertEqual(withReplacement.to, first.to)
+                let after = try await cold.inspectExistingHistory()
+                XCTAssertEqual(after.unfinishedCount, history.unfinishedCount)
+                XCTAssertEqual(after.records.first?.locationCheck, request)
+                XCTAssertEqual(try Data(contentsOf: output), bytes)
+            } else {
+                if settled { XCTAssertNil(shown.locationCheck) }
+                else {
+                    let request = try XCTUnwrap(shown.locationCheck)
+                    let report = try await cold.checkRecoveryLocations(request)
+                    XCTAssertEqual(report.from.status, .recordedItemWithChangedMetadata)
+                    XCTAssertEqual(report.to.status, .vacant)
+                }
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.target.path), [])
+                let record = try XCTUnwrap(OperationJournal(fixture.journal).inspectRecord(id))
+                XCTAssertEqual(record.steps.first?.undone, settled)
+                let stage = try XCTUnwrap(record.steps.first?.source)
+                XCTAssertEqual(try Data(contentsOf: stage), settled ? bytes : Data(repeating: 42, count: bytes.count))
+                XCTAssertNotNil(try stage.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+            }
+        }
+    }
+
     func testInterruptedPublicDownloadKeepsDirectRecoveryHeld() async throws {
         let fixture = try ReceivedFixture()
         let bytes = Data("Generated public Download".utf8)
@@ -110,7 +278,81 @@ final class DownloadedFilePublicationTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: destination), bytes)
         let after = try await cold.inspectExistingHistory()
         XCTAssertEqual(after.records.first(where: { $0.id == id })?.state, "needsReview")
+        let request = try XCTUnwrap(after.records.first(where: { $0.id == id })?.locationCheck)
+        let found = try await cold.checkRecoveryLocations(request)
+        XCTAssertFalse(found.canVerifyPublishedOutput)
         XCTAssertEqual(try OperationJournal(fixture.journal).inspectRecord(id)?.revision, revision)
+    }
+
+    func testVerifiesPublishedPrivateDownloadWithoutReplayingIt() async throws {
+        enum Outcome: CaseIterable { case exact, changedBytes, missingProtection, differentItem, occupiedStage, excludedFolder, heldPolicy }
+        for outcome in Outcome.allCases {
+            let fixture = try ReceivedFixture(privateSource: true)
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let bytes = Data("Verified published bytes".utf8)
+            let destination = fixture.target.appendingPathComponent("Document.txt")
+            func engine(_ hooks: RecoveryHooks = .init(), allowing: Bool = true) -> RecoverableFileOperations {
+                .init(journalDirectory: fixture.journal, hooks: hooks, protecting: fixture.protectedNames,
+                    prefersPrivateTransferStorage: true, receivedDownloadPublicQuarantinePolicy: allowing ? .sourceQualification : .held)
+            }
+            let warm = engine(.init(beforeSync: { url in
+                if url == destination { throw FileOperationFailure.ioFailure }
+            }))
+            let parent = try await warm.observeLocalPublicationDirectory(destination.deletingLastPathComponent(), chosenCloudRoots: [])
+            let plan = try await warm.prepareLocalDownload(parent, name: destination.lastPathComponent) { _ in
+                CloudDownloadProducer(body: bytes, access: true)
+            }
+            let interrupted = await warm.performReceivedFile(plan)
+            let id = try XCTUnwrap(interrupted.recordID)
+            let original = try XCTUnwrap(OperationJournal(fixture.journal).inspectRecord(id))
+            let cold = engine(allowing: outcome != .heldPolicy)
+            let before = try await cold.inspectExistingHistory().records.first { $0.id == id }
+            XCTAssertEqual(before?.state, "needsReview")
+            let request = try XCTUnwrap(before?.locationCheck)
+            let located = try await cold.checkRecoveryLocations(request)
+            XCTAssertEqual(located.canVerifyPublishedOutput, outcome != .heldPolicy)
+            let stage = try XCTUnwrap(original.steps.first?.source)
+            switch outcome {
+            case .changedBytes:
+                try Data(repeating: 43, count: bytes.count).write(to: destination)
+            case .missingProtection:
+                var item = destination
+                var values = URLResourceValues(); values.quarantineProperties = nil
+                try item.setResourceValues(values)
+                XCTAssertNil(try item.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+            case .differentItem:
+                try FileManager.default.moveItem(at: destination, to: fixture.root.appendingPathComponent("Held.txt"))
+                try bytes.write(to: destination, options: .withoutOverwriting)
+            case .occupiedStage: try bytes.write(to: stage, options: .withoutOverwriting)
+            default: break
+            }
+            if outcome == .exact {
+                try await cold.verifyPublishedRecoveryOutput(request, excluding: [])
+                let history = try await cold.inspectExistingHistory()
+                XCTAssertEqual(history.unfinishedCount, 0)
+                XCTAssertEqual(history.records.first?.state, "committed")
+                XCTAssertEqual(history.records.first?.canUndo, true)
+                XCTAssertEqual(try Data(contentsOf: destination), bytes)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+                do { try await cold.verifyPublishedRecoveryOutput(request, excluding: []); XCTFail("Accepted stale revision") }
+                catch { XCTAssertEqual(error as? FileOperationFailure, .sourceChanged) }
+                let undo = await engine().undo(recordID: id)
+                XCTAssertEqual(undo.result.disposition, .succeeded)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            } else {
+                let expected = try Data(contentsOf: destination)
+                do {
+                    try await cold.verifyPublishedRecoveryOutput(request, excluding: outcome == .excludedFolder ? [fixture.target] : [])
+                    XCTFail("Verified a changed or excluded publication: \(outcome)")
+                } catch {
+                    let retained = try OperationJournal(fixture.journal).inspectRecord(id)
+                    XCTAssertEqual(retained?.state, "needsReview")
+                    XCTAssertEqual(retained?.revision, original.revision)
+                    XCTAssertNil(retained?.steps.first?.after)
+                    XCTAssertEqual(try Data(contentsOf: destination), expected)
+                }
+            }
+        }
     }
 
     func testPublicMarkCandidateIsHeldByDefaultAndV14ColdUndoKeepsTheMarkedObject() async throws {
@@ -191,6 +433,66 @@ final class DownloadedFilePublicationTests: XCTestCase, @unchecked Sendable {
             _ = try await coldEngine.undoAccessRequirement(recordID: id)
             XCTFail("An undone record must not offer an Undo access lead")
         } catch { XCTAssertEqual(error as? FileOperationFailure, .recoveryUncertain) }
+    }
+
+    func testFinishesOnlyTheCheckedPrivateDownloadWithoutAnotherProviderRead() async throws {
+        enum Attempt: CaseIterable { case exact, lateOccupant, lateMissingMark, excludedTarget, heldPolicy }
+        for attempt in Attempt.allCases {
+            let fixture = try ReceivedFixture(privateSource: true)
+            defer { try? FileManager.default.removeItem(at: fixture.root) }
+            let bytes = Data("Already received once".utf8), occupant = Data("Keep this item".utf8)
+            func engine(_ hooks: RecoveryHooks = .init(), allowing: Bool = true) -> RecoverableFileOperations {
+                .init(journalDirectory: fixture.journal, hooks: hooks, protecting: fixture.protectedNames,
+                    prefersPrivateTransferStorage: true, receivedDownloadPublicQuarantinePolicy: allowing ? .sourceQualification : .held)
+            }
+            let warm = engine(.init(beforeExclusiveRename: { _, _ in throw FileOperationFailure.ioFailure }))
+            let output = fixture.target.appendingPathComponent("Saved.txt")
+            let target = try await warm.observeLocalPublicationDirectory(output.deletingLastPathComponent(), chosenCloudRoots: [])
+            let plan = try await warm.prepareLocalDownload(target, name: output.lastPathComponent) { _ in
+                CloudDownloadProducer(body: bytes, access: true)
+            }
+            let original = await warm.performReceivedFile(plan)
+            let id = try XCTUnwrap(original.recordID)
+            XCTAssertNotEqual(original.result.disposition, .succeeded)
+            let before = try XCTUnwrap(OperationJournal(fixture.journal).inspectRecord(id))
+            let step = try XCTUnwrap(before.steps.first)
+            XCTAssertEqual(before.state, "needsReview")
+            let cold = engine(.init(beforeExclusiveRename: { stage, output in
+                if attempt == .lateOccupant { try occupant.write(to: output, options: .withoutOverwriting) }
+                if attempt == .lateMissingMark {
+                    var item = stage
+                    var values = URLResourceValues()
+                    values.quarantineProperties = nil
+                    try item.setResourceValues(values)
+                }
+            }), allowing: attempt != .heldPolicy)
+            let row = try await cold.inspectExistingHistory().records.first { $0.id == id }
+            let request = try XCTUnwrap(row?.locationCheck)
+            let locations = try await cold.checkRecoveryLocations(request)
+            XCTAssertEqual(locations.verification, attempt == .heldPolicy ? nil : .finishSaving)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path))
+            if attempt == .exact {
+                try await cold.finishStagedRecoveryOutput(request, excluding: [])
+                XCTAssertEqual(try Data(contentsOf: plan.destination), bytes)
+                XCTAssertNotNil(try plan.destination.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: step.source.path))
+                let undo = await engine().undo(recordID: id)
+                XCTAssertEqual(undo.result.disposition, .succeeded)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path))
+            } else {
+                do {
+                    try await cold.finishStagedRecoveryOutput(request, excluding: attempt == .excludedTarget ? [fixture.target] : [])
+                    XCTFail("Published a held or changed download: \(attempt)")
+                } catch {
+                    let saved = try OperationJournal(fixture.journal).inspectRecord(id)
+                    XCTAssertEqual(saved?.state, "needsReview")
+                    XCTAssertEqual(saved?.revision, before.revision)
+                    XCTAssertEqual(try Data(contentsOf: step.source), bytes)
+                    if attempt == .lateOccupant { XCTAssertEqual(try Data(contentsOf: plan.destination), occupant) }
+                    else { XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path)) }
+                }
+            }
+        }
     }
 
     func testPublicMarkCandidateRefusesColdUndoIfDestinationLosesMark() async throws {

@@ -6,6 +6,19 @@ import Foundation
 @_spi(Qualification) public enum SMBBrowserFailure: String, Error, Sendable {
     case invalidInput, invalidOutput, busy, stopped, unavailable, authentication, denied, security, storage, quota, deadline, containment, remote, preflightRefused
 }
+
+/// Caller-visible capacity of the root of the currently connected SMB share.
+@_spi(Qualification) public struct SMBShareCapacity: Equatable, Sendable {
+    public let availableBytes: UInt64
+    public let totalBytes: UInt64
+
+    init?(availableBytes: UInt64, totalBytes: UInt64) {
+        guard totalBytes > 0, availableBytes <= totalBytes else { return nil }
+        self.availableBytes = availableBytes
+        self.totalBytes = totalBytes
+    }
+}
+
 @_spi(Qualification) public struct SMBBrowserUpdate: Sendable {
     public let security: SMBWorkerSecurity?
     public let snapshot: SMBDirectorySnapshot?
@@ -76,6 +89,7 @@ import Foundation
         exposedSelectedActions && owner.mode == .selectedUpload && owner.request?.effectiveTransferPreference != .readOnly
     }
     public var allowsFolderSizeSummary: Bool { owner.mode.allowsFolderSizeSummary }
+    public var supportsShareCapacity: Bool { owner.supportsShareCapacity }
     init(_ owner: SMBBrowserOwner, exposedSelectedDownloads: Bool, exposedFolderDownloads: Bool,
          exposedTextReads: Bool = false, exposedInPlaceTextEdits: Bool = false,
          exposedSelectedUploads: Bool = false, exposedFolderUploads: Bool = false,
@@ -153,6 +167,13 @@ import Foundation
         try Task.checkCancellation()
         let result = try await withCheckedThrowingContinuation { owner.summarizeSelectedFolder(selection, continuation: $0) }
         try Task.checkCancellation(); return result
+    }
+    /// The worker owns the short query through the server's acknowledged close.
+    public func checkShareCapacity(expecting snapshot: SMBDirectorySnapshot) async throws -> SMBShareCapacity? {
+        try Task.checkCancellation()
+        let result = try await withCheckedThrowingContinuation { owner.checkShareCapacity(expecting: snapshot, continuation: $0) }
+        try Task.checkCancellation()
+        return result
     }
     public func page(offset: Int64, sort: SMBDirectorySort = .name, descending: Bool = false,
                      find: SMBDirectoryFindResult? = nil) async throws -> SMBDirectoryPage {
@@ -504,12 +525,36 @@ final class SMBBrowserOwner: @unchecked Sendable {
     private var pendingPage: CheckedContinuation<SMBDirectoryPage, Error>?
     private var queuedFind: (SMBDirectoryFindRequest, CheckedContinuation<SMBDirectoryFindResult, Error>)?
     private var pendingFind: CheckedContinuation<SMBDirectoryFindResult, Error>?
-    private var queuedFolderSize: (SMBFolderSizeSelection, CheckedContinuation<RemoteFolderSizeSummary, Error>)?
-    private var pendingFolderSize: CheckedContinuation<RemoteFolderSizeSummary, Error>?
-    private var folderSizeBegan: TimeInterval?
-    private var folderSizeBusy: Bool { queuedFolderSize != nil || pendingFolderSize != nil }
+    private enum IdleMetadataWork {
+        case folderSize(SMBFolderSizeSelection, CheckedContinuation<RemoteFolderSizeSummary, Error>)
+        case shareCapacity(UUID, SMBDirectorySnapshot, CheckedContinuation<SMBShareCapacity?, Error>)
+
+        var deadline: TimeInterval {
+            switch self { case .folderSize: 105; case .shareCapacity: 12 }
+        }
+
+        func command(using decoder: inout SMBBrowserDecoder) throws -> String {
+            switch self {
+            case .folderSize(let selection, _): try decoder.request(selection)
+            case .shareCapacity(let request, let snapshot, _): try decoder.requestShareCapacity(request, expecting: snapshot)
+            }
+        }
+
+        func fail(_ error: any Error) {
+            switch self {
+            case .folderSize(_, let completion): completion.resume(throwing: error)
+            case .shareCapacity(_, _, let completion): completion.resume(throwing: error)
+            }
+        }
+    }
+    private var queuedIdleMetadata: IdleMetadataWork?
+    private var pendingIdleMetadata: IdleMetadataWork?
+    private var idleMetadataDeadline: TimeInterval?
+    private var idleMetadataBusy: Bool { queuedIdleMetadata != nil || pendingIdleMetadata != nil }
+    private var shareCapacityNegotiated = false
     private var cancelQueued = false
     var latest: SMBBrowserUpdate { lock.withLock { current } }
+    var supportsShareCapacity: Bool { lock.withLock { shareCapacityNegotiated } }
     var commandCounts: [UInt64]? { lock.withLock { counts } }
     var actionPreflightCode: SMBActionPreflightCode? { lock.withLock { preflightCode } }
     func actionDiagnosticCheckpoint(for request: UUID) -> UInt8? {
@@ -554,13 +599,20 @@ final class SMBBrowserOwner: @unchecked Sendable {
         unadmitted?.1.resume(throwing: SMBBrowserFailure.stopped)
     }
     func navigate(_ components: [SMBRemoteName], continuation: CheckedContinuation<UUID, Error>) {
-        do { try lock.withLock {
-            guard stopAt == nil, result == nil else { throw SMBBrowserFailure.stopped }
-            guard queuedNavigation == nil, navigation == nil, queuedDownload == nil, activeDownload == nil,
-                  queuedBatch == nil, activeBatch == nil, queuedFolder == nil, activeFolder == nil,
-                  queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy else { throw SMBBrowserFailure.busy }
-            queuedNavigation = (components, continuation)
-        } } catch { continuation.resume(throwing: error) }
+        do {
+            let retired = try lock.withLock { () -> IdleMetadataWork? in
+                guard stopAt == nil, result == nil else { throw SMBBrowserFailure.stopped }
+                guard queuedNavigation == nil, navigation == nil, queuedDownload == nil, activeDownload == nil,
+                      queuedBatch == nil, activeBatch == nil, queuedFolder == nil, activeFolder == nil,
+                      queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy else { throw SMBBrowserFailure.busy }
+                queuedNavigation = (components, continuation)
+                guard case .shareCapacity = queuedIdleMetadata else { return nil }
+                let pending = queuedIdleMetadata
+                queuedIdleMetadata = nil
+                return pending
+            }
+            retired?.fail(RemoteFolderSizeFailure.stale)
+        } catch { continuation.resume(throwing: error) }
     }
     func find(_ query: RemoteDirectoryFindQuery, continuation: CheckedContinuation<SMBDirectoryFindResult, Error>) {
         do { try lock.withLock {
@@ -568,31 +620,41 @@ final class SMBBrowserOwner: @unchecked Sendable {
             guard queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
                   queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil,
-                  !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy else { throw SMBBrowserFailure.busy }
+                  !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy else { throw SMBBrowserFailure.busy }
             guard let snapshot = current.snapshot, current.directoryRejection == nil else { throw RemoteDirectoryFindFailure.stale }
             queuedFind = (.init(query: query, snapshot: snapshot), continuation)
         } } catch { continuation.resume(throwing: error) }
     }
     func summarizeSelectedFolder(_ selection: SMBFolderSizeSelection, continuation: CheckedContinuation<RemoteFolderSizeSummary, Error>) {
+        guard mode.allowsFolderSizeSummary else { continuation.resume(throwing: RemoteFolderSizeFailure.unsupported); return }
+        guard selection.connection == id else { continuation.resume(throwing: RemoteFolderSizeFailure.stale); return }
+        enqueueIdleMetadata(.folderSize(selection, continuation), expecting: selection.snapshot)
+    }
+
+    func checkShareCapacity(expecting snapshot: SMBDirectorySnapshot, continuation: CheckedContinuation<SMBShareCapacity?, Error>) {
+        guard supportsShareCapacity else { continuation.resume(throwing: SMBBrowserFailure.unavailable); return }
+        enqueueIdleMetadata(.shareCapacity(UUID(), snapshot, continuation), expecting: snapshot)
+    }
+
+    private func enqueueIdleMetadata(_ work: IdleMetadataWork, expecting snapshot: SMBDirectorySnapshot) {
         do { try lock.withLock {
-            guard mode.allowsFolderSizeSummary else { throw RemoteFolderSizeFailure.unsupported }
             guard stopAt == nil, result == nil, current.failure == nil else { throw RemoteFolderSizeFailure.connectionLost }
-            guard !folderSizeBusy, queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil,
+            guard !idleMetadataBusy, queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil,
                   queuedFind == nil, pendingFind == nil, queuedDownload == nil, activeDownload == nil,
                   queuedBatch == nil, activeBatch == nil, queuedFolder == nil, activeFolder == nil,
                   queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy,
                   current.idle else { throw SMBBrowserFailure.busy }
-            guard selection.connection == id, selection.snapshot == current.snapshot,
+            guard snapshot.state == .complete, snapshot == current.snapshot,
                   current.directoryRejection == nil else { throw RemoteFolderSizeFailure.stale }
-            queuedFolderSize = (selection, continuation)
-        } } catch { continuation.resume(throwing: error) }
+            queuedIdleMetadata = work
+        } } catch { work.fail(error) }
     }
     func page(offset: Int64, sort: SMBDirectorySort, descending: Bool, find: SMBDirectoryFindResult?, continuation: CheckedContinuation<SMBDirectoryPage, Error>) {
         do { try lock.withLock {
             guard stopAt == nil, result == nil else { throw SMBBrowserFailure.stopped }
             guard queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil, queuedDownload == nil, activeDownload == nil,
                   queuedBatch == nil, activeBatch == nil, queuedFolder == nil, activeFolder == nil,
-                  queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy else { throw SMBBrowserFailure.busy }
+                  queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy else { throw SMBBrowserFailure.busy }
             guard let snapshot = current.snapshot, current.directoryRejection == nil else { throw SMBBrowserFailure.unavailable }
             queuedPage = (try SMBDirectoryPageRequest(snapshot: snapshot, offset: offset, sort: sort, descending: descending, find: find), continuation)
         } } catch { continuation.resume(throwing: error) }
@@ -606,7 +668,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
             }
             guard queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
-                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy,
+                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy,
                   current.idle, current.directoryRejection == nil,
                   current.snapshot == attempt.selection.snapshot, attempt.selection.connection == id else { throw SMBBrowserFailure.busy }
             guard attempt.admit() else { throw SMBBrowserFailure.stopped }
@@ -636,7 +698,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
             guard !control.cancelled, attempts.count == plan.items.count, queuedNavigation == nil, navigation == nil,
                   queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil, queuedDownload == nil, activeDownload == nil,
                   queuedBatch == nil, activeBatch == nil, queuedFolder == nil, activeFolder == nil,
-                  queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy,
+                  queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy,
                   current.idle, current.directoryRejection == nil,
                   current.snapshot == plan.snapshot, plan.connection == id else { throw SMBBrowserFailure.busy }
             queuedBatch = .init(plan: plan, attempts: attempts, control: control, progress: progress,
@@ -665,7 +727,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
             guard mode.allowsFolderDownload, stopAt == nil, result == nil, current.failure == nil else { throw SMBBrowserFailure.unavailable }
             guard queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
-                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy,
+                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy,
                   current.idle, current.directoryRejection == nil, current.snapshot == attempt.selection.snapshot,
                   attempt.selection.connection == id else { throw SMBBrowserFailure.busy }
             guard attempt.admit() else { throw SMBBrowserFailure.stopped }
@@ -702,7 +764,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
                   policy == .encrypted else { throw SMBBrowserFailure.unavailable }
             guard queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
-                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy,
+                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy,
                   current.idle, current.directoryRejection == nil,
                   current.snapshot == attempt.request.snapshot, attempt.request.connection == id else { throw SMBBrowserFailure.busy }
             guard attempt.admit() else { throw SMBBrowserFailure.stopped }
@@ -719,7 +781,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
                   policy == .encrypted else { throw SMBBrowserFailure.unavailable }
             guard queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
-                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy,
+                  queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil, !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy,
                   current.idle, current.directoryRejection == nil,
                   current.snapshot == attempt.request.snapshot, attempt.request.connection == id else { throw SMBBrowserFailure.busy }
             guard attempt.admit() else { throw SMBBrowserFailure.stopped }
@@ -737,7 +799,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
             guard queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
                   queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil,
-                  !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy, current.idle, current.directoryRejection == nil,
+                  !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy, current.idle, current.directoryRejection == nil,
                   current.snapshot == attempt.request.snapshot, attempt.request.connection == id else { throw SMBBrowserFailure.busy }
             guard attempt.admit() else { throw SMBActionFailure.stopped }
             queuedAction = (attempt, continuation)
@@ -754,7 +816,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
             guard queuedNavigation == nil, navigation == nil, queuedPage == nil, pendingPage == nil, queuedFind == nil, pendingFind == nil,
                   queuedDownload == nil, activeDownload == nil, queuedBatch == nil, activeBatch == nil,
                   queuedFolder == nil, activeFolder == nil, queuedUpload == nil, activeUpload == nil,
-                  !folderUploadBusy, !actionBusy, !editBusy, !folderSizeBusy, current.idle,
+                  !folderUploadBusy, !actionBusy, !editBusy, !idleMetadataBusy, current.idle,
                   (attempt.request.sourceToken != nil || current.directoryRejection == nil),
                   queuedEditSourceReleases.isEmpty, pendingEditSourceRelease == nil,
                   (attempt.request.sourceToken == nil && current.snapshot == attempt.request.selection.snapshot
@@ -786,7 +848,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
         catch { stop(error as? SMBBrowserFailure ?? .unavailable); lock.withLock { if descriptor >= 0, !helloSent { _ = shutdown(descriptor, SHUT_WR) } } }
         while child > 0, status == nil || !eof {
             let now = ProcessInfo.processInfo.systemUptime
-            if let began = lock.withLock({ folderSizeBegan }), now - began > 105 { stop(.deadline) }
+            if let deadline = lock.withLock({ idleMetadataDeadline }), now > deadline { stop(.deadline) }
             if let at = lock.withLock({ stopAt }) {
                 if now - at > 3, status == nil, !contained { contained = true; _ = kill(child, SIGTERM) }
                 if now - at > 5, status == nil { _ = kill(child, SIGKILL) }
@@ -804,9 +866,9 @@ final class SMBBrowserOwner: @unchecked Sendable {
         let actualDrain = child == 0 || status != nil && eof
         let cleanDrain = decoder.closed && status == 0 && !contained && (mode == .metadata ? buffer.isEmpty : frames.isEmpty)
         let abandoned = lock.withLock {
-            let values = (queuedNavigation, navigation, queuedPage, pendingPage, queuedFind, pendingFind, queuedFolderSize, pendingFolderSize)
+            let values = (queuedNavigation, navigation, queuedPage, pendingPage, queuedFind, pendingFind, queuedIdleMetadata, pendingIdleMetadata)
             queuedNavigation = nil; navigation = nil; queuedPage = nil; pendingPage = nil; queuedFind = nil; pendingFind = nil
-            queuedFolderSize = nil; pendingFolderSize = nil; folderSizeBegan = nil
+            queuedIdleMetadata = nil; pendingIdleMetadata = nil; idleMetadataDeadline = nil
             if stopAt == nil { stopAt = ProcessInfo.processInfo.systemUptime; problem = .unavailable }
             if descriptor >= 0 { Darwin.close(descriptor); descriptor = -1 }
             return values
@@ -891,32 +953,42 @@ final class SMBBrowserOwner: @unchecked Sendable {
         abandoned.0?.1.resume(throwing: failure); abandoned.1?.1.resume(throwing: failure)
         abandoned.2?.1.resume(throwing: failure); abandoned.3?.resume(throwing: failure)
         abandoned.4?.1.resume(throwing: failure); abandoned.5?.resume(throwing: failure)
-        abandoned.6?.1.resume(throwing: RemoteFolderSizeFailure.connectionLost)
-        abandoned.7?.resume(throwing: RemoteFolderSizeFailure.connectionLost)
+        abandoned.6?.fail(RemoteFolderSizeFailure.connectionLost)
+        abandoned.7?.fail(RemoteFolderSizeFailure.connectionLost)
         publish(snapshot: latest.snapshot, idle: true); events.continuation.finish()
         let waiting = lock.withLock { result = outcome; let values = waiters; waiters = []; return values }
         waiting.forEach { $0.resume(returning: outcome) }
     }
+    private func takePendingIdleMetadata() -> IdleMetadataWork? {
+        lock.withLock {
+            let work = pendingIdleMetadata
+            pendingIdleMetadata = nil
+            idleMetadataDeadline = nil
+            return work
+        }
+    }
+
     private func sendQueued() throws {
         guard lock.withLock({ stopAt == nil }) else { return }
-        // One folder summary owns the wire until its acknowledged terminal.
+        // One metadata query owns the wire until its acknowledged terminal.
         // Keep newer navigation queued rather than interrupting that cleanup.
-        if lock.withLock({ pendingFolderSize != nil }) { return }
+        if lock.withLock({ pendingIdleMetadata != nil }) { return }
         if lock.withLock({ pendingEditSourceRelease != nil }) { return }
-        let size = lock.withLock { () -> (SMBFolderSizeSelection, CheckedContinuation<RemoteFolderSizeSummary, Error>)? in
-            guard let queuedFolderSize else { return nil }
-            self.queuedFolderSize = nil; pendingFolderSize = queuedFolderSize.1
-            folderSizeBegan = ProcessInfo.processInfo.systemUptime; return queuedFolderSize
+        let metadata = lock.withLock { () -> IdleMetadataWork? in
+            guard let queuedIdleMetadata else { return nil }
+            self.queuedIdleMetadata = nil; pendingIdleMetadata = queuedIdleMetadata
+            idleMetadataDeadline = ProcessInfo.processInfo.systemUptime + queuedIdleMetadata.deadline
+            return queuedIdleMetadata
         }
-        if let size {
+        if let metadata {
             do {
-                let command = try decoder.request(size.0)
+                let command = try metadata.command(using: &decoder)
                 publish(snapshot: latest.snapshot, idle: false)
                 try write(command)
             }
             catch {
-                lock.withLock { pendingFolderSize = nil; folderSizeBegan = nil }
-                size.1.resume(throwing: error)
+                _ = takePendingIdleMetadata()
+                metadata.fail(error)
                 if !(error is SMBDirectoryFailure) && !(error is RemoteFolderSizeFailure) { throw error }
             }
             return
@@ -1134,6 +1206,7 @@ final class SMBBrowserOwner: @unchecked Sendable {
                 case .download(let event): try consumeDownload(event)
                 case .folder(let event): try consumeFolder(event)
                 case .connected(let encrypted):
+                    lock.withLock { shareCapacityNegotiated = decoder.supportsShareCapacity }
                     publish(snapshot: nil, idle: true, security: encrypted ? .encrypted : .signed)
                     if let ready { self.ready = nil; ready.resume() }
                 case .began(_, let id):
@@ -1151,19 +1224,22 @@ final class SMBBrowserOwner: @unchecked Sendable {
                     if lock.withLock({ stopAt == nil }) { pending?.resume(returning: result) }
                     else { pending?.resume(throwing: SMBBrowserFailure.stopped) }
                 case .folderSize(_, let value):
-                    let pending = lock.withLock {
-                        let value = pendingFolderSize; pendingFolderSize = nil; folderSizeBegan = nil; return value
+                    guard case .folderSize(_, let completion) = takePendingIdleMetadata() else { throw SMBBrowserFailure.invalidOutput }
+                    if lock.withLock({ stopAt == nil }) {
+                        publish(snapshot: latest.snapshot, idle: true); completion.resume(returning: value)
+                    }
+                    else { completion.resume(throwing: RemoteFolderSizeFailure.connectionLost) }
+                case .folderSizeUnavailable(_, let reason):
+                    guard case .folderSize(_, let completion) = takePendingIdleMetadata() else { throw SMBBrowserFailure.invalidOutput }
+                    if lock.withLock({ stopAt == nil }) { publish(snapshot: latest.snapshot, idle: true) }
+                    completion.resume(throwing: reason)
+                case .shareCapacity(let request, let capacity):
+                    guard case .shareCapacity(let expected, _, let completion) = takePendingIdleMetadata(), request == expected else {
+                        throw SMBBrowserFailure.invalidOutput
                     }
                     if lock.withLock({ stopAt == nil }) {
-                        publish(snapshot: latest.snapshot, idle: true); pending?.resume(returning: value)
-                    }
-                    else { pending?.resume(throwing: RemoteFolderSizeFailure.connectionLost) }
-                case .folderSizeUnavailable(_, let reason):
-                    let pending = lock.withLock {
-                        let value = pendingFolderSize; pendingFolderSize = nil; folderSizeBegan = nil; return value
-                    }
-                    if lock.withLock({ stopAt == nil }) { publish(snapshot: latest.snapshot, idle: true) }
-                    pending?.resume(throwing: reason)
+                        publish(snapshot: latest.snapshot, idle: true); completion.resume(returning: capacity)
+                    } else { completion.resume(throwing: SMBBrowserFailure.stopped) }
                 case .stale:
                     let pending = lock.withLock { let value = (pendingPage, pendingFind); pendingPage = nil; pendingFind = nil; return value }
                     pending.0?.resume(throwing: SMBDirectoryFailure.stale)

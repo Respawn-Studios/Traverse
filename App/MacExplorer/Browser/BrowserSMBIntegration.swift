@@ -30,7 +30,7 @@ import ExplorerCore
     }
     func loadSMBLocation(_ value: SMBBrowserLocation, refresh: Bool = false) {
         guard isViewLoaded else { return }
-        overlay.isHidden = true; loadingIndicator.stopAnimation(nil)
+        overlay.isHidden = true; loadingIndicator.show(false)
         if let owner = smbTabs[activeID], owner.connectionID == value.connectionID {
             for view in smbHost.subviews where view !== owner.rows { view.removeFromSuperview() }
             if owner.rows.superview !== smbHost { owner.rows.removeFromSuperview(); pin(owner.rows, inside: smbHost) }
@@ -69,7 +69,7 @@ import ExplorerCore
         guard isSMBLocation else { return }
         overlay.isHidden = true
         if smbTabs[activeID] == nil, tabs[activeIndex].connectionBookmark?.kind == .smbServer {
-            loadingIndicator.stopAnimation(nil); status.stringValue = smbClosedUploadNotices[activeID]?.message ?? "Saved SMB location · Not connected"
+            loadingIndicator.show(false); status.stringValue = smbClosedUploadNotices[activeID]?.message ?? "Saved SMB location · Not connected"
             status.toolTip = smbClosedUploadNotices[activeID]?.message
                 ?? "Open this saved server to connect. Saved layouts do not reconnect or resume transfers automatically."
             validateNavigationButtons(); return
@@ -77,14 +77,14 @@ import ExplorerCore
         if let rows = smbTabs[activeID]?.rows, rows.cache.retainedCount > 0 || rows.cache.snapshot?.state == .complete && rows.cache.snapshot?.count == 0 { updateCanvasTransition() }
         if update?.directoryRejection != nil { updateCanvasTransition() }
         if let owner = smbTabs[activeID], owner.isClosing {
-            loadingIndicator.stopAnimation(nil)
+            loadingIndicator.show(false)
             status.stringValue = owner.operationNotice?.footerMessage(isIdle: false, connectionHasProblem: true)
                 ?? (owner.drain == nil ? "Closing SMB connection…" : "SMB closure needs attention")
             status.toolTip = status.stringValue
             validateNavigationButtons(); return
         }
-        if update?.snapshot?.state == .loading, update?.idle == false, update?.failure == nil { loadingIndicator.startAnimation(nil) }
-        else { loadingIndicator.stopAnimation(nil) }
+        loadingIndicator.show(update?.snapshot?.state == .loading && update?.idle == false && update?.failure == nil,
+                              delayingFor: sessionID)
         let state: String
         if let failure = update?.failure {
             state = switch failure {

@@ -99,6 +99,7 @@ extension BrowserViewController {
         alert.informativeText = "This action can initialize history, import older records, update its format or repair an interrupted history transaction. Existing files and recovery backups are preserved. Review will then show any interrupted file operations for your attention."
         alert.addButton(withTitle: "Prepare History"); alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = alert.buttons.last
+        coordinator.isPreparingOperationHistory = true
         coordinator.copyPreviewTask = Task { [weak self] in
             let waiting = coordinator.watchCopyPreviewDelay(owner: owner, settings: settings)
             defer { waiting.cancel() }
@@ -107,14 +108,16 @@ extension BrowserViewController {
             coordinator.setCopyPreviewAwaitingChoice(true, owner: owner)
             let accepted = (try? await prompt.present(alert, in: host)) == .alertFirstButtonReturn
             coordinator.setCopyPreviewAwaitingChoice(false, owner: owner)
-            if accepted {
+            if accepted && !Task.isCancelled {
+                settings.recoveryMaintenanceStatus = "Preparing operation history…"
                 do {
                     let inspection = try await engine.recoveryRecords()
                     settings.recoveryMaintenanceStatus = inspection.refusedEntries.isEmpty
                         ? "History is prepared. Open Recovery Review to inspect existing jobs."
                         : "Some history entries remain unavailable. Existing evidence was preserved."
                 } catch { settings.recoveryMaintenanceStatus = "History preparation could not finish. Inspect its current status before retrying." }
-            }
+            } else { settings.recoveryMaintenanceStatus = "History preparation was cancelled." }
+            coordinator.isPreparingOperationHistory = false
             coordinator.finishCopyPreview(owner: owner); coordinator.copyPreviewTask = nil
             self?.inspectOperationRecovery()
         }
@@ -127,6 +130,10 @@ extension ApplicationOperationCoordinator {
         guard !attemptedCopyPreviewRestore else { return }
         attemptedCopyPreviewRestore = true
         guard settings.groupedCopyPreview else { return }
+        guard engine.copyPreviewAvailability == .available else {
+            settings.leaveCopyPreviewOffForSession("")
+            return
+        }
         guard let receipt = settings.copyPreviewReceipt, settings.copyPreviewDisclosureAccepted else {
             settings.leaveCopyPreviewOffForSession("Preview needs explicit enabling in Operations settings. History was not changed.")
             return

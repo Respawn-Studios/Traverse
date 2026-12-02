@@ -49,6 +49,54 @@ fn canonical(id:u32,path:&[u8])->Vec<u8>{
     let mut b=head(104,id);word(&mut b,1);text(&mut b,path);text(&mut b,b"");word(&mut b,0);b
 }
 
+#[tokio::test(flavor="current_thread")]
+async fn path_space_reads_one_exact_directory_and_discards_a_changed_observation() {
+    for changed in [false, true] {
+        let (mut reader, mut server, live) = pair(Duration::from_secs(1));
+        let task = tokio::spawn(async move {
+            request(&mut server, 1).await;
+            let mut version = vec![2, 0, 0, 0, 3];
+            text(&mut version, b"statvfs@openssh.com");
+            text(&mut version, b"2");
+            send(&mut server, &version).await;
+            let id = request(&mut server, 16).await;
+            send(&mut server, &canonical(id, b"/checked")).await;
+            fn directory_attributes(id: u32, modified: u32) -> Vec<u8> {
+                let mut result = head(105, id);
+                for value in [12, 0o040755, 0, modified] {
+                    word(&mut result, value);
+                }
+                result
+            }
+            let id = request(&mut server, 7).await;
+            send(&mut server, &directory_attributes(id, 8)).await;
+            let length = server.read_u32().await.unwrap() as usize;
+            let expected = wire::encode_path_space(3, b"/checked").unwrap();
+            assert_eq!(length, expected.len());
+            let mut query = vec![0; length];
+            server.read_exact(&mut query).await.unwrap();
+            assert_eq!(query, expected);
+            let mut reply = head(201, 3);
+            for value in [512u64, 4096, 100, 60, 40, 0, 0, 0, 0, 0, 255] {
+                reply.extend(value.to_be_bytes());
+            }
+            send(&mut server, &reply).await;
+            let id = request(&mut server, 7).await;
+            send(&mut server, &directory_attributes(id, if changed { 9 } else { 8 })).await;
+            if !changed {
+                let id = request(&mut server, 16).await;
+                send(&mut server, &canonical(id, b"/checked")).await;
+            }
+        });
+        reader.initialize().await.unwrap();
+        let space = reader.path_space("/checked").await.unwrap();
+        assert_eq!(space.map(|value| value.available_bytes), if changed { None } else { Some(163_840) });
+        reader.stop();
+        task.await.unwrap();
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[cfg(feature="remote-action-qualification")]
 async fn action_request(s:&mut DuplexStream,kind:u8)->(u32,Vec<u8>){
     let length=s.read_u32().await.unwrap()as usize;let mut body=vec![0;length];

@@ -17,7 +17,7 @@ final class BrowserAddressLayout {
 
     init(browser: BrowserViewController, addressRow: NSStackView, pathArea: AddressSurfaceView) {
         self.browser = browser; self.addressRow = addressRow; self.pathArea = pathArea
-        bottomSurface = NavigationGlassSurface(contentView: bottomRow)
+        bottomSurface = NavigationGlassSurface(contentView: bottomRow, embedsContentInGlass: false)
         bottomRow.edgeInsets = .init(top: 3, left: 8, bottom: 3, right: 8)
         bottomRow.heightAnchor.constraint(equalToConstant: Self.bottomRowHeight).interfaceScaled.isActive = true
         tabRow.heightAnchor.constraint(equalToConstant: 36).interfaceScaled.isActive = true

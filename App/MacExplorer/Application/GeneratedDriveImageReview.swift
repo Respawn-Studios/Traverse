@@ -172,7 +172,7 @@ enum GeneratedDriveImageReview {
               selected.phase == .warm, signedFormatTarget == nil,
               signedFormatClaimedOwner == nil,
               receipt.version == 3, receipt.jobID.uuidString == selected.caseID,
-              target.deviceKind == .diskImage, target.isInternal == false,
+              target.deviceKind == .diskImage, target.isInternal != true,
               target.volumeUUID == addedID,
               target.volumeUUID != nil, target.mediaID != nil,
               target.mediaID != receipt.originalMediaID, target.group == receipt.outerMediaID,

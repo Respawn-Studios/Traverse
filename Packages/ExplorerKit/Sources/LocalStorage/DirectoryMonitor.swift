@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import ExplorerCore
+import FileOperations
 import Foundation
 
 public enum DirectoryMonitorEvent: Sendable {
@@ -29,7 +30,21 @@ public final class DirectoryMonitor: @unchecked Sendable {
     /// Retains access until the actual open/close worker and cancellation handler finish.
     public func observe(_ directory: URL, retaining lifetime: (any Sendable)? = nil,
                         onEvent: @escaping @Sendable (DirectoryMonitorEvent) -> Void) -> DirectoryObservation {
-        let state = DirectoryObservationState(directory: directory, events: events, lifetime: lifetime,
+        observe(directory, requiringNativeTrash: false, retaining: lifetime, onEvent: onEvent)
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeHomeTrash(onEvent: @escaping @Sendable (DirectoryMonitorEvent) -> Void) -> DirectoryObservation {
+        observeNativeTrash(at: .trashDirectory, onEvent: onEvent)
+    }
+
+    func observeNativeTrash(at directory: URL, onEvent: @escaping @Sendable (DirectoryMonitorEvent) -> Void) -> DirectoryObservation {
+        observe(directory, requiringNativeTrash: true, retaining: nil, onEvent: onEvent)
+    }
+
+    private func observe(_ directory: URL, requiringNativeTrash: Bool, retaining lifetime: (any Sendable)?,
+                         onEvent: @escaping @Sendable (DirectoryMonitorEvent) -> Void) -> DirectoryObservation {
+        let state = DirectoryObservationState(directory: directory, requiringNativeTrash: requiringNativeTrash, events: events, lifetime: lifetime,
                                               activityGate: activityGate, callback: onEvent)
         let observation = DirectoryObservation(state: state)
         starts.addOperation { state.start() }
@@ -53,6 +68,7 @@ public final class DirectoryObservation: @unchecked Sendable {
 private final class DirectoryObservationState: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let directory: URL
+    private let requiresNativeTrash: Bool
     private let events: DispatchQueue
     private var lifetime: (any Sendable)?
     private let activityGate: FileActivityGate?
@@ -66,9 +82,10 @@ private final class DirectoryObservationState: @unchecked Sendable {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var startWaiters: [CheckedContinuation<Bool, Never>] = []
 
-    init(directory: URL, events: DispatchQueue, lifetime: (any Sendable)?, activityGate: FileActivityGate?,
+    init(directory: URL, requiringNativeTrash: Bool, events: DispatchQueue, lifetime: (any Sendable)?, activityGate: FileActivityGate?,
          callback: @escaping @Sendable (DirectoryMonitorEvent) -> Void) {
         self.directory = directory
+        requiresNativeTrash = requiringNativeTrash
         self.events = events
         self.lifetime = lifetime
         self.activityGate = activityGate
@@ -84,10 +101,18 @@ private final class DirectoryObservationState: @unchecked Sendable {
         catch { fail(.busy); return }
         guard directory.isFileURL else { fail(.unavailable); return }
         // O_DIRECTORY and NONBLOCK avoid opening a FIFO as a blocking data stream.
-        let fd = directory.withUnsafeFileSystemRepresentation {
-            $0.map { Darwin.open($0, O_EVTONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC) } ?? -1
+        let fd: Int32
+        let openError: Int32
+        do {
+            (fd, openError) = try openDirectory()
+        } catch let failure as LocalStorageError {
+            fail(failure)
+            return
+        } catch {
+            fail(.unavailable)
+            return
         }
-        guard fd >= 0 else { fail(monitorError(errno)); return }
+        guard fd >= 0 else { fail(monitorError(openError)); return }
         var metadata = stat()
         guard fstat(fd, &metadata) == 0 else {
             let error = monitorError(errno)
@@ -114,6 +139,27 @@ private final class DirectoryObservationState: @unchecked Sendable {
         startWaiters.removeAll()
         lock.unlock()
         for continuation in continuations { continuation.resume(returning: true) }
+    }
+
+    private func openDirectory() throws -> (Int32, Int32) {
+        if requiresNativeTrash {
+            var descriptor: Int32 = -1
+            do {
+                return try withNativeTrashObservation(at: directory, check: {}) { root in
+                    descriptor = fcntl(root.fd, F_DUPFD_CLOEXEC, 0)
+                    return (descriptor, errno)
+                }
+            } catch {
+                if descriptor >= 0 { close(descriptor) }
+                throw error
+            }
+        }
+        return try withoutMaterialization {
+            let descriptor = directory.withUnsafeFileSystemRepresentation {
+                $0.map { Darwin.open($0, O_EVTONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC) } ?? -1
+            }
+            return (descriptor, errno)
+        }
     }
 
     private func receive() {
@@ -190,6 +236,7 @@ private func monitorError(_ code: Int32) -> LocalStorageError {
     case EACCES, EPERM: .accessDenied
     case ENOENT: .notFound
     case ENOTDIR: .notDirectory
+    case EDEADLK: .onlineOnly
     default: .unavailable
     }
 }

@@ -85,6 +85,25 @@ overwrite, retire a source or roll back uncertain work. Known retained locations
 and uncertain locations have different meanings. Permanent deletion and removal
 of retained recovery data require their own explicit supported flow.
 
+The local-user edition can use app-private staging for ordinary Copy, Move,
+Replace, New Folder, New Folder with Selection, New File, text Save As, archive
+Create and Update Original, new disk images, and eligible downloads and archive
+extraction. The output must be on the same local APFS volume as its operation
+state. Grouping stays adjacent when the destination has inherited folder
+permissions that the private stage cannot reproduce.
+When private staging is unavailable,
+the operation uses the existing staging location on its own volume. Existing
+history keeps its original recorded paths. A verified destination refusal before
+publication appears in the transfer result while independent items continue.
+
+For a mounted external APFS volume with ownership enabled, **Drives →
+Private Copy Storage** sets up one private location on that volume. A transfer
+can use it for one folder or a selection of regular files copied into unused
+names in the same destination folder. Mixed selections and transfers with an
+existing-name conflict follow the usual staging rules. Traverse stops an eligible copy if the
+configured location has changed or is unavailable. Undo checks the original
+recorded drive and staging location before returning the copy there.
+
 Access preparation is separate from execution. An Undo command may first acquire
 folder authority; completion checks must wait for both preparation and the actual
 worker. Keep leases alive through the operation, reject stale chooser responses,

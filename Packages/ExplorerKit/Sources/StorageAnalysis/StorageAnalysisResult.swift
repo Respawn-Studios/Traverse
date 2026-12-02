@@ -25,6 +25,9 @@ public final class StorageAnalysisResult: @unchecked Sendable {
     public let id: UUID
     public let refreshCheckpoint: AnalysisRefreshCheckpoint?
     public let refreshFallbackReason: String?
+    /// The exact catalog used by this live Refresh. Reopening a retained
+    /// result does not grant access to the earlier generation or its delta.
+    @_spi(ApplicationOwnership) public let refreshBaselineID: UUID?
     public let scanElapsed: TimeInterval?
     private let files: AnalysisStoreFiles
     private let workerURL: URL
@@ -40,6 +43,17 @@ public final class StorageAnalysisResult: @unchecked Sendable {
     /// synthetic source-root row. This does not grant filesystem access.
     public var maximumStoredHierarchyDepth: Int { policyBinding.maximumStoredHierarchyDepth }
     var largestFilesRevision: Int? { policyBinding.largestFilesRevision }
+    @_spi(ApplicationOwnership)
+    public var supportsExpandedLargestFiles: Bool { policyBinding.supportsExpandedLargestFiles }
+    public var supportsFolderLargestFiles: Bool { policyBinding.supportsFolderLargestFiles }
+    public var supportsLargestFilesByExtension: Bool { policyBinding.supportsLargestFilesByExtension }
+    @_spi(ApplicationOwnership)
+    public var supportsCombinedLargestFilters: Bool { policyBinding.supportsCombinedLargestFilters }
+    @_spi(ApplicationOwnership) public var supportsExtensionBreakdown: Bool { policyBinding.supportsExtensionBreakdown }
+    @_spi(ApplicationOwnership) public var supportsLargestDirectFolders: Bool { policyBinding.supportsLargestDirectFolders }
+    @_spi(ApplicationOwnership) public var supportsLargestFolderTypeFilter: Bool { policyBinding.supportsLargestFolderTypeFilter }
+    @_spi(ApplicationOwnership) public var supportsLargestFolderExtensionFilter: Bool { policyBinding.supportsLargestFolderExtensionFilter }
+    @_spi(ApplicationOwnership) public var supportsTopLevelFolderExtensionFilter: Bool { policyBinding.supportsTopLevelFolderExtensionFilter }
     var isStartupPairForQueries: Bool { policyBinding.isStartupPair }
     var maximumPathComponentsForQueries: Int { policyBinding.maximumPathComponents }
     private let scopeIsCurrent: @Sendable () -> Bool
@@ -110,20 +124,34 @@ public final class StorageAnalysisResult: @unchecked Sendable {
             if immediate { continuation.resume() }
         }
     }
-    private struct Cache {
+    private struct CacheKey: Equatable {
         let mode: String
         let parent: UInt64, cursor: UInt64
         let facet: Int
+        let filterKey: UInt64?
+        let fileExtension: AnalysisFileExtension?
+        let filename: Data?
+        let rankMinimum: UInt64?
+        let rankSizeBand: AnalysisFileSizeBand?
+    }
+    private struct Cache {
+        let key: CacheKey
         let frames: [Data]
+        let byteCount: Int
     }
     // Queue-confined; two pages /512 wrappers, below4 MiB including allowance
     // for Swift object overhead. Eviction happens before adding a third page.
     private var pages: [Cache] = []
+    // Four completed rankings, at most 2 MiB of wire data. Navigating charts
+    // and switching size metrics cannot evict the folder browser's pages.
+    private var fileRankings: [Cache] = []
+    private static let rankingCacheByteLimit = 2 << 20
 
-    init(id: UUID, files: AnalysisStoreFiles, workerURL: URL, activityGate: FileActivityGate, rowOrder: StoredAnalysisRowOrder = .ordinal, policyBinding: AnalysisPolicyBinding = .standard, locationSources: AnalysisLocationSourceScope? = nil, scopeIsCurrent: @escaping @Sendable () -> Bool = { true }, retainingAccess: (any Sendable)? = nil, refreshCheckpoint: AnalysisRefreshCheckpoint? = nil, refreshFallbackReason: String? = nil, scanElapsed: TimeInterval? = nil) {
+    init(id: UUID, files: AnalysisStoreFiles, workerURL: URL, activityGate: FileActivityGate, rowOrder: StoredAnalysisRowOrder = .ordinal, policyBinding: AnalysisPolicyBinding = .standard, locationSources: AnalysisLocationSourceScope? = nil, scopeIsCurrent: @escaping @Sendable () -> Bool = { true }, retainingAccess: (any Sendable)? = nil, refreshCheckpoint: AnalysisRefreshCheckpoint? = nil, refreshFallbackReason: String? = nil, refreshBaselineID: UUID? = nil, scanElapsed: TimeInterval? = nil) {
         self.id = id; self.files = files; self.workerURL = workerURL; self.activityGate = activityGate
         self.refreshCheckpoint = refreshCheckpoint
         self.refreshFallbackReason = refreshFallbackReason ?? refreshCheckpoint?.fallbackReason
+        self.refreshBaselineID = refreshBaselineID
         self.scanElapsed = scanElapsed
         self.rowOrder = rowOrder; self.policyBinding = policyBinding; self.scopeIsCurrent = scopeIsCurrent
         self.locationSources = locationSources; self.retainedAccess = retainingAccess
@@ -393,8 +421,38 @@ public final class StorageAnalysisResult: @unchecked Sendable {
 
     private struct Frames: @unchecked Sendable { let values: [[String: Any]] }
     func query(_ mode: String, parent: UInt64 = 0, cursor: UInt64 = 0, facet: Int = 0, filterKey: UInt64? = nil,
+               fileExtension: AnalysisFileExtension? = nil, filenameQuery: AnalysisFilenameQuery? = nil, rankMinimum: UInt64? = nil,
+               rankSizeBand: AnalysisFileSizeBand? = nil,
                verifyUnchangedForQualification: Bool = false, retainingAccess lifetime: (any Sendable)? = nil,
                onFrames: (@Sendable ([[String: Any]], ScannerProcessControl) throws -> Void)? = nil) async throws -> [[String: Any]] {
+        let usesFilenameInput = ScannerWorkerProcess.usesFilenameInput(mode)
+        let combinesFilenameInput = ScannerWorkerProcess.combinesFilenameInput(mode)
+        let sizeBreakdown = ScannerWorkerProcess.isSizeBreakdown(mode)
+        let fileRanking = mode == "largest-files" || mode == ScannerWorkerProcess.directRankingMode
+        let minimumSizeRanking = mode == ScannerWorkerProcess.minimumSizeRankingMode
+            || mode == ScannerWorkerProcess.directMinimumSizeRankingMode
+        let isLargest = fileRanking || usesFilenameInput && !sizeBreakdown || minimumSizeRanking
+        let folderExtensionRanking = mode == ScannerWorkerProcess.folderExtensionRankingMode
+        let folderExtensionBreakdown = mode == ScannerWorkerProcess.folderExtensionBreakdownMode
+        let isDirectFolderRanking = folderExtensionRanking || mode == ScannerWorkerProcess.directFolderRankingMode
+            || mode == ScannerWorkerProcess.folderTypeRankingMode
+        let isExpanded = isLargest && cursor == UInt64(StoredLargestFiles.expandedLimit)
+        let isExpandedFolderRanking = isDirectFolderRanking && cursor == UInt64(StoredLargestDirectFolders.expandedLimit)
+        guard fileExtension == nil || ((fileRanking || combinesFilenameInput || folderExtensionRanking || folderExtensionBreakdown
+                                        || sizeBreakdown) && filterKey == nil),
+              !folderExtensionRanking || (supportsLargestFolderExtensionFilter && fileExtension != nil),
+              !folderExtensionBreakdown || (supportsTopLevelFolderExtensionFilter && fileExtension != nil),
+              usesFilenameInput == (filenameQuery != nil),
+              !usesFilenameInput || sizeBreakdown || combinesFilenameInput == (fileExtension != nil || filterKey != nil),
+              !combinesFilenameInput || supportsCombinedLargestFilters,
+              rankSizeBand == nil || isLargest && supportsFolderFileTypes,
+              rankMinimum.map({ supportsLargestFilesByMinimumSize && (1...UInt64(Int64.max)).contains($0)
+                  && (usesFilenameInput || sizeBreakdown || fileRanking && (filterKey != nil || fileExtension != nil)) }) != false,
+              !minimumSizeRanking || (supportsLargestFilesByMinimumSize && fileExtension == nil
+                  && filterKey.map { (1...UInt64(Int64.max)).contains($0) } == true),
+              !isLargest || cursor == 0 || isExpanded && supportsExpandedLargestFiles else {
+            throw StorageScanFailure.invalidOutput
+        }
         let control = ScannerProcessControl()
         guard admission.withLock({ if permanentlyClosed || requests >= 2 || readSuspensions > 0 { return false }; requests += 1; controls.append(control); return true }) else { throw StorageScanFailure.busy }
         let result: Frames = try await withTaskCancellationHandler {
@@ -430,7 +488,16 @@ public final class StorageAnalysisResult: @unchecked Sendable {
                         #else
                         guard !verifyUnchangedForQualification else { throw StorageScanFailure.invalidOutput }
                         #endif
-                        if mode == "page" || mode == "sorted-page", let cache = pages.first(where: { $0.mode == mode && $0.parent == parent && $0.cursor == cursor && $0.facet == facet }) {
+                        let isPage = mode == "page" || mode == "sorted-page"
+                        let isRanking = (isLargest || isDirectFolderRanking || sizeBreakdown || ["extension-breakdown-v1", "folder-file-types-v1",
+                            "extension-breakdown-direct-v1", "folder-file-types-direct-v1"].contains(mode))
+                            && onFrames != nil
+                        let cacheKey = CacheKey(mode: mode, parent: parent, cursor: cursor, facet: facet, filterKey: filterKey,
+                            fileExtension: fileExtension, filename: filenameQuery.map { Data($0.value.utf8) }, rankMinimum: rankMinimum,
+                            rankSizeBand: rankSizeBand)
+                        if !verifyUnchangedForQualification, isPage || isRanking,
+                           let index = (isRanking ? fileRankings : pages).firstIndex(where: { $0.key == cacheKey }) {
+                            let cache = isRanking ? fileRankings[index] : pages[index]
                             let decoded = try cache.frames.map { data -> [String: Any] in
                                 guard let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw StorageScanFailure.invalidOutput }
                                 return frame
@@ -439,20 +506,35 @@ public final class StorageAnalysisResult: @unchecked Sendable {
                             guard !control.cancelled else { throw CancellationError() }
                             try onFrames?(decoded, control)
                             guard !control.cancelled else { throw CancellationError() }
+                            if isRanking {
+                                fileRankings.remove(at: index)
+                                fileRankings.append(cache)
+                            }
                             outcome = .success(Frames(values: decoded)); return
                         }
                         #if DEBUG
                         admission.withLock { queryWorkerLaunches += 1 }
                         #endif
-                        let pipes = try ScannerWorkerProcess.launch(workerURL: workerURL, descriptors: files.descriptors,
-                            arguments: ["--read-result", files.path.path, "--result-quota", String(files.quota),
-                                "--session", id.uuidString, "--query", mode, "--parent", String(parent),
-                                "--after", String(cursor), "--facet", String(facet)] + (filterKey.map { ["--filter-key", String($0)] } ?? []) + policyBinding.arguments, control: control)
+                        let filter = filterKey.map { ["--filter-key", String($0)] }
+                            ?? fileExtension.map { ["--file-extension", $0.value] } ?? []
+                        let minimum = rankMinimum.map { ["--rank-minimum", String($0)] } ?? []
+                        let band = rankSizeBand.map { ["--rank-size-band", String($0.rawValue)] } ?? []
+                        let arguments = ["--read-result", files.path.path, "--result-quota", String(files.quota),
+                            "--session", id.uuidString, "--query", mode, "--parent", String(parent),
+                            "--after", String(cursor), "--facet", String(facet)] + filter + minimum + band + policyBinding.arguments
+                        let pipes = try ScannerWorkerProcess.withFilenameInput(filenameQuery) { queryDescriptors in
+                            try ScannerWorkerProcess.launch(workerURL: workerURL, descriptors: files.descriptors + queryDescriptors,
+                                arguments: arguments, control: control)
+                        }
                         var frames: [[String: Any]] = [], rawFrames: [Data] = [], bytes = 0
                         var prelude = false
+                        let (byteLimit, frameLimit) = if isExpanded { (2 << 20, 33) }
+                            else if isExpandedFolderRanking { (768 << 10, 14) }
+                            else if isLargest { (512 << 10, 9) }
+                            else { (256 << 10, 5) }
                         let status = try ScannerWorkerProcess.drain(pipes: pipes, control: control, deadline: 15) { data in
                             bytes += data.count
-                            guard bytes <= (mode == "largest-files" ? 512 : 256) << 10, frames.count < (mode == "largest-files" ? 9 : 5),
+                            guard bytes <= byteLimit, frames.count < frameLimit,
                                   let frame = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw StorageScanFailure.invalidOutput }
                             if policyBinding.policyAware && !prelude {
                                 try policyBinding.validateQueryPrelude(frame, session: id); prelude = true; return
@@ -470,9 +552,14 @@ public final class StorageAnalysisResult: @unchecked Sendable {
                         #if DEBUG
                         if let fingerprint, try qualificationFingerprint(control) != fingerprint { throw StorageScanFailure.changed }
                         #endif
-                        if mode == "page" || mode == "sorted-page" {
-                            if pages.count == 2 { pages.removeFirst() }
-                            pages.append(.init(mode: mode, parent: parent, cursor: cursor, facet: facet, frames: rawFrames))
+                        if !verifyUnchangedForQualification, isPage || isRanking {
+                            let cache = Cache(key: cacheKey, frames: rawFrames, byteCount: bytes)
+                            if isRanking {
+                                retainRanking(cache)
+                            } else {
+                                if pages.count == 2 { pages.removeFirst() }
+                                pages.append(cache)
+                            }
                         }
                         outcome = .success(Frames(values: frames))
                     } catch {
@@ -483,6 +570,15 @@ public final class StorageAnalysisResult: @unchecked Sendable {
             }
         } onCancel: { control.cancel() }
         return result.values
+    }
+
+    private func retainRanking(_ cache: Cache) {
+        guard cache.byteCount <= Self.rankingCacheByteLimit else { return }
+        while fileRankings.count >= 4
+            || fileRankings.reduce(cache.byteCount, { $0 + $1.byteCount }) > Self.rankingCacheByteLimit {
+            fileRankings.removeFirst()
+        }
+        fileRankings.append(cache)
     }
 
     #if DEBUG

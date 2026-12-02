@@ -209,7 +209,7 @@ def admitted_build(env: dict[str, str]) -> Path | None:
                 'MAC_EXPLORER_DIRECT_ACCESS_QUALIFICATION'}
     target = Path(env.get('TARGET_BUILD_DIR', '/'))
     if bundle != identifier(tag) or env.get('CONFIGURATION') != 'Release' \
-            or target != case / 'Products/Release' or target.resolve() != target \
+            or target != signed_local_qa.STAGING_PRODUCT or target.resolve() != target \
             or env.get('CONTENTS_FOLDER_PATH') != 'Mac Explorer.app/Contents' \
             or env.get('ARCHS') != ARCHITECTURE.name or env.get('ONLY_ACTIVE_ARCH') != 'YES' \
             or env.get('TRAVERSE_BUILD_ARCH') != ARCHITECTURE.name \

@@ -15,9 +15,20 @@ final class OperationProgressMailbox: Sendable {
 
 @MainActor
 extension BrowserViewController {
+    var operationIndicatorPresentation: OperationProgressPresentation? {
+        operationIndicatorDelay == nil ? displayedOperationPresentation : nil
+    }
+
+    func startOperationPresentation(_ title: String, for request: FileOperationRequest) -> Bool {
+        switch request {
+        case .createFolder, .rename: startOperationPresentation(title, delaysIndicator: true)
+        default: startOperationPresentation(title)
+        }
+    }
+
     @discardableResult
     func startOperationPresentation(_ title: String, preparation: UUID? = nil, diagnosticTrace: UUID? = nil,
-                                    reportsAdmissionFailure: Bool = true) -> Bool {
+                                    reportsAdmissionFailure: Bool = true, delaysIndicator: Bool = false) -> Bool {
         guard operationPresentationID == nil else { return false }
         let token = UUID()
         guard operationCoordinator.begin(owner: token, preparation: preparation ?? operationPreparationID) else {
@@ -44,6 +55,13 @@ extension BrowserViewController {
             }
         }
         operationPresentation = OperationProgressPresentation(phaseTitle: "Preparing", summary: title)
+        if delaysIndicator {
+            operationIndicatorDelay = InterfaceFeedback.schedule(at: .now + InterfaceFeedback.briefDelay) { [weak self] in
+                guard let self, operationPresentationID == token else { return }
+                operationIndicatorDelay = nil
+                updateOperationProgressControls()
+            }
+        }
         updateOperationProgressControls()
         return true
     }
@@ -60,13 +78,14 @@ extension BrowserViewController {
         operationProgressRendersForVerification += 1
         #endif
         let displayed = displayedOperationPresentation
+        let indicator = operationIndicatorPresentation
         let responder = view.window?.firstResponder
         let restoreFocus = displayed == nil && (responder === footerOperationButton || responder === navigationOperationButton
             || responder === workspace?.operationButton || footerOperationButton.ownsHoverResponder(responder)
             || navigationOperationButton.ownsHoverResponder(responder) || workspace?.operationButton.ownsHoverResponder(responder) == true)
-        let active = displayed != nil
-        footerOperationButton.presentation = displayed
-        navigationOperationButton.presentation = displayed
+        let active = indicator != nil
+        footerOperationButton.presentation = indicator
+        navigationOperationButton.presentation = indicator
         let queueAction: (() -> Void)? = operationCoordinator.transfers.canInspect ? { [weak self] in self?.showTransferQueue(nil) } : nil
         for button in [footerOperationButton, navigationOperationButton] {
             button.inspectionIsPinned = !operationDetailsContainer.isHidden
@@ -74,8 +93,11 @@ extension BrowserViewController {
         }
         footerOperationButton.isHidden = !active || settings.operationIndicatorPosition != .statusBar
         navigationOperationButton.isHidden = !active || settings.operationIndicatorPosition != .navigation
-        operationFooterHeight?.constant = InterfaceMetrics.points(active && settings.operationIndicatorPosition == .statusBar ? 40 : 28)
-        if updatesWorkspace { workspace?.updateOperationProgress(from: self) }
+        if let workspace {
+            if updatesWorkspace { workspace.updateOperationProgress(from: self) }
+        } else {
+            updateStatusFooter(showsOperation: !footerOperationButton.isHidden)
+        }
         operationDetails.presentation = displayed
         let displayedQueueID = operationPresentation == nil ? operationCoordinator.transfers.state.active?.id : nil
         let displayedLocalID = operationPresentationID
@@ -86,7 +108,7 @@ extension BrowserViewController {
         }
         operationDetails.onQueue = queueAction
         if !transferQueueDetails.isHidden { transferQueueDetails.motion = settings.motion; transferQueueDetails.update(operationCoordinator.transfers) }
-        if let presentation = operationPresentation, operationPresentationID != nil {
+        if indicator != nil, let presentation = operationPresentation, operationPresentationID != nil {
             operationCoordinator.dock.update(presentation, enabled: settings.showsDockProgress && !isVerificationSession)
         }
         if restoreFocus { (workspace?.activeBrowser ?? self).focusBrowserContent() }
@@ -95,6 +117,10 @@ extension BrowserViewController {
     @objc func showFileOperationDetails(_ sender: Any?) {
         if let owner = workspace?.operationBrowser, owner !== self { owner.showFileOperationDetails(sender); return }
         guard displayedOperationPresentation != nil else { return }
+        if let delay = operationIndicatorDelay {
+            delay.cancel(); operationIndicatorDelay = nil
+            updateOperationProgressControls()
+        }
         footerOperationButton.dismissHoverInspection(); navigationOperationButton.dismissHoverInspection(); workspace?.operationButton.dismissHoverInspection()
         if !operationDetailsContainer.isHidden, !operationDetails.isHidden { operationDetails.onClose?(); return }
         workspace?.browsers.values.filter { $0 !== self }.forEach { $0.operationDetailsContainer.isHidden = true }
@@ -152,6 +178,7 @@ extension BrowserViewController {
             || workspace?.operationButton.ownsHoverResponder(currentResponder) == true
         operationProgressMailbox?.finish()
         operationProgressTask?.cancel()
+        operationIndicatorDelay?.cancel(); operationIndicatorDelay = nil
         operationProgressMailbox = nil; operationProgressTask = nil; operationProgressSink = nil
         if let token = operationPresentationID { operationCoordinator.finish(owner: token) }
         operationPresentationID = nil
@@ -171,14 +198,14 @@ extension BrowserViewController {
             operationDetailsContainer.widthAnchor.constraint(equalToConstant: OperationProgressDetailsView.cardSize.width),
             operationDetailsContainer.heightAnchor.constraint(equalToConstant: OperationProgressDetailsView.cardSize.height),
             operationDetailsContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
-            operationDetailsContainer.bottomAnchor.constraint(equalTo: splitController.view.bottomAnchor, constant: -8)
+            operationDetailsContainer.bottomAnchor.constraint(equalTo: paneContentView.bottomAnchor, constant: -8)
         ])
         pin(operationDetails, inside: operationDetailsContainer)
         pin(transferQueueDetails, inside: operationDetailsContainer)
         transferQueueDetails.isHidden = true
         for button in [footerOperationButton, navigationOperationButton] {
             button.hoverHost = view
-            button.hoverBottomAnchor = splitController.view
+            button.hoverBottomAnchor = paneContentView
             button.onInspect = { [weak self] in self?.showFileOperationDetails(nil) }
             button.isHidden = true
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -216,6 +243,10 @@ extension BrowserViewController {
         transferQueueDetails.onResult = { [weak self] id in
             guard let self else { return }
             self.operationCoordinator.transfers.showResult(id, in: self)
+        }
+        transferQueueDetails.onClearFinished = { [weak self] in
+            guard let self, !self.isBrowserSuspended else { return }
+            self.operationCoordinator.transfers.clearFinishedResults()
         }
     }
 }

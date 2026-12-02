@@ -10,16 +10,24 @@ public struct TARTextEditDocument: Sendable, CustomStringConvertible, CustomDebu
     public var archivePath: String { selection.record.path }
     public var displayName: String { selection.displayName }
     public var isCompressed: Bool { selection.binding.compressed != nil }
+    public var allowsOriginalUpdate: Bool { access == .original }
     public var formatName: String { selection.binding.formatName }
     public var description: String { "<checked TAR text member>" }
     public var debugDescription: String { description }
     internal let selection: TARTextPreviewSelection
     internal let sourceDigest: Data
+    internal enum Access: Equatable, Sendable { case original, xzCopy }
+    internal let access: Access
+    internal var xzCreationSource: TARXZCreationSource {
+        guard selection.binding.usesXZ, selection.record.kind == .file, access == .xzCopy else { return .other }
+        return .singleFileTextReplacement(archive: archiveURL)
+    }
 
-    internal init(selection: TARTextPreviewSelection, bytes: Data) throws {
+    internal init(selection: TARTextPreviewSelection, bytes: Data, access: Access = .original) throws {
         _ = try TARTextPreview.decode(bytes, check: {})
         contents = try TextDocumentValue.original(bytes)
         self.selection = selection
+        self.access = access
         sourceDigest = Data(SHA256.hash(data: bytes))
     }
 }
@@ -65,7 +73,8 @@ public enum TARMemberEditFailure: Error, Equatable, Sendable {
 extension RecoverableFileOperations {
     public func prepareTARMemberTextReplacementOriginal(_ document: TARTextEditDocument,
         contents: TextDocumentValue, observing source: FileOperationSelection) async throws -> ArchiveUpdatePlan {
-        try await prepareArchiveOriginalUpdate(sources: [document.archiveURL], original: document.archiveURL,
+        guard document.allowsOriginalUpdate else { throw TARMemberEditFailure.compressedArchive }
+        return try await prepareArchiveOriginalUpdate(sources: [document.archiveURL], original: document.archiveURL,
             observing: source, authoredFormat: document.selection.binding.authoredFormat) { check in
             try PreparedTARMemberMutation(document, contents: contents, check: check, updatesOriginal: true)
         }
@@ -80,12 +89,12 @@ extension RecoverableFileOperations {
     internal func prepareTARMemberTextReplacementCopy(_ document: TARTextEditDocument,
         contents: TextDocumentValue, outputName: String, observing source: FileOperationSelection,
         hooks: ZIPCreationHooks) async throws -> ArchiveCreationPlan {
-        guard document.selection.binding.authoredFormat.acceptsFilename(outputName) else {
-            throw TARMemberEditFailure.invalidName
-        }
+        let format = document.selection.binding.authoredFormat
+        guard format.acceptsFilename(outputName) else { throw TARMemberEditFailure.invalidName }
+        if format == .strictPortableTARXZ { try requireTARXZCreation(document.xzCreationSource, sources: [document.archiveURL]) }
         return try await prepareArchiveCreation(sources: [document.archiveURL],
             parent: document.archiveURL.deletingLastPathComponent(), name: outputName,
-            observing: source, authoredFormat: document.selection.binding.authoredFormat) { check in
+            observing: source, authoredFormat: format) { check in
             try PreparedTARMemberMutation(document, contents: contents, check: check, hooks: hooks)
         }
     }

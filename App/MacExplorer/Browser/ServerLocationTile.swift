@@ -1,11 +1,13 @@
 import AppKit
 import ExplorerCore
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// A navigation tile, never a local URL or a file-operation source/destination.
 @MainActor final class ServerLocationTile: NSCollectionViewItem, NSGestureRecognizerDelegate {
     enum Source {
         case connected(BrowserConnectedLocation)
         case saved(WorkspaceConnectionBookmark, progress: String?)
+        case cloud(BrowserCloudConnectionTile)
     }
     var onOpen: (() -> Bool)?
     var motion = BrowserMotionPreferences() { didSet {
@@ -57,21 +59,37 @@ import ExplorerCore
         background.addGestureRecognizer(click)
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        WorkspaceReflowAnimation.finish(view)
+    }
+
     func configure(_ source: Source, motion: BrowserMotionPreferences) {
         _ = view; self.source = source; self.motion = motion
-        let title: String, kind: String, status: String, help: String
+        let title: String, detailText: String, help: String
         switch source {
         case .connected(let value):
-            title = value.name; kind = value.id.kind.rawValue; status = value.status; busy = false
+            title = value.name; detailText = value.id.kind.rawValue + " · " + value.status; busy = false
             help = "Open this connection’s existing tab."
         case .saved(let value, let progress):
-            title = value.title; kind = value.isSFTP ? "SFTP" : "SMB"
-            status = progress ?? "Not connected"; busy = progress != nil
+            title = value.title; detailText = (value.isSFTP ? "SFTP" : "SMB") + " · " + (progress ?? "Not connected")
+            busy = progress != nil
             help = busy ? "Connecting. Use the context menu to cancel."
                 : "Connect to this saved server. Traverse asks only for missing sign-in details."
+        case .cloud(let value):
+            title = value.name; detailText = value.detail; busy = false
+            help = switch value.target {
+            case .live: value.syncedDrive == nil ? "Open this connection’s existing tab." : "Open this drive on this Mac."
+            case .savedGoogleDrive: "Open Google Drive with its saved sign-in."
+            case .savedOneDrive: "Open OneDrive with its saved sign-in."
+            case .savedDropbox: "Open Dropbox with its saved sign-in."
+            case .savedWebDAV(let shortcut): "Open \(shortcut.provider.name) with its saved sign-in."
+            case .savedSeafile: "Open Seafile with its saved sign-in."
+            case .savedS3: "Open this saved Amazon S3 bucket and prefix."
+            }
         }
-        name.stringValue = title; detail.stringValue = kind + " · " + status
-        view.setAccessibilityLabel(title + ", " + kind + ", " + status)
+        name.stringValue = title; detail.stringValue = detailText
+        view.setAccessibilityLabel(title + ", " + detailText.replacingOccurrences(of: " · ", with: ", "))
         view.setAccessibilityHelp(help); view.toolTip = help
         refreshActivity(); refreshAppearance()
     }
@@ -80,7 +98,11 @@ import ExplorerCore
         guard isViewLoaded else { return }
         let animated = busy && motion.allows(.pages) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         icon.isHidden = animated; activity.isHidden = !animated
-        icon.image = symbol(busy && !animated ? "clock" : "server.rack", "Server")
+        if case .cloud(let value) = source {
+            icon.image = value.providerMark?.image(maximumSize: 32) ?? symbol("cloud", "Cloud storage")
+        } else {
+            icon.image = symbol(busy && !animated ? "clock" : "server.rack", "Server")
+        }
         if animated { activity.startAnimation(nil) } else { activity.stopAnimation(nil) }
     }
     func refreshAppearance() {
@@ -92,7 +114,7 @@ import ExplorerCore
         let color: NSColor = selected && emphasized ? .alternateSelectedControlTextColor
             : selected ? .unemphasizedSelectedTextColor : .labelColor
         name.textColor = color; detail.textColor = selected ? color : .secondaryLabelColor
-        icon.contentTintColor = selected ? color : .secondaryLabelColor
+        icon.contentTintColor = icon.image?.isTemplate == false ? nil : selected ? color : .secondaryLabelColor
         background.needsDisplay = true
     }
     @objc private func clicked(_ gesture: NSClickGestureRecognizer) {

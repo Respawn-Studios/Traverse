@@ -4,7 +4,7 @@ import Foundation
 /// Only entries in a confirmed Traverse native-Trash job can enter this view.
 /// These are recorded outcomes, not a claim that the system Trash still holds them.
 public enum OwnedTrashEntryState: String, Codable, Sendable {
-    case retained, deleteIntent, uncertain, deleteConfirmed
+    case retained, restored, restoreUnconfirmed, deleteIntent, uncertain, deleteConfirmed
 }
 
 public struct OwnedTrashEntry: Identifiable, Sendable {
@@ -15,6 +15,8 @@ public struct OwnedTrashEntry: Identifiable, Sendable {
     /// Saved root size for a regular file. Directory totals are unknown here.
     public let recordedByteCount: UInt64?
     public let state: OwnedTrashEntryState
+    /// Checked name in the original folder for a pending or completed alternate Restore.
+    public let restoreDestinationURL: URL?
     /// Known private location for an attempted Delete; display only in review.
     public let stagedURL: URL?
 }
@@ -25,6 +27,8 @@ public struct OwnedTrashGroup: Identifiable, Sendable {
     public let entries: [OwnedTrashEntry]
     public let recoveryRecord: OperationRecoveryRecord?
     public let canRestoreWholeGroup: Bool
+    public let canRestoreSelectedEntry: Bool
+    public let canCheckRestoreOutcome: Bool
     public let canDeleteWholeGroup: Bool
     public let reviewRequired: Bool
     public let confirmedDeletionCount: Int
@@ -35,6 +39,28 @@ public struct OwnedTrashInspection: Sendable {
     public let nextCursor: UUID?
     public let readiness: OperationHistoryReadiness
     public let refusedEntries: [URL]
+}
+
+/// A metadata-only location carried from a checked Home Trash row. It cannot
+/// prepare or perform a restore.
+@_spi(ApplicationOwnership)
+public struct HomeTrashLookupSelection: Sendable {
+    package let url: URL
+    let parent: EntrySnapshot
+    let item: EntrySnapshot
+    let flags: UInt32
+
+    package init(url: URL, parent: EntrySnapshot, item: EntrySnapshot, flags: UInt32) {
+        self.url = url; self.parent = parent; self.item = item; self.flags = flags
+    }
+}
+
+@_spi(ApplicationOwnership)
+public struct HomeTrashHistoryMatch: Sendable {
+    public let groups: [OwnedTrashGroup]
+    public let nextCursor: UUID?
+    public let groupID: UUID
+    public let entryID: Int
 }
 
 /// The claim object is shared by value copies, so a prepared decision is one-use.
@@ -52,6 +78,29 @@ public struct OwnedTrashDeletionPlan: Sendable {
     internal let journalOwner: UUID
     internal let revision: Int
     internal let claim: OwnedTrashPlanClaim
+}
+
+public struct OwnedTrashRestorePlan: Sendable {
+    public let recordID: UUID
+    public let entry: OwnedTrashEntry
+    public var destinationURL: URL {
+        alternateName.map {
+            entry.originalURL.deletingLastPathComponent().appendingPathComponent($0, isDirectory: entry.isDirectory)
+        } ?? entry.originalURL
+    }
+    internal let alternateName: String?
+    internal let engine: UUID
+    internal let journalOwner: UUID
+    internal let revision: Int
+    internal let claim: OwnedTrashPlanClaim
+
+    public static func acceptsAlternateName(_ name: String, originalName: String) -> Bool {
+        (try? validateName(name)) != nil && OwnedTrashPolicy.collisionKey(name) != OwnedTrashPolicy.collisionKey(originalName)
+    }
+}
+
+public enum OwnedTrashRestoreLocation: Equatable, Sendable {
+    case restored, stillInTrash, stillInTrashWithNameConflict, unconfirmed
 }
 
 internal struct JournalOwnedTrashHead: Codable, Equatable, Sendable {
@@ -74,8 +123,70 @@ internal struct JournalOwnedTrashHead: Codable, Equatable, Sendable {
 }
 
 internal enum OwnedTrashPolicy {
+    static func browsableRecord(_ candidate: OperationCatalogRecord) throws -> JournalRecord? {
+        switch candidate {
+        case .treeV3(let record), .treeTrashRootAddV9(let record),
+             .treeNativeTrashV11(let record), .treeNativeTrashV12(let record):
+            guard record.operation == "Move to Trash", ["committed", JournalRecord.trashRestoreReviewState].contains(record.state)
+            else { return nil }
+            try validateRestoreState(record)
+            if record.version == 3 { try committed(record) }
+            return record
+        case .ownedTrashV8(let record), .ownedTrashRootAddDeleteV10(let record):
+            try validate(record)
+            return record
+        default: return nil
+        }
+    }
+
+    static func validateRestoreState(_ record: JournalRecord) throws {
+        let alternateSteps = record.steps.enumerated().filter { $0.element.alternateTrashRestoreName != nil }
+        if !alternateSteps.isEmpty {
+            guard [11, 12].contains(record.version), record.operation == "Move to Trash",
+                  alternateSteps.allSatisfy({ $0.element.undone || record.selectedTrashRestore == $0.offset })
+            else { throw FileOperationFailure.recoveryUncertain }
+            try requireIndependentLocations(record.steps)
+        }
+        if [9, 11, 12].contains(record.version) && record.state == "committed" {
+            try committed(record)
+        } else if let ordinal = record.selectedTrashRestore {
+            try requireCompleteGroup(record)
+            try requireIndependentSteps(record, at: ordinal)
+        }
+    }
+
     static func committed(_ record: JournalRecord) throws {
-        guard [3, 9, 11, 12].contains(record.version), record.operation == "Move to Trash", record.state == "committed",
+        guard record.state == "committed", record.steps.contains(where: { !$0.undone }) else {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        try requireCompleteGroup(record)
+        if record.steps.contains(where: \.undone) { try requireIndependentLocations(record.steps) }
+    }
+
+    static func requireSelectedRestore(_ record: JournalRecord, at ordinal: Int, alternateName: String? = nil) throws {
+        try committed(record)
+        try requireIndependentSteps(record, at: ordinal)
+        if let alternateName {
+            try validateName(alternateName)
+            let originalName = record.steps[ordinal].source.lastPathComponent
+            guard OwnedTrashRestorePlan.acceptsAlternateName(alternateName, originalName: originalName) else {
+                throw FileOperationFailure.conflict
+            }
+            var planned = record.steps
+            planned[ordinal].alternateTrashRestoreName = alternateName
+            do { try requireIndependentLocations(planned) }
+            catch { throw FileOperationFailure.conflict }
+        }
+    }
+
+    private static func requireIndependentSteps(_ record: JournalRecord, at ordinal: Int) throws {
+        guard [11, 12].contains(record.version), record.steps.indices.contains(ordinal),
+              !record.steps[ordinal].undone else { throw FileOperationFailure.invalidRequest }
+        try requireIndependentLocations(record.steps)
+    }
+
+    private static func requireCompleteGroup(_ record: JournalRecord) throws {
+        guard [3, 9, 11, 12].contains(record.version), record.operation == "Move to Trash",
               record.persistentVolumes != nil, record.nameRename == nil, record.downloadAdoption == nil,
               record.ownedTrash == nil, record.areas.isEmpty,
               !record.steps.isEmpty, record.steps.count <= OperationJournal.maximumTrashIntents,
@@ -86,7 +197,8 @@ internal enum OwnedTrashPolicy {
         let locations = Dictionary(grouping: record.locations, by: \.absoluteString)
         var sources = Set<String>(), destinations = Set<String>()
         for (step, intent) in zip(record.steps, record.trashIntents) {
-            guard !step.undone, step.after != nil, step.ownedTrashDeletion == nil, step.ownedTrashStageURL == nil,
+            guard (!step.undone || [11, 12].contains(record.version)),
+                  step.after != nil, step.ownedTrashDeletion == nil, step.ownedTrashStageURL == nil,
                   OperationJournal.sameURLRepresentation(step.source, intent.source),
                   step.sourceParent == intent.sourceParent, step.before == intent.before,
                   step.source.path != step.destination.path,
@@ -102,6 +214,26 @@ internal enum OwnedTrashPolicy {
         try requireSeparateReturnedLocations(record.steps)
     }
 
+    static func collisionKey(_ path: String) -> String {
+        path.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    private static func requireIndependentLocations(_ steps: [JournalStep]) throws {
+        let paths = steps.flatMap { step -> [String] in
+            let recorded = [step.source.path, step.destination.path]
+            return step.alternateTrashRestoreName == nil ? recorded : recorded + [step.trashRestoreDestination.path]
+        }.map(collisionKey)
+        let checked = Set(paths)
+        guard checked.count == paths.count else { throw FileOperationFailure.recoveryUncertain }
+        for path in paths {
+            var parent = (path as NSString).deletingLastPathComponent
+            while parent != "/" && !parent.isEmpty {
+                guard !checked.contains(parent) else { throw FileOperationFailure.recoveryUncertain }
+                parent = (parent as NSString).deletingLastPathComponent
+            }
+        }
+    }
+
     static func validate(_ record: JournalRecord) throws {
         guard [8, 10].contains(record.version), record.operation == "Move to Trash", record.areas.isEmpty,
               record.nameRename == nil, record.downloadAdoption == nil, record.persistentVolumes != nil,
@@ -115,6 +247,7 @@ internal enum OwnedTrashPolicy {
         var phases: [OwnedTrashEntryState] = []
         for (step, intent) in zip(record.steps, record.trashIntents) {
             guard !step.undone, step.after != nil, let phase = step.ownedTrashDeletion,
+                  [.retained, .deleteIntent, .uncertain, .deleteConfirmed].contains(phase),
                   OperationJournal.sameURLRepresentation(step.source, intent.source),
                   step.sourceParent == intent.sourceParent, step.before == intent.before,
                   step.source.path != step.destination.path,
@@ -172,7 +305,9 @@ internal enum OwnedTrashPolicy {
             return OwnedTrashEntry(id: ordinal, originalURL: step.source, trashedURL: step.destination,
                 isDirectory: step.after?.identity.isDirectory ?? false,
                 recordedByteCount: size >= 0 ? UInt64(size) : nil,
-                state: step.ownedTrashDeletion ?? .retained,
+                state: step.undone ? .restored : record.selectedTrashRestore == ordinal ? .restoreUnconfirmed
+                    : step.ownedTrashDeletion ?? .retained,
+                restoreDestinationURL: step.alternateTrashRestoreName.map { _ in step.trashRestoreDestination },
                 stagedURL: step.ownedTrashStageURL)
         }
     }
@@ -183,7 +318,8 @@ internal enum OwnedTrashPolicy {
             a.id == b.id && a.originalURL.absoluteString == b.originalURL.absoluteString &&
             a.trashedURL.absoluteString == b.trashedURL.absoluteString &&
             a.isDirectory == b.isDirectory && a.recordedByteCount == b.recordedByteCount &&
-            a.state == b.state && a.stagedURL?.absoluteString == b.stagedURL?.absoluteString
+            a.state == b.state && a.restoreDestinationURL?.absoluteString == b.restoreDestinationURL?.absoluteString
+                && a.stagedURL?.absoluteString == b.stagedURL?.absoluteString
         }
     }
 
@@ -195,6 +331,15 @@ internal enum OwnedTrashPolicy {
         saved.changedSeconds == current.changedSeconds && saved.changedNanos == current.changedNanos &&
         saved.birthSeconds == current.birthSeconds && saved.birthNanos == current.birthNanos
     }
+
+    static func permitsNativeRestore(_ version: Int, policy: NativeTrashMutationPolicy) -> Bool {
+        switch policy {
+        case .held: false
+        case .regularFilesOnly: version == 11
+        case .regularFilesAndDirectories: [11, 12].contains(version)
+        case .existingVerifiedPaths: [3, 9, 11, 12].contains(version)
+        }
+    }
 }
 
 extension RecoverableFileOperations {
@@ -203,7 +348,7 @@ extension RecoverableFileOperations {
         try await worker { cancellation in
             guard (1...8).contains(limit) else { throw FileOperationFailure.invalidRequest }
             let page = try OperationHistoryInspector.inspect(self.directory, after: after, limit: limit,
-                                                             cancellation: cancellation)
+                                                             cancellation: cancellation, ownedTrashOnly: true)
             let narrowNativeTrash = self.nativeTrashPolicy == .regularFilesOnly
                 || self.nativeTrashPolicy == .regularFilesAndDirectories
             guard case .available(let catalog) = page.readiness,
@@ -216,34 +361,234 @@ extension RecoverableFileOperations {
                 try cancellation.check()
                 let selected = try OperationHistoryInspector.record(self.directory, id: summary.id,
                                                                      cancellation: cancellation)
-                let record: JournalRecord
-                switch selected {
-                case .treeV3(let ordinary), .treeTrashRootAddV9(let ordinary),
-                     .treeNativeTrashV11(let ordinary), .treeNativeTrashV12(let ordinary):
-                    guard ordinary.state == "committed" else { continue }
-                    try OwnedTrashPolicy.committed(ordinary); record = ordinary
-                case .ownedTrashV8(let deletion), .ownedTrashRootAddDeleteV10(let deletion):
-                    try OwnedTrashPolicy.validate(deletion); record = deletion
-                default: continue
-                }
-                let canRestoreVersion: Bool
-                switch self.nativeTrashPolicy {
-                case .held: canRestoreVersion = false
-                case .regularFilesOnly: canRestoreVersion = record.version == 11
-                case .regularFilesAndDirectories: canRestoreVersion = [11, 12].contains(record.version)
-                case .existingVerifiedPaths: canRestoreVersion = [3, 9, 11, 12].contains(record.version)
-                }
-                let confirmed = record.ownedTrash?.confirmedCount ?? 0
-                groups.append(OwnedTrashGroup(id: record.id, createdAt: record.createdAt,
-                    entries: OwnedTrashPolicy.entries(record), recoveryRecord: summary,
-                    canRestoreWholeGroup: canRestoreVersion && summary.canUndo,
-                    canDeleteWholeGroup: self.nativeTrashPolicy == .existingVerifiedPaths
-                        && [3, 9].contains(record.version),
-                    reviewRequired: [8, 10].contains(record.version) && record.state != "trashDeleted",
-                    confirmedDeletionCount: confirmed))
+                guard let record = try OwnedTrashPolicy.browsableRecord(selected) else { continue }
+                groups.append(self.ownedTrashGroup(record, summary: summary))
             }
             return OwnedTrashInspection(groups: groups, nextCursor: page.nextCursor,
                 readiness: page.readiness, refusedEntries: page.refusedEntries)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func findRecentOwnedTrashItem(matching selection: HomeTrashLookupSelection) async throws -> HomeTrashHistoryMatch? {
+        try await worker(preventingMaterialization: true) { cancellation in
+            let url = selection.url, name = url.lastPathComponent
+            try validateName(name)
+            let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
+            func requireSelectedItem() throws {
+                try cancellation.check()
+                try parent.validate()
+                var facts = stat()
+                guard parent.identity.sameObject(as: selection.parent),
+                      fstatat(parent.fd, name, &facts, AT_SYMLINK_NOFOLLOW) == 0,
+                      EntrySnapshot(facts) == selection.item, facts.st_flags == selection.flags,
+                      facts.st_flags & UInt32(SF_DATALESS | SF_FIRMLINK) == 0
+                else { throw FileOperationFailure.sourceChanged }
+            }
+            try requireSelectedItem()
+            let result = try OperationHistoryInspector.textRead10(self.directory, cancellation: cancellation) {
+                store -> HomeTrashHistoryMatch? in
+                let page = try store.summaries(after: nil, limit: 8, excluding: [], ownedTrashOnly: true)
+                var groups: [OwnedTrashGroup] = []
+                var match: (groupID: UUID, entryID: Int)?
+                for summary in page.records {
+                    try cancellation.check()
+                    guard let candidate = try store.catalogRecord(summary.id),
+                          let record = try OwnedTrashPolicy.browsableRecord(candidate) else { continue }
+                    groups.append(self.ownedTrashGroup(record, summary: summary))
+                    for (index, step) in record.steps.enumerated() where !step.undone {
+                        guard OperationJournal.sameURLRepresentation(step.destination, url), let after = step.after,
+                              try record.matchesPersisted(step.destinationParent, parent.identity, in: parent),
+                              try record.matchesPersisted(after.identity, selection.item, in: parent),
+                              step.ownedTrashDeletion == nil || step.ownedTrashDeletion == .retained
+                        else { continue }
+                        guard match == nil else { throw FileOperationFailure.recoveryUncertain }
+                        match = (record.id, index)
+                    }
+                }
+                guard let match else { return nil }
+                return .init(groups: groups, nextCursor: page.next, groupID: match.groupID, entryID: match.entryID)
+            }
+            try requireSelectedItem()
+            return result ?? nil
+        }
+    }
+
+    private func ownedTrashGroup(_ record: JournalRecord, summary: OperationRecoveryRecord) -> OwnedTrashGroup {
+        let canRestoreVersion = OwnedTrashPolicy.permitsNativeRestore(record.version, policy: nativeTrashPolicy)
+        let canRestoreEntry = canRestoreVersion && summary.canUndo && [11, 12].contains(record.version)
+            && (try? OwnedTrashPolicy.requireSelectedRestore(record,
+                at: record.steps.firstIndex(where: { !$0.undone }) ?? -1)) != nil
+        return OwnedTrashGroup(id: record.id, createdAt: record.createdAt,
+            entries: OwnedTrashPolicy.entries(record), recoveryRecord: summary,
+            canRestoreWholeGroup: canRestoreVersion && summary.canUndo,
+            canRestoreSelectedEntry: canRestoreEntry,
+            canCheckRestoreOutcome: canRestoreVersion && record.selectedTrashRestore != nil,
+            canDeleteWholeGroup: nativeTrashPolicy == .existingVerifiedPaths && [3, 9].contains(record.version),
+            reviewRequired: record.selectedTrashRestore != nil || [8, 10].contains(record.version) && record.state != "trashDeleted",
+            confirmedDeletionCount: record.ownedTrash?.confirmedCount ?? 0)
+    }
+
+    /// Resolves a recorded original parent for browsing through the ordinary
+    /// folder owner. This reads neither the trashed item nor its former name.
+    public func checkedOriginalTrashFolder(recordID: UUID, entryID: Int, expecting original: URL,
+                                           excluding cloudRoots: [URL]) async throws -> URL {
+        try await worker(preventingMaterialization: true) { cancellation in
+            let selection = try OperationHistoryInspector.record(self.directory, id: recordID, cancellation: cancellation)
+            guard let record = try OwnedTrashPolicy.browsableRecord(selection), record.operation == "Move to Trash",
+                  record.steps.indices.contains(entryID) else { throw FileOperationFailure.invalidRequest }
+            let step = record.steps[entryID]
+            guard OperationJournal.sameURLRepresentation(step.source, original) else { throw FileOperationFailure.sourceChanged }
+            let folder = step.source.deletingLastPathComponent()
+            let cloud = OrdinaryCloudAccess(chosenCloudRoots: cloudRoots)
+            try cloud.requirePath(folder)
+            let parent = try DirectoryAnchor(folder, resolve: false)
+            try cloud.requireDirectory(parent)
+            guard try record.matchesPersisted(step.sourceParent, parent.identity, in: parent)
+            else { throw FileOperationFailure.sourceChanged }
+            try parent.validate()
+            try cancellation.check()
+            return parent.url
+        }
+    }
+
+    /// Resolve the retained entry on its recorded local volume. Finder reveal
+    /// needs only identity and the exact name, even for a directory.
+    public func checkedRecordedTrashItem(recordID: UUID, entryID: Int, expecting trashed: URL,
+                                         excluding cloudRoots: [URL]) async throws -> URL {
+        try await worker(preventingMaterialization: true) { cancellation in
+            func selectedRecord() throws -> JournalRecord {
+                let selection = try OperationHistoryInspector.record(self.directory, id: recordID, cancellation: cancellation)
+                guard let record = try OwnedTrashPolicy.browsableRecord(selection), record.steps.indices.contains(entryID),
+                      record.selectedTrashRestore != entryID else { throw FileOperationFailure.sourceChanged }
+                let step = record.steps[entryID]
+                guard !step.undone, step.ownedTrashDeletion == nil || step.ownedTrashDeletion == .retained,
+                      OperationJournal.sameURLRepresentation(step.destination, trashed) else { throw FileOperationFailure.sourceChanged }
+                return record
+            }
+            let record = try selectedRecord()
+            let step = record.steps[entryID]
+            guard let expected = step.after, expected.identity.type == S_IFREG || expected.identity.isDirectory else {
+                throw FileOperationFailure.unsupported
+            }
+            let cloud = OrdinaryCloudAccess(chosenCloudRoots: cloudRoots)
+            try cloud.requirePath(trashed)
+            let parent = try DirectoryAnchor(trashed.deletingLastPathComponent(), resolve: false)
+            guard parent.isOnLocalVolume, try record.matchesPersisted(step.destinationParent, parent.identity, in: parent) else {
+                throw FileOperationFailure.sourceChanged
+            }
+            let name = trashed.lastPathComponent
+            let observed = try EntrySnapshot(parent: parent.fd, name: name)
+            guard try record.matchesPersisted(expected.identity, observed, in: parent) else { throw FileOperationFailure.sourceChanged }
+            try cloud.requireItem(in: parent, name: name, matching: observed)
+            let pinned = try pinEntry(parent: parent.fd, name: name, matching: observed)
+            defer { close(pinned) }
+            let current = try selectedRecord()
+            guard current.owner == record.owner, current.revision == record.revision,
+                  let actual = entryURL(for: pinned, matching: observed),
+                  actual.path.utf8.elementsEqual(trashed.path.utf8) else { throw FileOperationFailure.sourceChanged }
+            try parent.validate()
+            guard try EntrySnapshot(parent: parent.fd, name: name) == observed else { throw FileOperationFailure.sourceChanged }
+            try cancellation.check()
+            return trashed
+        }
+    }
+
+    /// Binds one current Trash entry to this engine and exact record revision.
+    public func prepareOwnedTrashRestore(recordID: UUID, entryID: Int, alternateName: String? = nil) async throws -> OwnedTrashRestorePlan {
+        try await worker { cancellation in
+            let candidate = try OperationHistoryInspector.record(self.directory, id: recordID, cancellation: cancellation)
+            let record: JournalRecord
+            switch candidate {
+            case .treeNativeTrashV11(let value), .treeNativeTrashV12(let value): record = value
+            default: throw FileOperationFailure.unsupported
+            }
+            guard OwnedTrashPolicy.permitsNativeRestore(record.version, policy: self.nativeTrashPolicy) else {
+                throw FileOperationFailure.unsupported
+            }
+            try OwnedTrashPolicy.requireSelectedRestore(record, at: entryID, alternateName: alternateName)
+            return OwnedTrashRestorePlan(recordID: record.id, entry: OwnedTrashPolicy.entries(record)[entryID],
+                alternateName: alternateName, engine: self.continuationSession, journalOwner: record.owner, revision: record.revision,
+                claim: OwnedTrashPlanClaim())
+        }
+    }
+
+    /// Checks only the recorded entry. A confirmed location can settle its
+    /// private intent. No move, deletion or retry occurs during this check.
+    public func checkOwnedTrashRestore(recordID: UUID, entryID: Int,
+        chosenCloudRoots: [URL] = []) async throws -> OwnedTrashRestoreLocation {
+        try await worker(preventingMaterialization: true) { cancellation in
+            let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
+            guard let record = try journal.openEdit(recordID),
+                  record.snapshot.selectedTrashRestore == entryID,
+                  OwnedTrashPolicy.permitsNativeRestore(record.snapshot.version, policy: self.nativeTrashPolicy) else {
+                throw FileOperationFailure.invalidRequest
+            }
+            let step = record.steps[entryID]
+            let target = step.trashRestoreDestination
+            guard let expected = step.after else { throw FileOperationFailure.recoveryUncertain }
+            let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+            try cloud.requirePath(target); try cloud.requirePath(step.destination)
+            let original = try DirectoryAnchor(step.source.deletingLastPathComponent(), resolve: false)
+            let trash = try DirectoryAnchor(step.destination.deletingLastPathComponent(), resolve: false)
+            try cloud.requireDirectory(original); try cloud.requireDirectory(trash)
+            guard try record.matchesPersisted(step.sourceParent, original.identity, in: original),
+                  try record.matchesPersisted(step.destinationParent, trash.identity, in: trash) else {
+                return .unconfirmed
+            }
+            func observed(_ item: URL, in parent: DirectoryAnchor) throws -> EntrySnapshot? {
+                do { return try EntrySnapshot(parent: parent.fd, name: item.lastPathComponent) }
+                catch FileOperationFailure.notFound { return nil }
+            }
+            let originalEntry = try observed(target, in: original)
+            let trashEntry = try observed(step.destination, in: trash)
+            // Two occupied names can still identify the checked item uniquely.
+            // A hard link or an unproven relationship between volumes cannot.
+            if let originalEntry, let trashEntry,
+               originalEntry.device != trashEntry.device || originalEntry.inode == trashEntry.inode {
+                return .unconfirmed
+            }
+            let isRestored = try originalEntry.map { try record.matchesPersisted(expected.identity, $0, in: original) } == true
+            let parent: DirectoryAnchor, item: URL, observedEntry: EntrySnapshot, location: OwnedTrashRestoreLocation
+            if isRestored, let entry = originalEntry {
+                parent = original; item = target; observedEntry = entry; location = .restored
+            } else if let entry = trashEntry, try record.matchesPersisted(expected.identity, entry, in: trash) {
+                parent = trash; item = step.destination; observedEntry = entry
+                location = originalEntry == nil ? .stillInTrash : .stillInTrashWithNameConflict
+            } else {
+                return .unconfirmed
+            }
+            let pin = try pinEntry(parent: parent.fd, name: item.lastPathComponent, matching: observedEntry)
+            defer { close(pin) }
+            let families = step.before.identity.isDirectory ? NativeTrashFamilyCollector() : nil
+            #if DEBUG
+            let synthetic = families == nil ? nil : location == .restored
+                ? self.hooks.nativeTrashInverseRestoredSyntheticRootMetadata ?? self.hooks.nativeTrashSyntheticRootMetadata
+                : self.hooks.nativeTrashSyntheticRootMetadata
+            #else
+            let synthetic: NativeTrashSyntheticRootMetadata? = nil
+            #endif
+            let tree = try verifiedTree(parent: parent.fd, name: item.lastPathComponent, cancellation: cancellation,
+                rootURL: item, requiresMaterialized: true, nativeTrashFamilyCollector: families,
+                nativeTrashSyntheticRootMetadata: synthetic, ordinarySource: .init(root: item, access: cloud))
+            guard try record.matchesPersisted(expected, tree, in: parent),
+                  (families == nil || families?.snapshot()?.directoryDescendantIdentityWitness
+                    == step.nativeTrashDirectoryDescendantIdentity) else { return .unconfirmed }
+            try syncDirectory(original); try syncDirectory(trash)
+            try original.validate(); try trash.validate()
+            guard try observed(target, in: original) == originalEntry,
+                  try observed(step.destination, in: trash) == trashEntry,
+                  try EntrySnapshot(fd: pin) == observedEntry else { return .unconfirmed }
+            try cancellation.check()
+            if location == .restored {
+                try record.bindPersistentVolume(in: original)
+                if step.alternateTrashRestoreName != nil { try record.appendNewLocations([target]) }
+                try record.setStepOutcome(tree, at: entryID)
+                try record.markStepUndone(at: entryID)
+            }
+            try record.finishSelectedTrashRestore()
+            try journal.save(record)
+            return location
         }
     }
 

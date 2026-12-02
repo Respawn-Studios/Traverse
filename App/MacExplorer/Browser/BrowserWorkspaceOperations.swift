@@ -6,7 +6,13 @@ import SwiftUI
 /// to start a job. The operation engine remains the only write/recovery owner.
 @MainActor
 final class BrowserOperationHistory {
-    var lastResult: FileOperationResult? { didSet { recoveryAction = nil; selectionGroup = nil; downloadBatch = nil; diagnosticTrace = nil } }
+    var lastResult: FileOperationResult? {
+        didSet {
+            recoveryAction = nil; selectionGroup = nil; downloadBatch = nil; diagnosticTrace = nil
+            transferIsSettled = false
+        }
+    }
+    var transferIsSettled = false
     var diagnosticTrace: UUID?
     var selectionGroup: SelectionGroupPresentation?
     var downloadBatch: RemoteDownloadBatchPresentation?
@@ -15,10 +21,15 @@ final class BrowserOperationHistory {
     var moveClipboard: MoveClipboardContext?
     var recoveryRecordID: UUID?
     var recoveryRecords: [OperationRecoveryRecord] = []
+    var attentionRecords: [OperationRecoveryRecord] = []
+    var retainedRecoverySelections: [OperationRecoveryRecord] = []
     var refusedRecoveryEntries: [URL] = []
     var recoveryNextCursor: UUID?
+    var attentionNextCursor: UUID?
     var recoveryUnfinishedCount = 0
+    var currentReviewAcknowledgements: Set<OperationReviewAcknowledgement> = []
     var recoveryHistoryReadiness: OperationHistoryReadiness = .absent
+    weak var inspectedHistoryEngine: RecoverableFileOperations?
     var recoveryInspectionTask: Task<Void, Never>?
     private var recoveryInspectionID: UUID?
     private(set) var recoveryInspectionOwner: UUID?
@@ -122,7 +133,7 @@ extension BrowserWorkspaceController {
             operationBrowser = nil
             operationButton.presentation = nil
             operationButton.isHidden = true
-            footerHeight?.constant = InterfaceMetrics.points(28)
+            layoutSharedStatusFooter()
         }
         Task { @MainActor [weak self] in
             guard let self, !self.isClosing else { return }
@@ -161,18 +172,17 @@ extension BrowserWorkspaceController {
             }
         }
         let owner = operationBrowser
-        operationButton.presentation = owner?.displayedOperationPresentation
+        operationButton.presentation = owner?.operationIndicatorPresentation
         operationButton.inspectionIsPinned = browsers.values.contains { !$0.operationDetailsContainer.isHidden }
         operationButton.onQueue = primaryBrowser.operationCoordinator.transfers.canInspect
             ? { [weak self] in self?.activeBrowser.showTransferQueue(nil) } : nil
         let bottom = primaryBrowser.settings.operationIndicatorPosition == .statusBar
         let visible = operationButton.presentation != nil && bottom
         operationButton.isHidden = !visible
-        footerHeight?.constant = InterfaceMetrics.points(visible ? 40 : 28)
+        layoutSharedStatusFooter()
         for pane in browsers.values {
             pane.footerOperationButton.isHidden = true
-            pane.navigationOperationButton.isHidden = pane !== owner || pane.displayedOperationPresentation == nil || bottom
-            pane.operationFooterHeight?.constant = InterfaceMetrics.points(visible ? 40 : 28)
+            pane.navigationOperationButton.isHidden = pane !== owner || pane.operationIndicatorPresentation == nil || bottom
         }
     }
 

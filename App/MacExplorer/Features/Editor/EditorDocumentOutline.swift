@@ -7,16 +7,23 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
 
     struct Entry: Hashable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
         enum Kind: Hashable, Sendable {
-            case heading, property, type, function
+            case heading, property, type, typeAlias, function, element, logWarning, logError, subtitleCue, calendarComponent, contactCard
 
-            var isDeclaration: Bool { self == .type || self == .function }
+            var isDeclaration: Bool { self == .type || self == .typeAlias || self == .function }
 
             var icon: String {
                 switch self {
                 case .heading: "text.alignleft"
                 case .property: "curlybraces"
                 case .type: "square.stack.3d.up"
+                case .typeAlias: "equal.square"
                 case .function: "function"
+                case .element: "chevron.left.forwardslash.chevron.right"
+                case .logWarning: "exclamationmark.triangle"
+                case .logError: "xmark.octagon"
+                case .subtitleCue: "captions.bubble"
+                case .calendarComponent: "calendar"
+                case .contactCard: "person.crop.rectangle"
                 }
             }
         }
@@ -28,13 +35,22 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         let signatureLine: Int?
         let parametersOffset: Int?
         let bodyOpening: Int?
+        let pythonTypeParameters: Range<Int>?
+        let goTypeParameters: Range<Int>?
+        var valueRange: Range<Int>? = nil
+        var headingDetail: String? = nil
+
+        var displayTitle: String { headingDetail ?? title }
 
         init(title: String, line: Int, offset: Int, depth: Int, kind: Kind,
-             signatureLine: Int? = nil, parametersOffset: Int? = nil, bodyOpening: Int? = nil) {
+             signatureLine: Int? = nil, parametersOffset: Int? = nil, bodyOpening: Int? = nil,
+             pythonTypeParameters: Range<Int>? = nil, goTypeParameters: Range<Int>? = nil) {
             self.title = title; self.line = line; self.offset = offset
             self.depth = depth; self.kind = kind; self.signatureLine = signatureLine
             self.parametersOffset = parametersOffset
             self.bodyOpening = bodyOpening
+            self.pythonTypeParameters = pythonTypeParameters
+            self.goTypeParameters = goTypeParameters
         }
 
         var description: String { "<editor outline entry>" }
@@ -42,14 +58,48 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
     }
 
     struct Scope: Equatable, Sendable {
+        struct PythonDefinition: Equatable, Sendable {
+            struct MethodDecorator: Equatable, Sendable {
+                enum Kind: String, Sendable {
+                    case classMethod = "classmethod"
+                    case staticMethod = "staticmethod"
+                }
+                let kind: Kind
+                let offset: Int
+            }
+            let directOwner: Int?
+            let hasDecorator: Bool
+            let methodDecorator: MethodDecorator?
+            let headerColon: Int
+            var firstStatement: Int? = nil
+        }
+
+        struct TagPair: Equatable, Sendable {
+            let opening: Range<Int>
+            let closing: Range<Int>
+
+            func counterpart(at offset: Int) -> Int? {
+                if opening.contains(offset) { return closing.lowerBound }
+                if closing.contains(offset) { return opening.lowerBound }
+                return nil
+            }
+        }
+
         let entry: Entry
         let end: Int
         let contentStartsAfterLine: Int?
+        let tags: TagPair?
+        let openingOffset: Int?
+        let pythonDefinition: PythonDefinition?
 
-        init(entry: Entry, end: Int, contentStartsAfterLine: Int? = nil) {
+        init(entry: Entry, end: Int, contentStartsAfterLine: Int? = nil, tags: TagPair? = nil, openingOffset: Int? = nil,
+             pythonDefinition: PythonDefinition? = nil) {
             self.entry = entry
             self.end = end
             self.contentStartsAfterLine = contentStartsAfterLine
+            self.tags = tags
+            self.openingOffset = openingOffset
+            self.pythonDefinition = pythonDefinition
         }
     }
 
@@ -60,9 +110,9 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
     }
 
     static let maximumEntries = 512
-    static let declarationLanguages = Set<TextSyntaxLanguage>([.swift, .python, .rust, .javascript, .typescript, .go])
+    static let declarationLanguages = Set<TextSyntaxLanguage>([.swift, .python, .gdScript, .starlark, .rust, .javascript, .typescript, .go, .kotlin, .graphql, .protobuf, .hcl, .zig, .ruby, .perl, .dart, .lua, .elixir, .powershell, .fsharp, .haskell, .ocaml, .php, .r, .julia, .groovy, .scala, .moduleMap, .fortran])
         .union(EditorCFamilyOutline.languages)
-    private static let maximumTitleUnits = 180
+    static let maximumTitleUnits = 180
     private static let swiftTypeIntroducers: Set<String> = ["actor", "associatedtype", "class", "enum", "extension", "protocol", "struct", "typealias"]
     private static let swiftModifiers: Set<String> = ["class", "convenience", "distributed", "dynamic", "fileprivate", "final", "internal", "isolated", "mutating", "nonisolated", "nonmutating", "open", "override", "package", "private", "public", "required", "static"]
     private static let rustTypeIntroducers: Set<String> = ["enum", "impl", "mod", "struct", "trait", "type", "union"]
@@ -70,24 +120,35 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
     private static let scriptModifiers: Set<String> = ["async", "default", "export"]
     private static let typeScriptModifiers: Set<String> = ["abstract", "const", "declare"]
     private static let typeScriptIntroducers: Set<String> = ["enum", "interface", "namespace", "type"]
+    private static let kotlinModifiers: Set<String> = ["abstract", "actual", "annotation", "companion", "data", "enum", "expect", "external", "final", "fun", "infix", "inline", "inner", "internal", "open", "operator", "override", "private", "protected", "public", "sealed", "suspend", "tailrec", "value"]
     let availability: Availability
     let entries: [Entry]
     let scopes: [Scope]
+    let diagnostic: EditorDiagnostic?
     var description: String { "<editor document outline>" }
     var debugDescription: String { description }
 
-    private init(availability: Availability, entries: [Entry], scopes: [Scope] = []) {
+    init(availability: Availability, entries: [Entry], scopes: [Scope] = [], diagnostic: EditorDiagnostic? = nil) {
         self.availability = availability
         self.entries = entries
         self.scopes = scopes
+        self.diagnostic = diagnostic
     }
 
     func scrolledScopes(at offset: Int, onLine line: Int, limit: Int = 2) -> [Entry] {
+        visibleScrollScopes(at: offset, onLine: line, limit: limit).map(\.entry)
+    }
+
+    func visibleScrollScopes(at offset: Int, onLine line: Int, limit: Int,
+                             foldedHeader: Range<Int>? = nil) -> [Scope] {
         let visible = scopes.reversed().lazy.filter {
-            ($0.contentStartsAfterLine ?? $0.entry.line) < line && $0.entry.offset <= offset && offset < $0.end
+            if ($0.contentStartsAfterLine ?? $0.entry.line) < line && $0.entry.offset <= offset && offset < $0.end { return true }
+            guard let foldedHeader else { return false }
+            let ownsOpening = $0.openingOffset.map { $0 == foldedHeader.lowerBound } ?? ($0.entry.line == line)
+            return ownsOpening && $0.entry.offset <= foldedHeader.lowerBound && foldedHeader.upperBound <= $0.end
         }
             .prefix(limit)
-        return Array(visible.map(\.entry).reversed())
+        return Array(visible.reversed())
     }
 
     func scope(containing selection: NSRange, includesStart: Bool = true) -> Scope? {
@@ -97,50 +158,403 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         }
     }
 
-    func completions(startingWith prefix: String, language: TextSyntaxLanguage) -> [Entry] {
-        guard availability == .ready, Self.isIdentifier(prefix, language: language) else { return [] }
-        var seen = Set<[UInt16]>()
-        return Array(entries.filter { entry in
-            entry.kind.isDeclaration && entry.title.utf16.count > prefix.utf16.count
-                && entry.title.utf16.starts(with: prefix.utf16)
-                && Self.isIdentifier(entry.title, language: language)
-                && seen.insert(Array(entry.title.utf16)).inserted
-        }.sorted { $0.title.utf16.lexicographicallyPrecedes($1.title.utf16) }.prefix(100))
+    /// Nil leaves ordinary name lookup in charge. An empty result records a
+    /// recognized receiver without a checked declaration in its scope.
+    func receiverDeclarations(for member: NSRange, in source: NSString, lines: EditorLineIndex,
+                              language: TextSyntaxLanguage, tokens: [TextSyntaxToken], matchingPrefix: Bool = false) -> [Entry]? {
+        switch language {
+        case .python: pythonReceiverMembers(for: member, in: source, lines: lines, matchingPrefix: matchingPrefix)?.declarations
+        case .swift: swiftReceiverDeclarations(for: member, in: source, lines: lines, tokens: tokens, matchingPrefix: matchingPrefix)
+        default: nil
+        }
     }
 
-    private static func isIdentifier(_ name: String, language: TextSyntaxLanguage) -> Bool {
+    private func swiftReceiverDeclarations(for member: NSRange, in source: NSString, lines: EditorLineIndex,
+                                          tokens: [TextSyntaxToken], matchingPrefix: Bool) -> [Entry]? {
+        guard availability == .ready, lines.length == source.length,
+              EditorCodeNameSearch.identifier(in: source, at: member, language: .swift) == member,
+              let line = lines.location(at: member.location)?.line, let lineStart = lines.start(ofLine: line) else { return nil }
+        func beforeSpace(_ end: Int) -> Int {
+            var offset = end
+            while offset > lineStart, EditorLexicalCursor.horizontal(source.character(at: offset - 1)) { offset -= 1 }
+            return offset
+        }
+        let period = beforeSpace(member.location) - 1
+        guard period >= lineStart, source.character(at: period) == 46 else { return nil }
+        let receiverEnd = beforeSpace(period), receiverStart = receiverEnd - 4
+        guard receiverStart >= lineStart,
+              source.substring(with: .init(location: receiverStart, length: 4)) == "self",
+              EditorCodeNameSearch.identifier(in: source, at: .init(location: receiverStart, length: 4), language: .swift) != nil
+        else { return nil }
+        let chain = beforeSpace(receiverStart)
+        guard chain == lineStart || source.character(at: chain - 1) != 46 else { return [] }
+        guard let method = scope(containing: member), method.entry.kind == .function,
+              let body = method.openingOffset, body < receiverStart,
+              let type = scope(containing: .init(location: method.entry.offset, length: 0), includesStart: false),
+              type.entry.kind == .type, let start = type.openingOffset, start < method.entry.offset,
+              method.end < type.end, (1...512).contains(start - type.entry.offset) else { return [] }
+        let declaration = source.substring(with: .init(location: type.entry.offset, length: start - type.entry.offset))
+        guard let kind = declaration.split(whereSeparator: \.isWhitespace).first,
+              ["actor", "class", "enum", "struct"].contains(kind) else { return [] }
+
+        let typeMethod = Self.swiftTypeMethod(method.entry, in: source, tokens: tokens)
+        let name = source.substring(with: member).utf16
+        return entries.filter { entry in
+            entry.kind == .function
+                && (matchingPrefix ? entry.title.utf16.starts(with: name) : entry.title.utf16.elementsEqual(name))
+                && scope(containing: .init(location: entry.offset, length: 0), includesStart: false)?.entry == type.entry
+                && Self.swiftTypeMethod(entry, in: source, tokens: tokens) == typeMethod
+        }
+    }
+
+    private static func swiftTypeMethod(_ entry: Entry, in source: NSString, tokens: [TextSyntaxToken]) -> Bool {
+        var lower = 0, upper = tokens.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if tokens[middle].range.location < entry.offset { lower = middle + 1 }
+            else { upper = middle }
+        }
+        var end = entry.offset
+        for token in tokens[..<lower].reversed() {
+            let gap = end - NSMaxRange(token.range)
+            guard entry.offset - token.range.location <= 512, (0...512).contains(gap),
+                source.substring(with: .init(location: NSMaxRange(token.range), length: gap))
+                .allSatisfy(\.isWhitespace) else { break }
+            end = token.range.location
+            if token.kind == .comment { continue }
+            let word = source.substring(with: token.range)
+            if word == "static" || word == "class" { return true }
+            guard swiftModifiers.contains(word) else { break }
+        }
+        return false
+    }
+
+    enum PythonReceiver: String {
+        case instance = "self", type = "cls"
+    }
+
+    func pythonReceiverMembers(for member: NSRange, in source: NSString, lines: EditorLineIndex, matchingPrefix: Bool = false)
+        -> (receiver: PythonReceiver, declarations: [Entry])? {
+        guard availability == .ready, lines.length == source.length,
+              EditorCodeNameSearch.identifier(in: source, at: member, language: .python) == member,
+              let line = lines.location(at: member.location)?.line, let lineStart = lines.start(ofLine: line) else { return nil }
+        func beforeWhitespace(_ end: Int) -> Int {
+            var offset = end
+            while offset > lineStart, EditorLexicalCursor.horizontal(source.character(at: offset - 1)) { offset -= 1 }
+            return offset
+        }
+        let period = beforeWhitespace(member.location) - 1
+        guard period >= lineStart, source.character(at: period) == 46 else { return nil }
+        let receiverEnd = beforeWhitespace(period)
+        guard receiverEnd > lineStart else { return nil }
+        let hasCall = source.character(at: receiverEnd - 1) == 41
+        let wordEnd: Int
+        if hasCall {
+            let opener = beforeWhitespace(receiverEnd - 1) - 1
+            guard opener >= lineStart, source.character(at: opener) == 40 else { return nil }
+            wordEnd = beforeWhitespace(opener)
+        } else { wordEnd = receiverEnd }
+        guard wordEnd > lineStart,
+              let receiver = EditorCodeNameSearch.identifier(in: source, at: .init(location: wordEnd - 1, length: 0), language: .python),
+              NSMaxRange(receiver) == wordEnd else { return nil }
+        let word = source.substring(with: receiver)
+        let explicit = PythonReceiver(rawValue: word)
+        guard hasCall ? word == "super" : explicit != nil else { return nil }
+        let chain = beforeWhitespace(receiver.location)
+        guard chain == lineStart || source.character(at: chain - 1) != 46 else { return nil }
+
+        func enclosingScope(of entry: Entry) -> Scope? {
+            scope(containing: .init(location: entry.offset, length: 0), includesStart: false)
+        }
+        guard let method = scope(containing: member), method.entry.kind == .function,
+              let header = method.contentStartsAfterLine, header < line,
+              let type = enclosingScope(of: method.entry), type.entry.kind == .type,
+              let kind = pythonMethodReceiver(of: method.entry, in: source, lines: lines),
+              explicit.map({ $0 == kind }) != false else { return (explicit ?? .instance, []) }
+        let target: Entry
+        if hasCall {
+            guard let base = pythonSingleLocalBase(of: type.entry, in: source, lines: lines) else { return (kind, []) }
+            target = base
+        } else { target = type.entry }
+        let memberName = source.substring(with: member).utf16
+        let declarations = entries.filter { entry in
+            entry.kind == .function
+                && (matchingPrefix ? entry.title.utf16.starts(with: memberName) : entry.title.utf16.elementsEqual(memberName))
+                && enclosingScope(of: entry)?.entry == target
+        }
+        return (kind, declarations)
+    }
+
+    private func pythonSingleLocalBase(of type: Entry, in source: NSString, lines: EditorLineIndex) -> Entry? {
+        guard let line = lines.contentRange(at: type.line - 1), line.location == type.offset,
+              line.length <= Self.maximumTitleUnits else { return nil }
+        let header = source.substring(with: line)
+        guard header.hasPrefix("class"), let opening = header.firstIndex(of: "("),
+              let closing = header[opening...].firstIndex(of: ")"),
+              header[header.index(after: closing)...].drop(while: Self.isHorizontalSpace).first == ":" else { return nil }
+        let declaration = header[header.index(header.startIndex, offsetBy: 5)..<opening]
+        guard declaration.trimmingCharacters(in: .whitespaces).utf16.elementsEqual(type.title.utf16) else { return nil }
+        let name = header[header.index(after: opening)..<closing].trimmingCharacters(in: .whitespaces)
+        guard Self.isIdentifier(name, language: .python) else { return nil }
+        let matches = entries.filter { $0.kind.isDeclaration && $0.title.utf16.elementsEqual(name.utf16) }
+        guard matches.count == 1, let base = matches.first, base.kind == .type, base.offset < type.offset,
+              lines.start(ofLine: base.line) == base.offset,
+              scopes.contains(where: { $0.entry == base }) else { return nil }
+        return base
+    }
+
+    func pythonMethodReceiver(of method: Entry, in source: NSString, lines: EditorLineIndex) -> PythonReceiver? {
+        guard let opener = method.parametersOffset, opener + 1 < source.length else { return nil }
+        let next = opener + 1
+        let signature = source.substring(with: .init(location: next, length: min(128, source.length - next)))
+            .drop(while: \.isWhitespace)
+        func previousLine(_ distance: Int) -> String {
+            lines.contentRange(at: method.line - distance - 1)
+                .map { source.substring(with: $0).trimmingCharacters(in: .whitespaces) } ?? ""
+        }
+        let decorator = previousLine(1)
+        let definition = scopes.first(where: { $0.entry == method })?.pythonDefinition
+        let classMethod = definition.map { $0.methodDecorator?.kind == .classMethod }
+            ?? (decorator == "@classmethod" && !previousLine(2).hasPrefix("@"))
+        let kind: PythonReceiver = classMethod ? .type : .instance
+        let name = kind.rawValue
+        guard (kind == .type || !(definition?.hasDecorator ?? decorator.hasPrefix("@"))), signature.hasPrefix(name),
+              let separator = signature.dropFirst(name.count).drop(while: \.isWhitespace).first,
+              [",", ")", ":"].contains(separator) else { return nil }
+        return kind
+    }
+
+    func completions(for prefix: String, language: TextSyntaxLanguage, near caret: Int,
+                     allowsAbbreviations: Bool, among scopedMembers: [Entry]? = nil) -> [Entry] {
+        guard availability == .ready, Self.isIdentifier(prefix, language: language) else { return [] }
+        let prefixUnits = Array(prefix.utf16)
+        let declarations = (scopedMembers ?? entries).filter {
+            $0.kind.isDeclaration && $0.title.utf16.count > prefixUnits.count && Self.isIdentifier($0.title, language: language)
+        }
+        var matches = declarations.filter { $0.title.utf16.starts(with: prefixUnits) }
+        // An exact typed prefix wins. Only the explicit command may complete
+        // from word initials, because that may replace the whole typed word.
+        if matches.isEmpty, allowsAbbreviations,
+           (2...12).contains(prefix.utf8.count), prefix.utf8.allSatisfy(Self.asciiLetter) {
+            let query = prefix.utf8.map(Self.lowerASCII)
+            matches = declarations.filter { Self.initials(of: $0.title).starts(with: query) }
+        }
+        let local = scope(containing: .init(location: caret, length: 0))
+        func inSameScope(_ entry: Entry) -> Bool {
+            guard let local else { return false }
+            return local.entry.offset <= entry.offset && entry.offset < local.end
+        }
+        matches.sort { left, right in
+            let a = inSameScope(left), b = inSameScope(right)
+            if a != b { return a }
+            let leftDistance = abs(left.offset - caret), rightDistance = abs(right.offset - caret)
+            if leftDistance != rightDistance { return leftDistance < rightDistance }
+            if left.offset != right.offset { return left.offset < right.offset }
+            return left.title.utf16.lexicographicallyPrecedes(right.title.utf16)
+        }
+        var seen = Set<[UInt16]>()
+        return Array(matches.filter { seen.insert(Array($0.title.utf16)).inserted }.prefix(100))
+    }
+
+    private static func upperASCII(_ byte: UInt8) -> Bool { (65...90).contains(byte) }
+    private static func lowerASCII(_ byte: UInt8) -> UInt8 { upperASCII(byte) ? byte + 32 : byte }
+    private static func asciiLetter(_ byte: UInt8) -> Bool { (97...122).contains(lowerASCII(byte)) }
+
+    private static func initials(of title: String) -> [UInt8] {
+        let bytes = Array(title.utf8)
+        guard bytes.allSatisfy({ $0 < 128 }) else { return [] }
+        return bytes.indices.compactMap { index in
+            let byte = bytes[index]
+            guard asciiLetter(byte) else { return nil }
+            if index == 0 || bytes[index - 1] == 95 || bytes[index - 1] == 36 { return lowerASCII(byte) }
+            guard upperASCII(byte) else { return nil }
+            let nextIsLower = index + 1 < bytes.count && (97...122).contains(bytes[index + 1])
+            return !upperASCII(bytes[index - 1]) || nextIsLower ? lowerASCII(byte) : nil
+        }
+    }
+
+    static func isIdentifier(_ name: String, language: TextSyntaxLanguage) -> Bool {
+        if language == .dart || language == .lua {
+            guard let first = name.utf16.first,
+                  EditorLexicalCursor.asciiIdentifierStart(first) || language == .dart && first == 36 else { return false }
+            return name.unicodeScalars.dropFirst().allSatisfy { isIdentifierContinuation($0, language: language) }
+        }
         let script = language == .javascript || language == .typescript
-        let units = name.unicodeScalars
-        guard let first = units.first, first == "_" || first.properties.isXIDStart || script && first == "$" else { return false }
+        let identifier = language == .elixir && (name.hasSuffix("!") || name.hasSuffix("?"))
+            ? name.dropLast() : name[...]
+        let units = identifier.unicodeScalars
+        guard let first = units.first, first == "_" || first.properties.isXIDStart || (script || language == .java) && first == "$" else { return false }
+        if language == .elixir { return units.dropFirst().allSatisfy { $0 == "_" || $0.properties.isXIDContinue } }
         return units.dropFirst().allSatisfy { isIdentifierContinuation($0, language: language) }
     }
 
     static func isIdentifierContinuation(_ scalar: Unicode.Scalar, language: TextSyntaxLanguage) -> Bool {
+        if language == .dart || language == .lua {
+            return language == .dart && scalar == "$" || scalar.value <= 127 && EditorLexicalCursor.asciiIdentifierContinuation(UInt16(scalar.value))
+        }
         let script = language == .javascript || language == .typescript
         return scalar == "_" || scalar.properties.isXIDContinue
             || script && (scalar == "$" || scalar.value == 0x200C || scalar.value == 0x200D)
+            || language == .java && scalar == "$"
+            || language == .elixir && (scalar == "!" || scalar == "?")
+            || (language == .fsharp || language == .haskell || language == .ocaml) && scalar == "'"
     }
 
     static func prepare(text: String, syntax: TextSyntaxResult, language: TextSyntaxLanguage, lines: EditorLineIndex,
                         preparedDelimiters: EditorDelimiterWalk.Capture? = nil,
                         cancelled: @Sendable () -> Bool) -> Self {
-        guard declarationLanguages.contains(language) || [.markdown, .json, .jsonc, .yaml, .ini, .toml].contains(language) else {
+        let goManifest = EditorGoManifestSyntax.Format(language)
+        guard declarationLanguages.contains(language) || language.isStylesheet || language.isProseMarkup || goManifest != nil
+                || [.markdown, .json, .jsonc, .json5, .yaml, .ini, .toml, .xml, .log, .patch, .cmake, .meson, .ninja, .xcconfig, .sql, .gitIgnore, .gitAttributes, .nix,
+                    .javaProperties, .appleStrings, .xcodeProject, .astro, .vue, .svelte, .editorConfig, .latex, .bibtex, .gettext, .sshConfig,
+                    .systemdUnit, .desktopEntry, .gitConfig, .httpRequest, .hurl, .dotenv, .nginx, .typst, .fish, .nushell, .cue, .justfile, .kdl, .gherkin,
+                    .subRip, .webVTT, .iCalendar, .vCard, .groovy, .scala, .clojure, .edn, .windowsBatch, .webAssembly, .wgsl, .tcl, .systemVerilog, .vhdl, .pkl, .fortran, .prisma].contains(language) else {
             return .init(availability: .unsupported, entries: [])
         }
         guard case .tokens(let tokens) = syntax else { return .init(availability: .limited, entries: []) }
+        if let goManifest { return EditorGoManifestSyntax.prepare(text, format: goManifest, lines: lines, cancelled: cancelled).1 }
+        if language == .moduleMap { return EditorCFamilySyntax.moduleMapOutline(text as NSString, lines: lines, tokens: tokens, cancelled: cancelled) }
+        let script = language == .javascript || language == .typescript
+        let preparedDelimiters = preparedDelimiters ?? (language == .starlark || language == .gdScript || language == .go || script
+            ? EditorDelimiterWalk.capture(in: text, syntax: syntax, language: language, cancelled: cancelled) : nil)
+        if language.isProseMarkup { return EditorProseMarkupSyntax.prepare(text, language: language, lines: lines, cancelled: cancelled).1 }
+        if language == .gettext { return EditorGettextSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .sshConfig { return EditorSSHConfigSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .gitConfig { return EditorGitConfigSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .httpRequest || language == .hurl {
+            return EditorHTTPRequestSyntax.prepare(text, lines: lines, hurl: language == .hurl, cancelled: cancelled).1
+        }
+        if language == .dotenv { return EditorDotEnvSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .nginx { return EditorNginxSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .typst { return EditorTypstSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .fish { return EditorFishSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .nushell {
+            guard let delimiters = preparedDelimiters ?? EditorDelimiterWalk.capture(in: text, syntax: syntax, language: language,
+                cancelled: cancelled) else { return .init(availability: .limited, entries: []) }
+            return EditorNushellSyntax.outline(text, tokens: tokens, lines: lines, delimiters: delimiters, cancelled: cancelled)
+        }
+        if language == .groovy {
+            guard let delimiters = preparedDelimiters ?? EditorDelimiterWalk.capture(in: text, syntax: syntax, language: language,
+                cancelled: cancelled) else { return .init(availability: .limited, entries: []) }
+            return EditorGroovySyntax.outline(text, tokens: tokens, lines: lines, delimiters: delimiters, cancelled: cancelled)
+        }
+        if language == .scala {
+            guard let delimiters = preparedDelimiters ?? EditorDelimiterWalk.capture(in: text, syntax: syntax, language: language,
+                cancelled: cancelled) else { return .init(availability: .limited, entries: []) }
+            return EditorScalaSyntax.outline(text, tokens: tokens, lines: lines, delimiters: delimiters, cancelled: cancelled)
+        }
+        if language == .cue { return EditorCUESyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .justfile { return EditorJustfileSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .kdl { return EditorKDLSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .gherkin { return EditorGherkinSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if let format = EditorContentLineSyntax.Format(language) {
+            return EditorContentLineSyntax.prepare(text, format: format, lines: lines, cancelled: cancelled).1
+        }
+        if let format = EditorSubtitleSyntax.Format(language) {
+            return EditorSubtitleSyntax.prepare(text, format: format, lines: lines, cancelled: cancelled).1
+        }
+        if language == .r { return EditorRSyntax.outline(text, lines: lines, tokens: tokens, delimiters: preparedDelimiters, cancelled: cancelled) }
+        if language == .julia { return EditorJuliaSyntax.outline(text, lines: lines, tokens: tokens, delimiters: preparedDelimiters, cancelled: cancelled) }
+        if language == .astro || language == .vue || language == .svelte {
+            return EditorComponentSyntax.outline(text, language: language, lines: lines, cancelled: cancelled)
+        }
         let source = text as NSString
+        if language == .lua {
+            let delimiters = preparedDelimiters ?? EditorDelimiterWalk.capture(in: text, syntax: syntax, language: language, cancelled: cancelled)
+            return EditorLuaSyntax.outline(source, lines: lines, tokens: tokens, brackets: delimiters?.matches, cancelled: cancelled)
+        }
+        if language == .elixir { return EditorElixirSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .ruby { return EditorRubySyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .perl {
+            guard let delimiters = preparedDelimiters ?? EditorDelimiterWalk.capture(in: text, syntax: syntax, language: language,
+                cancelled: cancelled) else { return .init(availability: .limited, entries: []) }
+            return EditorPerlSyntax.outline(source, lines: lines, tokens: tokens, brackets: delimiters.matches, cancelled: cancelled)
+        }
+        if language == .dart {
+            return EditorDartSyntax.outline(source, lines: lines, tokens: tokens, delimiters: preparedDelimiters, cancelled: cancelled)
+        }
+        if language == .powershell {
+            return EditorPowerShellSyntax.outline(source, lines: lines, tokens: tokens, delimiters: preparedDelimiters, cancelled: cancelled)
+        }
+        if language == .fsharp { return EditorFSharpSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .haskell { return EditorHaskellSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .ocaml { return EditorOCamlSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .php { return EditorPHPSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .latex { return EditorLaTeXSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .bibtex { return EditorBibTeXSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .markdown {
+            return EditorMarkdownPreview.preparePresentation(text, lines: lines, syntax: syntax,
+                rendersPreview: false, cancelled: cancelled).outline
+        }
+        if language == .gitIgnore { return EditorGitIgnoreSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .gitAttributes { return EditorGitAttributesSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .javaProperties { return EditorJavaPropertiesSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .appleStrings { return EditorAppleStringsSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .xcodeProject { return EditorXcodeProjectSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .cmake { return EditorCMakeSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .meson {
+            return EditorMesonSyntax.outline(text, lines: lines, syntax: syntax, prepared: preparedDelimiters, cancelled: cancelled)
+        }
+        if language == .ninja { return EditorNinjaSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .windowsBatch { return EditorWindowsBatchSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .webAssembly { return EditorWebAssemblySyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .wgsl { return EditorWGSLSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .tcl { return EditorTclSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .systemVerilog { return EditorSystemVerilogSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .vhdl { return EditorVHDLSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .pkl { return EditorPklSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .fortran { return EditorFortranSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .prisma { return EditorPrismaSyntax.prepare(text, lines: lines, cancelled: cancelled).1 }
+        if language == .sql { return EditorSQLOutline.read(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language.isStylesheet {
+            let outline = EditorCSSSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled)
+            return .init(availability: outline.limited ? .limited : .ready, entries: outline.entries, scopes: outline.scopes)
+        }
+        if language == .graphql {
+            let outline = EditorGraphQLSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled)
+            return .init(availability: outline.limited ? .limited : .ready, entries: outline.entries, scopes: outline.scopes)
+        }
+        if language == .protobuf {
+            guard let preparedDelimiters else { return .init(availability: .limited, entries: []) }
+            let outline = EditorProtobufOutline.read(source, lines: lines, tokens: tokens, delimiters: preparedDelimiters, cancelled: cancelled)
+            return .init(availability: outline.limited ? .limited : .ready, entries: outline.entries, scopes: outline.scopes)
+        }
+        if language == .hcl {
+            guard let preparedDelimiters else { return .init(availability: .limited, entries: []) }
+            let outline = EditorHCLSyntax.outline(source, lines: lines, tokens: tokens,
+                delimiters: preparedDelimiters, cancelled: cancelled)
+            return .init(availability: outline.limited ? .limited : .ready, entries: outline.entries, scopes: outline.scopes)
+        }
+        if language == .zig {
+            return EditorZigOutline.read(source, lines: lines, tokens: tokens, delimiters: preparedDelimiters, cancelled: cancelled)
+        }
+        if language == .nix { return EditorNixSyntax.outline(source, lines: lines, tokens: tokens, cancelled: cancelled) }
+        if language == .clojure || language == .edn {
+            return EditorClojureSyntax.outline(text, language: language, lines: lines, cancelled: cancelled)
+        }
+        if language == .xml {
+            let outline = EditorMarkupSyntax.xmlOutline(source, lines: lines, tokens: tokens, cancelled: cancelled)
+            return .init(availability: outline.limited ? .limited : .ready, entries: outline.entries, scopes: outline.scopes,
+                         diagnostic: outline.diagnostic)
+        }
         if language == .toml {
             let result = EditorTOMLOutline.read(source, lines: lines, tokens: tokens, cancelled: cancelled)
             let scopes = EditorOutlineScopes.sectionScopes(result.entries, end: result.limited ? nil : source.length)
-            return .init(availability: result.limited ? .limited : .ready, entries: result.entries, scopes: scopes)
+            return .init(availability: result.limited ? .limited : .ready, entries: result.entries, scopes: scopes,
+                         diagnostic: result.diagnostic)
         }
         var entries: [Entry] = []
         var containers: [UInt16] = []
         var indents: [Int] = []
         var hasINISection = false
-        let tracksCollections = language == .yaml || language == .json || language == .jsonc
+        var fileNamespace: Entry?
+        let tracksCollections = [.yaml, .json, .jsonc, .json5].contains(language)
+        var scriptHidden = preparedDelimiters?.opaqueScriptTokens?.makeIterator()
+        var opaque = scriptHidden?.next()
         for (index, token) in tokens.enumerated() {
             if index.isMultiple(of: 128), cancelled() { return .init(availability: .limited, entries: []) }
+            while let current = opaque, NSMaxRange(current.range) <= token.range.location { opaque = scriptHidden?.next() }
+            if let opaque, NSIntersectionRange(opaque.range, token.range).length > 0 { continue }
             if tracksCollections && token.kind == .punctuation {
                 let mark = source.character(at: token.range.location)
                 switch mark {
@@ -156,36 +570,49 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
             }
             let entry: Entry?
             switch language {
-            case .markdown:
-                entry = token.kind == .keyword ? heading(token.range, source: source, lines: lines) : nil
-            case .swift, .python, .rust, .javascript, .typescript, .go:
+            case .log:
+                entry = EditorLogSyntax.outlineEntry(for: token, in: source, lines: lines)
+            case .patch:
+                entry = EditorPatchSyntax.outlineEntry(for: token, in: source, lines: lines)
+            case .swift, .python, .gdScript, .starlark, .rust, .javascript, .typescript, .go, .kotlin:
                 entry = token.kind == .keyword
                     ? declaration(token.range, source: source, lines: lines, language: language,
-                                  following: tokens[(index + 1)...], indents: &indents) : nil
-            case .c, .cpp, .objectiveC, .objectiveCPP:
+                                  following: tokens[(index + 1)...], matches: preparedDelimiters?.matches, indents: &indents) : nil
+            case .c, .cpp, .objectiveC, .objectiveCPP, .java, .csharp:
                 entry = EditorCFamilyOutline.declaration(for: token, in: source, lines: lines, language: language,
                     pairs: preparedDelimiters?.matches).map { declaration in
-                    .init(title: declaration.name, line: declaration.line, offset: token.range.location,
-                          depth: outlineDepth(at: declaration.indent, levels: &indents), kind: declaration.kind,
-                          bodyOpening: declaration.bodyOpening)
+                    let depth = outlineDepth(at: declaration.indent, levels: &indents) + (fileNamespace == nil ? 0 : 1)
+                    let named = Entry(title: declaration.name, line: declaration.line, offset: token.range.location,
+                        depth: depth, kind: declaration.kind, parametersOffset: declaration.parametersOffset, bodyOpening: declaration.bodyOpening)
+                    if declaration.fileScoped, fileNamespace == nil { fileNamespace = named }
+                    return named
                 }
             case .yaml:
                 if token.kind == .keyword { indents.removeAll(keepingCapacity: true) }
                 entry = token.kind == .property && containers.isEmpty
                     ? yamlKey(token.range, source: source, lines: lines, indents: &indents) : nil
-            case .ini:
+            case .ini, .xcconfig, .editorConfig, .systemdUnit, .desktopEntry:
                 let start = token.range.location
-                if let line = lines.location(at: start)?.line, token.kind == .keyword {
+                let hasSections = language != .xcconfig
+                if hasSections, let line = lines.location(at: start)?.line, token.kind == .keyword {
                     hasINISection = true
                     entry = .init(title: title(source, start: start + 1, length: token.range.length - 2),
                                   line: line, offset: start, depth: 0, kind: .heading)
                 } else if let line = lines.location(at: start)?.line, token.kind == .property {
-                    entry = .init(title: title(source, start: start, length: token.range.length),
-                                  line: line, offset: start, depth: hasINISection ? 1 : 0, kind: .property)
+                    var property = Entry(title: title(source, start: start, length: token.range.length),
+                                         line: line, offset: start, depth: hasINISection ? 1 : 0, kind: .property)
+                    if hasSections, language != .systemdUnit, tokens.indices.contains(index + 1), let content = lines.contentRange(at: line - 1) {
+                        let separator = tokens[index + 1]
+                        let start = NSMaxRange(separator.range), end = NSMaxRange(content)
+                        if separator.kind == .punctuation, start <= end { property.valueRange = start..<end }
+                    }
+                    entry = property
                 } else { entry = nil }
-            case .json, .jsonc:
+            case .json, .jsonc, .json5:
                 if token.kind == .property, containers.last == 123, let line = lines.location(at: token.range.location)?.line {
-                    let raw = title(source, start: token.range.location + 1, length: token.range.length - 2)
+                    let first = source.character(at: token.range.location)
+                    let quote = first == 34 || first == 39 ? 1 : 0
+                    let raw = title(source, start: token.range.location + quote, length: token.range.length - 2 * quote)
                     entry = .init(title: raw.isEmpty ? "Empty key" : raw, line: line, offset: token.range.location,
                                   depth: containers.count - 1, kind: .property)
                 } else { entry = nil }
@@ -197,9 +624,49 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
                 entries.append(entry)
             }
         }
-        let scopes = EditorOutlineScopes.build(entries: entries, source: source, lines: lines,
-            tokens: tokens, language: language, preparedPairs: preparedDelimiters?.pairs, cancelled: cancelled)
-        let limited = EditorCFamilyOutline.languages.contains(language) && preparedDelimiters == nil
+        var aliases: [Entry] = [], nextAliasToken = tokens.startIndex
+        var aliasLimitReached = false
+        let aliasLimit = maximumEntries - entries.count
+        let inspectPythonStatement: ((Range<Int>, Int) -> Void)?
+        if language == .python, let matches = preparedDelimiters?.matches {
+            inspectPythonStatement = { statement, depth in
+                guard !aliasLimitReached, let alias = pythonTypeAlias(statement, atDepth: depth, source: source,
+                    lines: lines, matches: matches, tokens: tokens, nextToken: &nextAliasToken) else { return }
+                if aliases.count == aliasLimit { aliasLimitReached = true }
+                else { aliases.append(alias) }
+            }
+        } else { inspectPythonStatement = nil }
+        var scopes = script && preparedDelimiters?.opaqueScriptTokens == nil ? [] :
+            EditorOutlineScopes.build(entries: entries, source: source, lines: lines, tokens: preparedDelimiters?.opaqueScriptTokens ?? tokens,
+                language: language, preparedPairs: preparedDelimiters?.pairs, inspectingPythonStatements: inspectPythonStatement,
+                cancelled: cancelled)
+        if !aliases.isEmpty {
+            guard !cancelled() else { return .init(availability: .limited, entries: []) }
+            entries = (entries + aliases).sorted { $0.offset < $1.offset }
+        }
+        if let fileNamespace, !cancelled() { scopes.insert(.init(entry: fileNamespace, end: source.length), at: 0) }
+        if language == .starlark {
+            guard let preparedDelimiters else { return .init(availability: .limited, entries: entries, scopes: scopes) }
+            let calls = EditorStarlarkOutline.namedCalls(in: source, lines: lines, tokens: tokens,
+                pairs: preparedDelimiters.pairs, limit: maximumEntries - entries.count, cancelled: cancelled)
+            return .init(availability: calls.isLimited ? .limited : .ready,
+                entries: (entries + calls.scopes.map(\.entry)).sorted { $0.offset < $1.offset },
+                scopes: (scopes + calls.scopes).sorted { $0.entry.offset < $1.entry.offset })
+        }
+        if language == .yaml {
+            let references = EditorYAMLSyntax.referenceIssue(in: source, lines: lines, tokens: tokens, cancelled: cancelled)
+            return .init(availability: references.partial ? .limited : .ready, entries: entries, scopes: scopes,
+                         diagnostic: references.diagnostic)
+        }
+        if language == .editorConfig {
+            let issue = EditorINISyntax.editorConfigDiagnostic(in: source, lines: lines, cancelled: cancelled)
+            return .init(availability: .ready, entries: entries, scopes: scopes, diagnostic: issue)
+        }
+        if language == .desktopEntry {
+            let issue = EditorINISyntax.desktopEntryDiagnostic(in: source, lines: lines, tokens: tokens, cancelled: cancelled)
+            return .init(availability: .ready, entries: entries, scopes: scopes, diagnostic: issue)
+        }
+        let limited = aliasLimitReached || EditorCFamilyOutline.languages.contains(language) && preparedDelimiters == nil
         return .init(availability: limited ? .limited : .ready, entries: entries, scopes: scopes)
     }
 
@@ -234,6 +701,7 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
     /// Indentation groups the rows. The lexer supplies comment and string boundaries.
     private static func declaration(_ range: NSRange, source: NSString, lines: EditorLineIndex,
                                     language: TextSyntaxLanguage, following: ArraySlice<TextSyntaxToken>,
+                                    matches: EditorDelimiterWalk.MatchIndex?,
                                     indents: inout [Int]) -> Entry? {
         guard range.length <= 16 else { return nil }
         let keyword = source.substring(with: range)
@@ -242,15 +710,18 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         let script = language == .javascript || language == .typescript
         let scriptBinding = script && ["const", "let", "var"].contains(keyword)
         switch language {
-        case .swift where unnamed || keyword == "func", .python where keyword == "def", .rust where keyword == "fn",
-             .go where keyword == "func",
+        case .swift where unnamed || keyword == "func", .python where keyword == "def", .starlark where keyword == "def", .rust where keyword == "fn",
+             .go where keyword == "func", .gdScript where keyword == "func", .kotlin where keyword == "fun",
              .javascript where keyword == "function" || scriptBinding, .typescript where keyword == "function" || scriptBinding:
             kind = .function
         case .swift where swiftTypeIntroducers.contains(keyword), .python where keyword == "class",
              .rust where rustTypeIntroducers.contains(keyword), .javascript where keyword == "class",
-             .go where keyword == "type",
+             .go where keyword == "type", .gdScript where ["class", "class_name", "enum"].contains(keyword),
+             .kotlin where ["class", "interface", "object", "typealias"].contains(keyword),
              .typescript where keyword == "class" || typeScriptIntroducers.contains(keyword):
             kind = .type
+        case .gdScript where keyword == "signal":
+            kind = .property
         default: return nil
         }
 
@@ -265,10 +736,18 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
                 || $0.first == "@" && $0.dropFirst().first?.isLetter == true && $0.dropFirst().allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "." } }) else { return nil }
         case .python:
             guard modifiers.isEmpty || (keyword == "def" && modifiers == ["async"]) else { return nil }
+        case .gdScript:
+            let annotations = kind == .function && modifiers.last == "static" ? modifiers.dropLast() : modifiers[...]
+            guard annotations.allSatisfy({ $0.first == "@" && isIdentifier(String($0.dropFirst()), language: language) })
+            else { return nil }
+        case .starlark:
+            guard modifiers.isEmpty else { return nil }
         case .rust:
             guard rustDeclarationPrefix(prefix) else { return nil }
         case .go:
             guard modifiers.isEmpty else { return nil }
+        case .kotlin:
+            guard modifiers.allSatisfy({ kotlinModifiers.contains(String($0)) }) else { return nil }
         case .javascript, .typescript:
             guard modifiers.allSatisfy({ scriptModifiers.contains(String($0))
                 || language == .typescript && typeScriptModifiers.contains(String($0)) }) else { return nil }
@@ -299,6 +778,11 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
             signatureLine = nil
         }
         var lookahead = candidate.drop(while: isHorizontalSpace)
+        let goMethod = language == .go && keyword == "func" && lookahead.first == "("
+        if language == .kotlin && kind == .function {
+            guard let functionName = kotlinFunctionName(in: lookahead) else { return nil }
+            lookahead = functionName
+        }
         let name: String
         if unnamed {
             // Swift member references can spell `init` without declaring it.
@@ -320,11 +804,11 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
             } else {
                 guard continuesSwiftFunction || end < source.length && [9, 32].contains(source.character(at: end)) else { return nil }
             }
-            if language == .go, keyword == "func", lookahead.first == "(" {
+            if goMethod {
                 guard let receiverEnd = lookahead.firstIndex(of: ")") else { return nil }
                 lookahead = lookahead[lookahead.index(after: receiverEnd)...].drop(while: isHorizontalSpace)
             }
-            if language == .swift && lookahead.first == "`" {
+            if (language == .swift || language == .kotlin) && lookahead.first == "`" {
                 let contents = lookahead.dropFirst()
                 guard let close = contents.firstIndex(of: "`"), close != contents.startIndex else { return nil }
                 name = String(contents[..<close])
@@ -342,16 +826,60 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
                 guard !script || keyword != "class" || name != "extends" else { return nil }
             }
         }
-        var parametersOffset: Int?
-        if language == .swift && keyword == "func" {
+        var parametersOffset: Int?, pythonTypeParameters: Range<Int>?, goTypeParameters: Range<Int>?
+        if language == .swift, keyword == "init", lookahead.first == "(" {
+            parametersOffset = candidateStart + candidate.utf16.count - lookahead.utf16.count
+        }
+        if language == .swift && keyword == "func" || language == .kotlin && keyword == "fun"
+            || (language == .python || language == .starlark) && keyword == "def" || script && keyword == "function"
+            || language == .gdScript && keyword == "func" {
             let spelling = name.count + (lookahead.first == "`" ? 2 : 0)
             let rest = lookahead.dropFirst(spelling).drop(while: isHorizontalSpace)
             if continuesSwiftFunction, rest.first != "(", rest.first != "<" { return nil }
-            if rest.first == "(" { parametersOffset = candidateStart + candidate.utf16.count - rest.utf16.count }
+            if language == .kotlin, rest.first != "(" { return nil }
+            if language == .starlark || language == .gdScript, rest.first != "(" { return nil }
+            let next = candidateStart + candidate.utf16.count - rest.utf16.count
+            if rest.first == "(" { parametersOffset = next }
+            if language == .python, rest.first == "[", let matches,
+               let typeParameters = pythonTypeParameterClause(at: next, in: source, following: following, matches: matches) {
+                var opener = typeParameters.upperBound
+                while opener < source.length, EditorLexicalCursor.horizontal(source.character(at: opener)) { opener += 1 }
+                if opener < source.length, source.character(at: opener) == 40 {
+                    pythonTypeParameters = typeParameters
+                    parametersOffset = opener
+                }
+            }
+        }
+        if language == .python && keyword == "class", let matches {
+            let rest = lookahead.dropFirst(name.count).drop(while: isHorizontalSpace)
+            let next = candidateStart + candidate.utf16.count - rest.utf16.count
+            if rest.first == "[", let clause = pythonTypeParameterClause(at: next, in: source, following: following, matches: matches) {
+                var colon = clause.upperBound
+                while colon < source.length, EditorLexicalCursor.horizontal(source.character(at: colon)) { colon += 1 }
+                if colon < source.length, source.character(at: colon) == 58 { pythonTypeParameters = clause }
+            }
         }
         if language == .go && keyword == "func" {
             let rest = lookahead.dropFirst(name.count).drop(while: isHorizontalSpace)
             guard rest.first == "(" || rest.first == "[" else { return nil }
+            if name != "_", goMethod || name != "init" {
+                let next = candidateStart + candidate.utf16.count - rest.utf16.count
+                if rest.first == "(" {
+                    parametersOffset = next
+                } else if !goMethod, let matches,
+                          let clause = goTypeParameterClause(at: next, in: source, following: following, matches: matches) {
+                    var opener = clause.upperBound
+                    while opener < source.length, EditorLexicalCursor.horizontal(source.character(at: opener)) { opener += 1 }
+                    if opener < source.length, source.character(at: opener) == 40 {
+                        goTypeParameters = clause
+                        parametersOffset = opener
+                    }
+                }
+            }
+        }
+        if language == .rust && keyword == "fn" {
+            let rest = lookahead.dropFirst(name.count).drop(while: isHorizontalSpace)
+            if rest.first == "(" { parametersOffset = candidateStart + candidate.utf16.count - rest.utf16.count }
         }
         if scriptBinding {
             let afterName = end + candidate.utf16.count - lookahead.utf16.count + name.utf16.count
@@ -363,10 +891,184 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         }
         let depth = outlineDepth(at: indent, levels: &indents)
         return .init(title: name, line: location.line, offset: offset, depth: depth, kind: kind,
-            signatureLine: signatureLine, parametersOffset: parametersOffset)
+            signatureLine: signatureLine, parametersOffset: parametersOffset, pythonTypeParameters: pythonTypeParameters,
+            goTypeParameters: goTypeParameters)
+    }
+
+    /// Only plain, named constraints and simple unions supply argument help.
+    private static func goTypeParameterClause(at opening: Int, in source: NSString,
+        following: ArraySlice<TextSyntaxToken>, matches: EditorDelimiterWalk.MatchIndex) -> Range<Int>? {
+        guard let (begin, end) = matches.matchingOffsets(at: .init(location: opening, length: 1)),
+              begin == opening, (2...512).contains(end - opening), end < source.length,
+              source.character(at: end) == 93,
+              !following.prefix(while: { $0.range.location < end }).contains(where: {
+                  $0.range.location > opening && [.comment, .keyword, .literal, .string].contains($0.kind)
+              }) else { return nil }
+        let clause = source.substring(with: .init(location: opening + 1, length: end - opening - 1))
+        var parts = clause.split(separator: ",", omittingEmptySubsequences: false)
+        if parts.last?.allSatisfy(\.isWhitespace) == true { parts.removeLast() }
+        guard (1...24).contains(parts.count) else { return nil }
+        var names = Set<String>()
+        for (index, part) in parts.enumerated() {
+            let words = part.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard let name = words.first.map(String.init), name != "_", isIdentifier(name, language: .go),
+                  names.insert(name).inserted else { return nil }
+            if words.count == 1 {
+                guard index < parts.count - 1 else { return nil }
+                continue
+            }
+            let terms = words[1].split(separator: "|", omittingEmptySubsequences: false)
+            for term in terms {
+                let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+                let type = trimmed.first == "~" ? trimmed.dropFirst() : trimmed[...]
+                let path = type.split(separator: ".", omittingEmptySubsequences: false)
+                guard (1...2).contains(path.count), path.allSatisfy({ isIdentifier(String($0), language: .go) }) else { return nil }
+            }
+        }
+        return opening..<(end + 1)
+    }
+
+    private static func pythonTypeAlias(_ statement: Range<Int>, atDepth depth: Int, source: NSString, lines: EditorLineIndex,
+        matches: EditorDelimiterWalk.MatchIndex, tokens: [TextSyntaxToken], nextToken: inout Int) -> Entry? {
+        let offset = statement.lowerBound
+        let afterKeyword = offset + 4
+        guard statement.count > 5, source.character(at: offset) == 116,
+              source.substring(with: .init(location: offset, length: 4)) == "type",
+              EditorLexicalCursor.horizontal(source.character(at: afterKeyword)) else { return nil }
+        // The logical statement walk already excludes strings, comments and
+        // lines continued inside other expressions. `type` is a soft keyword.
+        let prefixSize = min(2 * maximumTitleUnits, statement.upperBound - afterKeyword)
+        let prefix = source.substring(with: .init(location: afterKeyword, length: prefixSize))
+        var cursor = EditorLexicalCursor(Array(prefix.utf16), cancelled: { false })
+        guard let start = try? cursor.horizontalEnd(0) else { return nil }
+        cursor.index = start
+        guard (try? cursor.consumeIdentifier()) == true, cursor.index - start <= maximumTitleUnits,
+              cursor.index < cursor.units.count else { return nil }
+        let nameOffset = afterKeyword + start
+        while nextToken < tokens.endIndex, tokens[nextToken].range.location < nameOffset { nextToken += 1 }
+        if nextToken < tokens.endIndex, tokens[nextToken].range.location == nameOffset,
+           tokens[nextToken].kind == .keyword || tokens[nextToken].kind == .literal { return nil }
+
+        func pastSpaces(_ start: Int) -> Int {
+            let limit = min(statement.upperBound, offset + 2_048 + prefixSize)
+            var index = start
+            while index < limit, EditorLexicalCursor.horizontal(source.character(at: index)) { index += 1 }
+            return index
+        }
+        var equals = pastSpaces(afterKeyword + cursor.index)
+        var typeParameters: Range<Int>?
+        if equals < statement.upperBound, source.character(at: equals) == 91 {
+            guard let parameters = pythonTypeParameterClause(at: equals, in: source, following: tokens[nextToken...], matches: matches),
+                  parameters.upperBound < statement.upperBound else { return nil }
+            typeParameters = parameters
+            equals = pastSpaces(parameters.upperBound)
+        }
+        guard equals + 1 < statement.upperBound, source.character(at: equals) == 61,
+              source.character(at: equals + 1) != 61, let line = lines.location(at: offset)?.line else { return nil }
+        let value = pastSpaces(equals + 1)
+        guard value < statement.upperBound, ![59, 61].contains(source.character(at: value)) else { return nil }
+        let name = String(decoding: cursor.units[start..<cursor.index], as: UTF16.self)
+        return .init(title: name, line: line, offset: offset, depth: depth, kind: .typeAlias, pythonTypeParameters: typeParameters)
+    }
+
+    private static func pythonTypeParameterClause(at opening: Int, in source: NSString,
+        following: ArraySlice<TextSyntaxToken>, matches: EditorDelimiterWalk.MatchIndex) -> Range<Int>? {
+        guard let (begin, end) = matches.matchingOffsets(at: .init(location: opening, length: 1)),
+              begin == opening, (2...2_048).contains(end - begin), end < source.length,
+              source.character(at: end) == 93 else { return nil }
+        let opaque = Dictionary(uniqueKeysWithValues: following.prefix(while: { $0.range.location < end }).lazy
+            .filter { $0.kind == .comment || $0.kind == .string }.map { ($0.range.location, $0) })
+        let contents = source.substring(with: .init(location: opening + 1, length: end - opening - 1))
+        var cursor = EditorLexicalCursor(Array(contents.utf16), cancelled: { false })
+        func skipTrivia() {
+            while cursor.index < cursor.units.count {
+                if EditorLexicalCursor.white(cursor.units[cursor.index]) { cursor.index += 1 }
+                else if let token = opaque[opening + 1 + cursor.index], token.kind == .comment {
+                    cursor.index = NSMaxRange(token.range) - opening - 1
+                } else { break }
+            }
+        }
+        var names = Set<String>()
+        for _ in 0..<32 {
+            skipTrivia()
+            let stars = cursor.at(cursor.index, 42) ? (cursor.at(cursor.index + 1, 42) ? 2 : 1) : 0
+            cursor.index += stars
+            skipTrivia()
+            let first = cursor.index
+            guard (try? cursor.consumeIdentifier()) == true else { return nil }
+            let name = String(decoding: cursor.units[first..<cursor.index], as: UTF16.self)
+            guard names.insert(name).inserted else { return nil }
+            skipTrivia()
+            if cursor.at(cursor.index, 61) || stars == 0 && cursor.at(cursor.index, 58) {
+                cursor.index += 1
+                skipTrivia()
+                let value = cursor.index
+                while cursor.index < cursor.units.count, !cursor.at(cursor.index, 44) {
+                    let offset = opening + 1 + cursor.index
+                    if let token = opaque[offset] {
+                        cursor.index = NSMaxRange(token.range) - opening - 1
+                    } else if [40, 91, 123].contains(cursor.units[cursor.index]) {
+                        guard let (start, finish) = matches.matchingOffsets(at: .init(location: offset, length: 1)),
+                              start == offset, finish > start, finish < end else { return nil }
+                        cursor.index = finish - opening
+                    } else { cursor.index += 1 }
+                }
+                guard cursor.index > value else { return nil }
+            }
+            if cursor.index == cursor.units.count { return opening..<(end + 1) }
+            guard cursor.at(cursor.index, 44) else { return nil }
+            cursor.index += 1
+            skipTrivia()
+            if cursor.index == cursor.units.count { return opening..<(end + 1) }
+        }
+        return nil
     }
 
     private static func isHorizontalSpace(_ value: Character) -> Bool { value == " " || value == "\t" }
+
+    private static func kotlinFunctionName(in header: Substring) -> Substring? {
+        // The lexer bounds this single-line header. Skip balanced generic
+        // parameters and a named receiver without treating their words as a name.
+        func afterGeneric(_ text: Substring) -> Substring? {
+            var depth = 0
+            for index in text.indices {
+                switch text[index] {
+                case "<": depth += 1
+                case ">":
+                    depth -= 1
+                    if depth == 0 { return text[text.index(after: index)...] }
+                case "\n", "\r", "{", "}", "=", "\"", "'", "`": return nil
+                default: break
+                }
+            }
+            return nil
+        }
+        var remaining = header
+        if remaining.first == "<" {
+            guard let rest = afterGeneric(remaining) else { return nil }
+            remaining = rest.drop(while: isHorizontalSpace)
+        }
+        while let first = remaining.first {
+            let after: Substring
+            if first == "`" {
+                guard let close = remaining.dropFirst().firstIndex(of: "`") else { return nil }
+                after = remaining[remaining.index(after: close)...]
+            } else {
+                guard first == "_" || first.isLetter else { return nil }
+                after = remaining.drop(while: { $0 == "_" || $0.isLetter || $0.isNumber })
+            }
+            var suffix = after.drop(while: isHorizontalSpace)
+            if suffix.first == "(" { return remaining }
+            if suffix.first == "<" {
+                guard let rest = afterGeneric(suffix) else { return nil }
+                suffix = rest.drop(while: isHorizontalSpace)
+            }
+            if suffix.first == "?" { suffix = suffix.dropFirst().drop(while: isHorizontalSpace) }
+            guard suffix.first == "." else { return nil }
+            remaining = suffix.dropFirst().drop(while: isHorizontalSpace)
+        }
+        return nil
+    }
 
     private static func swiftFunctionName(after offset: Int, source: NSString,
                                           following tokens: ArraySlice<TextSyntaxToken>) -> Int? {
@@ -482,6 +1184,30 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         return true
     }
 
+    static func markdown(_ text: String, lines: EditorLineIndex, syntax: TextSyntaxResult,
+                         underlined: [(entry: Entry, underlineLine: Int)], cancelled: () -> Bool) -> Self {
+        guard case .tokens(let tokens) = syntax else { return .init(availability: .limited, entries: []) }
+        let source = text as NSString
+        var entries: [Entry] = []
+        for (index, token) in tokens.enumerated() {
+            if index.isMultiple(of: 128), cancelled() { return .init(availability: .limited, entries: []) }
+            if token.kind == .keyword, let entry = heading(token.range, source: source, lines: lines) {
+                entries.append(entry)
+                if entries.count > maximumEntries { break }
+            }
+        }
+        let hashHeadingLines = Set(entries.map(\.line))
+        var headerEnds: [Int: Int] = [:]
+        for (entry, underlineLine) in underlined where !hashHeadingLines.contains(entry.line) {
+            entries.append(entry)
+            headerEnds[entry.line] = underlineLine
+        }
+        let limited = entries.count > maximumEntries
+        let visible = Array(entries.sorted { $0.offset < $1.offset }.prefix(maximumEntries))
+        let scopes = limited ? [] : EditorOutlineScopes.sectionScopes(visible, end: source.length, headerEnds: headerEnds)
+        return .init(availability: limited ? .limited : .ready, entries: visible, scopes: scopes)
+    }
+
     private static func heading(_ range: NSRange, source: NSString, lines: EditorLineIndex) -> Entry? {
         let start = range.location, end = NSMaxRange(range)
         var hashes = start
@@ -503,5 +1229,27 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         if count < length, (0xD800...0xDBFF).contains(source.character(at: start + count - 1)) { count -= 1 }
         let text = source.substring(with: .init(location: start, length: count))
         return length > count ? text + "…" : text
+    }
+}
+
+extension EditorDocumentOutline.Scope {
+    /// Python treats a string as documentation only in the first statement of a suite.
+    func pythonDocstring(at caret: Int, in source: NSString, lines: EditorLineIndex) -> EditorIndentationReplacement? {
+        guard entry.kind.isDeclaration, let definition = pythonDefinition, let first = definition.firstStatement,
+              let headerLine = contentStartsAfterLine, let caretLine = lines.location(at: caret)?.line,
+              caretLine >= entry.line, caretLine <= headerLine, definition.headerColon < first, first < min(end, source.length),
+              let bodyLine = lines.location(at: first)?.line, bodyLine > headerLine,
+              let start = lines.start(ofLine: bodyLine), start < first,
+              let indent = EditorCodeSnippet.blankIndent(in: source, line: .init(location: start, length: first - start))
+        else { return nil }
+        // A quote, parenthesis, or explicit continuation could introduce a docstring.
+        if [40, 92].contains(source.character(at: first)) { return nil }
+        var quote = first
+        let prefixes = "bBrRuUfFtT".utf16
+        while quote < min(first + 2, source.length), prefixes.contains(source.character(at: quote)) { quote += 1 }
+        if quote < source.length, [34, 39].contains(source.character(at: quote)) { return nil }
+        let placeholder = "Summary."
+        return .init(range: .init(location: start, length: 0), text: indent + "\"\"\"" + placeholder + "\"\"\"\n",
+            selection: .init(location: first + 3, length: placeholder.utf16.count))
     }
 }

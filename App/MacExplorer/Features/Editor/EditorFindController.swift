@@ -73,12 +73,27 @@ final class EditorFindController {
     private(set) var isShown = false
     private(set) var showsReplacement = false
     var motion: () -> BrowserMotionPreferences = { .init() }
+    var onPreviewReplacement: ((EditorFindReplacement) -> Bool)?
     var isWorking: Bool { worker != nil }
     var matchCount: Int { matches?.ranges.count ?? 0 }
     var currentOptions: EditorFindOptions { options }
+    var canPreviewReplacements: Bool { isShown && showsReplacement && bar.previewReplacements.isEnabled }
     private enum Work: Sendable {
         case search(String, String, EditorFindOptions, NSRange?)
-        case replace(EditorFindMatches, String, TextDocumentFormat, Int?, NSRange, NSSelectionAffinity, Bool)
+        case replace(ReplacementRequest)
+    }
+    private enum ReplacementAction: Sendable {
+        case one, andFind, all, preview
+        var includesAll: Bool { self == .all || self == .preview }
+    }
+    private struct ReplacementRequest: Sendable {
+        let matches: EditorFindMatches
+        let replacement: String
+        let format: TextDocumentFormat
+        let index: Int?
+        let selection: NSRange
+        let affinity: NSSelectionAffinity
+        let action: ReplacementAction
     }
     private struct Input: Sendable { let epoch: UUID; let generation: UUID; let work: Work }
     private enum Output: Sendable { case search(EditorFindSearchResult); case replace(EditorFindReplacementResult) }
@@ -96,6 +111,7 @@ final class EditorFindController {
         bar.isHidden = true
         bar.onQuery = { [weak self] in self?.requestSearch() }
         bar.onReplacement = { [weak self] in self?.refreshControls() }
+        bar.onPreviewReplacements = { [weak self] in self?.previewReplacements() }
         bar.onCommand = { [weak self] action in self?.perform(action) }
         bar.onOptions = { [weak self] value in self?.setOptions(value) }
         bar.onSelectionScope = { [weak self] in self?.toggleSelectionScope() }
@@ -111,9 +127,9 @@ final class EditorFindController {
         case .hideReplaceInterface: show(replace: false)
         case .nextMatch: navigate(backwards: false)
         case .previousMatch: navigate(backwards: true)
-        case .replace: replace(all: false, thenFind: false)
-        case .replaceAndFind: replace(all: false, thenFind: true)
-        case .replaceAll: replace(all: true, thenFind: false)
+        case .replace: replace(.one)
+        case .replaceAndFind: replace(.andFind)
+        case .replaceAll: replace(.all)
         case .setSearchString:
             guard let selected = selectedQuery(allowsNewlines: true) else { return }
             let wasShown = isShown
@@ -202,6 +218,7 @@ final class EditorFindController {
         changeHeight(to: 0)
         refreshControls()
     }
+    func previewReplacements() { replace(.preview) }
     private func changeHeight(to value: CGFloat) {
         guard let surface else { return }
         surface.layoutSubtreeIfNeeded()
@@ -231,6 +248,20 @@ final class EditorFindController {
         if isShown { requestSearch() } else { refreshControls() }
     }
 
+    func formatDidChange(from previous: UUID) {
+        guard let surface else { return }
+        if case .limited(let range, let generation, let label) = scope, generation == previous {
+            scope = .limited(range, surface.generation, label)
+        }
+        // Search ranges still match the same canonical text. A pending
+        // replacement was prepared for the old encoding and must drain.
+        if matches != nil, matchedGeneration == previous {
+            invalidateWork()
+            matchedGeneration = surface.generation
+            refreshControls()
+        } else { documentDidChange() }
+    }
+
     func outlineLanguageDidChange() {
         guard case .limited(_, _, let label) = scope, case .outline = label else { return }
         scope = .expired(label)
@@ -249,6 +280,7 @@ final class EditorFindController {
         heightTransition = UUID()
         invalidateWork(); matches = nil; matchedGeneration = nil
         surface?.textView.findHighlights = []; surface?.textView.currentFindHighlight = nil
+        onPreviewReplacement = nil
         bar.clear(); height.constant = 0; bar.isHidden = true
     }
     func drain() async { await worker?.value }
@@ -294,9 +326,9 @@ final class EditorFindController {
                 do { try await Task.sleep(for: .milliseconds(45)) } catch { flag.cancel() }
                 output = .search(EditorFindPlan.search(text: text, query: query, options: options, within: scope,
                                                        cancelled: { flag.isCancelled }))
-            case .replace(let matches, let text, let format, let index, _, _, _):
-                output = .replace(EditorFindPlan.replace(matches, with: text, format: format,
-                                                         only: index, cancelled: { flag.isCancelled }))
+            case .replace(let request):
+                output = .replace(EditorFindPlan.replace(request.matches, with: request.replacement, format: request.format,
+                                                         only: request.index, cancelled: { flag.isCancelled }))
             }
             await self?.complete(input, output: output, cancelled: flag.isCancelled)
         }
@@ -317,35 +349,40 @@ final class EditorFindController {
             for backwards in queued { navigate(backwards: backwards) }
         case .search(.refused(let reason)): showFailure(reason)
         case .replace(let result):
-            guard case .replace(let previousMatches, let replacement, _, _, let selection, let affinity, let thenFind) = input.work,
+            guard case .replace(let request) = input.work,
+                  request.matches.query == bar.query.stringValue, request.matches.options == options,
                   surface.textView.selectedRanges.count == 1,
-                  surface.textView.selectedRange() == selection, surface.textView.selectionAffinity == affinity,
+                  surface.textView.selectedRange() == request.selection, surface.textView.selectionAffinity == request.affinity,
                   !bar.queryHasMarkedText, !bar.replacementHasMarkedText,
                   surface.textView.isEditable, surface.window?.isKeyWindow == true,
                   surface.window?.attachedSheet == nil else { return }
-            guard bar.replacement.stringValue.utf16.elementsEqual(replacement.utf16) else {
+            guard bar.replacement.stringValue.utf16.elementsEqual(request.replacement.utf16) else {
                 bar.notice.stringValue = "Replacement text changed"
                 return
             }
             switch result {
             case .unchanged:
                 bar.notice.stringValue = "No changes"
-                if thenFind { navigate(backwards: false) }
+                if request.action == .andFind { navigate(backwards: false) }
             case .refused(let reason): showFailure(reason)
             case .invalidText(let reason):
                 surface.onRejectedEdit?(reason); bar.notice.stringValue = "This replacement cannot be used."
             case .replace(let plan):
+                if request.action == .preview {
+                    if onPreviewReplacement?(plan) != true { bar.notice.stringValue = "The replacement preview is busy." }
+                    return
+                }
                 let selectionScope = scope.label == .selection
                 guard surface.applyFindReplacement(plan, generation: input.generation) else {
                     bar.notice.stringValue = "The document changed. Try again."; return
                 }
-                if selectionScope, let captured = previousMatches.selection {
-                    let length = captured.length + plan.value.utf16Count - previousMatches.utf16Length
+                if selectionScope, let captured = request.matches.selection {
+                    let length = captured.length + plan.value.utf16Count - request.matches.utf16Length
                     scope = length > 0 ? .limited(.init(location: captured.location, length: length), surface.generation, .selection) : .expired(.selection)
                     requestSearch()
                 }
                 bar.notice.stringValue = plan.count == 1 ? "Replaced 1 match" : "Replaced \(plan.count) matches"
-                if thenFind { navigation = [false] }
+                if request.action == .andFind { navigation = [false] }
             }
         }
     }
@@ -366,7 +403,7 @@ final class EditorFindController {
         surface.textView.scrollRangeToVisible(range)
         refreshControls()
     }
-    private func replace(all: Bool, thenFind: Bool) {
+    private func replace(_ action: ReplacementAction) {
         guard !invalidated, isShown, worker == nil, let surface, let matches,
               matchedGeneration == surface.generation, matches.isComplete,
               matches.query == bar.query.stringValue, matches.options == options,
@@ -374,12 +411,13 @@ final class EditorFindController {
               surface.textView.selectedRanges.count == 1, surface.window?.isKeyWindow == true,
               surface.window?.attachedSheet == nil,
               surface.textView.string.utf16.elementsEqual(matches.text.utf16), !matches.ranges.isEmpty else { return }
-        let index = all ? nil : exactSelectedMatch() ?? matches.nextIndex(from: surface.textView.selectedRange(), backwards: false)
-        if !all && index == nil { return }
+        let index = action.includesAll ? nil : exactSelectedMatch() ?? matches.nextIndex(from: surface.textView.selectedRange(), backwards: false)
+        if !action.includesAll && index == nil { return }
+        if action == .preview && (!showsReplacement || onPreviewReplacement == nil) { return }
         invalidateWork()
         pending = .init(epoch: epoch, generation: surface.generation,
-            work: .replace(matches, bar.replacement.stringValue, surface.documentFormat, index,
-                           surface.textView.selectedRange(), surface.textView.selectionAffinity, thenFind))
+            work: .replace(.init(matches: matches, replacement: bar.replacement.stringValue, format: surface.documentFormat,
+                index: index, selection: surface.textView.selectedRange(), affinity: surface.textView.selectionAffinity, action: action)))
         startNext(); refreshControls()
     }
     private func exactSelectedMatch() -> Int? {
@@ -401,6 +439,7 @@ final class EditorFindController {
         let canReplace = found && matches?.isComplete == true && surface?.textView.isEditable == true
             && surface?.textView.selectedRanges.count == 1 && !bar.replacementHasMarkedText
         bar.replace.isEnabled = canReplace; bar.replaceAll.isEnabled = canReplace
+        bar.previewReplacements.isEnabled = canReplace && onPreviewReplacement != nil
         if let matches, ready {
             if matches.query.isEmpty { bar.count.stringValue = "" }
             else if let index = exactSelectedMatch() { bar.count.stringValue = "\(index + 1) of \(matches.ranges.count)" }

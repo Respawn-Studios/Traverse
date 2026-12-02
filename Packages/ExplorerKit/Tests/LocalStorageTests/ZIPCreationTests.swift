@@ -54,6 +54,37 @@ private final class CreationBarrier: @unchecked Sendable {
 
 @Suite(.serialized)
 struct ZIPCreationTests {
+    enum PublicationConflict: Sendable, CaseIterable { case beforeIntent, atRename, changedStage }
+
+    @Test func freshArchiveRejectsKnownAndChosenCloudLocationsBeforePublication() async throws {
+        let fixture = try CreationFixture()
+        let engine = RecoverableFileOperations(journalDirectory: fixture.journal,
+            strictPortableTARCreationPolicy: .nativeCreateQualification)
+        let selection = try await engine.observeSelection(fixture.sources, preventingMaterialization: true)
+        let nested = fixture.folder.appendingPathComponent("Empty", isDirectory: true)
+        await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+            _ = try await engine.prepareZIPCreation(sources: fixture.sources, parent: fixture.destination,
+                name: "Refused.zip", observing: selection, chosenCloudRoots: [nested])
+        }
+        await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+            _ = try await engine.prepareTARCreation(sources: fixture.sources, parent: fixture.destination,
+                name: "Refused.tar", observing: selection, chosenCloudRoots: [fixture.destination])
+        }
+        let knownRoot = fixture.root.appendingPathComponent("cLoUdStOrAgE", isDirectory: true)
+        try FileManager().createDirectory(at: knownRoot, withIntermediateDirectories: false)
+        await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+            _ = try await engine.prepareZIPCreation(sources: fixture.sources, parent: knownRoot,
+                name: "Refused.zip", observing: selection)
+        }
+        #expect(try FileManager().contentsOfDirectory(atPath: fixture.destination.path).isEmpty)
+        #expect(try FileManager().contentsOfDirectory(atPath: knownRoot.path).isEmpty)
+        #expect(!FileManager().fileExists(atPath: fixture.journal.path))
+        let output = try await engine.prepareTARCreation(sources: fixture.sources, parent: fixture.destination,
+            name: "Ordinary.tar", observing: selection, chosenCloudRoots: [knownRoot])
+        #expect(await engine.performArchiveCreation(output).result.disposition == .succeeded)
+        #expect(try Data(contentsOf: fixture.file) == Data("generated root".utf8))
+    }
+
     @Test func authoredZIPColdUndoOffersOnlyItsRecordedOutputParent() async throws {
         let f = try CreationFixture(), writer = f.service()
         let plan = try await f.plan(writer)
@@ -99,6 +130,136 @@ struct ZIPCreationTests {
         #expect(try Data(contentsOf: plan.destination) == output)
     }
 
+    @Test(arguments: [AuthoredArchiveFormat.zip, .strictPortableTAR])
+    func newArchivesStageInProtectedAppStateThroughColdUndo(_ format: AuthoredArchiveFormat) async throws {
+        let f = try CreationFixture()
+        defer { try? FileManager().removeItem(at: f.root) }
+        let state = f.root.appendingPathComponent("App State", isDirectory: true)
+        try FileManager().createDirectory(at: state, withIntermediateDirectories: false)
+        let history = state.appendingPathComponent("History", isDirectory: true)
+        let writer = RecoverableFileOperations(journalDirectory: history, protecting: [state], prefersPrivateTransferStorage: true,
+            authoredZIPMetadataPolicy: .nativeCreate, strictPortableTARCreationPolicy: .nativeCreateQualification)
+        let selection = try await writer.observeSelection(f.sources)
+        let plan: ArchiveCreationPlan
+        if format == .zip {
+            plan = try await writer.prepareZIPCreation(sources: f.sources, parent: f.destination,
+                name: "Output.zip", observing: selection)
+        } else {
+            plan = try await writer.prepareTARCreation(sources: f.sources, parent: f.destination,
+                name: "Output.tar", observing: selection)
+        }
+        let published = await writer.performArchiveCreation(plan)
+        #expect(published.result.disposition == .succeeded)
+        let id = try #require(published.recordID)
+        let record = try #require(try OperationJournal(history).inspectRecord(id))
+        let stagingParent = try #require(record.areas.first?.url.deletingLastPathComponent())
+        #expect(try FileManager().contentsOfDirectory(atPath: f.destination.path) == [plan.destination.lastPathComponent])
+        #expect(stagingParent.path == PrivateTransferStorage.url(for: history).path)
+        let cold = RecoverableFileOperations(journalDirectory: history, protecting: [state])
+        let access = try #require(try await cold.undoAccessRequirement(recordID: id))
+        #expect(access.directory.path == f.destination.path)
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+        #expect(try FileManager().contentsOfDirectory(atPath: f.destination.path).isEmpty)
+        #expect(try Data(contentsOf: f.file) == Data("generated root".utf8))
+    }
+
+    @Test(arguments: PublicationConflict.allCases)
+    func occupiedPrivateArchiveDestinationSettlesOnlyWithVerifiedStage(_ scenario: PublicationConflict) async throws {
+        let f = try CreationFixture()
+        defer { try? FileManager().removeItem(at: f.root) }
+        let state = f.root.appendingPathComponent("App State", isDirectory: true)
+        try FileManager().createDirectory(at: state, withIntermediateDirectories: false)
+        let history = state.appendingPathComponent("History", isDirectory: true)
+        let output = f.destination.appendingPathComponent("Generated.zip")
+        let occupant = Data("Keep this existing file.".utf8)
+        var hooks = RecoveryHooks()
+        if scenario == .atRename {
+            hooks.beforeRename = {
+                do { try occupant.write(to: output, options: .withoutOverwriting) }
+                catch { Issue.record("Could not create the generated late conflict") }
+            }
+        } else {
+            hooks.archiveProduction.stage = { stage, payload in
+                guard stage == .synced else { return }
+                if scenario == .changedStage { try Data("Unexpected staged bytes.".utf8).write(to: payload) }
+                try occupant.write(to: output, options: .withoutOverwriting)
+            }
+        }
+        let writer = RecoverableFileOperations(journalDirectory: history, hooks: hooks, protecting: [state],
+            prefersPrivateTransferStorage: true)
+        let plan = try await f.plan(writer)
+        let refused = await writer.performArchiveCreation(plan)
+        #expect(refused.result.items.first?.status == .failed(.conflict))
+        let id = try #require(refused.recordID)
+        let cold = RecoverableFileOperations(journalDirectory: history, protecting: [state])
+        let records = try await cold.inspectExistingHistory()
+        let record = try #require(records.records.first { $0.id == id })
+        let settled = scenario != .changedStage
+        #expect(record.creationRefusedBeforePublication == settled)
+        #expect(records.unfinishedCount == (settled ? 0 : 1))
+        #expect(!record.canUndo && !record.canRecover)
+        #expect(refused.result.items.first?.recoveryURLs.isEmpty == settled)
+        #expect((try await cold.retentionRecord(recordID: id)).canCleanup == settled)
+        #expect(await cold.undo(recordID: id).result.disposition != .succeeded)
+        #expect(try Data(contentsOf: output) == occupant)
+        #expect(try Data(contentsOf: f.file) == Data("generated root".utf8))
+        #expect(try FileManager().contentsOfDirectory(atPath: f.destination.path) == [output.lastPathComponent])
+    }
+
+    enum PrivateArchiveSelectionChange: CaseIterable, Sendable { case source, destination, changedStage, submitted }
+
+    @Test(arguments: PrivateArchiveSelectionChange.allCases)
+    func changedPrivateArchiveSelectionSettlesOnlyPriorToPublication(_ scenario: PrivateArchiveSelectionChange) async throws {
+        let f = try CreationFixture()
+        defer { try? FileManager().removeItem(at: f.root) }
+        let state = f.root.appendingPathComponent("App State", isDirectory: true)
+        try FileManager().createDirectory(at: state, withIntermediateDirectories: false)
+        let history = state.appendingPathComponent("History", isDirectory: true)
+        let heldFolder = f.root.appendingPathComponent("Held Destination", isDirectory: true)
+        let output = f.destination.appendingPathComponent("Generated.zip")
+        let replacement = Data("The source was updated outside the operation.".utf8)
+        var hooks = RecoveryHooks()
+        hooks.archiveProduction.stage = { stage, payload in
+            guard stage == .synced else { return }
+            switch scenario {
+            case .source, .changedStage:
+                try replacement.write(to: f.file, options: .atomic)
+                if scenario == .changedStage { try Data("Unexpected staged bytes.".utf8).write(to: payload) }
+            case .destination:
+                try FileManager().moveItem(at: f.destination, to: heldFolder)
+                try FileManager().createDirectory(at: f.destination, withIntermediateDirectories: false)
+            case .submitted: break
+            }
+        }
+        if scenario == .submitted {
+            hooks.beforeSync = { url in if url == output { throw FileOperationFailure.destinationChanged } }
+        }
+        let engine = RecoverableFileOperations(journalDirectory: history, hooks: hooks, protecting: [state],
+            prefersPrivateTransferStorage: true)
+        let plan = try await f.plan(engine)
+        let result = await engine.performArchiveCreation(plan)
+        let expected: FileOperationFailure = switch scenario {
+        case .source, .changedStage: .sourceChanged
+        case .destination, .submitted: .destinationChanged
+        }
+        #expect(result.result.items.first?.status == .failed(expected))
+        let id = try #require(result.recordID)
+        let cold = RecoverableFileOperations(journalDirectory: history, protecting: [state])
+        let catalog = try await cold.inspectExistingHistory()
+        let record = try #require(catalog.records.first { $0.id == id })
+        let settled = scenario == .source || scenario == .destination
+        #expect(catalog.unfinishedCount == (settled ? 0 : 1))
+        #expect(record.creationInputsChangedBeforePublication == settled && !record.canUndo)
+        #expect(result.transferIsSettled == settled && result.result.items.first?.recoveryURLs.isEmpty == settled)
+        #expect(FileManager().fileExists(atPath: output.path) == (scenario == .submitted))
+        if scenario != .submitted {
+            #expect(try FileManager().contentsOfDirectory(atPath: f.destination.path).isEmpty)
+        }
+        if scenario == .source || scenario == .changedStage {
+            #expect(try Data(contentsOf: f.file) == replacement)
+        }
+    }
+
     @Test func everyCompressionModeHasExactUnicodeEmptyFolderRoundTripAndColdUndo() async throws {
         for mode in ZIPCompression.allCases {
             let f = try CreationFixture(), service = f.service(), original = try Data(contentsOf: f.folder.appendingPathComponent("Body.bin"))
@@ -129,6 +290,60 @@ struct ZIPCreationTests {
         #expect(result.result.disposition == .succeeded)
         let checked = try ContentZIP.verify(Data(contentsOf: plan.destination))
         #expect(checked.files == 0 && checked.folders == 1 && checked.decodedBytes == 0)
+    }
+
+    enum PendingPrivateZIP: CaseIterable, Sendable { case published, changedOutput, stillStaged }
+
+    @Test(arguments: PendingPrivateZIP.allCases)
+    func verifiesAlreadyPublishedPrivateArchiveWithoutRepeatingRename(_ sample: PendingPrivateZIP) async throws {
+        let fixture = try CreationFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let state = fixture.root.appendingPathComponent("Private State", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false)
+        let history = state.appendingPathComponent("History")
+        let output = fixture.destination.appendingPathComponent("Generated.zip")
+        var hooks = RecoveryHooks()
+        if sample == .stillStaged {
+            hooks.beforeExclusiveRename = { _, _ in throw FileOperationFailure.ioFailure }
+        } else {
+            hooks.beforeSync = { url in if url == output { throw FileOperationFailure.ioFailure } }
+        }
+        let writer = RecoverableFileOperations(journalDirectory: history, hooks: hooks,
+            protecting: [state], prefersPrivateTransferStorage: true)
+        let plan = try await fixture.plan(writer)
+        let pending = await writer.performArchiveCreation(plan)
+        let id = try #require(pending.recordID)
+        try #require(pending.result.disposition == .failed)
+        let published = sample != .stillStaged
+        #expect(FileManager.default.fileExists(atPath: output.path) == published)
+        if sample == .changedOutput {
+            let file = try FileHandle(forWritingTo: output)
+            try file.write(contentsOf: Data([0]))
+            try file.close()
+        }
+        let cold = RecoverableFileOperations(journalDirectory: history, protecting: [state])
+        let earlier = try await cold.inspectExistingHistory()
+        let row = try #require(earlier.records.first(where: { $0.id == id }))
+        let request = try #require(row.locationCheck)
+        let locations = try await cold.checkRecoveryLocations(request)
+        #expect(earlier.unfinishedCount == 1 && !row.canUndo)
+        await #expect(throws: FileOperationFailure.self) { try await cold.finishStagedRecoveryOutput(request, excluding: []) }
+        if sample == .published {
+            #expect(locations.from.status == .vacant && locations.to.status == .recordedItem && locations.verification == .publishedOutput)
+            let recorded = try Data(contentsOf: output)
+            try await cold.verifyPublishedRecoveryOutput(request, excluding: [])
+            #expect(try Data(contentsOf: output) == recorded)
+            let settled = try await cold.inspectExistingHistory()
+            #expect(settled.unfinishedCount == 0 && settled.records.first(where: { $0.id == id })?.canUndo == true)
+            let undo = await cold.undo(recordID: id)
+            #expect(undo.result.disposition == .succeeded && !FileManager.default.fileExists(atPath: output.path))
+        } else {
+            if !published { #expect(locations.from.status == .recordedItem && locations.to.status == .vacant && locations.verification == nil) }
+            await #expect(throws: FileOperationFailure.self) { try await cold.verifyPublishedRecoveryOutput(request, excluding: []) }
+            #expect((try await cold.inspectExistingHistory()).unfinishedCount == 1)
+            #expect(FileManager.default.fileExists(atPath: output.path) == published)
+        }
+        #expect(try Data(contentsOf: fixture.file) == Data("generated root".utf8))
     }
     @Test func highCompressionRemainsRoundTripCompatibleWithinAbsoluteBounds() async throws {
         let bytes = Data(repeating: 0, count: 2 * 1_024 * 1_024), f = try CreationFixture(bytes: bytes), service = f.service()

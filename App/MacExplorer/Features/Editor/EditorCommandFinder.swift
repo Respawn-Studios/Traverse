@@ -156,6 +156,10 @@ import AppKit
         let mask = item.keyEquivalentModifierMask
         let modifiers = (mask.contains(.control) ? "⌃" : "") + (mask.contains(.option) ? "⌥" : "")
             + (mask.contains(.shift) ? "⇧" : "") + (mask.contains(.command) ? "⌘" : "")
+        if item.keyEquivalent.utf16.count == 1, let unit = item.keyEquivalent.utf16.first,
+           (Int(NSF1FunctionKey)...Int(NSF20FunctionKey)).contains(Int(unit)) {
+            return modifiers + "F" + String(Int(unit) - Int(NSF1FunctionKey) + 1)
+        }
         let key: String
         switch item.keyEquivalent {
         case String(UnicodeScalar(NSUpArrowFunctionKey)!): key = "↑"

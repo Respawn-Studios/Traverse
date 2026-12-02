@@ -114,7 +114,8 @@ import SwiftUI
                                     HStack(alignment: .top) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text("\(record.sourceName) → \(record.remoteName.displayName)").lineLimit(1).truncationMode(.middle)
-                                            Text(Self.uploadStatus(record)).interfaceFont(.callout).foregroundStyle(record.outcome == .verified ? Color.secondary : Color.orange)
+                                            Text(Self.uploadStatus(record)).interfaceFont(.callout)
+                                                .foregroundStyle(record.outcome == .verified ? Color.secondary : InterfaceStatusTone.warning.textColor)
                                             DisclosureGroup("Destination and retained name") {
                                                 Text("\(record.host):\(String(record.port)) · \(record.account)").interfaceFont(.caption)
                                                 Text(String(decoding: record.directoryUTF8, as: UTF8.self)).interfaceFont(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -266,7 +267,7 @@ import SwiftUI
                         VStack(alignment: .leading, spacing: 4) {
                             Text(Self.actionTitle(record)).lineLimit(2)
                             Text(Self.actionStatus(record, active: history.active.contains(record.id)))
-                                .interfaceFont(.callout).foregroundStyle(record.outcome == .needsReview ? Color.orange : Color.secondary)
+                                .interfaceFont(.callout).foregroundStyle(record.outcome == .needsReview ? InterfaceStatusTone.warning.textColor : Color.secondary)
                             Text(record.updatedAt.formatted(date: .abbreviated, time: .shortened))
                                 .interfaceFont(.caption).foregroundStyle(.secondary)
                             DisclosureGroup("Server and location") {
@@ -291,8 +292,8 @@ import SwiftUI
                     .disabled(!history.records.contains { !history.active.contains($0.id) && ($0.outcome == .confirmed || $0.outcome == .failedSafe) })
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }
-        .animation(reduceMotion || !settings.motion.allows(.pages) ? nil
-            : .easeInOut(duration: 0.22 * settings.motion.mode.durationScale), value: history.revision)
+        .animation(ToolPageMotionPolicy.detailAnimation(.valueChange, motion: settings.motion, reduceMotion: reduceMotion),
+                   value: history.revision)
     }
     private static func actionTitle(_ record: SFTPRemoteActionRecord) -> String {
         switch record.kind {

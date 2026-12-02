@@ -4,6 +4,9 @@ import SwiftUI
 /// sums. No subtraction from a file scan, cleanup estimate or source I/O here.
 struct StorageVolumeAccountingView: View {
     let value: PropertyVolumeCapacity
+    var title = "Filesystem space"
+    var compact = false
+    var sharesCapacity = false
     private func text(_ bytes: UInt64) -> String {
         Int64(exactly: bytes).map(FileSizeText.string) ?? "\(bytes) bytes"
     }
@@ -24,7 +27,7 @@ struct StorageVolumeAccountingView: View {
             StorageRingChart(items: slices).frame(width: 96, height: 96)
                 .accessibilityLabel("Filesystem capacity; \(value.available) bytes available of \(value.capacity) bytes")
             VStack(alignment: .leading, spacing: 5) {
-                Text("Filesystem space").interfaceFont(.headline)
+                Text(title).interfaceFont(.headline)
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 3) {
                     GridRow { Text("Capacity"); Text(text(value.capacity)).monospacedDigit() }
                     GridRow {
@@ -37,8 +40,13 @@ struct StorageVolumeAccountingView: View {
                         GridRow { Text("Free unavailable to ordinary apps"); Text(text(unavailable)).monospacedDigit() }
                     }
                 }.interfaceFont(.caption)
-                Text("Observed " + value.observedAt.formatted(date: .omitted, time: .shortened) + ". The ring shows capacity, free space and ordinary-app availability. APFS volumes share space, so volume-used can differ from capacity minus free. File totals are separate; they do not predict space freed by deletion.")
-                    .interfaceFont(.caption).foregroundStyle(.secondary)
+                if compact && sharesCapacity {
+                    Text("APFS volumes share capacity. The filesystem reports each volume’s used space separately.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                } else if !compact {
+                    Text("Observed " + value.observedAt.formatted(date: .omitted, time: .shortened) + ". The ring shows capacity, free space and ordinary-app availability. APFS volumes share space, so volume-used can differ from capacity minus free. File totals are separate; they do not predict space freed by deletion.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                }
             }
         }.textSelection(.enabled)
     }

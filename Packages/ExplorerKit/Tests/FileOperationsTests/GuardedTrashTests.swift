@@ -58,6 +58,45 @@ private struct GuardedTrashFixture {
 
 @Suite(.serialized)
 struct GuardedTrashTests {
+    @Test func ordinaryTrashRefusesCloudRootsAndDescendantsBeforeHistoryOrNativeTrash() async throws {
+        let fixture = try GuardedTrashFixture()
+        let hinted = fixture.source.appendingPathComponent("cLoUdStOrAgE", isDirectory: true)
+        let collection = fixture.source.appendingPathComponent("Collection", isDirectory: true)
+        let chosen = collection.appendingPathComponent("Custom Sync", isDirectory: true)
+        for directory in [hinted, collection, chosen] {
+            try FileManager().createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        let hintedFile = try fixture.file(in: hinted)
+        let chosenFile = try fixture.file(in: chosen)
+        let rejectNative: @Sendable (URL) throws -> URL? = { _ in
+            Issue.record("Ordinary cloud Trash reached its native adapter")
+            throw FileOperationFailure.invalidRequest
+        }
+        let local = LocalFileOperations(trash: rejectNative)
+        let journaled = fixture.engine(trash: rejectNative, nativeTrashPolicy: .regularFilesAndDirectories)
+        for (source, roots) in [(hintedFile, []), (collection, [chosen])] {
+            let request = FileOperationRequest.trash(sources: [source])
+            await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+                try await local.conflicts(for: request, chosenCloudRoots: roots)
+            }
+            let simple = await local.perform(request, chosenCloudRoots: roots)
+            let recoverable = await journaled.perform(request, chosenCloudRoots: roots)
+            #expect(simple.items.first?.status == .failed(.cloudOperationUnsupported))
+            #expect(recoverable.result.items.first?.status == .failed(.cloudOperationUnsupported) && recoverable.recordID == nil)
+            #expect(!FileManager().fileExists(atPath: fixture.journal.path))
+        }
+        #expect(FileManager().fileExists(atPath: hintedFile.path) && FileManager().fileExists(atPath: chosenFile.path))
+
+        let localFile = try fixture.file("local control.txt")
+        let moved = await fixture.engine(nativeTrashPolicy: .regularFilesAndDirectories)
+            .perform(.trash(sources: [localFile]), chosenCloudRoots: [chosen])
+        #expect(moved.result.disposition == .succeeded)
+        let record = try #require(moved.recordID)
+        let cold = fixture.engine(nativeTrashPolicy: .regularFilesAndDirectories)
+        #expect(await cold.undo(recordID: record).result.disposition == .succeeded)
+        #expect(FileManager().fileExists(atPath: localFile.path))
+    }
+
     @Test func heldAndFileOnlyPoliciesRefuseGuardedCleanupBeforeHistoryOrNativeCall() async throws {
         let fixture = try GuardedTrashFixture(), file = try fixture.file()
         let ordinary = fixture.engine()

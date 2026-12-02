@@ -105,7 +105,7 @@ enum WorkspaceReconnectFailure: Error {
         let canvas = NSView(frame: host.bounds); canvas.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = canvas; pin(scroll, inside: host)
         let symbol = NSImageView(image: NSImage(systemSymbolName: "network", accessibilityDescription: nil) ?? NSImage())
-        symbol.contentTintColor = .controlAccentColor; symbol.setAccessibilityHidden(true)
+        symbol.contentTintColor = InterfaceAccent.nativeColor; symbol.setAccessibilityHidden(true)
         symbol.symbolConfiguration = .init(pointSize: 30, weight: .regular)
         let heading = NSTextField(labelWithString: "Connect when you’re ready")
         InterfaceMetrics.setFont(heading, base: .systemFont(ofSize: 19, weight: .semibold))

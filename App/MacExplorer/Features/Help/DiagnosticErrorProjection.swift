@@ -238,6 +238,11 @@ enum DiagnosticErrors {
         case .textUndoCapacityReached: code = 20
         case .legacyTextHistoryRequiresReview: code = 21
         case .fatTransferDestinationUnsupported: code = 22
+        case .cloudTextSourceUnsupported: code = 23
+        case .cloudTextDestinationUnsupported: code = 24
+        case .cloudRenameUnsupported: code = 25
+        case .cloudOperationUnsupported: code = 26
+        case .copyStorageUnavailable: code = 27
         }
         return .init(domain: .operation, code: code)
     }
@@ -257,6 +262,7 @@ enum DiagnosticErrors {
         case .stalePlan: code = 209
         case .nothingToCheckpoint: code = 210
         case .legacyHistoryRequiresReview: code = 211
+        case .requiresLocalFile: code = 212
         }
         return .init(domain: .operation, code: code)
     }
@@ -354,7 +360,15 @@ enum DiagnosticErrors {
         }
         if let value = error as? LocalStorageError {
             let code: Int64
-            switch value { case .accessDenied:code=1;case .notFound:code=2;case .notDirectory:code=3;case .unavailable:code=4;case .busy:code=5;case .other:code=6 }
+            switch value {
+            case .accessDenied: code = 1
+            case .notFound: code = 2
+            case .notDirectory: code = 3
+            case .unavailable: code = 4
+            case .busy: code = 5
+            case .other: code = 6
+            case .onlineOnly: code = 7
+            }
             return .init(domain:.access,code:code)
         }
         if let value = error as? StorageScanFailure {

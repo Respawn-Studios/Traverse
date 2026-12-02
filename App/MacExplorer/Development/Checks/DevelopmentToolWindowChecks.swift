@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import ExplorerCore
 import Foundation
 @_spi(Qualification) import LocalStorage
 
@@ -13,8 +14,10 @@ import Foundation
     }
     private struct Inspection: VolumeInspecting {
         func inspect(_ volume: ManagedVolume) async throws -> VolumeInspection {
-            .init(volume: volume, deviceName: "generated-device", fields: .init(fileSystem: "apfs",
-                model: "Generated SSD", transport: "PCI-Express", mediaBytes: 512 << 30, writable: true))
+            let space = volume.url.flatMap { _ in VolumeInspection.Space.observed(blocks: 512, available: 274,
+                blockSize: 1 << 30, freeBlocks: 300, reportedUsed: .init(bytes: 79 << 30, observedAt: Date())) }
+            return .init(volume: volume, deviceName: "generated-device", fields: .init(fileSystem: "apfs",
+                model: "Generated SSD", transport: "PCI-Express", mediaBytes: 512 << 30, writable: true), space: space)
         }
     }
     private static func presentationHealth() -> ApplicationDriveDetails {
@@ -89,6 +92,18 @@ import Foundation
             drives.show(settings: settings); await drives.drain()
             guard let window = drives.window else { throw Failure.presentation }
             try await wait { health.inspection != nil && !health.isReading }
+            let slice = drives.snapshot?.partitionMap(for: 1)?.partitions.first
+            guard drives.selectedRootID == 1, slice?.id == 2,
+                  slice?.range == (4 << 20)..<((4 << 20) + (500 << 30)) else { throw Failure.presentation }
+            drives.selectNode(2)
+            guard drives.selectedNodeID == 2 else { throw Failure.presentation }
+            try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/tool-drive-partition-map.png"))
+            drives.selectNode(4)
+            try await wait { health.inspection?.volume == drives.selectedNode?.volume && health.inspection?.space?.used == 79 << 30 }
+            try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/tool-drive-volume-space.png"))
+            guard let observed = health.inspection?.capturedAt else { throw Failure.presentation }
+            drives.refreshDevices()
+            try await wait { !health.observationIsStale && health.inspection?.capturedAt != observed }
             if health.health == nil { health.checkHardwareHealth() }
             await health.drainHealth()
             let next: UInt64 = drives.selectedRootID == 6 ? 1 : 6
@@ -109,6 +124,18 @@ import Foundation
             guard let content = window.contentView else { throw Failure.presentation }
             indicator.frame = .init(x: 22, y: 24, width: 33, height: 24); content.addSubview(indicator)
             indicator.configure(.connected, detail: "SFTP · Connected\nGenerated server\nFolder: Generated server · /fixture/Projects/Client project/Build assets\nSecurity: SSH encrypted\nAccess: Read and write\nItems: 64\nLatest directory read: 12 ms\nIncludes server response and local processing; not a network ping.\nConnected: Today, 10:30 AM", motion: settings.motion)
+            for name in [NSAppearance.Name.aqua, .darkAqua] {
+                indicator.appearance = NSAppearance(named: name)
+                var expected: CGColor?
+                indicator.effectiveAppearance.performAsCurrentDrawingAppearance {
+                    expected = InterfaceStatusTone.success.nativeColor.cgColor
+                }
+                try await wait {
+                    indicator.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == name
+                        && indicator.barFillForVerification == expected && indicator.phaseForVerification == .connected
+                }
+            }
+            indicator.appearance = nil
             var gesture: Task<Void, Error>?
             let indicatorParentFrame = window.frame
             try await capture("tool-connection-status", window, includingChildWindows: false) {
@@ -134,8 +161,10 @@ import Foundation
             try await gesture?.value
             guard reconnects == 0, hoverShown, window.frame == indicatorParentFrame else { throw Failure.presentation }
             indicator.configure(.disconnected, detail: "SFTP · Disconnected\nClick to reconnect.", motion: settings.motion)
+            var errorColor: CGColor?
+            indicator.effectiveAppearance.performAsCurrentDrawingAppearance { errorColor = InterfaceStatusTone.error.nativeColor.cgColor }
             indicator.performClick(nil)
-            guard reconnects == 1 else { throw Failure.presentation }
+            guard reconnects == 1, indicator.barFillForVerification == errorColor else { throw Failure.presentation }
             indicator.configure(nil, detail: "", motion: settings.motion); indicator.removeFromSuperview()
 
             trust.present()
@@ -224,7 +253,8 @@ import Foundation
         settings.driveHealthLiveUpdates = false
         let preferences = BrowserSettingsWindow.make(BrowserSettingsView(settings: settings))
         let analysis = StorageAnalysisWindowController(onChooseFolder: {}, onRefresh: {}, onStop: {}, onAppStorage: {})
-        let properties = FilePropertiesWindowController(settings: settings, copyPaths: { _ in })
+        var copiedChecksum: String?
+        let properties = FilePropertiesWindowController(settings: settings, copyText: { copiedChecksum = $0 }, copyPaths: { _ in })
         let zip = ArchiveBrowserWindowController(model: .init(settings: settings, reader: .init()))
         let tar = TARBrowserWindowController(model: .init(settings: settings, reader: .init()))
         let health = presentationHealth()
@@ -259,8 +289,26 @@ import Foundation
             ("TAR Browser", { tar.showWindow(nil); tar.window?.makeKeyAndOrderFront(nil); return tar.window }),
             ("Drives", { drives.show(settings: settings); return drives.window })
         ]
-        let recordedWindows = ["Settings": "settings", "What's New": "whats-new", "Analyzer": "analyzer"]
+        let recordedWindows = ["Settings": "settings", "What's New": "whats-new", "Analyzer": "analyzer",
+                               "Drives": "drives", "Properties": "properties"]
         do {
+            stage = "release-notes-build-identity"
+            let previewNote = TraverseReleaseNote(version: "1.2.3", build: 400, state: .preview, era: .current,
+                date: "2026-01-01", title: "Preview note", summary: "Generated note",
+                sections: [.init(title: "Fixes", changes: ["One change"])])
+            let publicNotes = TraverseReleaseNotes.all.filter { $0.isVisible(in: .directPublic, version: "1.2.3", build: 400) }
+            try UIVerification.require(publicNotes.map(\.id) == TraverseReleaseNotes.all.filter { $0.state == .published }.map(\.id)
+                && !previewNote.isVisible(in: .directPublic, version: "1.2.3", build: 400),
+                "Public What's New did not display only published history")
+            try UIVerification.require(publicNotes.first { $0.build == 69 }?.era == .beforePublicLaunch
+                && publicNotes.first { $0.build == 93 }?.era == .current,
+                "Early testing and the first public release did not have distinct history sections")
+            for edition in [ProductCapabilities.Edition.preview, .privateBeta] {
+                try UIVerification.require(previewNote.isVisible(in: edition, version: "1.2.3", build: 400)
+                    && !previewNote.isVisible(in: edition, version: "1.2.3", build: 399)
+                    && !previewNote.isVisible(in: edition, version: "1.2.2", build: 400),
+                    "Preview What's New did not follow both version and build")
+            }
             NSApplication.shared.activate(ignoringOtherApps: true)
             for mode in BrowserMotionMode.allCases {
                 settings.motion = .init(mode: mode)
@@ -272,6 +320,10 @@ import Foundation
                     let expected = mode != .off && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                     let entrance = window.alphaValue < 1
                     try UIVerification.require(entrance == expected, name + " normal opening missed its motion policy")
+                    stage = name + "/" + mode.rawValue + "/single-entrance"
+                    let entireContent = [chrome.view, chrome.contentHost] + chrome.children.map(\.view)
+                    try UIVerification.require(!entireContent.contains { ToolContentMotion.hasContentEntrance(in: $0) },
+                        name + " animated the whole content on top of the shared window entrance")
                     if expected {
                         _ = ToolWindowChrome.install(in: window, settings: settings)
                         try UIVerification.require(window.alphaValue < 1,
@@ -368,14 +420,90 @@ import Foundation
                 try await wait { !preferences.isVisible }
             }
             settings.motion = .init()
+            stage = "page-preference-change-during-window-entrance"
+            try await Task.sleep(for: .milliseconds(30))
+            preferences.makeKeyAndOrderFront(nil)
+            let systemReduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            let chrome = ToolWindowChrome.install(in: preferences, settings: settings)
+            ToolContentMotion.reveal(chrome.contentHost)
+            try UIVerification.require(ToolContentMotion.hasContentEntrance(in: chrome.contentHost) == !systemReduced,
+                "The generated page fade did not start")
+            settings.motion.pages = false
+            _ = ToolWindowChrome.install(in: preferences, settings: settings)
+            try UIVerification.require(!ToolContentMotion.hasContentEntrance(in: chrome.contentHost)
+                && (preferences.alphaValue < 1) == !systemReduced,
+                "Turning off page motion interrupted an independently enabled window entrance")
+            try await wait { preferences.alphaValue == 1 && preferences.occlusionState.contains(.visible) }
+            preferences.performClose(nil)
+            stage = "page-preference-change-during-window-exit"
+            settings.motion.pages = true
+            _ = ToolWindowChrome.install(in: preferences, settings: settings)
+            try UIVerification.require(ToolWindowCloseMotion.isClosing(preferences) == !systemReduced,
+                "Page motion interrupted the independently enabled window close")
+            try await wait { !preferences.isVisible }
+            stage = "window-preference-change-during-page-motion"
+            preferences.makeKeyAndOrderFront(nil)
+            ToolContentMotion.reveal(chrome.contentHost)
+            settings.motion.windows = false
+            _ = ToolWindowChrome.install(in: preferences, settings: settings)
+            try UIVerification.require(preferences.alphaValue == 1
+                && ToolContentMotion.hasContentEntrance(in: chrome.contentHost) == !systemReduced,
+                "Turning off opening motion interrupted the independently enabled page fade")
+            preferences.close()
+            settings.motion = .init()
             stage = "programmatic-close"
             try await Task.sleep(for: .milliseconds(30))
             preferences.makeKeyAndOrderFront(nil); preferences.close()
             try UIVerification.require(!preferences.isVisible && !ToolWindowCloseMotion.isClosing(preferences),
                 "Programmatic teardown acquired a user-close fade")
             try UIVerification.require(preferences.alphaValue == 1, "Programmatic teardown retained its opening fade")
+            if !systemReduced {
+                stage = "sheet-arrives-during-close"
+                preferences.makeKeyAndOrderFront(nil)
+                try await wait { preferences.alphaValue == 1 && preferences.occlusionState.contains(.visible) }
+                preferences.performClose(nil)
+                try UIVerification.require(ToolWindowCloseMotion.isClosing(preferences), "The generated close fade did not start")
+                let sheet = NSWindow(contentRect: .init(x: 0, y: 0, width: 260, height: 100),
+                    styleMask: .titled, backing: .buffered, defer: false)
+                sheet.isReleasedWhenClosed = false
+                preferences.beginSheet(sheet) { _ in }
+                defer { if preferences.attachedSheet === sheet { preferences.endSheet(sheet) }; sheet.close() }
+                try await wait { !ToolWindowCloseMotion.isClosing(preferences) }
+                try UIVerification.require(preferences.isVisible && preferences.attachedSheet === sheet
+                    && preferences.alphaValue == 1 && !preferences.ignoresMouseEvents,
+                    "The close fade discarded a newly attached sheet or left its parent hidden")
+                preferences.endSheet(sheet)
+                try await wait { preferences.attachedSheet == nil }
+                preferences.performClose(nil)
+                try await wait { !preferences.isVisible && !ToolWindowCloseMotion.isClosing(preferences) }
+            }
             stage = "properties-discard-close"
             try await verifyPropertiesDiscardClose(root: root, settings: settings) { stage = "properties-discard/" + $0 }
+            stage = "properties-checksum"
+            properties.show(urls: [root.appendingPathComponent("source/Upload.txt")])
+            guard let checksumWindow = properties.window else { throw Failure.presentation }
+            let digest = "fad8e3982b5d792ef65ee0c2890c7814f434bbb82a6264b95c7b806ebc52fda1"
+            func checksumButton(_ title: String) -> UIVerification.OwnedAccessibilityControl? {
+                UIVerification.ownedAccessibilityButtons(in: checksumWindow).first { $0.name == title }
+            }
+            try await wait { checksumWindow.alphaValue == 1 && checksumButton("Calculate SHA-256") != nil }
+            try UIVerification.require(properties.model.checksum == .idle && copiedChecksum == nil,
+                "Opening Properties started the checksum without a request")
+            try UIVerification.require(checksumButton("Calculate SHA-256")?.accessibilityPerformPress() == true,
+                "The native checksum button could not be pressed")
+            try await wait { properties.model.checksum == .calculated(digest) && checksumButton("Copy Checksum") != nil }
+            try UIVerification.require(checksumButton("Copy Checksum")?.accessibilityPerformPress() == true && copiedChecksum == digest,
+                "Properties did not copy the exact independently computed digest")
+            stage = "properties-checksum-input"
+            guard let field = descendants(checksumWindow.contentView).compactMap({ $0 as? NSTextField })
+                .first(where: { $0.placeholderString == "Paste an expected SHA-256" }),
+                  checksumWindow.makeFirstResponder(field), let editor = field.currentEditor() as? NSTextView else {
+                throw UIVerification.Failure(message: "The expected checksum field could not receive keyboard input")
+            }
+            editor.insertText("  " + digest.uppercased() + "  ", replacementRange: editor.selectedRange())
+            try await wait { field.stringValue.trimmingCharacters(in: .whitespaces) == digest.uppercased() }
+            try await GlassVerification.captureOwnedWindow(checksumWindow, to: root.appendingPathComponent("evidence/properties-checksum.png"))
+            checksumWindow.close()
             await drives.closeAndDrain(); await health.closeAndDrain()
             stage = "completed"; passed = true
         } catch {

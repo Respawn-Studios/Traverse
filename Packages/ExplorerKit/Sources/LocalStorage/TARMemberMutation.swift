@@ -19,6 +19,10 @@ public struct TARMemberSelection: Sendable, CustomStringConvertible, CustomDebug
 public struct TARMemberDestination: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     internal let binding: TARSourceBinding
     public let virtualFolder: String
+    internal let copyAddsOneRegularFile: Bool
+    internal init(binding: TARSourceBinding, virtualFolder: String, copyAddsOneRegularFile: Bool = false) {
+        self.binding = binding; self.virtualFolder = virtualFolder; self.copyAddsOneRegularFile = copyAddsOneRegularFile
+    }
     public var archiveURL: URL { binding.source }
     public var description: String { "<checked TAR destination>" }
     public var debugDescription: String { description }
@@ -48,27 +52,76 @@ public enum TARMemberMutation: Sendable {
     public var archiveURL: URL { binding.source }
     internal var addedSources: [URL] { if case .add(_, let sources) = self { sources } else { [] } }
     public var isCompressed: Bool { binding.compressed != nil }
+    public var usesXZ: Bool { binding.usesXZ }
     public var formatName: String { binding.formatName }
+    public var isSingleXZFileRename: Bool {
+        if case .singleFileRename = xzCreationSource { return true }
+        return false
+    }
+    public var isSingleXZFileRemoval: Bool {
+        if case .singleFileRemoval = xzCreationSource { return true }
+        return false
+    }
+    public var addsOneFileToXZCopy: Bool {
+        if case .add(let destination, _) = self { return destination.copyAddsOneRegularFile }
+        return false
+    }
+
+    internal var xzCreationSource: TARXZCreationSource {
+        let selected: TARMemberSelection
+        switch self {
+        case .replace(let document, _): return document.xzCreationSource
+        case .add(let destination, let sources) where destination.copyAddsOneRegularFile && sources.count == 1:
+            return .singleFileAddition(archive: destination.archiveURL, source: sources[0])
+        case .rename(let value, _), .remove(let value): selected = value
+        default: return .other
+        }
+        guard selected.binding.usesXZ, selected.coveredSelectionCount == 0, selected.roots.count == 1,
+              selected.roots.first?.kind == .file else { return .other }
+        if case .remove = self { return .singleFileRemoval(archive: selected.archiveURL) }
+        return .singleFileRename(archive: selected.archiveURL)
+    }
+
+    internal func validateXZAdditionDestination(collisions: ZIPMemberAdditionCollisionPolicy, updatesOriginal: Bool) throws {
+        let restricted = switch self {
+        case .add(let destination, _), .move(_, let destination), .newFile(let destination, _), .newFolder(let destination, _):
+            destination.copyAddsOneRegularFile
+        case .duplicate(_, let destination): destination?.copyAddsOneRegularFile == true
+        default: false
+        }
+        guard !restricted || (addsOneFileToXZCopy && binding.usesXZ && addedSources.count == 1
+            && collisions == .keepBoth && !updatesOriginal) else { throw FileOperationFailure.unsupported }
+    }
 }
 
 extension RecoverableFileOperations {
     public func prepareTARMemberMutationOriginal(_ mutation: TARMemberMutation,
         compression: TARCompression? = nil, additionCollisions: ZIPMemberAdditionCollisionPolicy = .keepBoth,
         observing source: FileOperationSelection) async throws -> ArchiveUpdatePlan {
-        try await prepareArchiveOriginalUpdate(sources: [mutation.archiveURL] + mutation.addedSources,
-            original: mutation.archiveURL, observing: source, authoredFormat: mutation.binding.authoredFormat) { check in
+        try mutation.validateXZAdditionDestination(collisions: additionCollisions, updatesOriginal: true)
+        if case .replace(let document, _) = mutation, !document.allowsOriginalUpdate {
+            throw TARMemberEditFailure.compressedArchive
+        }
+        let format = mutation.binding.authoredFormat
+        return try await prepareArchiveOriginalUpdate(sources: [mutation.archiveURL] + mutation.addedSources,
+            original: mutation.archiveURL, observing: source, authoredFormat: format) { check in
             try PreparedTARMemberMutation(mutation, compression: compression, additionCollisions: additionCollisions,
-                check: check, updatesOriginal: true)
+                check: check, updatesOriginal: true, chosenCloudRoots: source.archiveWriteCloudRoots)
         }
     }
     public func prepareTARMemberMutationCopy(_ mutation: TARMemberMutation, outputName: String,
         compression: TARCompression? = nil, additionCollisions: ZIPMemberAdditionCollisionPolicy = .keepBoth,
         observing source: FileOperationSelection) async throws -> ArchiveCreationPlan {
-        guard mutation.binding.authoredFormat.acceptsFilename(outputName) else { throw TARMemberEditFailure.invalidName }
-        return try await prepareArchiveCreation(sources: [mutation.archiveURL] + mutation.addedSources,
+        let format = mutation.binding.authoredFormat
+        guard format.acceptsFilename(outputName) else { throw TARMemberEditFailure.invalidName }
+        try mutation.validateXZAdditionDestination(collisions: additionCollisions, updatesOriginal: false)
+        let sources = [mutation.archiveURL] + mutation.addedSources
+        if format == .strictPortableTARXZ { try requireTARXZCreation(mutation.xzCreationSource, sources: sources) }
+        return try await prepareArchiveCreation(sources: sources,
             parent: mutation.archiveURL.deletingLastPathComponent(), name: outputName,
-            observing: source, authoredFormat: mutation.binding.authoredFormat) { check in
-            try PreparedTARMemberMutation(mutation, compression: compression, additionCollisions: additionCollisions, check: check)
+            observing: source, authoredFormat: format, preventingMaterialization: mutation.addsOneFileToXZCopy) { check in
+            try PreparedTARMemberMutation(mutation, compression: compression, additionCollisions: additionCollisions,
+                check: check, chosenCloudRoots: source.archiveWriteCloudRoots)
         }
     }
 }

@@ -7,7 +7,7 @@ import SwiftUI
 
 enum ArchiveCreationActivation {
     static let enabled = true
-    static var commandTitle: String { "Compress…" }
+    static var commandTitle: String { BrowserCommand.createZIP.title }
     static var available: Bool {
         if GeneratedArchiveDriveReview.requested { return GeneratedArchiveDriveReview.archiveForwardAdmitted }
         if GeneratedSandboxReview.publicationOnlyReviewAdmitted || GeneratedSandboxReview.archiveInternalAdmitted { return false }
@@ -20,15 +20,15 @@ enum ArchiveCreationActivation {
 }
 
 enum ArchiveCreationFormat: String, Codable, CaseIterable, Sendable {
-    case zip, tar, tarGzip = "tar.gz", tarBzip2 = "tar.bz2"
+    case zip, tar, tarGzip = "tar.gz", tarBzip2 = "tar.bz2", tarXZ = "tar.xz"
     var filenameKind: ArchiveFilename.Kind {
-        switch self { case .zip: .zip; case .tar: .tar; case .tarGzip: .tarGzip; case .tarBzip2: .tarBzip2 }
+        switch self { case .zip: .zip; case .tar: .tar; case .tarGzip: .tarGzip; case .tarBzip2: .tarBzip2; case .tarXZ: .tarXZ }
     }
     func filename(addingExtensionTo name: String) -> String {
         ArchiveFilename(name)?.kind == filenameKind ? name : name + "." + rawValue
     }
     var displayName: String {
-        switch self { case .tarGzip: "TAR.gz"; case .tarBzip2: "TAR.bz2"; default: rawValue.uppercased() }
+        switch self { case .tarGzip: "TAR.gz"; case .tarBzip2: "TAR.bz2"; case .tarXZ: "TAR.xz"; default: rawValue.uppercased() }
     }
     @MainActor var availableForQuickAction: Bool {
         guard !GeneratedSandboxReview.nativeTARCreateAdmitted else { return false }
@@ -37,6 +37,7 @@ enum ArchiveCreationFormat: String, Codable, CaseIterable, Sendable {
         case .tar: return TARArchiveEditingFeature.available && AppFeatureAvailability.allows(.tarCreation)
         case .tarGzip: return AppFeatureAvailability.allows(.tarCreation) && TARGzipCreationFeature.available
         case .tarBzip2: return AppFeatureAvailability.allows(.tarCreation) && CompressedTARFeature.writable
+        case .tarXZ: return TARXZCreationFeature.available
         }
     }
 }
@@ -44,6 +45,50 @@ enum TARGzipCreationFeature {
     static var available: Bool {
         TARArchiveEditingFeature.available && AppFeatureAvailability.allows(.tarCreation)
             && !GeneratedSandboxReview.admitted
+    }
+}
+
+@MainActor enum TARXZCreationFeature {
+    static var available: Bool { policy != .held }
+    static var textCopyAvailable: Bool {
+        if case .nativeNewArchiveAndFileCopies = policy { return true }
+        return false
+    }
+
+    static func offersTextCopy(_ source: URL) -> Bool {
+        textCopyAvailable && ArchiveFilename(source.lastPathComponent)?.kind == .tarXZ
+    }
+
+    static func offersRenameInCopy(_ source: URL) -> Bool {
+        (policy == .nativeNewArchiveAndRenameCopy || textCopyAvailable)
+            && ArchiveFilename(source.lastPathComponent)?.kind == .tarXZ
+    }
+
+    static var removalCopyAvailable: Bool {
+        if case .nativeNewArchiveAndFileCopies(true, _) = policy { return true }
+        return false
+    }
+
+    static func offersRemovalInCopy(_ source: URL) -> Bool {
+        removalCopyAvailable && ArchiveFilename(source.lastPathComponent)?.kind == .tarXZ
+    }
+
+    static var additionCopyAvailable: Bool {
+        switch policy {
+        case .developmentNativeCreate, .nativeNewArchiveAndFileCopies(_, true): true
+        default: false
+        }
+    }
+
+    static func offersAdditionInCopy(_ source: URL) -> Bool {
+        additionCopyAvailable && ArchiveFilename(source.lastPathComponent)?.kind == .tarXZ
+    }
+
+    static var policy: TARXZCreationPolicy {
+        guard !GeneratedArchiveDriveReview.requested, CompressedTARFeature.available,
+              TARGzipCreationFeature.available else { return .held }
+        if AppFeatureAvailability.policy.edition == .development { return .developmentNativeCreate }
+        return AppFeatureAvailability.hasReleasePreviewProfile ? .nativeNewArchiveAndFileCopies(allowsRemoval: true) : .held
     }
 }
 
@@ -97,7 +142,7 @@ enum ZIPMemberRenameFeature {
     @Published private(set) var notice = "Checking the selection and destination…"
     @Published private(set) var sources: [URL]
     @Published private(set) var preparedAdditions: [ArchiveAddedItemPreview] = []
-    private let memberEdit: ArchiveMemberCopyEdit?
+    private var memberEdit: ArchiveMemberCopyEdit?
     var isMemberCopy: Bool { memberEdit != nil }
     var formatName: String { memberEdit?.formatName ?? outputFormat.displayName }
     var memberSelectionPreview: (paths: [String], folders: [String], covered: Int)? { memberEdit?.selectionPreview }
@@ -125,6 +170,7 @@ enum ZIPMemberRenameFeature {
     var isMemberDuplicate: Bool { memberEdit?.isDuplicate == true }
     var isMemberMove: Bool { memberEdit?.isMove == true }
     var isMemberAddition: Bool { memberEdit?.isAddition == true }
+    var addsOneFileToXZCopy: Bool { memberEdit?.addsOneFileToXZCopy == true }
     var isMemberNewFolder: Bool { memberEdit?.isNewFolder == true }
     var groupedSelection: ZIPMemberSetSelection? {
         if case .group(let value) = memberEdit { value } else { nil }
@@ -219,6 +265,7 @@ enum ZIPMemberRenameFeature {
         guard !closed, !isRunning, !isChoosing, outcome == nil, offersOutputFormats, outputFormat != value else { return }
         guard value != .tarGzip || TARGzipCreationFeature.available else { return }
         guard value != .tarBzip2 || CompressedTARFeature.writable else { return }
+        guard value != .tarXZ || TARXZCreationFeature.available else { return }
         let previousFormat = outputFormat
         outputFormat = value; window?.title = title
         if value == .tarGzip { tarCompression = .gzipBalanced }
@@ -249,13 +296,14 @@ enum ZIPMemberRenameFeature {
     private weak var browser: BrowserViewController?
     private let engine: RecoverableFileOperations
     private let coordinator: ApplicationOperationCoordinator
-    private let onMemberCreated: ((URL, String) -> Void)?
-    private let onOriginalUpdated: (() -> Void)?
+    private var onMemberCreated: ((URL, String) -> Void)?
+    private var onOriginalUpdated: (() -> Void)?
     private let chooser = FolderAccessController(stateDirectory: nil)
     private var customPicker: AnalysisFolderPickerController?
     private let automaticFormat: ArchiveCreationFormat?
     private let initiatingTab: UUID, initiatingVisit: UUID
     private let initiatingDirectory: URL?
+    private let initiatingCloudRoots: [URL]
     private var automaticNameRequested = false, installingAutomaticName = false, debouncesPreview = true
     private var generation = UUID(), pending = false, closed = false, undoAttempted = false
     private var preparation: UUID?
@@ -284,6 +332,7 @@ enum ZIPMemberRenameFeature {
         self.automaticFormat = automaticFormat
         initiatingTab = browser.activeID; initiatingVisit = browser.sessionID
         initiatingDirectory = browser.location.directoryURL
+        initiatingCloudRoots = browser.chosenCloudRoots
         let nativeTARReview = memberEdit == nil && GeneratedSandboxReview.nativeTARCreateAdmitted
         self.memberEdit = memberEdit
         self.onMemberCreated = onMemberCreated
@@ -310,6 +359,7 @@ enum ZIPMemberRenameFeature {
         if nativeTARReview || memberEdit?.formatName == "TAR" { outputFormat = .tar }
         if memberEdit?.formatName == "TAR.gz" { outputFormat = .tarGzip }
         if memberEdit?.formatName == "TAR.bz2" { outputFormat = .tarBzip2; tarCompression = .bzip2Balanced }
+        if memberEdit?.formatName == "TAR.xz" { outputFormat = .tarXZ; tarCompression = .xz }
         if let automaticFormat {
             outputFormat = automaticFormat
             if automaticFormat == .tarBzip2 { tarCompression = .bzip2Balanced }
@@ -361,6 +411,7 @@ enum ZIPMemberRenameFeature {
             let requestedName = chosenFormat.filename(addingExtensionTo: name)
             let choosesAutomaticName = automaticNameRequested; automaticNameRequested = false
             let chosenSources = sources, retainedSelectionAccess = selectedSourceAccess
+            let residentAddition = addsOneFileToXZCopy
             let originalUpdate = updatesOriginal
             let chosenMemberName = memberName
             let chosenBatch = batchOptions, chosenBatchNames = batchNames
@@ -385,11 +436,18 @@ enum ZIPMemberRenameFeature {
                 } catch { notice = Self.message(error); continue }
             }
             let owner = UUID()
-            guard let browser, !browser.isBrowserSuspended, coordinator.beginPreparation(owner: owner) else {
+            guard let browser, !browser.isBrowserSuspended else { continue }
+            let cloudRoots = Array(Set(initiatingCloudRoots + browser.chosenCloudRoots))
+            if refusesArchiveWrite(chosenSources + [chosenParent], in: browser, roots: cloudRoots) {
+                notice = Self.message(FileOperationFailure.cloudOperationUnsupported)
+                continue
+            }
+            guard coordinator.beginPreparation(owner: owner) else {
                 notice = "Finish other file work, then choose Review Again."; continue
             }
             preparation = owner
-            let sourceAccess = await browser.accessLifetime(for: chosenSources + [chosenParent])
+            let accessRoots = residentAddition ? [chosenSources[0], chosenParent] : chosenSources + [chosenParent]
+            let sourceAccess = await browser.accessLifetime(for: accessRoots)
             let parentAccess = await chooser.acquireAccess(to: chosenParent)
             let access = FileAccessLifetimes(leases: sourceAccess.leases + (parentAccess.map { [$0] } ?? []) + (retainedSelectionAccess?.leases ?? []))
             let diagnostic = ApplicationDiagnostics.shared.begin(.archiveCreate)
@@ -402,9 +460,10 @@ enum ZIPMemberRenameFeature {
                     guard !closed, token == generation, automaticActionCanSubmit else { throw CancellationError() }
                     installingAutomaticName = true; name = chosenName; installingAutomaticName = false
                 } else { chosenName = requestedName }
-                let captured: FileOperationSelection
-                if let observation { captured = observation }
-                else { captured = try await engine.observeSelection(chosenSources) }
+                let selected: FileOperationSelection
+                if let observation { selected = observation }
+                else { selected = try await engine.observeSelection(chosenSources, preventingMaterialization: true) }
+                let captured = selected.excludingCloudRootsFromArchiveWrites(cloudRoots)
                 guard !closed, token == generation else {
                     ApplicationDiagnostics.shared.event(.archiveCreate, .cancelled, trace: diagnostic)
                     releasePreparation(); continue
@@ -488,10 +547,17 @@ enum ZIPMemberRenameFeature {
                         guard AppFeatureAvailability.allows(.tarCreation) else { throw FileOperationFailure.unsupported }
                         guard chosenFormat != .tarGzip || TARGzipCreationFeature.available else { throw FileOperationFailure.unsupported }
                         guard chosenFormat != .tarBzip2 || CompressedTARFeature.writable else { throw FileOperationFailure.unsupported }
+                        guard chosenFormat != .tarXZ || TARXZCreationFeature.available else { throw FileOperationFailure.unsupported }
+                        let encoding: TARCompression = switch chosenFormat {
+                        case .tar: .none
+                        case .tarXZ: .xz
+                        default: chosenTARCompression
+                        }
                         return .create(try await engine.prepareTARCreation(sources: sources, parent: chosenParent,
-                            name: chosenName, compression: chosenFormat == .tar ? .none : chosenTARCompression, observing: captured))
+                            name: chosenName, compression: encoding, observing: captured, chosenCloudRoots: cloudRoots))
                     }
-                    return .create(try await engine.prepareZIPCreation(sources: sources, parent: chosenParent, name: chosenName, compression: chosenCompression, observing: captured))
+                    return .create(try await engine.prepareZIPCreation(sources: sources, parent: chosenParent,
+                        name: chosenName, compression: chosenCompression, observing: captured, chosenCloudRoots: cloudRoots))
                 }
                 previewWork = work
                 let prepared = try await work.value
@@ -511,7 +577,7 @@ enum ZIPMemberRenameFeature {
                         : "Ready to create “\(chosenMemberName)” in “\(prepared.destination.lastPathComponent)”."
                 } else {
                     notice = originalUpdate ? "Ready to update “\(prepared.destination.lastPathComponent)”. The earlier archive is kept for Undo."
-                        : "Ready to create “\(prepared.destination.lastPathComponent)”. Originals stay untouched."
+                        : "Ready to create “\(prepared.destination.lastPathComponent)”." + (isMemberCopy ? "" : " Originals stay untouched.")
                 }
                 ApplicationDiagnostics.shared.event(.archiveCreate, .completed, trace: diagnostic, count: UInt64(prepared.files))
             } catch {
@@ -549,6 +615,14 @@ enum ZIPMemberRenameFeature {
                 : "Choose files or folders to add. The original archive and selected items stay unchanged."
             panel.canChooseFiles = true; panel.canChooseDirectories = true
             panel.allowsMultipleSelection = true; panel.resolvesAliases = false
+            if addsOneFileToXZCopy {
+                panel.prompt = "Add File"
+                panel.message = "Choose one local file to add to the copy. The original archive and local file stay unchanged."
+                panel.canChooseDirectories = false
+                panel.allowsMultipleSelection = false
+                panel.canDownloadUbiquitousContents = false
+                panel.canResolveUbiquitousConflicts = false
+            }
             sourcePanel = panel
             let selected: [URL]?
             #if DEBUG
@@ -578,7 +652,7 @@ enum ZIPMemberRenameFeature {
         await selectAddedSources(selected, retaining: nil)
     }
     func receiveAddedSources(_ source: ArchiveAdditionInput) {
-        guard isMemberAddition, canReview else { return }
+        guard isMemberAddition, !addsOneFileToXZCopy, canReview else { return }
         isChoosing = true
         choiceWork = Task { [self] in
             defer { choiceWork = nil; isChoosing = false }
@@ -593,14 +667,30 @@ enum ZIPMemberRenameFeature {
             notice = "The clipboard changed. Choose the items to add, or copy and paste again."; return
         }
         guard isMemberAddition, !closed, !isRunning, outcome == nil,
-              !selected.isEmpty, selected.count <= 511, selected.allSatisfy(\.isFileURL),
+              !selected.isEmpty, selected.count <= (addsOneFileToXZCopy ? 1 : 511), selected.allSatisfy(\.isFileURL),
               let archive = memberEdit?.archiveURL, !selected.contains(archive),
               Set(selected).count == selected.count else {
-            notice = "Choose up to 511 different local files or folders. Leave the source archive out of the selection."; return
+            notice = addsOneFileToXZCopy ? "Choose one local file other than the source archive."
+                : "Choose up to 511 different local files or folders. Leave the source archive out of the selection."
+            return
         }
-        let access = await Task.detached(priority: .userInitiated) {
-            FileAccessLifetimes(leases: selected.map { FolderAccessLease(url: $0, backend: SystemFolderAccessBackend()) })
-        }.value
+        let access: FileAccessLifetimes
+        if addsOneFileToXZCopy, let file = selected.first {
+            guard !KnownCloudLocation.contains(file) else {
+                notice = "Choose an on-disk file outside a cloud storage folder."
+                return
+            }
+            do {
+                access = .init(leases: [try await FolderAccessLease.acquireWithoutMaterializing(file)])
+            } catch {
+                if !closed && !Task.isCancelled { notice = "The local file could not be checked without downloading it." }
+                return
+            }
+        } else {
+            access = await Task.detached(priority: .userInitiated) {
+                FileAccessLifetimes(leases: selected.map { FolderAccessLease(url: $0, backend: SystemFolderAccessBackend()) })
+            }.value
+        }
         guard !closed, !Task.isCancelled else { return }
         guard requiringCurrent() else {
             notice = "The clipboard changed. Choose the items to add, or copy and paste again."; return
@@ -634,12 +724,18 @@ enum ZIPMemberRenameFeature {
             parent = selected; requestPreview()
         }
     }
+    private func refusesArchiveWrite(_ locations: [URL], in browser: BrowserViewController, roots: [URL]) -> Bool {
+        browser.ordinaryOperationRequiresFinder(locations)
+            || locations.contains { KnownCloudLocation.contains($0, including: roots) }
+    }
+
     func create() {
         guard canCreate, let browser, let plan, browser.recoverableFileOperations === engine,
               browser.operationTask == nil, browser.startOperationPresentation(updatesOriginal ? "Updating \(formatName)…" : isMemberCopy ? "Saving \(formatName) copy…" : "Creating \(outputFormat.displayName)…") else { return }
         isRunning = true; self.plan = nil
         notice = updatesOriginal ? "Preparing and verifying the updated archive…" : isMemberCopy ? "Creating and checking the archive copy…" : "Creating and verifying the \(outputFormat.displayName)…"
         let access = lifetime
+        let ordinaryLocations = sources + [plan.destination.deletingLastPathComponent()]
         let createdPath: String?
         if case .newFile(let selection) = memberEdit {
             createdPath = (selection.virtualFolder.isEmpty ? "" : selection.virtualFolder + "/") + memberName
@@ -663,6 +759,13 @@ enum ZIPMemberRenameFeature {
             do {
                 try await coordinator.prepareOperationState(for: engine); try Task.checkCancellation()
                 if updatesOriginal { try await requireUnreferencedOriginal(retaining: access) }
+                let roots = Array(Set(initiatingCloudRoots + browser.chosenCloudRoots))
+                let hasChosenSyncDescendant = roots.contains {
+                    !KnownCloudLocation.contains($0) && KnownCloudLocation.contains($0, including: plan.directorySources)
+                }
+                if refusesArchiveWrite(ordinaryLocations, in: browser, roots: roots) || hasChosenSyncDescendant {
+                    throw FileOperationFailure.cloudOperationUnsupported
+                }
                 // The click admitted this immutable plan and its retained
                 // access. Closing retires the review, not the accepted work.
                 // Explicit Stop still cancels the actual operation task.
@@ -671,7 +774,7 @@ enum ZIPMemberRenameFeature {
                 outcome = result.recordID == nil && result.result.disposition != .succeeded ? nil : result
                 notice = result.result.disposition == .succeeded ? (updatesOriginal
                     ? "Updated “\(plan.destination.lastPathComponent)”. The earlier archive is kept for Undo."
-                    : "Created “\(plan.destination.lastPathComponent)”. Originals are unchanged.")
+                    : "Created “\(plan.destination.lastPathComponent)”." + (isMemberCopy ? "" : " Originals are unchanged."))
                     : result.recordID != nil ? "The archive operation did not finish. Retained work is protected; View Results shows the exact operation."
                     : OperationResultDescription(result: result.result).summary
                 if updatesOriginal, result.result.disposition == .succeeded { onOriginalUpdated?() }
@@ -731,15 +834,19 @@ enum ZIPMemberRenameFeature {
         if let prepareWork { await prepareWork.value }; if let choiceWork { await choiceWork.value }
         if let runningWork { await runningWork.value }
         releasePreparation(); lifetime = nil; selectedSourceAccess = nil; observation = nil; plan = nil
+        // A dismissed view can outlive its review. Release its member's
+        // prepared snapshot and any completion captures after the worker joins.
+        memberEdit = nil
+        onMemberCreated = nil
+        onOriginalUpdated = nil
+        changes = nil
     }
     private func releasePreparation() { if let preparation { coordinator.finishPreparation(owner: preparation); self.preparation = nil } }
     private func publish(_ result: RecoverableOperationResult, browser: BrowserViewController) {
         browser.lastOperationResult = result.result; browser.lastRecoveryRecordID = result.recordID; browser.lastRecoveryAction = nil
         browser.lastTransferContinuation = nil; browser.continuationMoveClipboard = nil
         browser.status.stringValue = OperationResultDescription(result: result.result).summary; browser.operationResultsButton.isHidden = false
-        for current in coordinator.liveBrowsers where !current.isBrowserSuspended {
-            if current.location.directoryURL == parent { current.loadLocation() }
-        }
+        coordinator.reloadLocalDirectory(parent)
         if updatesOriginal, let original = memberEdit?.archiveURL {
             ArchiveOriginalReferences.refresh(original, in: coordinator)
         }
@@ -774,7 +881,10 @@ enum ZIPMemberRenameFeature {
             return failure == .quarantinedOrUncertain ? "A selected item has download-security metadata that portable ZIP cannot yet preserve. Use the system Compress action for this selection."
                 : "This source or destination is outside the currently qualified ZIP scope. Use a local APFS location."
         }
-        if let failure = error as? FileOperationFailure { return failure.userMessage }
+        if let failure = error as? FileOperationFailure {
+            return failure == .cloudOperationUnsupported
+                ? "Choose a local archive and folder for this change." : failure.userMessage
+        }
         return ArchiveBrowserModel.message(error)
     }
 }
@@ -800,7 +910,8 @@ private struct ArchiveCreationView: View {
                     Text(model.isMemberCopy || model.sources.count == 1 ? model.sources[0].lastPathComponent : "\(model.sources.count.formatted()) selected items")
                         .foregroundStyle(.secondary).lineLimit(1)
                 }
-                Spacer(); if model.isPreparing || model.isRunning { ProgressView().controlSize(.small) }
+                Spacer()
+                DelayedActivityIndicator(active: model.isPreparing || model.isRunning)
             }
             Divider()
             if model.isMemberAddition {
@@ -811,14 +922,17 @@ private struct ArchiveCreationView: View {
                             .lineLimit(2).truncationMode(.middle)
                     }
                     Spacer()
-                    Button(model.addedSources.isEmpty ? "Choose Items…" : "Change Items…", action: model.chooseAdditions)
+                    Button(model.addsOneFileToXZCopy ? (model.addedSources.isEmpty ? "Choose File…" : "Change File…")
+                           : (model.addedSources.isEmpty ? "Choose Items…" : "Change Items…"), action: model.chooseAdditions)
                         .disabled(!model.canReview).accessibilityIdentifier("zip-copy-choose-items")
                 }
                 if !model.addedSources.isEmpty {
-                    Picker("Existing names", selection: $model.additionCollisions) {
-                        Text("Keep Both").tag(ZIPMemberAdditionCollisionPolicy.keepBoth)
-                        Text("Replace Files").tag(ZIPMemberAdditionCollisionPolicy.replaceFiles)
-                    }.pickerStyle(.segmented).disabled(!model.canReview)
+                    if !model.addsOneFileToXZCopy {
+                        Picker("Existing names", selection: $model.additionCollisions) {
+                            Text("Keep Both").tag(ZIPMemberAdditionCollisionPolicy.keepBoth)
+                            Text("Replace Files").tag(ZIPMemberAdditionCollisionPolicy.replaceFiles)
+                        }.pickerStyle(.segmented).disabled(!model.canReview)
+                    }
                     ArchiveCopyMemberList(paths: model.addedNames,
                         folderPaths: model.addedFolderNames,
                         coveredSelectionCount: 0, title: model.additionReviewTitle,
@@ -852,7 +966,7 @@ private struct ArchiveCreationView: View {
                         .focused($memberNameFocused).accessibilityIdentifier("zip-member-new-name")
                         .help(model.isMemberNewFile ? "Include a file extension, such as notes.txt or settings.json. The new file starts empty."
                             : model.isMemberNewFolder ? "Choose an unused folder name without / or other folder separators."
-                            : model.outputFormat == .tar ? "Use a name without folder separators. Unicode names are supported."
+                            : model.outputFormat != .zip ? "Use a name without folder separators. Unicode names are supported."
                             : "Use a name without folder separators. Some older ZIPs require basic Latin characters, numbers and punctuation.")
                 }
                 if !model.updatesOriginal {
@@ -920,9 +1034,10 @@ private struct ArchiveCreationView: View {
             if model.offersOutputFormats {
                 Picker("Format", selection: Binding(get: { model.outputFormat }, set: model.chooseOutputFormat)) {
                     Text("ZIP").tag(ArchiveCreationFormat.zip)
-                    Text("TAR (uncompressed)").tag(ArchiveCreationFormat.tar)
-                    if TARGzipCreationFeature.available { Text("TAR + gzip").tag(ArchiveCreationFormat.tarGzip) }
-                    if CompressedTARFeature.writable { Text("TAR + bzip2").tag(ArchiveCreationFormat.tarBzip2) }
+                    Text("TAR").tag(ArchiveCreationFormat.tar)
+                    if TARGzipCreationFeature.available { Text("TAR.gz").tag(ArchiveCreationFormat.tarGzip) }
+                    if CompressedTARFeature.writable { Text("TAR.bz2").tag(ArchiveCreationFormat.tarBzip2) }
+                    if TARXZCreationFeature.available { Text("TAR.xz").tag(ArchiveCreationFormat.tarXZ) }
                 }.pickerStyle(.segmented).disabled(model.isRunning || model.outcome != nil || model.isChoosing)
             }
             if model.outputFormat == .zip && (!model.isMemberCopy || model.isMemberAddition) { Picker("Compression", selection: $model.compression) {
@@ -943,6 +1058,8 @@ private struct ArchiveCreationView: View {
                             : choice == .gzipFast || choice == .bzip2Fast ? "Fast" : "Smallest").tag(Optional.some(choice))
                     }
                 }.pickerStyle(.segmented).disabled(model.isRunning || model.outcome != nil || model.isChoosing)
+            }
+            if [.tarGzip, .tarBzip2, .tarXZ].contains(model.outputFormat) {
                 Text("Up to 128 MiB before and after compression, including the TAR headers.")
                     .interfaceFont(.caption).foregroundStyle(.secondary)
             }
@@ -971,12 +1088,13 @@ private struct ArchiveCreationView: View {
                 : "This item keeps its contents under its new name. The earlier archive is kept for Undo.")
                 : model.isMemberAddition ? model.additionExplanation
                 : model.isMemberRemoval ? (model.removedFolderPaths.isEmpty
-                    ? "Your original archive stays unchanged. The new copy leaves out the selected files. Folders that existed only through these files may also disappear from the copy; stored empty folders are kept."
-                    : "Your original archive stays unchanged. The new copy leaves out these items, including everything inside each selected folder. Other items are kept.")
+                    ? "The copy leaves out the selected files and keeps stored empty folders. A folder listed only through its removed files may disappear from the copy. Your original archive stays unchanged."
+                    : "The copy leaves out these items and the contents of selected folders. Your original archive stays unchanged.")
                 : model.isDirectoryRename ? "Your original archive stays unchanged. The new copy keeps this folder and everything inside it together, with its new name. Other items are kept."
+                : model.isMemberRename && model.outputFormat == .tarXZ ? "The new copy keeps this file in its current folder under the new name. Your original archive stays unchanged."
                 : model.isMemberRename ? "Your original archive stays unchanged. The new copy keeps this item in the same folder with its new name. Archives that cannot be copied safely are left untouched."
-                : model.outputFormat == .tar ? "Uncompressed TAR with portable names, contents, dates and basic permissions. Your originals stay unchanged."
-                : model.outputFormat == .tarGzip || model.outputFormat == .tarBzip2 ? "Compressed TAR for sharing between devices. Your originals stay unchanged."
+                : model.outputFormat == .tar ? "Uncompressed TAR with portable names, contents, dates and basic permissions."
+                : [.tarGzip, .tarBzip2, .tarXZ].contains(model.outputFormat) ? "Compressed TAR for sharing between devices."
                 : "Standard ZIP for sharing between devices.")
                 .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 .help(model.updatesOriginal ? "The updated archive is checked before it replaces the original. The earlier archive is kept for Undo."
@@ -1026,8 +1144,12 @@ private struct ArchiveCreationView: View {
     var onClose: (() -> Void)?
     init(model: ArchiveCreationModel) {
         self.model = model
-        let compactHeight: CGFloat? = model.updatesOriginal
-            ? (model.isMemberCreation ? 500 : model.isMemberMove || model.copyDestination != nil ? 560 : model.isMemberDuplicate ? 520 : nil) : nil
+        let compactHeight: CGFloat?
+        if !model.updatesOriginal { compactHeight = nil }
+        else if model.isMemberCreation { compactHeight = 500 }
+        else if model.isMemberMove || model.copyDestination != nil { compactHeight = 560 }
+        else if model.isMemberDuplicate || model.isMemberAddition { compactHeight = 520 }
+        else { compactHeight = nil }
         let size = NSSize(width: model.isMemberBatchRename ? 860 : 720,
                           height: model.isMemberBatchRename ? 740 : compactHeight ?? (model.isMemberAddition ? 720 : model.isMemberCopy ? 620 : 540))
         let minimum = NSSize(width: 650, height: compactHeight.map { $0 - 20 } ?? (model.isMemberCopy ? 580 : 500))
@@ -1060,13 +1182,26 @@ private struct ArchiveCreationView: View {
             memberEdit == nil && $0.availableForQuickAction && browser.canCreateZIP
                 && browser.orderedSelectedURLs == sources
         } ?? true
+        if browser.ordinaryOperationRequiresFinder(sources) {
+            browser.status.stringValue = ArchiveCreationModel.message(FileOperationFailure.cloudOperationUnsupported)
+            return
+        }
         guard ArchiveCreationActivation.available, retirement == nil, browser.canStartArchiveCreation, !sources.isEmpty, sources.count <= 512,
-              memberEdit == nil || memberEdit?.available == true,
+              memberEdit.map({ $0.available && sources == [$0.archiveURL] }) ?? true,
               quickAllowed,
               !updateOriginal || memberEdit?.canUpdateOriginal == true,
               let engine = browser.recoverableFileOperations else { return }
+        #if DEBUG
+        let presentsReview = !browser.isControlledVerification || !browser.permitsBackgroundVerification
+            || browser.viewIfLoaded?.window?.isVisible == true
+        #else
+        let presentsReview = true
+        #endif
         if let controller {
-            if controller.model.isRunning { controller.window?.makeKeyAndOrderFront(nil); return }
+            if controller.model.isRunning {
+                if presentsReview { controller.window?.makeKeyAndOrderFront(nil) }
+                return
+            }
             Task { [weak self, weak browser] in
                 guard let self else { return }; await closeAndDrain()
                 guard let browser, !browser.isBrowserSuspended else { return }
@@ -1096,11 +1231,11 @@ private struct ArchiveCreationView: View {
                     guard let self, let created else { return false }
                     return controller === created && retirement == nil
                 }, reveal: { [weak self, weak created] in
-                    guard let self, let created else { return }; reveal(created)
+                    guard presentsReview, let self, let created else { return }; reveal(created)
                 }, close: { [weak created] in created?.close() })
             }
         } else {
-            reveal(created)
+            if presentsReview { reveal(created) }
             if let addedSource, model.isMemberAddition { model.receiveAddedSources(addedSource) }
             else if model.isMemberAddition, !browser.isControlledVerification { model.chooseAdditions() }
             else { model.requestPreview() }
@@ -1122,6 +1257,7 @@ private struct ArchiveCreationView: View {
     var canStartArchiveCreation: Bool { ArchiveCreationActivation.available && !isBrowserSuspended && !isReadOnlyFileSession && recoverableFileOperations != nil && canRunExclusiveFileCommand }
     var canCreateZIP: Bool {
         canStartArchiveCreation && canModifyCurrentFolder && (1...512).contains(orderedSelectedURLs.count)
+            && !ordinaryOperationRequiresFinder(selectedURLs)
             && orderedSelectedURLs.allSatisfy { url in
                 guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return false }
                 return [.file, .directory, .package].contains(displayedEntries[row].kind)

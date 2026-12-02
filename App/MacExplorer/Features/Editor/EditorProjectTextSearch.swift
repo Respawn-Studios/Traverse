@@ -44,7 +44,8 @@ enum EditorProjectTextSearch {
 
     private static func fileTypes(declarationsOnly: Bool) -> [EditorOpeningSupport.FileType] {
         EditorOpeningSupport.fileTypes.filter { type in
-            !declarationsOnly || EditorDocumentOutline.declarationLanguages.contains(EditorOpeningSupport.syntax(for: type.fileExtension))
+            guard type.fileExtension != "vcf", type.fileExtension != "vcard" else { return false }
+            return !declarationsOnly || EditorDocumentOutline.declarationLanguages.contains(EditorOpeningSupport.syntax(for: type.fileExtension))
         }
     }
 
@@ -104,15 +105,23 @@ enum EditorProjectTextSearch {
                                      limit: Int) throws -> (matches: [Match], complete: Bool, limitedResults: Bool) {
         let language = EditorOpeningSupport.syntax(for: EditorOpeningSupport.key(forFilename: file.entry.name))
         let text = file.contents.text
-        let syntax = TextSyntax.color(file.contents, language: language, cancelled: { Task.isCancelled })
-        try Task.checkCancellation()
-        let delimiters = EditorCFamilyOutline.languages.contains(language)
-            ? EditorDelimiterWalk.capture(in: text, syntax: syntax, cancelled: { Task.isCancelled }) : nil
-        let outline = EditorDocumentOutline.prepare(text: text, syntax: syntax, language: language,
-            lines: EditorLineIndex(text), preparedDelimiters: delimiters, cancelled: { Task.isCancelled })
+        let lines = EditorLineIndex(text)
+        let outline: EditorDocumentOutline
+        if language == .fortran {
+            outline = EditorFortranSyntax.prepare(text, lines: lines, cancelled: { Task.isCancelled }).1
+        } else {
+            let syntax = TextSyntax.color(file.contents, language: language, cancelled: { Task.isCancelled })
+            try Task.checkCancellation()
+            let needsDelimiters = [.protobuf, .hcl, .dart, .powershell].contains(language) || EditorCFamilyOutline.languages.contains(language)
+            let delimiters = needsDelimiters ? EditorDelimiterWalk.capture(in: text, syntax: syntax, cancelled: { Task.isCancelled }) : nil
+            outline = EditorDocumentOutline.prepare(text: text, syntax: syntax, language: language,
+                lines: lines, preparedDelimiters: delimiters, cancelled: { Task.isCancelled })
+        }
         try Task.checkCancellation()
         guard outline.availability == .ready else { return ([], false, false) }
-        let entries = outline.entries.filter { $0.kind.isDeclaration && query.rank(in: $0.title) != nil }
+        let entries = outline.entries.filter {
+            ($0.kind.isDeclaration || language == .fortran && $0.kind == .heading) && query.rank(in: $0.title) != nil
+        }
         return (entries.prefix(limit).map { entry in
             .init(entry: file.entry, line: entry.line, preview: entry.title, highlight: nil, destination: .declaration(entry, language))
         }, true, entries.count > limit)

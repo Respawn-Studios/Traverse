@@ -3,8 +3,7 @@ import Combine
 import ExplorerCore
 import SwiftUI
 
-/// Explicit, optional setup. Permission state comes only from a chosen folder;
-/// this model never probes private files or reads the system privacy database.
+/// Explicit, optional setup. macOS owns folder opening and access grants.
 @MainActor
 final class TraverseSetupModel: ObservableObject {
     static let titles = ["Choose your look", "Make navigation yours", "Find things your way", "Choose your access", "Stay up to date"]
@@ -186,13 +185,15 @@ struct TraverseSetupView: View {
     @ObservedObject var settings: BrowserSettings
     @ObservedObject var model: TraverseSetupModel
     @ObservedObject private var updates = ApplicationUpdates.shared
+    @StateObject private var folderOpening = ApplicationFolderDefaults.shared.makePresentation(initialGeneral: false)
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var invitation = ""
     private var lastPage: Int { TraverseSetupModel.titles.count - 1 }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
                 Image(systemName: "folder.badge.gearshape").interfaceFont(.system(size: 34))
-                    .foregroundStyle(Color(red: 0.55, green: 0.59, blue: 0.76)).accessibilityHidden(true)
+                    .foregroundStyle(.tint).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
                     Text(TraverseSetupModel.titles[model.page]).interfaceFont(.title2.bold())
                     Text("A few choices to help you feel at home.").foregroundStyle(.secondary)
@@ -216,23 +217,32 @@ struct TraverseSetupView: View {
             }
             Divider()
             HStack {
-                if model.page > 0 { Button("Back") { model.page -= 1; model.message = "" } }
+                if model.page > 0 { Button("Back") { changePage(to: model.page - 1) } }
                 if model.page < lastPage { Button("Skip Setup") { model.finish() } }
                 Spacer()
                 Text("Change these anytime in Settings.").interfaceFont(.caption).foregroundStyle(.secondary)
                 if model.page < lastPage {
-                    Button("Continue") { model.page += 1; model.message = "" }.keyboardShortcut(.defaultAction)
+                    Button("Continue") { changePage(to: model.page + 1) }.keyboardShortcut(.defaultAction)
                 } else {
                     Button(model.finishing ? "Saving…" : "Start Browsing") { model.finish() }.keyboardShortcut(.defaultAction)
                 }
             }.disabled(model.choosing || model.finishing || model.changingStartup)
         }.padding(24).frame(minWidth: 600, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity, alignment: .topLeading)
             .disabled(model.isClosed)
+            .background(FolderDefaultSettingsWindowReader(changed: folderOpening.bind).frame(width: 0, height: 0))
             #if DEBUG
             .background(RenderedToolSession(model: model).allowsHitTesting(false))
             #endif
-            .onChange(of: model.page) { _, _ in clearInvitation() }
-            .onDisappear { clearInvitation() }
+            .onChange(of: model.page, initial: true) { _, page in
+                folderOpening.selectGeneral(page == 3)
+                clearInvitation()
+            }
+            .onDisappear { folderOpening.bind(nil); clearInvitation() }
+    }
+    private func changePage(to page: Int) {
+        folderOpening.selectGeneral(page == 3)
+        model.page = page
+        model.message = ""
     }
     private var appearance: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -316,28 +326,35 @@ struct TraverseSetupView: View {
                     "Choose each drive you want to use below, or start with Home. The selection window is provided by macOS to allow access; browsing afterward stays in Traverse. Nothing is scanned or changed during setup.")
             } else {
                 permission("Open folders with your Mac account", icon: "externaldrive", detail:
-                    "Traverse uses the access your account already has. macOS privacy controls and folder permissions may still ask or deny access. Choose a folder here only if you want it in your saved locations.")
+                    "Open accessible folders and drives right away. Adding a saved location is optional.")
+                TraverseFullDiskAccessOption(access: model.folderAccess, motion: settings.motion, showsDragShortcut: false)
             }
-            Toggle(TraverseAccessPolicy.requiresFolderSelection ? "Remember selected access on this Mac" : "Remember this location on this Mac", isOn: $model.rememberAccess)
-                .disabled(!model.folderAccess.canRememberFolders || model.choosing)
-            Text("Keep this choice for next time. Turn this off to use a new selection only until you quit. Manage saved locations in Settings.")
-                .interfaceFont(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button(model.choosing ? "Choosing…" : "Choose a Folder or Drive…") { model.chooseFolder() }
-                    .disabled(model.choosing || model.finishing).accessibilityIdentifier("setup-choose-access")
+            if let coordinator = folderOpening.owner.coordinator {
+                FolderDefaultSettingsCard(owner: coordinator, presentation: folderOpening)
             }
-            if TraverseAccessPolicy.requiresFolderSelection, let browser = model.browser, !browser.volumes.isEmpty {
-                FolderAccessDriveChoicesView(access: model.folderAccess, drives: browser.volumes) {
-                    model.chooseFolder(initialDirectory: $0)
-                }.disabled(model.choosing || model.finishing)
+            if !TraverseAccessPolicy.requiresFolderSelection { StandardFolderAccessView() }
+            if TraverseAccessPolicy.requiresFolderSelection || model.showsAdditionalAccess {
+                Toggle(TraverseAccessPolicy.requiresFolderSelection ? "Remember selected access on this Mac" : "Remember this location on this Mac", isOn: $model.rememberAccess)
+                    .disabled(!model.folderAccess.canRememberFolders || model.choosing)
+                Text("Keep this choice for next time. Turn this off to use a new selection only until you quit. Manage saved locations in Settings.")
+                    .interfaceFont(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button(model.choosing ? "Choosing…" : "Choose a Folder or Drive…") { model.chooseFolder() }
+                        .disabled(model.choosing || model.finishing).accessibilityIdentifier("setup-choose-access")
+                }
+                if TraverseAccessPolicy.requiresFolderSelection, let browser = model.browser, !browser.volumes.isEmpty {
+                    FolderAccessDriveChoicesView(access: model.folderAccess, drives: browser.volumes) {
+                        model.chooseFolder(initialDirectory: $0)
+                    }.disabled(model.choosing || model.finishing)
+                }
+                FolderAccessLocationsView(access: model.folderAccess)
             }
-            FolderAccessLocationsView(access: model.folderAccess)
             Group {
                 let access = model.folderAccess
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
-                        withAnimation(settings.motion.allows(.pages)
-                            ? .easeInOut(duration: settings.motion.mode == .reduced ? 0.12 : 0.22) : nil) {
+                        withAnimation(ToolPageMotionPolicy.detailAnimation(.disclosure,
+                                      motion: settings.motion, reduceMotion: reduceMotion)) {
                             model.showsAdditionalAccess.toggle()
                         }
                     } label: {
@@ -352,7 +369,8 @@ struct TraverseSetupView: View {
                     if model.showsAdditionalAccess {
                         TraversePermissionChecklist(access: access, showConnections: {
                             model.browser?.showSMBConnections(nil)
-                        }, motion: settings.motion).transition(.opacity)
+                        }, motion: settings.motion, includesFullDiskAccess: TraverseAccessPolicy.requiresFolderSelection)
+                            .transition(.opacity)
                     }
                 }
             }

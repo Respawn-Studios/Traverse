@@ -57,7 +57,6 @@ unchanged. An inferred crop is not proof of an exact native viewport.
 | `review_current.py` | Supported cached all-delivered-frame review entry point for the admitted native flows |
 | `review_development.swift` | Sequential native video decode, geometry/timing, optional field luminance, contact sheets and settled/detail images |
 | `review.swift`, `review.py` | Earlier bounded sampled-frame review used by the historical network experiments |
-| `review_*.swift`, `review_*.py` | Retained feature-specific reviewers; extend the current decoder for new ordinary flows rather than adding another one-off reviewer |
 | `replay.*`, `qualify_replay.py` | Generated replay review, separate from real native-window evidence |
 | `temporal_coverage.py`, `test_bounds.py` | Existing timing/size-bound checks; run when those contracts change |
 
@@ -66,23 +65,35 @@ It records only admitted generated windows in its own process, with no audio or
 whole-display capture. Normal app startup has no recorder. A locked console or
 missing capture permission is a dependency, not a rendering failure.
 
-Diagnostic capture requests120fps with a finite180-frame ceiling; delivered
+Diagnostic capture requests 120 fps with a 180-frame ceiling. Delivered
 timestamps, gaps and encoder drops describe the actual recording. Do not report
 the requested rate as observed delivery. The frozen page-step metric applies to
 real page/device transitions, not disclosure expansion, scrolling or a no-op
-refresh. A field-black metric is meaningful only when its field region exists;
+refresh. Settings clips that record the native form viewport use that region
+for page progress. The immediate sidebar response stays visible in the movie,
+whole-window measurement and color checks. Other clips keep their existing
+page-step calculation. A field-black metric is meaningful only when its field region exists;
 otherwise inspect the field in the authentic images without claiming a measured
 field verdict.
 When a native capture explicitly observes that a field did not exist before the
-action, revision7 keeps its raw luminance/dark-area measurements and contact
+action, the decoder keeps its raw luminance and dark-area measurements and contact
 sheets but labels the field verdict visual-only. An empty pre-creation region
 cannot establish a field flicker. Existing captures without that observation
 retain their original black-field gate; no threshold or frame is discarded.
 
-The current Help diagnostic route uses that geometry-checked120fps request,
-not the older fixed960×640/60fps letterboxed capture. Its four owned page movies
-share the same cached decoder as the development flows. Historical sampled Help
-reviewers remain evidence tools and do not establish current capture geometry.
+Generated pane, sidebar and tool-window lifecycle recordings also flag a
+strong color covering at least 70 percent of the interior sample grid. The
+receipt lists which delivered frames crossed the threshold. Review those
+frames to tell a display problem from a capture problem.
+
+The foreground `native-check pane-motion` also saves settled Light and Dark
+images of the generated browser window. Each geometry receipt identifies its
+image and capture source. Hidden workspace checks save AppKit layout images
+with an `-appkit-layout.png` suffix. AppKit's layout cache can omit rendered
+materials and file rows, so use the geometry receipt for those checks.
+
+The Help diagnostic route shares the same geometry-checked capture and cached
+decoder as the development flows. Extend that decoder for new ordinary flows.
 
 Keep one useful current recording per changed flow and compact unresolved-failure
 evidence under the engineering retention policy. Reuse an existing movie for a

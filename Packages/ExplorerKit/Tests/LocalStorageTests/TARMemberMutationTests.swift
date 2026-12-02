@@ -321,6 +321,9 @@ struct TARMemberMutationTests {
         var target = local; try target.setResourceValues(values)
         let session = try await TARArchiveReader().open(f.source)
         let root = try await session.destinationForMemberChanges(session.root)
+        let state = f.root.appendingPathComponent("State", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let history = state.appendingPathComponent("History", isDirectory: true)
         var hooks = RecoveryHooks()
         hooks.archiveProduction.stage = { stage, payload in
             if stage == .payloadCreated {
@@ -328,25 +331,75 @@ struct TARMemberMutationTests {
                 guard removed == 0 || errno == ENOATTR else { throw FileOperationFailure.ioFailure }
             }
         }
-        let engine = RecoverableFileOperations(journalDirectory: f.root.appendingPathComponent("history"), hooks: hooks,
+        let engine = RecoverableFileOperations(journalDirectory: history, hooks: hooks, protecting: [state],
+            prefersPrivateTransferStorage: true,
             nativeAuthoredUpdatePublicMarkPolicy: admitted ? .sourceQualification : .held,
             authoredTAROriginalUpdatePolicy: .developmentNativeStage)
         let plan = try await engine.prepareTARMemberMutationOriginal(.add(root, sources: [local]), additionCollisions: .replaceFiles,
             observing: engine.observeSelection([f.source, local]))
         let result = await engine.performArchiveOriginalUpdate(plan)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: f.root.path)) == [f.source.lastPathComponent, "data.json", "State"])
         if admitted {
             #expect(result.result.disposition == .succeeded)
             #expect(try URL(fileURLWithPath: f.source.path).resourceValues(forKeys: [.quarantinePropertiesKey])
                 .quarantineProperties?[kLSQuarantineAgentNameKey as String] as? String == "Traverse")
-            let cold = RecoverableFileOperations(journalDirectory: f.root.appendingPathComponent("history"),
+            let id = try #require(result.recordID)
+            let item = try #require(try OperationJournal(history).inspectRecord(id))
+            let area = try #require(item.areas.first)
+            #expect(area.privateProductionRoot != nil)
+            #expect(area.url.deletingLastPathComponent() == PrivateTransferStorage.url(for: history))
+            let cold = RecoverableFileOperations(journalDirectory: history, protecting: [state],
                 authoredTAROriginalUpdatePolicy: .developmentNativeStage)
-            #expect(await cold.undo(recordID: try #require(result.recordID)).result.disposition == .succeeded)
-        } else { #expect(result.result.disposition != .succeeded) }
+            #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+        } else {
+            #expect(result.result.disposition != .succeeded && result.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+            let id = try #require(result.recordID)
+            let inspection = try await engine.recoveryRecords()
+            let record = try #require(inspection.records.first { $0.id == id })
+            #expect(inspection.unfinishedCountIsComplete && inspection.unfinishedCount == 0 && inspection.refusedEntries.isEmpty)
+            #expect(record.state == "committed" && record.zipReplacementNotStarted && !record.canUndo && !record.canRecover)
+        }
         #expect(try Data(contentsOf: f.source) == f.bytes)
         #expect(try Data(contentsOf: local) == Data([0, 255, 12]))
         #expect(try URL(fileURLWithPath: local.path).resourceValues(forKeys: [.quarantinePropertiesKey])
             .quarantineProperties?[kLSQuarantineAgentNameKey as String] as? String == "Generated replacement")
         await session.close()
+    }
+
+    @Test func interruptedPrivateArchiveUpdateRestoresOnlyItsCheckedOriginal() async throws {
+        let fixture = try TARTestFixture()
+        let state = fixture.root.appendingPathComponent("State", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let history = state.appendingPathComponent("History", isDirectory: true)
+        var hooks = RecoveryHooks()
+        hooks.archiveProduction.stage = { stage, _ in
+            if stage == .originalRetained { throw FileOperationFailure.ioFailure }
+        }
+        let writer = RecoverableFileOperations(journalDirectory: history, hooks: hooks, protecting: [state],
+            prefersPrivateTransferStorage: true, authoredTAROriginalUpdatePolicy: .developmentNativeStage)
+        let session = try await TARArchiveReader().open(fixture.source)
+        let members = try await select(["data.json"], in: session)
+        let plan = try await writer.prepareTARMemberMutationOriginal(.rename(members, to: "Changed.json"),
+            observing: writer.observeSelection([fixture.source]))
+        let attempted = await writer.performArchiveOriginalUpdate(plan)
+        await session.close()
+        #expect(attempted.result.disposition != .succeeded)
+        let id = try #require(attempted.recordID)
+        let record = try #require(try OperationJournal(history).inspectRecord(id))
+        #expect(OperationJournal.hasRecordedNativeArchiveOriginalOnly(record))
+        let area = try #require(record.areas.first)
+        #expect(area.privateProductionRoot != nil)
+        #expect(try Data(contentsOf: area.url.appendingPathComponent("displaced")) == fixture.bytes)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)) == ["State"])
+
+        let unbound = RecoverableFileOperations(journalDirectory: history, authoredTAROriginalUpdatePolicy: .developmentNativeStage)
+        #expect(await unbound.restoreInterruptedOriginalArchive(recordID: id).result.disposition != .succeeded)
+        #expect(!FileManager.default.fileExists(atPath: fixture.source.path))
+        let cold = RecoverableFileOperations(journalDirectory: history, protecting: [state],
+            authoredTAROriginalUpdatePolicy: .developmentNativeStage)
+        #expect(await cold.restoreInterruptedOriginalArchive(recordID: id).result.disposition == .succeeded)
+        #expect(try Data(contentsOf: fixture.source) == fixture.bytes)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path)) == [fixture.source.lastPathComponent, "State"])
     }
 
     @Test func caseOnlyRenameAndCoveredSelectionPreserveExactMemberData() async throws {

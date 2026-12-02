@@ -72,11 +72,18 @@ pub struct Page{pub token:String,pub number:u64,pub generation:String,pub revisi
 pub struct Find{pub token:String,pub number:u64,pub generation:String,pub revision:i64,pub count:i64,pub folders:i64,pub state:u8,pub query:String}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct FolderSizeSelection{pub request:String,pub number:u64,pub generation:String,pub revision:i64,pub count:i64,pub folders:i64,pub state:u8,pub observation:i64}
-pub enum Command{Read{number:u64,generation:String,path:Vec<u16>},Cancel(u64),Page(Page),Find(Find),SizeFolder(FolderSizeSelection),Download(super::download_wire::Command),Folder(super::folder_wire::Command),Upload(super::upload_wire::Command),Edit(super::edit_wire::Command),Action(super::action_wire::Command)}
+pub enum Command{Read{number:u64,generation:String,path:Vec<u16>},Cancel(u64),Page(Page),Find(Find),SizeFolder(FolderSizeSelection),
+    ShareCapacity{request:String,number:u64,generation:String},
+    Download(super::download_wire::Command),Folder(super::folder_wire::Command),Upload(super::upload_wire::Command),Edit(super::edit_wire::Command),Action(super::action_wire::Command)}
 pub fn command(line:&str)->Result<Command,Issue>{
     let f=line.split(' ').collect::<Vec<_>>();match f.first().copied(){
         Some("READ") if f.len()==4&&uuid(f[2])=>{let number=number::<u64>(f[1])?;if number==0{return Err(Issue::Invalid);}Ok(Command::Read{number,generation:f[2].into(),path:path(f[3])?})},
         Some("CANCEL") if f.len()==2=>Ok(Command::Cancel(number(f[1])?)),
+        Some("SHARE_CAPACITY") if f.len()==4&&uuid(f[1])&&uuid(f[3])=>{
+            let read_number=number::<u64>(f[2])?;
+            if read_number==0{return Err(Issue::Invalid);}
+            Ok(Command::ShareCapacity{request:f[1].into(),number:read_number,generation:f[3].into()})
+        },
         Some("PAGE") if (f.len()==8||f.len()==9)&&uuid(f[1])&&uuid(f[3])=>{
             let read_number=number(f[2])?;let revision=number::<i64>(f[4])?;let offset=number::<i64>(f[5])?;if revision<0||offset<0{return Err(Issue::Invalid);}
             let sort=match f[6]{"name"=>Sort::Name,"size"=>Sort::Size,"modified"=>Sort::Modified,_=>return Err(Issue::Invalid)};
@@ -145,6 +152,22 @@ pub fn command(line:&str)->Result<Command,Issue>{
             assert!(command_policy(&bad,Mode::Metadata).is_err());
         }
         assert!(command_policy(&format!("PREPARE_FOLDER {request} 1 1 {read} 7 99"),Mode::Metadata).is_err());
+    }
+    #[test]
+    fn share_capacity_accepts_only_a_current_read_reference() {
+        let request = "77777777-7777-4777-8777-777777777777";
+        let generation = "88888888-8888-4888-8888-888888888888";
+        for mode in [Mode::Metadata, Mode::File, Mode::Folder, Mode::Upload] {
+            let command = format!("SHARE_CAPACITY {request} 2 {generation}");
+            assert!(matches!(command_policy(&command, mode), Ok(Command::ShareCapacity { number: 2, .. })));
+            for invalid in [
+                format!("SHARE_CAPACITY {request} 0 {generation}"),
+                format!("SHARE_CAPACITY {request} 02 {generation}"),
+                format!("SHARE_CAPACITY {request} 2 {generation} other-share"),
+            ] {
+                assert!(command_policy(&invalid, mode).is_err());
+            }
+        }
     }
 }
 

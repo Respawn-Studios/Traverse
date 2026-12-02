@@ -74,12 +74,11 @@ enum HistoryProtectionVerification {
             try await Task.sleep(for: .milliseconds(10))
         }
         try UIVerification.require(queue.results.contains { $0.id == id && $0.outcome.recordID == nil
+            && $0.outcome.transferIsSettled && $0.resultDescription.summary == summary
             && $0.outcome.result.items.contains { $0.status == .failed(.operationHistoryProtected) } }
-            && queue.state.active == nil && !queue.hasOutstandingWork && queue.reviewResultID == id
-            && queue.canInspectResults && queue.canResume,
-            "Protected queue request remained stuck or lost explicit inspection/resume")
-        try UIVerification.require(queue.resume() && queue.reviewResultID == nil && !queue.state.isPaused,
-            "Known protected refusal could not clear queue attention")
+            && queue.state.active == nil && !queue.hasOutstandingWork && queue.reviewResultID == nil
+            && queue.canInspectResults && !queue.state.isPaused,
+            "A protected queue request lost its Results or paused independent work")
         let after = try await Task.detached { try snapshot(history) }.value
         try UIVerification.require(before == after, "Protected native checks modified history")
         let production = try await CopyPreviewActivationVerification.scopedEngine(journal: history, root: root)
@@ -94,7 +93,7 @@ enum HistoryProtectionVerification {
         }.value
         guard let copiedID = queue.enqueue(sources: inputs, destination: destination, move: false, title: "Generated production Copy",
             origin: browser, engine: production, metadataPolicy: .strict, copyExecution: .previewIfAvailable) else {
-            throw UIVerification.Failure(message: "Production queue admission failed after protected-result resume")
+            throw UIVerification.Failure(message: "Production queue admission failed after the protected request")
         }
         let copyDeadline = ContinuousClock.now.advanced(by: .seconds(10))
         while (queue.results.first(where: { $0.id == copiedID }) == nil || !queue.isIdleForCopyPreview) && ContinuousClock.now < copyDeadline {
@@ -128,8 +127,8 @@ enum HistoryProtectionVerification {
         return [
             "Actual protected Copy has no record/recovery locations; native Results distinguish a blocked request from uncertain work",
             "Protected history conflict keeps default Skip and offers Keep Both while excluding Replace/Merge with a clear explanation",
-            "Separate app queue settles protected preparation, exposes inspection and resumes explicitly; original history bytes unchanged",
-            "Same app queue resumes into a public qualified production grouped Copy of 16 generated files, verifies data and history kind, and completes guarded Undo"
+            "Separate app queue settles the protected preparation and keeps inspectable Results without pausing or changing history",
+            "Same app queue proceeds into a public qualified production grouped Copy of 16 generated files, verifies data and history kind, and completes guarded Undo"
         ]
     }
     private static func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }

@@ -64,7 +64,7 @@ enum FileIconRole: String, CaseIterable {
         if [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"].contains(where: lower.hasSuffix) { return .archive }
         let suffix = (lower as NSString).pathExtension
         switch suffix {
-        case "swift", "c", "h", "cc", "cpp", "hpp", "m", "mm", "rs", "py", "js", "jsx", "ts", "tsx", "go", "java", "kt", "kts", "dart", "sh", "bash", "zsh", "fish", "ps1", "html", "css", "scss", "sass", "less", "vue", "svelte", "astro", "rb", "lua", "r", "pl", "ex", "exs", "zig", "cmake", "ipynb": return .code
+        case "swift", "c", "h", "cc", "cpp", "hpp", "m", "mm", "rs", "py", "js", "jsx", "ts", "tsx", "go", "java", "kt", "kts", "dart", "sh", "bash", "zsh", "fish", "ps1", "html", "css", "scss", "sass", "less", "vue", "svelte", "astro", "rb", "lua", "r", "pl", "ex", "exs", "zig", "cmake", "ipynb", "prisma": return .code
         case "json", "jsonc", "jsonl", "ndjson", "yaml", "yml", "toml", "ini", "xml", "plist", "conf", "config", "lock": return .configuration
         case "db", "sqlite", "sqlite3", "sql": return .database
         case "txt", "md", "markdown", "rtf", "rtfd", "doc", "docx", "odt", "pages", "epub": return .document

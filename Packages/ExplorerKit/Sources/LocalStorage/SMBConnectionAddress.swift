@@ -57,6 +57,18 @@ import Foundation
     }
     public var serverField: String { hostKind == .ipv6 ? "[\(host)\(scopeID == 0 ? "" : "%25\(scopeID)")]" : host }
     public var startingFolderField: String { components.isEmpty ? "" : "/" + components.map(\.displayName).joined(separator: "/") }
+    /// A server-only URI can fill a setup form. An actual connection still needs a share.
+    public static func setupServer(_ typed: String) throws -> (host: String, port: UInt16) {
+        guard typed.utf8.count <= 327, typed.prefix(6).lowercased() == "smb://" else { throw SMBConnectionInputFailure.address }
+        var authority = typed.dropFirst(6)
+        if authority.last == "/" { authority.removeLast() }
+        guard !authority.contains("/"), let parsed = try? RemoteNetworkAuthority(String(authority), defaultPort: 445)
+        else { throw SMBConnectionInputFailure.address }
+        let zone = parsed.scopeID == 0 ? "" : "%25\(parsed.scopeID)"
+        let field = parsed.kind == .ipv6 ? "[\(parsed.host)\(zone)]" : parsed.host
+        return (field, parsed.port)
+    }
+
     /// Shares and folder fields contain literal names, rather than URI escapes.
     public init(server: String, port: UInt16 = 445, share: String, startingFolder: String = "") throws {
         let authority: String

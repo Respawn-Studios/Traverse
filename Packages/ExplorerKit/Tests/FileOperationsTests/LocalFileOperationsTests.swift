@@ -74,6 +74,51 @@ private struct Fixture: Sendable {
     #expect(try fixture.text(fixture.source.appendingPathComponent("after.txt")) == "original")
 }
 
+@Test func ordinaryTransfersRefuseCloudSourcesDestinationsAndLaterChosenRoots() async throws {
+    let fixture = try Fixture()
+    defer { try? fixture.remove() }
+    let source = try fixture.file("ordinary.txt")
+    let chosenDestination = try fixture.directory("Custom Sync", in: fixture.destination)
+    let root = try fixture.directory("Container")
+    let chosenChild = try fixture.directory("Nested Sync", in: root)
+    let nested = try fixture.file("nested.txt", in: chosenChild)
+    let journal = fixture.root.appendingPathComponent("journal", isDirectory: true)
+    let fast = fixture.operations()
+    let recorded = RecoverableFileOperations(journalDirectory: journal)
+    let intoCloud = FileOperationRequest.copy(sources: [source], destinationDirectory: chosenDestination)
+    let fromCloud = FileOperationRequest.move(sources: [root], destinationDirectory: fixture.destination)
+    await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+        try await fast.conflicts(for: intoCloud, chosenCloudRoots: [chosenDestination])
+    }
+    await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+        try await recorded.prepareTransfer(sources: [source], destinationDirectory: chosenDestination,
+            move: false, chosenCloudRoots: [chosenDestination])
+    }
+    let fastCopy = await fast.perform(intoCloud, chosenCloudRoots: [chosenDestination])
+    let fastMove = await fast.perform(fromCloud, chosenCloudRoots: [chosenChild])
+    #expect(fastCopy.items.first?.status == .failed(.cloudOperationUnsupported))
+    #expect(fastMove.items.first?.status == .failed(.cloudOperationUnsupported))
+
+    let plan = try await recorded.prepareTransfer(sources: [root], destinationDirectory: fixture.destination,
+        move: true, chosenCloudRoots: [chosenChild])
+    let heldMove = await recorded.perform(plan)
+    #expect(heldMove.recordID == nil && heldMove.result.items.contains { $0.status == .failed(.cloudOperationUnsupported) })
+    let admitted = try await recorded.prepareTransfer(sources: [source], destinationDirectory: chosenDestination, move: false)
+    let heldCopy = await recorded.perform(admitted, chosenCloudRoots: [chosenDestination])
+    #expect(heldCopy.recordID == nil && heldCopy.result.items.contains { $0.status == .failed(.cloudOperationUnsupported) })
+    #expect(!fixture.exists(journal) && fixture.exists(source) && fixture.exists(nested))
+    #expect(try FileManager().contentsOfDirectory(atPath: chosenDestination.path).isEmpty)
+    #expect(!fixture.exists(fixture.destination.appendingPathComponent("Container")))
+
+    let copy = await recorded.perform(.copy(sources: [source], destinationDirectory: fixture.destination),
+        chosenCloudRoots: [chosenDestination, chosenChild])
+    #expect(copy.result.disposition == .succeeded && copy.recordID != nil)
+    let output = fixture.destination.appendingPathComponent(source.lastPathComponent)
+    #expect(try fixture.text(output) == fixture.text(source))
+    let move = await fast.perform(.move(sources: [source], destinationDirectory: fixture.trash), chosenCloudRoots: [chosenChild])
+    #expect(move.disposition == .succeeded && fixture.exists(fixture.trash.appendingPathComponent(source.lastPathComponent)))
+}
+
 @Test(.enabled(if: geteuid() != 0, "Root bypasses mode-bit read denial; search-only traversal is unexercised under root."))
 func searchableAncestorSupportsObservationCopyAndSameVolumeMove() async throws {
     let fixture = try Fixture()
@@ -394,22 +439,33 @@ private final class Checkpoint: @unchecked Sendable {
     }
 }
 
-@Test func renameRaceAfterLastCheckPreservesOccupantsAndReportsUncertainty() async throws {
+@Test(arguments: [false, true])
+func renameRacePreservesOccupantsOnEitherSideOfFinalAdmission(afterAdmission: Bool) async throws {
     let fixture = try Fixture()
     defer { try? fixture.remove() }
     let file = try fixture.file("race.txt")
     let backup = fixture.source.appendingPathComponent("backup.txt")
-    let operations = fixture.operations(hooks: OperationHooks(beforeRename: {
+    let replaceSource: @Sendable () -> Void = {
         try? FileManager().moveItem(at: file, to: backup)
         try? Data("replacement".utf8).write(to: file, options: .withoutOverwriting)
-    }))
+    }
+    var hooks = OperationHooks()
+    if afterAdmission { hooks.beforeRename = replaceSource }
+    else { hooks.beforeCommit = { _ in replaceSource() } }
+    let operations = fixture.operations(hooks: hooks)
     let result = await operations.perform(.move(sources: [file], destinationDirectory: fixture.destination))
-    #expect(result.items.first?.status == .failed(.recoveryUncertain))
     #expect(try fixture.text(backup) == "original")
-    #expect(!fixture.exists(file))
     let destination = fixture.destination.appendingPathComponent("race.txt")
-    #expect(try fixture.text(destination) == "replacement")
-    #expect(result.items.first?.recoveryURLs.contains(destination) == true)
+    if afterAdmission {
+        #expect(result.items.first?.status == .failed(.recoveryUncertain))
+        #expect(!fixture.exists(file))
+        #expect(try fixture.text(destination) == "replacement")
+        #expect(result.items.first?.recoveryURLs.contains(destination) == true)
+    } else {
+        #expect(result.items.first?.status == .failed(.sourceChanged))
+        #expect(try fixture.text(file) == "replacement")
+        #expect(!fixture.exists(destination))
+    }
 }
 
 @Test func renameRacePreservesNewSourceConflictAndReportsBothLocations() async throws {

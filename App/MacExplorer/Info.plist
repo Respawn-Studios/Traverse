@@ -27,6 +27,11 @@
     <key>NSDownloadsFolderUsageDescription</key><string>Browse Downloads folders when you choose them in Traverse.</string>
     <key>NSNetworkVolumesUsageDescription</key><string>Browse mounted network volumes when you choose them in Traverse.</string>
     <key>NSRemovableVolumesUsageDescription</key><string>Browse removable volumes when you choose them in Traverse.</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Connect to SMB and SFTP servers you choose on your local network.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Find advertised SMB and SFTP servers when you choose Find Nearby Servers, and connect to servers you choose.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_smb._tcp</string>
+        <string>_sftp-ssh._tcp</string>
+    </array>
 </dict>
 </plist>

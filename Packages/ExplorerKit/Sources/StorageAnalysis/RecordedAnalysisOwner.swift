@@ -87,6 +87,13 @@ private struct RecordedAccessAdapter: RetainedFreshAccessProvider {
     public let metadataPolicy: AnalysisMetadataPolicy
     public let refreshCheckpoint: AnalysisRefreshCheckpoint?
     public let scanElapsed: TimeInterval?
+    private let singleRoot: RetainedAnalysisRecord.Root?
+
+    /// Compare two observed scopes without reopening a source or granting access.
+    public func coversSameFolder(as previous: Self) -> Bool {
+        guard let singleRoot, let previousRoot = previous.singleRoot else { return false }
+        return metadataPolicy == previous.metadataPolicy && singleRoot == previousRoot
+    }
 
     fileprivate init(_ record: RetainedAnalysisRecord) throws {
         try record.validate()
@@ -100,8 +107,12 @@ private struct RecordedAccessAdapter: RetainedFreshAccessProvider {
         refreshCheckpoint = record.refreshCheckpoint
         scanElapsed = record.scanElapsed
         if case .single(let root) = record.scope {
+            singleRoot = root
             recordedSingleRoot = URL(fileURLWithPath: root.locator, isDirectory: true)
-        } else { recordedSingleRoot = nil }
+        } else {
+            singleRoot = nil
+            recordedSingleRoot = nil
+        }
         isStartupPair = record.scope.isStartup
         observedFrom = Date(timeIntervalSince1970: Double(from) + Double(record.observedFrom.nanoseconds) / 1_000_000_000)
         observedThrough = Date(timeIntervalSince1970: Double(through) + Double(record.observedThrough.nanoseconds) / 1_000_000_000)
@@ -202,6 +213,18 @@ private struct RecordedAccessAdapter: RetainedFreshAccessProvider {
     public var supportsSortedPages: Bool { result.supportsSortedPages }
     public var supportsPurposeJourney: Bool { result.supportsPurposeJourney }
     public var supportsLargestFiles: Bool { result.supportsLargestFiles }
+    public var supportsFolderLargestFiles: Bool { result.supportsFolderLargestFiles }
+    public var supportsLargestFilesByExtension: Bool { result.supportsLargestFilesByExtension }
+    public var supportsLargestFilesByName: Bool { result.supportsLargestFilesByName }
+    public var supportsLargestFilesByMinimumSize: Bool { result.supportsLargestFilesByMinimumSize }
+    public var supportsCombinedLargestFilters: Bool { result.supportsCombinedLargestFilters }
+    public var supportsExtensionBreakdown: Bool { result.supportsExtensionBreakdown }
+    public var supportsFolderFileTypes: Bool { result.supportsFolderFileTypes }
+    public var supportsLargestDirectFolders: Bool { result.supportsLargestDirectFolders }
+    public var supportsLargestFolderTypeFilter: Bool { result.supportsLargestFolderTypeFilter }
+    public var supportsLargestFolderExtensionFilter: Bool { result.supportsLargestFolderExtensionFilter }
+    public var supportsTopLevelFolderExtensionFilter: Bool { result.supportsTopLevelFolderExtensionFilter }
+    public var supportsExpandedLargestFiles: Bool { result.supportsExpandedLargestFiles }
 
     public func summary() async throws -> StoredAnalysisSummary { try await read { try await $0.summary() } }
     public func folderValue(relativeComponents: [Data]) async throws -> StoredAnalysisValue? {
@@ -230,6 +253,78 @@ private struct RecordedAccessAdapter: RetainedFreshAccessProvider {
     }
     public func largestFiles(metric: AnalysisLargestFileMetric = .logical) async throws -> StoredLargestFiles {
         try await read { try await $0.largestFiles(metric: metric) }
+    }
+
+    public func largestFiles(metric: AnalysisLargestFileMetric, fileType: AnalysisFileType?) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(metric: metric, fileType: fileType) }
+    }
+
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, fileType: AnalysisFileType?) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, fileType: fileType) }
+    }
+
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, fileExtension: AnalysisFileExtension) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, fileExtension: fileExtension) }
+    }
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, matching name: AnalysisFilenameQuery) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, matching: name) }
+    }
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, minimumBytes: UInt64) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, minimumBytes: minimumBytes) }
+    }
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, filter: AnalysisFileRankingFilter,
+                             minimumBytes: UInt64, direct: Bool, expanded: Bool) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, filter: filter,
+            minimumBytes: minimumBytes, direct: direct, expanded: expanded) }
+    }
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, matching name: AnalysisFilenameQuery,
+                             classifiedBy filter: AnalysisFileRankingFilter, minimumBytes: UInt64?, direct: Bool,
+                             expanded: Bool) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, matching: name, classifiedBy: filter,
+            minimumBytes: minimumBytes, direct: direct, expanded: expanded) }
+    }
+    public func largestDirectFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, filter: AnalysisFileRankingFilter?) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestDirectFiles(in: folder, metric: metric, filter: filter) }
+    }
+    public func expandedLargestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric,
+        filter: AnalysisFileRankingFilter?, direct: Bool) async throws -> StoredLargestFiles {
+        try await read { try await $0.expandedLargestFiles(in: folder, metric: metric, filter: filter, direct: direct) }
+    }
+    public func extensionBreakdown(in folder: UInt64, metric: AnalysisLargestFileMetric, directFilesOnly: Bool = false) async throws -> StoredExtensionBreakdown {
+        try await read { try await $0.extensionBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly) }
+    }
+    public func folderFileTypes(in folder: UInt64, metric: AnalysisLargestFileMetric, directFilesOnly: Bool = false) async throws -> StoredFolderFileTypes {
+        try await read { try await $0.folderFileTypes(in: folder, metric: metric, directFilesOnly: directFilesOnly) }
+    }
+    public func sizeBreakdown(in folder: UInt64, metric: AnalysisLargestFileMetric, directFilesOnly: Bool = false,
+                              fileType: AnalysisFileType? = nil, fileExtension: AnalysisFileExtension? = nil,
+                              matching name: AnalysisFilenameQuery? = nil, minimumBytes: UInt64? = nil) async throws -> StoredSizeBreakdown {
+        try await read { try await $0.sizeBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly,
+            fileType: fileType, fileExtension: fileExtension, matching: name, minimumBytes: minimumBytes) }
+    }
+    public func largestFiles(in folder: UInt64, metric: AnalysisLargestFileMetric, inSizeBand band: AnalysisFileSizeBand,
+                             fileType: AnalysisFileType?, fileExtension: AnalysisFileExtension?, matching name: AnalysisFilenameQuery?,
+                             minimumBytes: UInt64?, direct: Bool, expanded: Bool) async throws -> StoredLargestFiles {
+        try await read { try await $0.largestFiles(in: folder, metric: metric, inSizeBand: band, fileType: fileType,
+            fileExtension: fileExtension, matching: name, minimumBytes: minimumBytes, direct: direct, expanded: expanded) }
+    }
+    public func largestDirectFolders(metric: AnalysisLargestFileMetric) async throws -> StoredLargestDirectFolders {
+        try await largestDirectFolders(in: 0, metric: metric)
+    }
+    public func largestDirectFolders(in root: UInt64, metric: AnalysisLargestFileMetric) async throws -> StoredLargestDirectFolders {
+        try await read { try await $0.largestDirectFolders(in: root, metric: metric) }
+    }
+    public func largestDirectFolders(in root: UInt64, metric: AnalysisLargestFileMetric,
+                                     matching fileType: AnalysisFileType) async throws -> StoredLargestDirectFolders {
+        try await read { try await $0.largestDirectFolders(in: root, metric: metric, matching: fileType) }
+    }
+    public func expandedLargestDirectFolders(in root: UInt64, metric: AnalysisLargestFileMetric,
+                                             matching fileType: AnalysisFileType?) async throws -> StoredLargestDirectFolders {
+        try await read { try await $0.expandedLargestDirectFolders(in: root, metric: metric, matching: fileType) }
+    }
+    public func largestDirectFolders(in root: UInt64, metric: AnalysisLargestFileMetric,
+                                     matchingExtension fileExtension: AnalysisFileExtension, expanded: Bool) async throws -> StoredLargestDirectFolders {
+        try await read { try await $0.largestDirectFolders(in: root, metric: metric, matchingExtension: fileExtension, expanded: expanded) }
     }
     public func purposeProjects(_ role: AnalysisCategory,
                                 metric: AnalysisByteMetric = .dataLogical) async throws -> StoredPurposeProjects {

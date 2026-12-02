@@ -1,5 +1,6 @@
 import AppKit
 import ExplorerCore
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// An explicit projection, never a dump of preferences, environment, logs or
 /// live sessions. Its only free-form inputs are bounded numeric version fields.
@@ -23,6 +24,11 @@ struct SupportDetailsSnapshot {
         case arm64, x86_64
         case unknown = "Unknown"
     }
+    enum FolderAccessMode: String {
+        case macAccount = "Mac account access"
+        case selected = "Selected folders and drives"
+        case unavailable = "Unavailable"
+    }
     let version: String?
     let build: String?
     let os: OperatingSystemVersion
@@ -41,6 +47,8 @@ struct SupportDetailsSnapshot {
     let interfaceSize: InterfaceSize
     let keyboardPreset: BrowserKeyboardPreset
     let controlAliases: Bool
+    var folderAccessMode = FolderAccessMode.unavailable
+    var checkedFolders: StandardFolderAccess.Observation?
 
     var text: String {
         let system = [os.majorVersion, os.minorVersion, os.patchVersion]
@@ -49,13 +57,19 @@ struct SupportDetailsSnapshot {
             ? system.map(String.init).joined(separator: ".") : "Unavailable"
         let layout = bottomAddress ? "Bottom address" : "Top address"
         return """
-            Traverse · Support Details v2
+            Traverse · Diagnostic Details v4
             App version: \(Self.numericVersion(version))
             Build: \(Self.numericVersion(build))
             macOS: \(versionText)
             Architecture: \(architecture.rawValue)
             Build channel: \(channel.rawValue)
             Storage: \(storage.rawValue)
+            Folder access: \(folderAccessMode.rawValue)
+            Full Disk Access: Managed by macOS
+            Standard folder access checked: \(checkedFolders?.checkedAt.formatted(date: .abbreviated, time: .shortened) ?? "Not checked")
+            Desktop access: \(checkedFolders?.results[.desktop]?.rawValue ?? "Not checked")
+            Documents access: \(checkedFolders?.results[.documents]?.rawValue ?? "Not checked")
+            Downloads access: \(checkedFolders?.results[.downloads]?.rawValue ?? "Not checked")
             Interface size: \(interfaceSize.percent)%
             Keyboard preset: \(keyboardPreset.rawValue)
             Explorer Control shortcuts: \(Self.onOff(controlAliases))
@@ -125,7 +139,10 @@ struct SupportDetailsSnapshot {
             systemIncreaseContrast: system.accessibilityDisplayShouldIncreaseContrast,
             bottomAddress: settings.showsPathBar, viewMode: settings.viewMode,
             interfaceSize: settings.interfaceSize, keyboardPreset: settings.keyboardProfile,
-            controlAliases: settings.behavior.controlAliasesEnabled)
+            controlAliases: settings.behavior.controlAliasesEnabled,
+            folderAccessMode: TraverseAccessPolicy.current == .localUser ? .macAccount
+                : TraverseAccessPolicy.current == nil ? .unavailable : .selected,
+            checkedFolders: StandardFolderAccess.shared.observation)
     }
 }
 
@@ -173,7 +190,7 @@ struct SupportDetailsSnapshot {
         }
         let host = NSViewController()
         host.view = NSView(frame: .init(x: 0, y: 0, width: 700, height: 560))
-        let heading = NSTextField(labelWithString: "Support Details")
+        let heading = NSTextField(labelWithString: "Diagnostic Details")
         heading.font = .systemFont(ofSize: 20, weight: .semibold)
         let note = NSTextField(
             wrappingLabelWithString:
@@ -183,7 +200,7 @@ struct SupportDetailsSnapshot {
         let refresh = NSButton(title: "Refresh", target: self, action: #selector(refresh(_:)))
         let copy = NSButton(title: "Copy Details", target: self, action: #selector(copyDetails(_:)))
         copy.keyEquivalent = "\r"
-        copy.setAccessibilityLabel("Copy the displayed support details")
+        copy.setAccessibilityLabel("Copy the displayed diagnostic details")
         let controls = NSStackView(views: [refresh, NSView(), copy])
         controls.spacing = 10
         let result = NSTextField(labelWithString: "")
@@ -229,7 +246,7 @@ struct SupportDetailsSnapshot {
             controls.widthAnchor.constraint(equalTo: stack.widthAnchor),
         ])
         let window = SupportDetailsWindow(contentViewController: host)
-        window.title = "Support Details"
+        window.title = "Diagnostic Details"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.setContentSize(.init(width: 700, height: 560))
         window.contentMinSize = .init(width: 560, height: 440)
@@ -247,13 +264,12 @@ struct SupportDetailsSnapshot {
         } else {
             ToolWindowChrome.position(window, relativeTo: presentationOwner)
             window.makeKeyAndOrderFront(nil)
-            ToolContentMotion.reveal(host.view, effect: .windows)
         }
     }
 
     @objc func refresh(_ sender: Any?) {
         guard let next = snapshot?() else {
-            status?.stringValue = "The source window closed. Reopen Support Details from Explorer."
+            status?.stringValue = "The source window closed. Reopen Diagnostic Details from the Help menu."
             return
         }
         document = next.text

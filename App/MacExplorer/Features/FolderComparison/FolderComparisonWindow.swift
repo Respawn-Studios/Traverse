@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 import ExplorerCore
-import FileOperations
+@_spi(ApplicationOwnership) import FileOperations
 import LocalStorage
 import SwiftUI
 
@@ -161,6 +161,20 @@ import SwiftUI
     var selectedCopy: FolderComparisonReport.MissingFileCopy? {
         guard !isCopying, hasVisibleSelection, case .result(let report) = state else { return nil }
         return report.missingFileCopy(for: selectedRows)
+    }
+
+    var canSelectRelatedMissingFiles: Bool { selectedRows.count == 1 && selectedCopy != nil }
+
+    func selectRelatedMissingFiles() {
+        guard canSelectRelatedMissingFiles, let selectedID = selectedRows.first, case .result(let report) = state,
+              let candidates = report.relatedMissingFiles(to: selectedID, in: visibleRows) else { return }
+        switch candidates {
+        case .rows(let rows):
+            selectedRows = rows
+            notice = rows.count == 1 ? "No other visible missing files in this folder." : nil
+        case .limitExceeded:
+            notice = "Too many files to review together. Filter paths to narrow the selection."
+        }
     }
 
     var copyTitle: String {
@@ -439,6 +453,7 @@ import SwiftUI
                 BrowserMenus.item("Open Text Diff", #selector(openText(_:)), key: "\r", modifiers: [], target: self),
                 BrowserMenus.item("Open Left File in Editor", #selector(openLeftEditor(_:)), target: self),
                 BrowserMenus.item("Open Right File in Editor", #selector(openRightEditor(_:)), target: self),
+                BrowserMenus.item("Select Related Missing Files", #selector(selectRelatedMissingFiles(_:)), target: self),
                 BrowserMenus.item("Copy Missing Files", #selector(copyFiles(_:)), target: self),
                 BrowserMenus.item("Review Copy…", #selector(reviewCopy(_:)), target: self),
                 BrowserMenus.item("Check Contents", #selector(checkContents(_:)), target: self),
@@ -458,6 +473,8 @@ import SwiftUI
         case #selector(openLeftEditor(_:)), #selector(openRightEditor(_:)):
             let side: FolderComparisonSession.Side = item.action == #selector(openLeftEditor(_:)) ? .left : .right
             return window?.isKeyWindow == true && window?.attachedSheet == nil && session.editorSelection(on: side) != nil
+        case #selector(selectRelatedMissingFiles(_:)):
+            return window?.isKeyWindow == true && window?.attachedSheet == nil && session.canSelectRelatedMissingFiles
         case #selector(copyFiles(_:)):
             item.title = session.copyTitle
             fallthrough
@@ -476,6 +493,10 @@ import SwiftUI
     @objc private func checkContents(_ sender: Any?) {
         guard window?.isKeyWindow == true, session.canCheckContents else { return }
         session.refresh(checkingContents: true)
+    }
+    @objc private func selectRelatedMissingFiles(_ sender: Any?) {
+        guard window?.isKeyWindow == true, window?.attachedSheet == nil else { return }
+        session.selectRelatedMissingFiles()
     }
     @objc private func copyFiles(_ sender: Any?) {
         guard window?.isKeyWindow == true, window?.attachedSheet == nil else { return }
@@ -748,6 +769,10 @@ private struct FolderComparisonContent: View {
                 Picker("Show", selection: Binding(get: { session.filter }, set: session.setFilter)) {
                     ForEach(FolderComparisonSession.Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
+                Button("Select Related Missing Files", systemImage: "checklist", action: session.selectRelatedMissingFiles)
+                    .labelStyle(.iconOnly)
+                    .help("Select visible missing files in the same folder and direction")
+                    .disabled(!session.canSelectRelatedMissingFiles)
                 if session.pathFilterID == nil {
                     Button("Filter Paths", systemImage: "magnifyingglass", action: session.showPathFilter)
                         .labelStyle(.iconOnly).help("Filter paths (⌘F)")

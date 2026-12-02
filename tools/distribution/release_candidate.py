@@ -4,6 +4,26 @@ from build_architecture import named, direct_app_architecture
 
 DIRECT_SHIPPING_PURPOSE = 'direct-shipping-v1'
 RELEASE_PURPOSE_KEY = 'MacExplorerReleasePurpose'
+PREVIEW_GOOGLE_CLIENT_KEY = 'TraverseGoogleDrivePreviewClientID'
+PREVIEW_ONEDRIVE_CLIENT_KEY = 'TraverseOneDrivePreviewClientID'
+PREVIEW_CLOUD_CLIENT_KEYS = frozenset({PREVIEW_GOOGLE_CLIENT_KEY, PREVIEW_ONEDRIVE_CLIENT_KEY})
+DEVELOPMENT_CLOUD_PILOT_KEYS = frozenset({
+    'TraverseGoogleDriveAccountPilot',
+    'TraverseGoogleDriveInstalledClientPilotID',
+    'TraverseGoogleDocsInsertionPilot',
+    'TraverseGoogleDocsReplacementPilot',
+    'TraverseDropboxAppFolderPilot',
+    'TraverseDropboxPersonalPilotAppKey',
+    'TraverseOneDrivePersonalPilotClientID',
+})
+
+
+def development_cloud_pilots_absent(info):
+    return DEVELOPMENT_CLOUD_PILOT_KEYS.isdisjoint(info)
+
+
+def shipping_cloud_pilots_absent(info):
+    return PREVIEW_CLOUD_CLIENT_KEYS.isdisjoint(info) and development_cloud_pilots_absent(info)
 
 
 def version_override(version=None, build=None):
@@ -113,6 +133,8 @@ def admit_action(config, action):
 
 
 def verify_observed(info, override, purpose=None):
+    if not shipping_cloud_pilots_absent(info):
+        raise ValueError('Cloud pilot configuration is present in the release artifact')
     if override is not None:
         settings(override)
         if info.get('CFBundleShortVersionString') != override['version'] or info.get('CFBundleVersion') != override['build']:

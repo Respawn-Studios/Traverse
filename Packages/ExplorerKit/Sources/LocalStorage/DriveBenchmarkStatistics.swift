@@ -1,11 +1,20 @@
 import Foundation
 
 public enum DriveBenchmarkWorkload: String, CaseIterable, Sendable {
-    case sequential, random4K
-    public var blockBytes: Int { self == .sequential ? 1 << 20 : 4 << 10 }
+    case sequential, random4K, random16K
+
+    public var isRandom: Bool { self != .sequential }
+    public var blockBytes: Int {
+        switch self {
+        case .sequential: 1 << 20
+        case .random4K: 4 << 10
+        case .random16K: 16 << 10
+        }
+    }
+    public var title: String { isRandom ? "Random \(blockBytes / 1024) KiB" : "Sequential" }
 
     public var primaryMetric: DriveBenchmarkMetric {
-        self == .random4K ? .operationsPerSecond : .megabytesPerSecond
+        isRandom ? .operationsPerSecond : .megabytesPerSecond
     }
 }
 
@@ -29,8 +38,8 @@ public enum DriveBenchmarkMetric: Sendable {
     }
 }
 
-/// Only sequential transfers vary their block size. Random access remains
-/// the separately named 4 KiB, one-operation-at-a-time workload.
+/// Sequential transfers use these sizes. Random workloads name their own
+/// fixed block size and use one outstanding I/O.
 public enum DriveSequentialBlockSize: Int, CaseIterable, Hashable, Sendable {
     case kib256 = 262_144, mib1 = 1_048_576, mib4 = 4_194_304
     public var bytes: Int { rawValue }
@@ -167,9 +176,8 @@ public struct DriveBenchmarkSample: Sendable {
     }
 
     public func rate(for workload: DriveBenchmarkWorkload) -> Double {
-        // Every random sample observes whole 4 KiB operations, including the
-        // coalesced intervals. Sequential samples already use the display unit.
-        workload == .random4K ? megabytesPerSecond * (1_000_000 / Double(workload.blockBytes)) : megabytesPerSecond
+        // Random samples observe whole blocks, including coalesced intervals.
+        workload.isRandom ? megabytesPerSecond * (1_000_000 / Double(workload.blockBytes)) : megabytesPerSecond
     }
 }
 
@@ -288,7 +296,7 @@ public struct DriveBenchmarkReport: Sendable, Encodable {
         let date = ISO8601DateFormatter().string(from: recordedAt)
         var lines = ["Traverse file benchmark", "Recorded: \(date)",
             "Outcome: \(outcome == .completed ? "Completed" : outcome == .partial ? "Partial (stopped)" : "Failed")",
-            "Workload: \(workload == DriveBenchmarkWorkload.random4K.rawValue ? "Random 4 KiB" : "Sequential") · \(blockBytes) bytes per block · one outstanding I/O",
+            "Workload: \(DriveBenchmarkWorkload(rawValue: workload)?.title ?? workload) · \(blockBytes) bytes per block · one outstanding I/O",
             "Preparation: \(preparationBytesWritten) bytes · \(Self.seconds(preparationSeconds)) (outside measured phases)",
             "Write + flush: \(writeAndFlush.completedBytes) bytes · \(Self.seconds(writeAndFlush.elapsedSeconds))",
             "Read + verify: \(readAndVerify.completedBytes) bytes · \(Self.seconds(readAndVerify.elapsedSeconds))",

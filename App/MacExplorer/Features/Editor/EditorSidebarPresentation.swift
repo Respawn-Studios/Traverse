@@ -29,7 +29,7 @@ import Combine
         split.onCollapsedChanged = { [weak self] in self?.refresh() }
         split.onPresentationChanged = { [weak self] in
             guard let self, self.isShown, !self.split.isAnimating else { return }
-            self.files?.updateAvailableWidth(self.split.sidebarPosition)
+            self.files?.updateAvailableWidth(self.split.sidebarContentWidth)
             self.files?.updateGitBadges()
         }
         button.bezelStyle = .recessed
@@ -40,7 +40,7 @@ import Combine
 
     func install(_ files: EditorFileSidebar, settings: BrowserSettings, visit: EditorSidebarVisit?) {
         self.files = files
-        files.bindOutline(to: text)
+        files.bindText(to: text)
         split.installSidebarContent(files.view)
         split.canCollapse = { [weak self] in self?.canToggle == true }
         split.onToggleRequested = { [weak self] in self?.toggle() }
@@ -78,7 +78,7 @@ import Combine
         guard canToggle, let files, let window = split.window else { return }
         files.selectMode(mode)
         if !isShown { split.setCollapsed(false, animated: true) }
-        if mode == .outline { files.focusOutlineSearch() }
+        if mode.showsSearch { files.focusSearch() }
         else { window.makeFirstResponder(files.outline) }
     }
 

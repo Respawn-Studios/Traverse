@@ -170,6 +170,7 @@ enum StorageAnalysisVerification {
     }
 
     private static func reportingLayout(_ controller: StorageAnalysisWindowController) async throws {
+        controller.selectFoldersForVerification()
         guard let window = controller.window, let content = window.contentView,
               let listing = controller.outlineView.enclosingScrollView,
               let actions = controller.stopButton.superview else {
@@ -328,16 +329,22 @@ enum StorageAnalysisVerification {
         try require(model.canAnalyzeStorage, "RAM Properties directory action is unavailable")
         model.analyzeStorage()
         try await UIVerification.waitUntil("RAM Properties preparation is actually held") { accessBegan }
+        let canHandoff = model.canOpenFullAnalysis
         model.stopAnalysis()
+        let fullAnalysis = coordinator.toolWindow
+        let fullAnalysisStatus = fullAnalysis?.statusLabel.stringValue
         model.openFullAnalysis()
-        let unavailableFeedback = model.analysisValue?.message.contains("Choose Analyze Again") == true
+        let unavailableFeedback = model.analysisValue?.message.contains("Choose Scan Storage") == true
+            && model.storageScanActionTitle == "Scan Storage" && !model.canOpenFullAnalysis
+            && coordinator.toolWindow === fullAnalysis && fullAnalysis?.statusLabel.stringValue == fullAnalysisStatus
         model.analyzeStorage()
         let reportedRunning = model.analysisValue?.isRunning == true
         model.cancel()
         let heldOwner = coordinator.hasWork && coordinator.activeSession == nil
         pending?.resume(returning: nil); pending = nil
         await coordinator.stopAndDrain()
-        try require(unavailableFeedback, "Cancelled Properties analysis silently opened an empty Full Analysis view")
+        try require(canHandoff && unavailableFeedback,
+            "Properties did not offer the live handoff or recover a cancelled scan without opening an empty Analyzer")
         try require(reportedRunning && heldOwner && !coordinator.hasWork
                     && coordinator.activeSession == nil && ApplicationFileActivity.gate.activeCount == 0,
                     "Repeated Properties preparation hid Stop or discarded its held access owner")
@@ -931,7 +938,7 @@ enum StorageAnalysisVerification {
                     "App Storage route used a different root or lost its honest scope explanation")
         try require(tool.appComponentRows.contains(where: { $0.title == "Preferences" && $0.logical == "Not created" })
                     && tool.appComponentRows.contains(where: { $0.title == "Content index" && $0.logical == "Not created" })
-                    && tool.appComponentRows.contains(where: { $0.title == "Recovery files on other volumes" && $0.logical == "Not measured" }),
+                    && tool.appComponentRows.contains(where: { $0.title == "Recovery files outside app storage" && $0.logical == "Not measured" }),
                     "Declared storage inventory invented an index, created preferences or hid outside recovery scope")
         return ["Actual App Storage action uses the settings storage parent, verified with an in-memory settings object bound to existing generated data; 83-file/5-folder observation, limited scope explanation and original settings route restored without creating preferences or opening a catalog"]
     }

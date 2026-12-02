@@ -1,20 +1,42 @@
 import AppKit
-import ExplorerCore
-@_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
+@_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
 import SwiftUI
 
 extension BrowserViewController {
     @objc func newTab(_ sender: Any?) {
+        guard canOpenBrowserTab else { return }
+        if settings.newTabDestination == .currentFolder, openCurrentCloudFolderInNewTab() { return }
+        if settings.newTabDestination == .currentFolder, let saved = savedSyncedCloudVisits[activeID],
+           saved.observation.url == location.directoryURL {
+            let tab = BrowserTab(location: location), source = activeID
+            reopenSyncedCloudVisit(saved, in: tab.id, whileCurrent: { browser in
+                browser.canOpenBrowserTab && browser.savedSyncedCloudVisits[source]?.observation == saved.observation
+            }) { browser, visit in
+                guard let visit else { return }
+                browser.insertRestoredTab(tab, at: browser.tabs.count, cloudVisit: visit)
+            }
+            return
+        }
         _ = openNewTab(at: settings.newTabDestination.location(current: location, home: BrowsingHome.url))
     }
 
     @discardableResult
-    func openNewTab(at destination: BrowserLocation) -> Bool {
-        guard canOpenBrowserTab else { return false }
+    func openNewTab(at destination: BrowserLocation, chosenCloudFolder: CloudFolderObservation? = nil,
+                    iCloudTextFolder: BrowserICloudTextFolder? = nil, cloudDriveName: String? = nil) -> Bool {
+        guard canOpenBrowserTab, chosenCloudFolder.map({ $0.url == destination.directoryURL }) != false,
+              iCloudTextFolder.map({ $0.folder.url == chosenCloudFolder?.url }) != false else { return false }
         saveViewState()
-        let tab = BrowserTab(location: destination)
+        var tab = BrowserTab(location: destination)
+        if chosenCloudFolder != nil { tab.nameCurrentChosenCloudFolder(cloudDriveName) }
         tabs.append(tab)
         activeID = tab.id
+        if let chosenCloudFolder {
+            clearCloudFolderVisit()
+            installCloudFolderVisit(.init(tab: tab.id, url: chosenCloudFolder.url,
+                observation: chosenCloudFolder, iCloudTextFolder: iCloudTextFolder))
+        }
         loadLocation(animatingTab: true)
         if isActiveCommandPane { focusBrowserContent() }
         return true
@@ -38,47 +60,102 @@ extension BrowserViewController {
             else { view.window?.performClose(nil) }
             return
         }
+        let adjacent = tabs[index < tabs.count - 1 ? index + 1 : index - 1].id
+        if activeID == id, restoreSyncedCloudTab(adjacent, completion: { [weak self] visit in
+            guard let self, self.activeID == id, !self.isBrowserSuspended, !self.hasExclusiveBrowserOperation,
+                  self.cutPreparationTask == nil, self.view.window?.attachedSheet == nil else { return }
+            self.removeTab(id, adjacent: adjacent, checkedVisit: visit)
+        }) { return }
+        removeTab(id, adjacent: adjacent)
+    }
+
+    private func removeTab(_ id: UUID, adjacent: UUID, checkedVisit: BrowserCloudFolderVisit? = nil) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }), tabs.count > 1 else { return }
+        let savedCloudVisit = savedSyncedCloudVisits.removeValue(forKey: id)
         saveViewState()
         smbTabs.removeValue(forKey: id)?.close()
         sftpTabs.removeValue(forKey: id)?.close()
+        let removedDrive = googleDriveTabs.removeValue(forKey: id)
+        removedDrive?.retire()
+        if let nextcloud = webDAVTabs.removeValue(forKey: id) { ApplicationWebDAV.shared.disconnect(nextcloud) }
+        if let dropbox = dropboxTabs.removeValue(forKey: id) { ApplicationDropbox.shared.disconnect(dropbox) }
+        if let oneDrive = oneDriveTabs.removeValue(forKey: id) { ApplicationOneDrive.shared.disconnect(oneDrive) }
+        if let seafile = seafileTabs.removeValue(forKey: id) { ApplicationSeafile.shared.disconnect(seafile) }
+        if let bucket = s3BucketTabs.removeValue(forKey: id) { ApplicationS3Bucket.shared.disconnect(bucket) }
         retireArchiveTab(id)
         sftpClosedUploadNotices.removeValue(forKey: id)
         smbClosedUploadNotices.removeValue(forKey: id)
-        rememberClosedTab(tabs[index])
+        rememberClosedTab(tabs[index], syncedVisit: savedCloudVisit)
         tabs.remove(at: index)
         if activeID == id {
-            activeID = tabs[min(index, tabs.count - 1)].id
+            clearCloudFolderVisit()
+            if let checkedVisit, checkedVisit.tab == adjacent, tabs.contains(where: { $0.id == adjacent }) {
+                activeID = adjacent
+                installCloudFolderVisit(checkedVisit)
+            } else {
+                activeID = tabAfterRemovingActiveTab(preferred: adjacent, at: index)
+            }
             loadLocation(animatingTab: true)
             if isActiveCommandPane { focusBrowserContent() }
         } else {
             tabStrip.update(tabs: tabs, activeID: activeID)
             recordBrowserSession()
         }
+        if removedDrive != nil { refreshGoogleDriveLocations() }
     }
 
     func selectTab(_ id: UUID) {
-        guard !isBrowserSuspended, id != activeID, tabs.contains(where: { $0.id == id }) else { return }
+        guard !isBrowserSuspended, tabs.contains(where: { $0.id == id }) else { return }
+        if id == activeID { cancelCloudFolderNavigation(); return }
         ApplicationDiagnostics.shared.event(.switchTab, .requested)
+        if !restoreSyncedCloudTab(id) { activateTab(id) }
+    }
+
+    func activateTab(_ id: UUID, chosenCloudVisit: BrowserCloudFolderVisit? = nil) {
+        guard !isBrowserSuspended, id != activeID,
+              let tab = tabs.first(where: { $0.id == id }),
+              chosenCloudVisit.map({ $0.tab == id && $0.url == tab.location.directoryURL }) != false else { return }
         saveViewState()
+        clearCloudFolderVisit()
         activeID = id
+        if let chosenCloudVisit { installCloudFolderVisit(chosenCloudVisit) }
         loadLocation(animatingTab: true)
         if isActiveCommandPane { focusBrowserContent() }
     }
 
     @objc func goBack(_ sender: Any?) {
-        guard !isBrowserSuspended, tabs[activeIndex].canGoBack else { return }
-        saveViewState()
-        tabs[activeIndex].goBack()
-        recordsNextExplicitVisit = location.directoryURL != nil
-        loadLocation(directoryDirection: -1)
+        goInHistory(backward: true)
     }
 
     @objc func goForward(_ sender: Any?) {
-        guard !isBrowserSuspended, tabs[activeIndex].canGoForward else { return }
-        saveViewState()
-        tabs[activeIndex].goForward()
-        recordsNextExplicitVisit = location.directoryURL != nil
-        loadLocation(directoryDirection: 1)
+        goInHistory(backward: false)
+    }
+
+    private func goInHistory(backward: Bool) {
+        guard !isBrowserSuspended else { return }
+        let tab = tabs[activeIndex], origin = tab.historyEntryID
+        guard backward ? tab.canGoBack : tab.canGoForward else { return }
+        func step(_ value: inout BrowserTab) {
+            if backward { value.goBack() }
+            else { value.goForward() }
+        }
+        var target = tab
+        step(&target)
+        let apply: @MainActor (BrowserCloudFolderVisit?) -> Void = { [weak self] cloudVisit in
+            guard let self, !self.isBrowserSuspended, self.activeID == tab.id,
+                  self.tabs[self.activeIndex].historyEntryID == origin else { return }
+            self.saveViewState()
+            step(&self.tabs[self.activeIndex])
+            if let cloudVisit { self.installCloudFolderVisit(cloudVisit) }
+            else {
+                self.savedSyncedCloudVisits.removeValue(forKey: self.activeID)
+                self.clearCloudFolderVisit()
+                self.tabs[self.activeIndex].showSavedDrivePlaceholder()
+            }
+            self.recordsNextExplicitVisit = self.location.directoryURL != nil
+            self.loadLocation(directoryDirection: backward ? -1 : 1)
+        }
+        if !restoreCloudHistory(target, apply: { apply($0) }) { apply(nil) }
     }
 
     @objc func goUp(_ sender: Any?) {
@@ -100,7 +177,32 @@ extension BrowserViewController {
             if let parent = smbTabs[activeID]?.parent(of: value) { navigate(to: .smb(parent)) }
             return
         }
-        guard !isBrowserSuspended, location.parent != nil else { return }
+        if isGoogleDriveLocation {
+            if let parent = currentGoogleDriveTab?.page?.browserPath.dropLast().last { navigate(to: .googleDrive(parent)) }
+            return
+        }
+        if isWebDAVLocation {
+            if let parent = currentWebDAVTab?.page?.path.dropLast().last { navigate(to: .webDAV(parent)) }
+            return
+        }
+        if isDropboxLocation {
+            if let parent = currentDropboxTab?.page?.path.dropLast().last { navigate(to: .dropbox(parent)) }
+            return
+        }
+        if isOneDriveLocation {
+            if let parent = currentOneDriveTab?.page?.path.dropLast().last { navigate(to: .oneDrive(parent)) }
+            return
+        }
+        if isSeafileLocation {
+            if let parent = currentSeafileTab?.page?.path.dropLast().last { navigate(to: .seafile(parent)) }
+            return
+        }
+        if isS3BucketLocation {
+            if let parent = currentS3BucketTab?.page?.path.dropLast().last { navigate(to: .s3Bucket(parent)) }
+            return
+        }
+        guard !isBrowserSuspended, !isAtSyncedDriveRoot, let parent = location.parent else { return }
+        if case .directory(let url) = parent, openChosenCloudNeighbor(url) { return }
         saveViewState()
         tabs[activeIndex].goUp()
         recordsNextExplicitVisit = location.directoryURL != nil
@@ -117,10 +219,16 @@ extension BrowserViewController {
 
     @objc func refresh(_ sender: Any?) {
         if isArchiveLocation { currentArchive?.refresh(); return }
+        if isWebDAVLocation { currentWebDAVTab?.refresh(); return }
+        if isDropboxLocation { currentDropboxTab?.refresh(); return }
+        if isOneDriveLocation { currentOneDriveTab?.refresh(); return }
+        if isSeafileLocation { currentSeafileTab?.refresh(); return }
+        if isS3BucketLocation { currentS3BucketTab?.refresh(); return }
         if case .smb(let value) = location { loadSMBLocation(value, refresh: true); return }
         if case .sftp(let value) = location { loadSFTPLocation(value, refresh: true); return }
         saveViewState()
-        loadLocation()
+        let keepsFolderRows = location.directoryURL != nil && !metadataSearch.isShowingResults && !displayedEntries.isEmpty
+        loadLocation(preservingVisibleRows: keepsFolderRows, recheckingPreview: true)
         gitControls.update(refreshingCheckout: true)
     }
 
@@ -133,13 +241,27 @@ extension BrowserViewController {
         if isArchiveLocation { currentArchive?.openSelection(); return }
         if isSMBLocation { smbTabs[activeID]?.rows.openSelectedFolder(); return }
         if isSFTPLocation { sftpTabs[activeID]?.rows.openSelectedItem(); return }
+        if isGoogleDriveLocation { currentGoogleDriveTab?.activateSelection(); return }
+        if isWebDAVLocation { currentWebDAVTab?.activateSelection(); return }
+        if isDropboxLocation { currentDropboxTab?.activateSelection(); return }
+        if isOneDriveLocation { currentOneDriveTab?.activateSelection(); return }
+        if isSeafileLocation { currentSeafileTab?.activateSelection(); return }
+        if isS3BucketLocation { currentS3BucketTab?.activateSelection(); return }
         if showsComputerVolumes { volumeBrowser.openSelection(); return }
-        guard orderedSelectedURLs.count == 1, let url = orderedSelectedURLs.first,
+        guard !isLoading, !isBackgroundRefreshing, selectedItemCount == 1, let url = orderedSelectedURLs.first,
               let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return }
         let entry = displayedEntries[row]
+        if metadataSearch.showsChosenCloudResults { metadataSearch.openSelection(entry); return }
+        // Open can reveal the existing online-only controls using the listed
+        // selection. The checked Preview owner still admits any provider call.
+        if entry.isDataless, localOpenTarget(for: entry) == .traverse, case .onlinePreview? = cloudAvailabilityPresentation {
+            showDownloadOptions(sender)
+            return
+        }
         if metadataSearch.isShowingResults { metadataSearch.openSelection(entry); return }
         switch entry.kind {
-        case .directory: navigate(to: .directory(entry.url))
+        case .directory:
+            if !openChosenCloudNeighbor(entry.url, fromSelectedRow: entry) { navigate(to: .directory(entry.url)) }
         case .symbolicLink:
             status.stringValue = "Symbolic links are listed without following their targets in this preview."
         case .file, .package, .other:
@@ -149,14 +271,16 @@ extension BrowserViewController {
 
     /// Called only after the local listing or guarded search-result observation
     /// has admitted this entry. ZIP-compatible documents keep their own Open.
-    func openVerifiedLocalFile(_ entry: FileEntry, intent: BrowserLocalFileOpenIntent = .ordinary) {
+    func openVerifiedLocalFile(_ entry: FileEntry, intent: BrowserLocalFileOpenIntent = .ordinary,
+                               matching selection: LocalTextOpenSelection? = nil, retaining access: FileAccessLifetimes? = nil) {
         if intent == .systemDefault {
             if !handoffToDefaultApplication(entry.url) { status.stringValue = "No application could open this item." }
             return
         }
-        if openUsingLocalPreference(entry) { return }
+        if openUsingLocalPreference(entry, matching: selection, retaining: access) { return }
         let archive = entry.kind == .file && !entry.isDataless ? FileOpeningAppearance.archiveKind(name: entry.name,
-            zipAvailable: ArchiveBrowseActivation.available, tarAvailable: TARBrowseFeature.available) : nil
+            zipAvailable: ArchiveBrowseActivation.available, tarAvailable: TARBrowseFeature.available,
+            xzAvailable: CompressedTARFeature.xzAvailable) : nil
         if settings.opensArchivesInTraverse, let archive {
             let tar = archive == .tar
             operationCoordinator.drives.acknowledgeNavigation(to: entry.url)
@@ -182,6 +306,7 @@ extension BrowserViewController {
     }
 
     @objc func copyPath(_ sender: Any?) {
+        if isGoogleDriveLocation { currentGoogleDriveTab?.copyDriveLink(); return }
         if isArchiveLocation { copyObservedArchiveMetadata(name: false); return }
         if isRemoteLocation { copyObservedRemoteMetadata(name: false); return }
         let selected = orderedSelectedURLs
@@ -202,9 +327,10 @@ extension BrowserViewController {
         }
         clearCutSelection()
         let revision = clipboardRevision
+        let requiresFinder = ordinaryOperationRequiresFinder(urls)
         let publication = clipboardWriter(nil, urls)
         let changedDuringPublication = clipboardRevision != revision
-        showTransferFeedback(.copy, urls: urls, publication: publication, revision: revision)
+        showTransferFeedback(.copy, urls: urls, publication: publication, revision: revision, requiresFinder: requiresFinder)
         let accepted = clipboardRevision == revision && transferFeedback?.intent == .copy && transferFeedback?.urls == urls
         diagnostic.event(accepted ? .completed : .blocked,
             context: .init(.clipboardPublish, flags: accepted ? [] : [changedDuringPublication ? .contextChanged : .clipboardPublicationFailed]),
@@ -259,6 +385,7 @@ extension BrowserViewController {
         pathControl.isHidden = false
         (pathField.superview as? AddressSurfaceView)?.setEditing(false)
         if restoringFocus && isActiveCommandPane { focusBrowserContent() }
+        consumePendingDirectoryRefresh()
     }
 
     @objc func locationEntered(_ sender: Any?) {
@@ -311,7 +438,10 @@ extension BrowserViewController {
     }
 
     @objc func chooseDirectFilter(_ sender: Any?) { folderFilter.selectScope(0) }
-    @objc func chooseFolderSearch(_ sender: Any?) { folderFilter.selectScope(1) }
+    @objc func chooseFolderSearch(_ sender: Any?) {
+        if let drive = currentGoogleDriveTab { drive.findNames() }
+        else { folderFilter.selectScope(1) }
+    }
     @objc func chooseThisMacSearch(_ sender: Any?) { folderFilter.selectScope(2) }
     @objc func showMetadataSearch(_ sender: Any?) { metadataSearch.show() }
     @objc func splitPaneRight(_ sender: Any?) { _ = workspace?.splitActive(at: .trailing) }
@@ -320,6 +450,8 @@ extension BrowserViewController {
     @objc func focusOtherPane(_ sender: Any?) { workspace?.focusOtherPane() }
     @objc func swapPaneSides(_ sender: Any?) { workspace?.performDividerAction(.swap) }
     @objc func balancePaneSizes(_ sender: Any?) { workspace?.performDividerAction(.balance) }
+    @objc func enlargePane(_ sender: Any?) { if isActiveCommandPane { workspace?.resizeActivePane(growing: true) } }
+    @objc func shrinkPane(_ sender: Any?) { if isActiveCommandPane { workspace?.resizeActivePane(growing: false) } }
     @objc func rotatePaneSplit(_ sender: Any?) { workspace?.performDividerAction(.rotate) }
     @objc func toggleLinkedPaneNavigation(_ sender: Any?) { workspace?.performDividerAction(.link) }
     @objc func selectMatchingPaneItem(_ sender: Any?) {
@@ -328,9 +460,120 @@ extension BrowserViewController {
     }
     @objc func comparePaneGitCheckouts(_ sender: Any?) { workspace?.performDividerAction(.compareGit) }
     @objc func toggleInlinePreview(_ sender: Any?) { workspace?.togglePreview(sender) }
-    @objc func toggleSidebar(_ sender: Any?) { workspace?.toggleSidebar() }
+    private enum CloudAvailabilityPresentation {
+        case onlinePreview, onlineReport, availabilityReport, currentFolderReport
+        case chosenFolderItemReport(FileEntry, CloudFolderObservation)
+
+        var menuTitle: String {
+            switch self {
+            case .onlinePreview: "Show Download Options"
+            case .onlineReport: "Show Download Options…"
+            case .availabilityReport, .chosenFolderItemReport: "Cloud Availability…"
+            case .currentFolderReport: "Cloud Folder Availability…"
+            }
+        }
+    }
+
+    @objc func showDownloadOptions(_ sender: Any?) {
+        switch cloudAvailabilityPresentation {
+        case .onlinePreview: workspace?.setPreviewEnabled(true)
+        case .onlineReport, .availabilityReport: showProperties(sender)
+        case .currentFolderReport:
+            guard let folder = location.directoryURL else { return }
+            showLocalProperties(for: [folder], checkingFolderAvailability: true)
+        case .chosenFolderItemReport(let entry, let folder):
+            propertiesController.show(urls: [entry.url], relativeTo: view.window, cloudFile: .init(entry: entry, folder: folder))
+        case nil: break
+        }
+    }
+
+    var cloudAvailabilityMenuTitle: String {
+        cloudAvailabilityPresentation?.menuTitle ?? "Cloud Availability…"
+    }
+
+    var cloudAvailabilityFooterAction: StatusContextAction? {
+        guard let presentation = availableCloudAction else { return nil }
+        let count = selectedItemCount, selection = orderedSelectedURLs(upTo: count)
+        let title: String
+        switch presentation {
+        case .onlinePreview, .onlineReport: title = "Download Options…"
+        default: title = "Availability…"
+        }
+        let menuTitle = presentation.menuTitle
+        return currentStatusAction(title: title, description: menuTitle) { browser in
+            guard browser.selectedItemCount == count, browser.orderedSelectedURLs(upTo: count) == selection,
+                  browser.cloudAvailabilityPresentation?.menuTitle == menuTitle else { return }
+            browser.showDownloadOptions(nil)
+        }
+    }
+
+    private var cloudAvailabilityPresentation: CloudAvailabilityPresentation? {
+        canOpenLocalFileSelection ? availableCloudAction : nil
+    }
+
+    private var availableCloudAction: CloudAvailabilityPresentation? {
+        guard isActiveCommandPane, let workspace, !workspace.isClosing, !isBrowserSuspended, !isLoading,
+              !isBackgroundRefreshing, !isOfflineCurrentFolder, !isMetadataAccessQualification,
+              !isRemoteLocation, !isArchiveLocation, !showsComputerVolumes,
+              !metadataSearch.showsChosenCloudResults else { return nil }
+        if selectedItemCount > 0 { return selectedCloudAvailabilityPresentation }
+        guard !metadataSearch.isShowingResults, let folder = location.directoryURL else { return nil }
+        let fromPicker = cloudAvailabilityFolder?.tab == activeID && cloudAvailabilityFolder?.url == folder
+        return fromPicker || KnownCloudLocation.contains(folder) || accessDiagnostic?.kind == .onlineOnly ? .currentFolderReport : nil
+    }
+
+    func updateCloudAvailabilityShortcut() {
+        let button = cloudAvailabilityShortcut
+        guard let title = availableCloudAction?.menuTitle else {
+            if isActiveCommandPane, viewIfLoaded?.window?.firstResponder === button { focusBrowserContent() }
+            button.isHidden = true
+            return
+        }
+        if button.toolTip != title {
+            button.toolTip = title
+            button.setAccessibilityLabel(title)
+        }
+        button.isHidden = false
+    }
+
+    private var selectedCloudAvailabilityPresentation: CloudAvailabilityPresentation? {
+        let count = selectedItemCount
+        guard (1...FilePropertiesReader.maximumInspectedItems).contains(count) else { return nil }
+        let urls = orderedSelectedURLs(upTo: count)
+        guard urls.count == count, count == 1 || LocalPaneFileSelection.commonParent(of: urls) != nil else { return nil }
+        var hasOnlineItem = false, includesFolder = false
+        for url in urls {
+            guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return nil }
+            let entry = displayedEntries[row]
+            guard entry.url == url, entry.kind == .file || entry.kind == .directory else { return nil }
+            includesFolder = includesFolder || entry.kind == .directory
+            hasOnlineItem = hasOnlineItem || entry.isDataless
+        }
+        if hasOnlineItem && !includesFolder && count <= FilePropertiesReport.maximumCloudRequestItems {
+            return count == 1 ? .onlinePreview : .onlineReport
+        }
+        if hasOnlineItem || urls.allSatisfy(KnownCloudLocation.contains) { return .availabilityReport }
+        guard count == 1, let url = urls.first, let row = rowsByURL[url],
+              let folder = chosenCloudFolder(containing: url)?.observation else { return nil }
+        let entry = displayedEntries[row]
+        guard entry.kind == .file, entry.hasListedFileIdentity, !AutomaticMetadataPolicy.excludes(entry.url) else { return nil }
+        return .chosenFolderItemReport(entry, folder)
+    }
+    var canToggleSidebar: Bool {
+        if let workspace { return workspace.canToggleSidebar }
+        guard standaloneSidebarSplit != nil, !isBrowserSuspended, let window = viewIfLoaded?.window else { return false }
+        return window.attachedSheet == nil
+    }
+
+    @objc func toggleSidebar(_ sender: Any?) {
+        if let workspace { workspace.toggleSidebar(); return }
+        guard canToggleSidebar, let split = standaloneSidebarSplit else { return }
+        split.setCollapsed(!split.isSidebarCollapsed, animated: true)
+    }
 
     @objc func focusFilter(_ sender: Any?) {
+        if inlinePreviewOwnsFocus { workspace?.preview.findInFocusedSource(); return }
+        if location.isLiveCloudStorageRoute, !canFilterRemoteLoadedNames { return }
         guard folderFilter.displaysSearch || (!showsComputerVolumes && !metadataSearch.isShowingResults) else { return }
         folderFilter.focus()
     }
@@ -410,12 +653,16 @@ extension BrowserViewController {
     }
 
     func focusBrowserContent() {
-        if showsComputerVolumes { volumeBrowser.focus() } else { view.window?.makeFirstResponder(activeFileView) }
+        if showsComputerVolumes { volumeBrowser.focus() }
+        else { view.window?.makeFirstResponder(folderRecoveryControls.first ?? activeFileView) }
     }
+
+    private var folderRecoveryControls: [NSView] { overlayActions.arrangedSubviews.filter(\.acceptsFirstResponder) }
 
     func cycleBrowserFocus(backward: Bool, startingAt: NSView? = nil) {
         synchronizeTransferClipboard()
-        let content: NSView = showsComputerVolumes ? volumeBrowser.collectionView : activeFileView
+        let recovery = showsComputerVolumes ? [] : folderRecoveryControls
+        let content: [NSView] = recovery.isEmpty ? [showsComputerVolumes ? volumeBrowser.collectionView : activeFileView] : recovery
         let owner = workspace?.operationBrowser ?? self
         let indicator: NSView = settings.operationIndicatorPosition == .statusBar
             ? (workspace?.operationButton ?? footerOperationButton) : owner.navigationOperationButton
@@ -426,18 +673,28 @@ extension BrowserViewController {
         if let workspace, workspace.isSidebarCollapsed { sidebar = workspace.sidebarRestoreButton }
         else { sidebar = outline }
         let address: NSView = pathField.isHidden ? pathControl : pathField
-        let controls = ([sidebar, address] + (folderFilter.displaysSearch || (!showsComputerVolumes && !metadataSearch.isShowingResults) ? [folderFilter.focusTarget] : []) + [content] + clipboard + progress)
+        let filter = folderFilter.displaysSearch || (!showsComputerVolumes && !metadataSearch.isShowingResults) ? [folderFilter.focusTarget] : []
+        let preview = workspace?.preview
+        let previewControls = preview?.keyboardFocusTargets ?? []
+        let repositoryControls: [NSView] = gitFooterButton.acceptsFirstResponder ? [gitFooterButton] : []
+        let statusActions: [NSView] = [cloudAvailabilityShortcut, incompleteListingAction, statusContextButton].filter(\.acceptsFirstResponder)
+        let controls = ([sidebar, address] + filter + content + previewControls + repositoryControls + statusActions + clipboard + progress)
             .filter { !$0.isHiddenOrHasHiddenAncestor && $0.window === view.window }
         guard !controls.isEmpty else { return }
         let responder: NSResponder? = startingAt ?? view.window?.firstResponder
-        let current = controls.firstIndex { control in
+        let exact = controls.firstIndex { control in
             responder === control || (responder is NSTextView && (control as? NSControl)?.currentEditor() === responder)
         }
+        let current = exact ?? (preview?.ownsKeyboardFocus(responder) == true
+            ? controls.firstIndex { $0 === previewControls.first } : nil)
         let step = backward ? controls.count - 1 : 1
         let next = current.map { ($0 + step) % controls.count } ?? (backward ? controls.count - 1 : 0)
+        guard let window = view.window else { return }
         for offset in 0..<controls.count {
-            let index = (next + offset * step) % controls.count
-            if view.window?.makeFirstResponder(controls[index]) == true { return }
+            let control = controls[(next + offset * step) % controls.count]
+            guard window.makeFirstResponder(control) else { continue }
+            if previewControls.contains(where: { $0 === control }), preview?.ownsKeyboardFocus(window.firstResponder) != true { continue }
+            return
         }
     }
 
@@ -451,6 +708,13 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool { commandEnabled(item.action) }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(undoFileOperation(_:)) { item.title = fileUndoCommandTitle }
+        if item.action == #selector(focusFilter(_:)) {
+            item.title = workspace?.preview.canFindFocusedSource == true ? "Find in Preview"
+                : location.isLiveCloudStorageRoute ? "Filter Loaded Names" : "Focus Filter or Search"
+        }
+        if inlinePreviewOwnsFocus, let command = BrowserCommand.command(for: item),
+           item.action == command.selector, !canPerformFromInlinePreview(command) { return false }
         if item.action == #selector(compareGitRevisions(_:)) || item.action == #selector(reviewStagedChanges(_:))
             || item.action == #selector(compareGitWorkingFolder(_:)) || item.action == #selector(browseGitWorktrees(_:))
             || item.action == #selector(showGitFolderHistory(_:)) {
@@ -464,6 +728,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
             item.isHidden = !canShowGitFileHistory
         }
         if item.action == #selector(copyToOtherPane(_:)) {
+            item.title = copyToOtherPaneTitle
             // Clear a preceding remote version explanation when this menu is
             // reused locally or with an eligible/connection-specific action.
             item.toolTip = nil
@@ -479,16 +744,37 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         if item.action == #selector(trashSelection(_:)) {
             item.title = trashCommandTitle
         }
+        if item.action == #selector(restoreGoogleDriveSelection(_:)) {
+            item.title = currentGoogleDriveTab?.restoreSelectionMenuTitle ?? "Restore in Google Drive…"
+        }
+        if item.action == #selector(moveToOtherPane(_:)) {
+            item.title = moveToOtherPaneTitle
+        }
         if item.action == #selector(createFolder(_:)) {
             let named = item.representedObject as? String == "named-local-folder"
-            item.title = named || isRemoteLocation || isArchiveLocation ? "New Folder…" : "New Folder"
-            item.isHidden = named && (isRemoteLocation || isArchiveLocation)
+            let needsName = isRemoteLocation || isArchiveLocation || isS3BucketLocation
+            item.title = named || needsName ? "New Folder…" : "New Folder"
+            item.isHidden = named && needsName
         }
         if item.action == #selector(copyPath(_:)) {
             item.title = isArchiveLocation ? "Copy Path in Archive" : "Copy Path"
         }
+        if item.action == #selector(editTextInTraverse(_:)) {
+            let offersCopy = inlinePreviewOwnsFocus ? workspace?.preview.canEditLocalCopy(from: self) == true
+                : isWebDAVLocation || isDropboxLocation || isOneDriveLocation || isSeafileLocation
+                    || isS3BucketLocation || selectedCloudTextForPreview != nil
+            item.title = offersCopy ? "Edit a Local Copy…" : "Edit in Traverse"
+        }
         if item.action == #selector(renameSelection(_:)) {
             item.toolTip = sftpTabs[activeID].flatMap { sftpFileActions.renameExplanation(from: $0) }
+            if let itemToRename = iCloudRenameItemSelection {
+                item.toolTip = itemToRename.row.kind == .directory
+                    ? "Rename this iCloud folder when it’s empty and available on this Mac." : "Rename this file in iCloud Drive."
+            }
+            else if ordinaryRenameRequiresFinder { item.toolTip = FileOperationFailure.cloudRenameUnsupported.userMessage }
+        }
+        if item.action == #selector(changeWebDAVFavorite(_:)), let owner = currentWebDAVTab {
+            item.title = owner.favoriteActionTitle
         }
         if item.action == #selector(toggleSelectedFolderPin(_:)) {
             item.title = selectedFolderURL.map { isPinned($0) ? "Unpin Folder" : "Pin Folder" } ?? "Pin Folder"
@@ -497,7 +783,10 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(toggleHidden(_:)): item.state = settings.showsHiddenFiles ? .on : .off
         case #selector(toggleCommandRow(_:)): item.state = settings.showsCommandRow ? .on : .off
         case #selector(toggleInlinePreview(_:)): item.state = workspace?.preview.isEnabled == true ? .on : .off
-        case #selector(toggleSidebar(_:)): item.title = workspace?.isSidebarCollapsed == true ? "Show Sidebar" : "Hide Sidebar"
+        case #selector(toggleEmptyNetworkStorage(_:)): item.state = settings.showsEmptyNetworkStorage ? .on : .off
+        case #selector(toggleSidebar(_:)):
+            let collapsed = workspace?.isSidebarCollapsed ?? standaloneSidebarSplit?.isSidebarCollapsed ?? false
+            item.title = collapsed ? "Show Sidebar" : "Hide Sidebar"
         case #selector(toggleLinkedPaneNavigation(_:)):
             item.state = workspace?.folderNavigation.isLinked(workspace?.layout.parent(of: paneID)?.id) == true ? .on : .off
         case #selector(comparePaneGitCheckouts(_:)): item.isHidden = workspace?.canPerformDividerAction(.compareGit) != true
@@ -508,6 +797,8 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(toggleExtensions(_:)): item.state = settings.showsFileExtensions ? .on : .off
         case #selector(toggleFoldersFirst(_:)): item.state = tabs[activeIndex].sort.foldersFirst ? .on : .off
         case #selector(compareTextFiles(_:)): item.title = textComparisonTitle
+        case #selector(extractArchiveDirect(_:)):
+            item.title = isArchiveLocation ? ArchiveActionNames.quickMemberExtraction : ArchiveActionNames.extractionTitle(for: selectedArchiveURL)
         case #selector(saveFolderView(_:)):
             let saved = folderViewPath.flatMap { folderViews.library.record(for: $0) }
             item.title = saved == nil ? "Save View for This Folder" : "Update Saved View for This Folder"
@@ -525,9 +816,269 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
     }
 
     func commandEnabled(_ action: Selector?, synchronizingClipboard: Bool = true) -> Bool {
+        if action == #selector(focusFilter(_:)), inlinePreviewOwnsFocus { return canPerformFromInlinePreview(.filter) }
+        if action == #selector(focusFilter(_:)), location.isLiveCloudStorageRoute { return canFilterRemoteLoadedNames }
+        if action == #selector(openCloudFolder(_:)) { return canOpenCloudFolder }
+        if action == #selector(openGoogleDrive(_:)) { return canOpenGoogleDrive }
+        if action == #selector(connectNextcloud(_:)) || action == #selector(connectOwnCloudServer(_:))
+            || action == #selector(connectOwnCloudInfiniteScale(_:)) || action == #selector(connectOpenCloud(_:))
+            || action == #selector(connectPydioCells(_:))
+            || action == #selector(connectKoofr(_:)) || action == #selector(connectHetznerStorageBox(_:)) || action == #selector(connectPCloud(_:))
+            || action == #selector(connectKDrive(_:))
+            || action == #selector(connectFastmailFiles(_:))
+            || action == #selector(connectStandardWebDAV(_:)) { return canConnectWebDAV }
+        if action == #selector(connectDropbox(_:)) { return canConnectDropbox }
+        if action == #selector(connectOneDrive(_:)) { return canConnectOneDrive }
+        if action == #selector(connectSeafile(_:)) { return canConnectSeafile }
+        if action == #selector(connectS3Bucket(_:)) { return canConnectS3Bucket }
+        if action == #selector(uploadSeafileFile(_:)) { return currentSeafileTab?.canUploadFile == true }
+        if action == #selector(createSeafileLibrary(_:)) { return currentSeafileTab?.canCreateLibrary == true }
+        if action == #selector(renameSeafileLibrary(_:)) { return currentSeafileTab?.canRenameLibrary == true }
+        if action == #selector(uploadSeafileFolder(_:)) { return currentSeafileTab?.canCreateFolder == true }
+        if action == #selector(reviewSeafileUploads(_:)) { return currentSeafileTab?.canReviewUploads == true }
+        if action == #selector(openCloudConnectionChooser(_:)) { return canOpenCloudConnectionChooser }
+        if action == #selector(addNetworkConnection(_:)) { return canAddNetworkConnection }
+        if action == #selector(openSharedDriveItems(_:)) || action == #selector(openGoogleSharedDrives(_:))
+            || action == #selector(openGoogleStarred(_:)) || action == #selector(openGoogleRecent(_:))
+            || action == #selector(openGoogleDriveTrash(_:)) {
+            return currentGoogleDriveTab?.canBrowseDriveCollections == true
+        }
+        if action == #selector(showGoogleSharedDriveTrash(_:)) { return currentGoogleDriveTab?.canReviewSharedDriveTrash == true }
+        if action == #selector(showDriveVersions(_:)) { return currentGoogleDriveTab?.canBrowseVersions == true }
+        if action == #selector(showDriveComments(_:)) { return currentGoogleDriveTab?.canReadComments == true }
+        if action == #selector(copyEarlierDriveVersion(_:)) { return currentGoogleDriveTab?.canCopyEarlierVersion == true }
+        if action == #selector(showWebDAVVersionHistory(_:)) { return currentWebDAVTab?.canBrowseWebDAVVersions == true }
+        if action == #selector(labelEarlierNextcloudVersion(_:)) { return currentWebDAVTab?.canLabelEarlierVersion == true }
+        if action == #selector(reviewNextcloudVersionLabels(_:)) { return currentWebDAVTab?.canReviewVersionLabels == true }
+        if action == #selector(copyEarlierVersionOnServer(_:)) { return currentWebDAVTab?.canCopyEarlierVersionOnServer == true }
+        if action == #selector(downloadWebDAVFolderSelection(_:)) { return currentWebDAVTab?.canDownloadFolder == true }
+        if action == #selector(restoreGoogleDriveSelection(_:)) { return currentGoogleDriveTab?.canRestoreSelectedItem == true }
+        if action == #selector(downloadDriveSelection(_:)) { return currentGoogleDriveTab?.canDownloadSelection == true }
+        if action == #selector(downloadDriveFolderSelection(_:)) { return currentGoogleDriveTab?.canDownloadFolder == true }
+        if action == #selector(uploadDriveFiles(_:)) { return currentGoogleDriveTab?.canUploadFiles == true }
+        if action == #selector(uploadDriveFolder(_:)) { return currentGoogleDriveTab?.canUploadLocalFolder == true }
+        if action == #selector(reviewDriveActivity(_:)) { return currentGoogleDriveTab?.canReviewDriveActivity == true }
+        if action == #selector(openDriveFolderInNewTab(_:)) { return currentGoogleDriveTab?.canOpenFolderInNewTab == true }
+        if action == #selector(showDriveFileShortcutTarget(_:)) { return currentGoogleDriveTab?.canShowFileShortcutTarget == true }
+        if action == #selector(copyDriveItemToOtherPane(_:)) { return currentGoogleDriveTab?.canCopyToOtherDrivePane == true }
+        if action == #selector(reviewICloudFolderCopies(_:)) { return canRunICloudFolderAction(.copyActivity) }
+        if action == #selector(reviewICloudFolderRenames(_:)) { return canRunICloudFolderAction(.renameActivity) }
+        if action == #selector(uploadLocalFileToICloud(_:)) { return canRunICloudFolderAction(.copyFiles) }
+        if action == #selector(reviewICloudFolderMoves(_:)) || action == #selector(uploadLocalFolderToICloud(_:)) {
+            return canRunICloudFolderAction(.developmentOnly)
+        }
+        if isGoogleDriveLocation {
+            if action == #selector(openSelection(_:)) { return currentGoogleDriveTab?.canOpenSelection == true }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(showProperties(_:)) { return currentGoogleDriveTab?.canShowProperties == true }
+            if action == #selector(copyPath(_:)) { return currentGoogleDriveTab?.canCopyDriveLink == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(renameSelection(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentGoogleDriveTab?.canRenameSelectedItem == true
+            }
+            if action == #selector(trashSelection(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentGoogleDriveTab?.canMoveSelectedItemToTrash == true
+            }
+            if action == #selector(moveToOtherPane(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentGoogleDriveTab?.canMoveToOtherDrivePane == true
+            }
+            if action == #selector(goUp(_:)) { return currentGoogleDriveTab?.page?.canGoUp == true }
+            if action == #selector(createFolder(_:)) { return currentGoogleDriveTab?.canCreateFolder == true }
+            if action == #selector(createTextFile(_:)) { return canCreateTextFile }
+            if action == #selector(pasteFileURLs(_:)) { return currentGoogleDriveTab?.canPasteLocalFiles == true }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentGoogleDriveTab?.table.numberOfRows ?? 0) > 0 }
+            if action == #selector(focusFilter(_:)) { return currentGoogleDriveTab?.canFilterPage == true }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if isWebDAVLocation {
+            if action == #selector(openSelection(_:)) { return currentWebDAVTab?.canOpenSelection == true }
+            if action == #selector(showProperties(_:)) { return currentWebDAVTab?.canShowProperties == true }
+            if action == #selector(downloadWebDAVSelection(_:)) { return currentWebDAVTab?.canDownload == true }
+            if action == #selector(createFolder(_:)) { return currentWebDAVTab?.canCreateFolder == true }
+            if action == #selector(createTextFile(_:)) { return currentWebDAVTab?.canCreateEmptyTextFile == true }
+            if action == #selector(renameSelection(_:)) { return currentWebDAVTab?.canRenameSelection == true }
+            if action == #selector(moveToOtherPane(_:)) { return currentWebDAVTab?.canMoveToWebDAVPane == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(pasteFileURLs(_:)) { return currentWebDAVTab?.canPasteLocalFile == true }
+            if action == #selector(goUp(_:)) { return (currentWebDAVTab?.page?.path.count ?? 0) > 1 }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentWebDAVTab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if action == #selector(downloadWebDAVSelection(_:)) { return false }
+        if action == #selector(downloadNextcloudTrashCopy(_:)) { return currentWebDAVTab?.canDownloadNextcloudTrashCopy == true }
+        if action == #selector(copyFromTrashToFormerFolder(_:)) { return currentWebDAVTab?.canCopyFromTrashToFormerFolder == true }
+        if action == #selector(restoreOwnCloudSelection(_:)) { return currentWebDAVTab?.canRestoreOwnCloudSelection == true }
+        if action == #selector(reviewOwnCloudRestores(_:)) { return currentWebDAVTab?.canReviewOwnCloudRestores == true }
+        if action == #selector(openWebDAVFolderInNewTab(_:)) { return currentWebDAVTab?.canOpenFolderInNewTab == true }
+        if action == #selector(openSelectionInNextcloud(_:)) || action == #selector(copyNextcloudLink(_:)) {
+            return currentWebDAVTab?.canOpenInNextcloud == true
+        }
+        if action == #selector(openNextcloudFolderInBrowser(_:)) || action == #selector(copyNextcloudFolderLink(_:)) {
+            return currentWebDAVTab?.canOpenFolderInNextcloud == true
+        }
+        if action == #selector(openNextcloudTrashInBrowser(_:)) {
+            return currentWebDAVTab?.canOpenNextcloudTrashInBrowser == true
+        }
+        if action == #selector(openSelectedPersonalSpaceLink(_:)) || action == #selector(copySelectedPersonalSpaceLink(_:)) {
+            return currentWebDAVTab?.canOpenSelectedPersonalSpaceLink == true
+        }
+        if action == #selector(openCurrentPersonalSpaceLink(_:)) {
+            return currentWebDAVTab?.canOpenCurrentPersonalSpaceLink == true
+        }
+        if action == #selector(showNextcloudSharing(_:)) { return currentWebDAVTab?.canInspectNextcloudSharing == true }
+        if action == #selector(showNextcloudComments(_:)) { return currentWebDAVTab?.canReadNextcloudComments == true }
+        if action == #selector(showNextcloudItemActivity(_:)) { return currentWebDAVTab?.canReadNextcloudItemActivity == true }
+        if action == #selector(postNextcloudComment(_:)) { return currentWebDAVTab?.canPostNextcloudComment == true }
+        if action == #selector(restoreEarlierNextcloudVersion(_:)) { return currentWebDAVTab?.canRestoreEarlierNextcloudVersion == true }
+        if action == #selector(copyExistingPublicLink(_:)) { return currentWebDAVTab?.canCopyExistingPublicLink == true }
+        if action == #selector(showOpenCloudSharing(_:)) { return currentWebDAVTab?.canInspectOpenCloudSharing == true }
+        if action == #selector(browseClassicIncomingShares(_:)) { return currentWebDAVTab?.canBrowseIncomingShares == true }
+        if action == #selector(browseOpenCloudIncomingShares(_:)) { return currentWebDAVTab?.canBrowseOpenCloudIncomingShares == true }
+        if action == #selector(uploadWebDAVFileCopy(_:)) { return currentWebDAVTab?.canUploadLocalFile == true }
+        if action == #selector(uploadWebDAVFolder(_:)) { return currentWebDAVTab?.canUploadLocalFolder == true }
+        if action == #selector(reviewNextcloudCopies(_:)) { return currentWebDAVTab?.canReviewCopies == true }
+        if action == #selector(reviewNextcloudRenames(_:)) { return currentWebDAVTab?.canReviewRenames == true }
+        if action == #selector(openWebDAVFavorites(_:)) { return currentWebDAVTab?.canOpenFavorites == true }
+        if action == #selector(browseWebDAVProjectSpaces(_:)) { return currentWebDAVTab?.canBrowseProjectSpaces == true }
+        if action == #selector(findNamesInNextcloud(_:)) || action == #selector(showRecentlyModifiedInNextcloud(_:)) {
+            return currentWebDAVTab?.canSearchNextcloudNames == true
+        }
+        if action == #selector(findNamesInWebDAVAccount(_:)) { return currentWebDAVTab?.canSearchAccountNames == true }
+        if action == #selector(browseNextcloudTags(_:)) { return currentWebDAVTab?.canBrowseNextcloudTags == true }
+        if action == #selector(openWebDAVTrash(_:)) { return currentWebDAVTab?.canOpenTrash == true }
+        if action == #selector(changeWebDAVFavorite(_:)) { return currentWebDAVTab?.canChangeFavorite == true }
+        if action == #selector(editSelectedNextcloudTags(_:)) { return currentWebDAVTab?.canEditNextcloudTags == true }
+        if action == #selector(showDropboxVersionHistory(_:)) { return currentDropboxTab?.canBrowseVersions == true }
+        if action == #selector(compareDropboxChecksum(_:)) { return currentDropboxTab?.canCompareChecksum == true }
+        if action == #selector(openDropboxFolderInNewTab(_:)) { return currentDropboxTab?.canOpenFolderInNewTab == true }
+        if action == #selector(copyEarlierDropboxVersion(_:)) { return currentDropboxTab?.canCopyEarlierVersion == true }
+        if action == #selector(restoreEarlierDropboxVersion(_:)) { return currentDropboxTab?.canRestoreEarlierVersion == true }
+        if action == #selector(findNamesInDropbox(_:)) { return currentDropboxTab?.canFindNames == true }
+        if action == #selector(showDropboxDeletedEntries(_:)) { return currentDropboxTab?.canReviewDeletedEntries == true }
+        if action == #selector(findNamesInOneDrive(_:)) || action == #selector(openSpecialFolderInOneDrive(_:)) {
+            return currentOneDriveTab?.canFindNames == true
+        }
+        if action == #selector(findNamesInSeafile(_:)) { return currentSeafileTab?.canFindNames == true }
+        if action == #selector(browseSeafileStarredItems(_:)) { return currentSeafileTab?.canBrowseLibraryCollections == true }
+        if action == #selector(changeSelectedSeafileStar(_:)) { return currentSeafileTab?.canChangeSelectedStar == true }
+        if action == #selector(findNamesInS3(_:)) { return currentS3BucketTab?.canFindNames == true }
+        if action == #selector(showDeletedS3Objects(_:)) { return currentS3BucketTab?.canReviewDeletedObjects == true }
+        if action == #selector(checkS3BucketVersioning(_:)) { return currentS3BucketTab?.canCheckBucketVersioning == true }
+        if action == #selector(checkS3BucketPublicAccess(_:)) || action == #selector(checkS3BucketEncryption(_:))
+            || action == #selector(checkS3BucketLifecycle(_:)) || action == #selector(checkS3BucketObjectLock(_:)) {
+            return currentS3BucketTab?.canShowBucketSettings == true
+        }
+        if action == #selector(copyS3FolderAddress(_:)) { return currentS3BucketTab?.canCopyFolderAddress == true }
+        if action == #selector(copyS3ObjectAddress(_:)) { return currentS3BucketTab?.canCopyObjectAddress == true }
+        if action == #selector(showSeafileLibraryTrash(_:)) { return currentSeafileTab?.canReviewTrash == true }
+        if action == #selector(showSeafileLibraryHistory(_:)) { return currentSeafileTab?.canReviewLibraryHistory == true }
+        if action == #selector(openSelectionInSeafile(_:)) || action == #selector(copySelectedSeafileLink(_:)) {
+            return currentSeafileTab?.canOpenBrowserLink == true
+        }
+        if action == #selector(showOneDriveVersionHistory(_:)) { return currentOneDriveTab?.canBrowseVersions == true }
+        if action == #selector(showOneDriveSharing(_:)) { return currentOneDriveTab?.canCheckSharing == true }
+        if action == #selector(compareOneDriveChecksum(_:)) { return currentOneDriveTab?.canCompareChecksum == true }
+        if action == #selector(openOneDriveInBrowser(_:)) { return currentOneDriveTab?.canOpenInBrowser == true }
+        if action == #selector(openOneDriveFolderInNewTab(_:)) { return currentOneDriveTab?.canOpenFolderInNewTab == true }
+        if action == #selector(copyEarlierOneDriveVersion(_:)) { return currentOneDriveTab?.canCopyEarlierVersion == true }
+        if action == #selector(restoreEarlierOneDriveVersion(_:)) { return currentOneDriveTab?.canRestoreEarlierVersion == true }
+        if action == #selector(showSeafileVersionHistory(_:)) { return currentSeafileTab?.canBrowseVersions == true }
+        if action == #selector(copyEarlierSeafileVersion(_:)) { return currentSeafileTab?.canCopyEarlierVersion == true }
+        if isDropboxLocation {
+            if action == #selector(openSelection(_:)) { return currentDropboxTab?.canOpenSelection == true }
+            if action == #selector(moveToOtherPane(_:)) { return currentDropboxTab?.canMoveToDropboxPane == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(trashSelection(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentDropboxTab?.canMoveSelectedFileToTrash == true
+            }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(renameSelection(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentDropboxTab?.canRenameSelectedItem == true
+            }
+            if action == #selector(showProperties(_:)) { return currentDropboxTab?.canShowProperties == true }
+            if action == #selector(downloadDropboxSelection(_:)) { return currentDropboxTab?.canDownload == true }
+            if action == #selector(downloadDropboxFolderSelection(_:)) { return currentDropboxTab?.canDownloadFolder == true }
+            if action == #selector(pasteFileURLs(_:)) { return currentDropboxTab?.canPasteLocalFile == true }
+            if action == #selector(createFolder(_:)) { return currentDropboxTab?.canCreateFolder == true }
+            if action == #selector(createTextFile(_:)) || action == #selector(uploadDropboxFile(_:)) {
+                return currentDropboxTab?.canAddFiles == true
+            }
+            if action == #selector(uploadDropboxFolder(_:)) { return currentDropboxTab?.canUploadLocalFolder == true }
+            if action == #selector(goUp(_:)) { return (currentDropboxTab?.page?.path.count ?? 0) > 1 }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentDropboxTab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if action == #selector(downloadDropboxSelection(_:)) || action == #selector(downloadDropboxFolderSelection(_:))
+            || action == #selector(uploadDropboxFile(_:)) || action == #selector(uploadDropboxFolder(_:)) { return false }
+        if isOneDriveLocation {
+            if action == #selector(openSelection(_:)) { return currentOneDriveTab?.canOpenSelection == true }
+            if action == #selector(moveToOtherPane(_:)) { return currentOneDriveTab?.canMoveToOneDrivePane == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(trashSelection(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentOneDriveTab?.canMoveSelectedItemToTrash == true
+            }
+            if action == #selector(renameSelection(_:)) {
+                return !(view.window?.firstResponder is NSTextView) && currentOneDriveTab?.canRenameSelectedItem == true
+            }
+            if action == #selector(showProperties(_:)) { return currentOneDriveTab?.canShowProperties == true }
+            if action == #selector(downloadOneDriveSelection(_:)) { return currentOneDriveTab?.canDownload == true }
+            if action == #selector(downloadOneDriveFolderSelection(_:)) { return currentOneDriveTab?.canDownloadFolder == true }
+            if action == #selector(uploadOneDriveFile(_:)) { return currentOneDriveTab?.canUploadLocalFile == true }
+            if action == #selector(uploadOneDriveFolder(_:)) { return currentOneDriveTab?.canUploadLocalFolder == true }
+            if action == #selector(pasteFileURLs(_:)) { return currentOneDriveTab?.canPasteLocalFile == true }
+            if action == #selector(createFolder(_:)) { return currentOneDriveTab?.canCreateFolder == true }
+            if action == #selector(createTextFile(_:)) { return currentOneDriveTab?.canCreateTextFile == true }
+            if action == #selector(goUp(_:)) { return (currentOneDriveTab?.page?.path.count ?? 0) > 1 }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentOneDriveTab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if action == #selector(downloadOneDriveSelection(_:)) || action == #selector(downloadOneDriveFolderSelection(_:))
+            || action == #selector(uploadOneDriveFile(_:)) || action == #selector(uploadOneDriveFolder(_:)) { return false }
+        if action == #selector(downloadSeafileSelection(_:)) { return currentSeafileTab?.canDownload == true }
+        if action == #selector(downloadSeafileFolderSelection(_:)) { return currentSeafileTab?.canDownloadFolder == true }
+        if action == #selector(openSeafileFolderInNewTab(_:)) { return currentSeafileTab?.canOpenFolderInNewTab == true }
+        if isSeafileLocation {
+            if action == #selector(createFolder(_:)) { return currentSeafileTab?.canCreateFolder == true }
+            if action == #selector(createTextFile(_:)) { return currentSeafileTab?.canCreateTextFile == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(pasteFileURLs(_:)) { return currentSeafileTab?.canPasteLocalFile == true }
+            if action == #selector(openSelection(_:)) { return currentSeafileTab?.canOpenSelection == true }
+            if action == #selector(showProperties(_:)) { return currentSeafileTab?.canShowProperties == true }
+            if action == #selector(goUp(_:)) { return (currentSeafileTab?.page?.path.count ?? 0) > 1 }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentSeafileTab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if action == #selector(downloadS3Selection(_:)) { return currentS3BucketTab?.canDownload == true }
+        if action == #selector(downloadS3FolderSelection(_:)) { return currentS3BucketTab?.canDownloadFolder == true }
+        if action == #selector(checkS3ArchiveAvailability(_:)) { return currentS3BucketTab?.canCheckArchiveAvailability == true }
+        if action == #selector(downloadS3RestoredArchive(_:)) { return currentS3BucketTab?.canDownloadRestoredArchive == true }
+        if action == #selector(requestS3ArchiveRestore(_:)) { return currentS3BucketTab?.canRequestArchiveRestore == true }
+        if action == #selector(reviewS3ArchiveRestores(_:)) { return currentS3BucketTab?.canReviewArchiveRestores == true }
+        if action == #selector(openS3FolderInNewTab(_:)) { return currentS3BucketTab?.canOpenFolderInNewTab == true }
+        if action == #selector(showS3VersionHistory(_:)) { return currentS3BucketTab?.canBrowseVersions == true }
+        if action == #selector(showS3ObjectTags(_:)) || action == #selector(showS3ObjectLockStatus(_:)) {
+            return currentS3BucketTab?.canInspectObjectVersionMetadata == true
+        }
+        if action == #selector(copyEarlierS3Version(_:)) { return currentS3BucketTab?.canCopyEarlierVersion == true }
+        if action == #selector(uploadS3File(_:)) { return currentS3BucketTab?.canUploadFile == true }
+        if action == #selector(uploadS3Folder(_:)) { return currentS3BucketTab?.canUploadLocalFolder == true }
+        if action == #selector(reviewS3Uploads(_:)) { return currentS3BucketTab?.canReviewUploads == true }
+        if isS3BucketLocation {
+            if action == #selector(pasteFileURLs(_:)) { return currentS3BucketTab?.canPasteLocalFiles == true }
+            if action == #selector(createFolder(_:)) { return currentS3BucketTab?.canCreateFolder == true }
+            if action == #selector(createTextFile(_:)) { return currentS3BucketTab?.canCreateTextFile == true }
+            if action == #selector(openSelection(_:)) { return currentS3BucketTab?.canOpenSelection == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(showProperties(_:)) { return currentS3BucketTab?.canShowProperties == true }
+            if action == #selector(goUp(_:)) { return (currentS3BucketTab?.page?.path.count ?? 0) > 1 }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentS3BucketTab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
         if action == #selector(openTerminalHere(_:)) { return openAndShare.canOpenTerminal }
         if action == #selector(openSelectedFolderInTerminal(_:)) {
-            return openAndShare.canOpenTerminal && selectedFolderURL != nil && orderedSelectedURLs.count == 1
+            return openAndShare.canOpenTerminal && selectedFolderURL != nil
         }
         if action == #selector(compareSelectedFiles(_:)) { return openAndShare.canCompare }
         if action == #selector(compareFolders(_:)) { return canCompareFolders }
@@ -563,7 +1114,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         if action == #selector(openSelectedFileInDefaultApp(_:)) { return canOpenSelectedFileInDefaultApp }
         if action == #selector(viewTextInTraverse(_:)) { return ApplicationRemoteTextViews.shared.canOpen(from: self) }
         if action == #selector(reconnectFromConnectionStatus(_:)) {
-            guard !isBrowserSuspended, isRemoteLocation, view.window?.attachedSheet == nil else { return false }
+            guard !isBrowserSuspended, isSFTPLocation || isSMBLocation, view.window?.attachedSheet == nil else { return false }
             if let bookmark = tabs[activeIndex].connectionBookmark, savedServerLocations.connectingPhase(for: bookmark) != nil { return false }
             if let owner = sftpTabs[activeID] { return !owner.isClosing && owner.session.latest.failure != nil }
             if let owner = smbTabs[activeID] { return !owner.isClosing && owner.session.latest.failure != nil && owner.session.latest.failure != .stopped }
@@ -642,7 +1193,8 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(deleteRemoteFilePermanently(_:)), #selector(moveServerSelection(_:)), #selector(copyServerSelection(_:)): return false
         case #selector(duplicateSelection(_:)): return canDuplicateSelection
         case #selector(copyToOtherPane(_:)): return canCopyToOtherPane
-        case #selector(moveToOtherPane(_:)): return canTransferToOtherPane
+        case #selector(moveToOtherPane(_:)):
+            return chosenICloudTextFolder == nil ? canTransferToOtherPane : !iCloudMovePeers.isEmpty
         case #selector(uploadToSFTPPane(_:)): return sftpPaneUpload.canRequest
         case #selector(browseZIP(_:)): return selectedArchiveURL != nil && !(view.window?.firstResponder is NSTextView)
         case #selector(extractArchive(_:)): return canExtractArchive && !(view.window?.firstResponder is NSTextView)
@@ -656,7 +1208,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(saveFolderView(_:)): return folderViewPath != nil && !isBrowserSuspended && !isReadOnlyFileSession && !folderViews.isBusy && !folderViews.isUnavailable
         case #selector(applySavedFolderView(_:)), #selector(forgetFolderView(_:)):
             return folderViewPath.flatMap { folderViews.library.record(for: $0) } != nil && !isBrowserSuspended && !isReadOnlyFileSession && !folderViews.isBusy && !folderViews.isUnavailable
-        case #selector(editPrivateNames(_:)): return orderedSelectedURLs.count == 1 && !showsComputerVolumes && !isBrowserSuspended && !isReadOnlyFileSession
+        case #selector(editPrivateNames(_:)): return selectedItemCount == 1 && !showsComputerVolumes && !isBrowserSuspended && !isReadOnlyFileSession
         case #selector(showPrivateNames(_:)): return !isReadOnlyFileSession
         case #selector(splitPaneRight(_:)): return workspace?.canSplitActive(at: .trailing) == true
         case #selector(splitPaneBelow(_:)): return workspace?.canSplitActive(at: .bottom) == true
@@ -664,6 +1216,8 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(focusOtherPane(_:)): return hasFileCommandFocus && (workspace.map { $0.browsers.count > 1 } ?? false)
         case #selector(swapPaneSides(_:)): return workspace?.canPerformDividerAction(.swap) == true
         case #selector(balancePaneSizes(_:)): return workspace?.canPerformDividerAction(.balance) == true
+        case #selector(enlargePane(_:)): return isActiveCommandPane && workspace?.canResizeActivePane(growing: true) == true
+        case #selector(shrinkPane(_:)): return isActiveCommandPane && workspace?.canResizeActivePane(growing: false) == true
         case #selector(rotatePaneSplit(_:)): return workspace?.canPerformDividerAction(.rotate) == true
         case #selector(selectMatchingPaneItem(_:)):
             return isActiveCommandPane && hasFileCommandFocus && workspace?.canPerformDividerAction(.selectMatch) == true
@@ -676,27 +1230,33 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(moveSelectedPinUp(_:)): return canMoveSelectedPinUp
         case #selector(moveSelectedPinDown(_:)): return canMoveSelectedPinDown
         case #selector(toggleInlinePreview(_:)): return workspace != nil && !isBrowserSuspended
-        case #selector(toggleSidebar(_:)): return workspace?.canToggleSidebar == true
+        case #selector(showDownloadOptions(_:)): return cloudAvailabilityPresentation != nil
+        case #selector(toggleSidebar(_:)): return canToggleSidebar
+        case #selector(toggleEmptyNetworkStorage(_:)): return showsComputerVolumes && !isBrowserSuspended
         case #selector(chooseDirectFilter(_:)): return !isBrowserSuspended && !showsComputerVolumes
-        case #selector(chooseFolderSearch(_:)): return !isReadOnlyFileSession && !isBrowserSuspended && metadataSearch.canSearchFolder
+        case #selector(chooseFolderSearch(_:)):
+            return !isReadOnlyFileSession && !isBrowserSuspended
+                && (currentGoogleDriveTab?.canSearchNames ?? metadataSearch.canSearchFolder)
         case #selector(chooseThisMacSearch(_:)): return !isReadOnlyFileSession && !isBrowserSuspended
         case #selector(showMetadataSearch(_:)): return !isReadOnlyFileSession && !isBrowserSuspended
         case #selector(goBack(_:)): return tabs[activeIndex].canGoBack
         case #selector(newTab(_:)): return canOpenBrowserTab
-        case #selector(duplicateCurrentTab(_:)): return canManageBrowserTabs
+        case #selector(duplicateCurrentTab(_:)): return canManageBrowserTabs && canDuplicateTab(id: activeID)
         case #selector(nextBrowserTab(_:)), #selector(previousBrowserTab(_:)): return canManageBrowserTabs && tabs.count > 1
         case #selector(reopenClosedTab(_:)): return canManageBrowserTabs && !closedTabs.isEmpty
         case #selector(moveCurrentTabLeft(_:)): return canManageBrowserTabs && activeIndex > 0
         case #selector(moveCurrentTabRight(_:)): return canManageBrowserTabs && activeIndex + 1 < tabs.count
         case #selector(goForward(_:)): return tabs[activeIndex].canGoForward
-        case #selector(goUp(_:)): return location.parent != nil && !(view.window?.firstResponder is NSTextView)
+        case #selector(goUp(_:)): return location.parent != nil && !isAtSyncedDriveRoot && !(view.window?.firstResponder is NSTextView)
         case #selector(copyPath(_:)): return selectedItemCount > 0 || location.directoryURL != nil
         case #selector(copyFileURLs(_:)): return selectedItemCount > 0
         case #selector(pasteWithOptions(_:)):
-            return canAdmitTransfer && recoverableFileOperations != nil
+            return canTransferIntoCurrentLocalFolder && recoverableFileOperations != nil
                 && !(view.window?.firstResponder is NSTextView)
                 && transferPasteboard.availableType(from: [.fileURL]) != nil
-        case #selector(openSelection(_:)): return selectedItemCount == 1 && !(view.window?.firstResponder is NSTextView)
+        case #selector(openSelection(_:)):
+            return (showsComputerVolumes || !isLoading && !isBackgroundRefreshing)
+                && selectedItemCount == 1 && !(view.window?.firstResponder is NSTextView)
         case #selector(showQuickLook(_:)): return canQuickLook
         case #selector(openWithSelection(_:)): return canOpenWithSelection
         case #selector(editTextInTraverse(_:)): return canEditTextInTraverse
@@ -704,20 +1264,66 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         case #selector(sendViaAirDrop(_:)): return canSendViaAirDrop
         case #selector(newFolderWithSelection(_:)): return canStartSelectionGroup
         case #selector(createTextFile(_:)): return canCreateTextFile
-        case #selector(createFolder(_:)): return canModifyCurrentFolder
-        case #selector(renameSelection(_:)): return canModifyCurrentFolder && selectedItemCount == 1 && !(view.window?.firstResponder is NSTextView)
+        case #selector(createBlankDiskImage(_:)): return canCreateBlankDiskImage
+        case #selector(createDiskImageWithSelectedFiles(_:)): return canCreateDiskImageWithSelectedFiles
+        case #selector(copyPartitionToImage(_:)): return canCopyPartitionToImage
+        case #selector(rebuildGUIDTableInNewImage(_:)): return canRebuildGUIDTableInNewImage
+        case #selector(rebuildFATMirrorInNewImage(_:)): return canRebuildFATMirrorInImage
+        case #selector(rebuildFAT32BootInNewImage(_:)): return canRebuildFAT32BootInImage
+        case #selector(rebuildFAT32InformationInNewImage(_:)): return canRebuildFAT32InformationInImage
+        case #selector(rebuildExFATBootInNewImage(_:)): return canRebuildExFATBootInImage
+        case #selector(renameVolumeInNewImage(_:)): return canRenameVolumeInImage
+        case #selector(rebuildAPFSHeaderInNewImage(_:)): return canRebuildAPFSHeaderInImage
+        case #selector(rebuildHFSHeaderInNewImage(_:)): return canRebuildHFSHeaderInImage
+        case #selector(rebuildExt4SuperblockInNewImage(_:)): return canRebuildExt4SuperblockInImage
+        case #selector(growGUIDImageToNewFile(_:)): return canGrowGUIDImageToNewFile
+        case #selector(shrinkGUIDImageToNewFile(_:)): return canShrinkGUIDImageToNewFile
+        case #selector(shrinkFATVolumeToNewFile(_:)): return canShrinkFATVolumeToNewFile
+        case #selector(shrinkExFATVolumeToNewFile(_:)): return canShrinkExFATVolumeToNewFile
+        case #selector(growExFATVolumeToNewFile(_:)): return canGrowExFATVolumeToNewFile
+        case #selector(resizeExt4VolumeToNewFile(_:)): return canResizeExt4VolumeToNewFile
+        case #selector(growExt4PartitionToNewFile(_:)): return canGrowExt4PartitionToNewFile
+        case #selector(shrinkExt4PartitionToNewFile(_:)): return canShrinkExt4PartitionToNewFile
+        case #selector(growExFATPartitionToNewFile(_:)): return canGrowExFATPartitionToNewFile
+        case #selector(shrinkExFATPartitionToNewFile(_:)): return canShrinkExFATPartitionToNewFile
+        case #selector(growFATPartitionToNewFile(_:)): return canGrowFATPartitionToNewFile
+        case #selector(shrinkFATPartitionToNewFile(_:)): return canShrinkFATPartitionToNewFile
+        case #selector(growFATVolumeToNewFile(_:)): return canGrowFATVolumeToNewFile
+        case #selector(changeGUIDImageSectorSize(_:)): return canChangeGUIDImageSectorSize
+        case #selector(convertMBRImageToGUID(_:)): return canConvertMBRImageToGUID
+        case #selector(convertGUIDImageToMBR(_:)): return canConvertGUIDImageToMBR
+        case #selector(convertFixedVHDImage(_:)): return canConvertFixedVHDImage
+        case #selector(convertVHDXToRawImage(_:)): return canConvertVHDXToRawImage
+        case #selector(convertQCOW2Image(_:)): return canConvertQCOW2Image
+        case #selector(convertRawImageToVHDX(_:)): return canConvertRawImageToVHDX
+        case #selector(convertReadOnlyDMG(_:)): return canConvertReadOnlyDMG
+        case #selector(wrapVolumeInGUIDImage(_:)): return canWrapVolumeInGUIDImage
+        case #selector(renamePartitionInNewImage(_:)): return canRenamePartitionInImage
+        case #selector(movePartitionInNewImage(_:)): return canMovePartitionInImage
+        case #selector(addPartitionToImage(_:)): return canAddPartitionToImage
+        case #selector(formatPartitionInNewImage(_:)): return canFormatPartitionInImage
+        case #selector(formatVolumeInNewImage(_:)): return canFormatVolumeInImage
+        case #selector(removePartitionInNewImage(_:)): return canRemovePartitionInImage
+        case #selector(createFolder(_:)):
+            if chosenICloudTextFolder != nil { return canRunICloudFolderAction(.createItem) }
+            return canModifyCurrentFolder && location.directoryURL.map { !ordinaryOperationRequiresFinder([$0]) } == true
+        case #selector(renameSelection(_:)):
+            return !(view.window?.firstResponder is NSTextView) && (iCloudRenameItemSelection != nil || canRenameLocalSelection)
         case #selector(cutFileURLs(_:)):
             return canPrepareTransferClipboard && selectedItemCount > 0 && !(view.window?.firstResponder is NSTextView)
+                && !ordinaryOperationRequiresFinder(selectedURLs)
         case #selector(trashSelection(_:)):
             return !isArchiveLocation && canTrashCurrentSelection && !(view.window?.firstResponder is NSTextView)
         case #selector(pasteFileURLs(_:)):
-            return canAdmitTransfer && transferPasteboard.availableType(from: [.fileURL]) != nil
+            if chosenICloudTextFolder != nil { return canPasteLocalCopiesIntoICloud }
+            return canTransferIntoCurrentLocalFolder && transferPasteboard.availableType(from: [.fileURL]) != nil
         case #selector(moveCopiedFiles(_:)):
-            return canAdmitTransfer && !(view.window?.firstResponder is NSTextView)
+            return canTransferIntoCurrentLocalFolder && !(view.window?.firstResponder is NSTextView)
                 && transferPasteboard.availableType(from: [.fileURL]) != nil
         case #selector(undoFileOperation(_:)): return canUndoFileOperation
         case #selector(showOperationRecovery(_:)): return !isReadOnlyFileSession && recoverableFileOperations != nil
-        case #selector(showOwnedTrash(_:)): return OwnedTrashFeature.browseAvailable && !isReadOnlyFileSession && recoverableFileOperations != nil
+        case #selector(reviewSelectedRecoveryFolder(_:)): return canReviewSelectedRecoveryFolder
+        case #selector(showOwnedTrash(_:)): return canShowOwnedTrash
         case #selector(showFileOperationDetails(_:)): return (workspace?.operationBrowser ?? self).displayedOperationPresentation != nil
         case #selector(showTransferQueue(_:)): return operationCoordinator.transfers.canInspect
         case #selector(showLastOperationResult(_:)): return canInspectLastOperationResult
@@ -727,10 +1333,11 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
             let owner = workspace?.operationBrowser ?? self
             return owner.operationTask != nil && !owner.operationStopRequested
         case #selector(pasteIntoSelection(_:)):
-            return canAdmitTransfer && selectedFolderURL != nil && transferPasteboard.availableType(from: [.fileURL]) != nil
-        case #selector(openSelectionInNewTab(_:)): return selectedFolderURL != nil
+            return canAdmitTransfer && selectedFolderURL.map { !ordinaryOperationRequiresFinder([$0]) } == true
+                && transferPasteboard.availableType(from: [.fileURL]) != nil
+        case #selector(openSelectionInNewTab(_:)): return canOpenSelectionInNewTab
         case #selector(openContainingFolder(_:)):
-            return metadataSearch.isShowingResults && orderedSelectedURLs.count == 1
+            return canOpenContainingFolder
         case #selector(showProperties(_:)), #selector(revealInFinder(_:)):
             return selectedItemCount > 0 || location.directoryURL != nil
         case #selector(focusFilter(_:)): return folderFilter.displaysSearch || (!showsComputerVolumes && !metadataSearch.isShowingResults)

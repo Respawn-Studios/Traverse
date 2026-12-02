@@ -131,6 +131,39 @@ struct TARMetadataTests {
         }
     }
 
+    @Test func catalogKeepsLiteralTargetsForSupportedTARLinks() throws {
+        let fixture = TARReaderTestFixture.self
+        let target = "../Artwork/cover.jpg"
+        let symbolic = fixture.changingFirstHeader(try fixture.member("cover", body: Data(), type: 50)) { header in
+            header.replaceSubrange(157..<257, with: Data(target.utf8) + Data(repeating: 0, count: 100 - target.utf8.count))
+        }
+        let longTarget = "Artwork/" + String(repeating: "r", count: 110) + ".jpg"
+        let pax = try fixture.member("PaxAttributes", body: TARMemberHeader.attribute("linkpath", longTarget), type: 120)
+        let hardLink = try fixture.member("cover copy", body: Data(), type: 49)
+        func gnuExtension(_ type: UInt8, _ body: String) throws -> Data {
+            fixture.changingFirstHeader(try fixture.member("LongLink", body: Data((body + "\0").utf8), type: type)) {
+                $0.replaceSubrange(257..<265, with: "ustar  \0".utf8)
+            }
+        }
+        let longName = String(repeating: "n", count: 101)
+        let gnu = try gnuExtension(75, longTarget) + gnuExtension(76, longName)
+            + fixture.member("short-name", body: Data(), type: 50)
+        let hidden = try fixture.member("PaxAttributes", body: TARMemberHeader.attribute("linkpath", "Label\u{202e}.txt"), type: 120)
+            + fixture.member("hidden", body: Data(), type: 50)
+        let parsed = try parse(fixture.terminated(symbolic + pax + hardLink + gnu + hidden))
+        #expect(parsed.records.map(\.path) == ["cover", "cover copy", longName, "hidden"])
+        #expect(parsed.records.map(\.linkTarget) == [target, longTarget, longTarget, nil])
+        #expect(try TARCatalogBuilder.build(parsed, check: {}).summary.blockedMembers == 4)
+        var limited = TARReadLimits()
+        limited.nameBytes = 100
+        #expect(throws: TARArchiveFailure.limited) {
+            _ = try parse(fixture.terminated(pax + hardLink), limits: limited)
+        }
+        #expect(throws: TARArchiveFailure.unsupported) {
+            _ = try parse(fixture.terminated(pax + fixture.member("not-a-link")))
+        }
+    }
+
     private func parse(_ bytes: Data, limits: TARReadLimits = .init(),
                        observed: (UInt64, Int) -> Void = { _, _ in }) throws -> TARParsedDirectory {
         try TARMetadataParser.parse(length: UInt64(bytes.count), limits: limits, check: {}, read: { offset, count in

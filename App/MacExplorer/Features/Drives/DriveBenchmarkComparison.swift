@@ -19,15 +19,18 @@ struct DriveBenchmarkComparison {
     let write: Phase, read: Phase
     let metric: DriveBenchmarkMetric
     var isSameVolume: Bool { selected.fileSystemID == reference.fileSystemID }
+    var workloadDescription: String {
+        let bytes = selected.result.bytesWritten
+        let mibibyte: Int64 = 1 << 20
+        let size = bytes.isMultiple(of: mibibyte) ? "\((bytes / mibibyte).formatted()) MiB" : FileSizeText.string(bytes)
+        return selected.result.workload.title + " · " + size
+    }
 
     var copySummary: String { "Traverse file benchmark comparison\n\n" + summaryDetails }
 
     fileprivate var summaryDetails: String {
-        let random = selected.result.workload == .random4K
-        let workload = random ? "Random 4 KiB" : "Sequential"
-        let count = FileSizeText.string(selected.result.bytesWritten)
-        return [
-            "\(workload) · \(count)",
+        [
+            workloadDescription,
             "Phase\tSelected (\(metric.unit))\tReference (\(metric.unit))\tSelected P95 (ms)\tReference P95 (ms)",
             row("Write and flush", phase: write),
             row("Read and verify", phase: read)
@@ -72,37 +75,31 @@ struct DriveBenchmarkComparison {
     }
 }
 
-/// A read-only projection of two complete Quick Mix pairs. Each stage must
+/// A read-only projection of two complete suites. Each stage must
 /// independently satisfy the same exact-match comparison as an individual
 /// run; there is no aggregate rate or cross-workload comparison.
 struct DriveBenchmarkSuiteComparison {
     let selected: DriveBenchmarkSuite
     let reference: DriveBenchmarkSuite
-    let sequential: DriveBenchmarkComparison
-    let random4K: DriveBenchmarkComparison
+    let stages: [DriveBenchmarkComparison]
+
+    var sequential: DriveBenchmarkComparison { stages[0] }
+    var random4K: DriveBenchmarkComparison { stages[1] }
 
     var copySummary: String {
-        ["Traverse Quick Mix file benchmark comparison", sequential.summaryDetails, random4K.summaryDetails]
+        (["Traverse \(selected.preset.title) file benchmark comparison"] + stages.map(\.summaryDetails))
             .joined(separator: "\n\n")
     }
 
     init?(selected: DriveBenchmarkSuite, reference: DriveBenchmarkSuite, acrossVolumes: Bool = false) {
-        guard let selectedID = selected.sequential.suiteID,
-              let referenceID = reference.sequential.suiteID,
-              selectedID != referenceID,
-              let selectedRandom = selected.random4K, let referenceRandom = reference.random4K,
-              selectedRandom.suiteID == selectedID, referenceRandom.suiteID == referenceID,
-              selected.sequential.fileSystemID == selectedRandom.fileSystemID,
-              reference.sequential.fileSystemID == referenceRandom.fileSystemID,
-              selected.sequential.result.workload == .sequential,
-              reference.sequential.result.workload == .sequential,
-              selectedRandom.result.workload == .random4K,
-              referenceRandom.result.workload == .random4K,
-              let sequential = DriveBenchmarkComparison(selected: selected.sequential, reference: reference.sequential, acrossVolumes: acrossVolumes),
-              let random4K = DriveBenchmarkComparison(selected: selectedRandom, reference: referenceRandom, acrossVolumes: acrossVolumes) else { return nil }
+        guard selected.id != reference.id, selected.preset == reference.preset,
+              selected.isComplete, reference.isComplete else { return nil }
+        let stages = zip(selected.runs, reference.runs).compactMap {
+            DriveBenchmarkComparison(selected: $0.0, reference: $0.1, acrossVolumes: acrossVolumes)
+        }
+        guard stages.count == selected.runs.count else { return nil }
         self.selected = selected
         self.reference = reference
-        self.sequential = sequential
-        self.random4K = random4K
+        self.stages = stages
     }
 }

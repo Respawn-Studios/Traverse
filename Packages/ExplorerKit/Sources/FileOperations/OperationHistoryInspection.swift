@@ -105,26 +105,39 @@ internal enum OperationHistoryInspector {
                         hooks: OperationHistoryInspectionHooks = .init(),
                         budget suppliedBudget: OperationHistoryReadBudget? = nil,
                         maximumEntries: Int = 16_384,
+                        ownedTrashOnly: Bool = false,
                         allowDownloadAdoptionUndoHint: Bool = false,
-                        allowNativeOriginalUpdateUndoHint: Bool = false,
-        allowNativeTARUpdateUndoHint: Bool = false,
-        allowNativeTARGzipUpdateUndoHint: Bool = false,
-        allowNativeTARBzip2UpdateUndoHint: Bool = false,
+                        nativeArchiveUpdateVersions: Set<Int> = [],
                         allowPublicDownloadUndoHint: Bool = false,
                         allowPublicZIPExtractionUndoHint: Bool = false,
                         allowPublicTARExtractionUndoHint: Bool = false,
                         allowReceivedFolderUndoHint: Bool = false,
                         allowZIPTreeUndoHint: Bool = false,
-                        allowTARTreeUndoHint: Bool = false) throws -> OperationRecoveryInspection {
+                        allowTARTreeUndoHint: Bool = false,
+                        acknowledging: Set<OperationReviewAcknowledgement> = [],
+                        page request: OperationRecoveryPage = .history) throws -> OperationRecoveryInspection {
         guard directory.hasStandardizedFilePath, (1...128).contains(limit),
-              (1...16_384).contains(maximumEntries) else {
+              (1...16_384).contains(maximumEntries), acknowledging.count <= OperationReviewAcknowledgement.limit else {
             throw FileOperationFailure.invalidRequest
         }
+        let requestedID: UUID?
+        if case .record(let id) = request {
+            guard after == nil, !ownedTrashOnly else { throw FileOperationFailure.invalidRequest }
+            requestedID = id
+        } else { requestedID = nil }
+        let selectedIDs: Set<UUID>?
+        if case .historyWithAttention(let keeping) = request {
+            guard after == nil, !ownedTrashOnly, keeping.count <= PaneLayout.maximumPanes else {
+                throw FileOperationFailure.invalidRequest
+            }
+            selectedIDs = keeping
+        } else { selectedIDs = nil }
+        if request == .dismissibleReminders, after != nil || ownedTrashOnly { throw FileOperationFailure.invalidRequest }
         let budget = suppliedBudget ?? OperationHistoryReadBudget(cancellation: cancellation)
         func result(_ readiness: OperationHistoryReadiness, refused: [URL] = [], legacy: Bool = false) -> OperationRecoveryInspection {
             OperationRecoveryInspection(records: [], refusedEntries: refused, nextCursor: nil, unfinishedCount: 0,
                 readiness: readiness, legacyArchivesPresent: legacy,
-                unfinishedCountIsComplete: readiness == .absent)
+                unfinishedCountIsComplete: readiness == .absent && requestedID == nil)
         }
         try cancellation.check()
         let anchor: DirectoryAnchor
@@ -215,23 +228,48 @@ internal enum OperationHistoryInspector {
             }
             try hooks.beforeStoreOpen?(); try unchanged()
             let store = try SQLiteJournalStore(readOnly: anchor, owner: owner, budget: budget)
-            let page = try store.summaries(after: after, limit: limit, excluding: [],
-                allowDownloadAdoptionUndoHint: allowDownloadAdoptionUndoHint,
-                allowNativeOriginalUpdateUndoHint: allowNativeOriginalUpdateUndoHint,
-                allowNativeTARUpdateUndoHint: allowNativeTARUpdateUndoHint,
-                allowNativeTARGzipUpdateUndoHint: allowNativeTARGzipUpdateUndoHint,
-                allowNativeTARBzip2UpdateUndoHint: allowNativeTARBzip2UpdateUndoHint,
-                allowPublicDownloadUndoHint: allowPublicDownloadUndoHint,
-                allowPublicZIPExtractionUndoHint: allowPublicZIPExtractionUndoHint,
-                allowPublicTARExtractionUndoHint: allowPublicTARExtractionUndoHint,
-                allowReceivedFolderUndoHint: allowReceivedFolderUndoHint,
-                allowZIPTreeUndoHint: allowZIPTreeUndoHint,
-                allowTARTreeUndoHint: allowTARTreeUndoHint)
-            let unfinished = try store.unfinishedCount(cancellation: cancellation)
+            let loadsGlobalCount = !ownedTrashOnly && requestedID == nil && request != .dismissibleReminders
+            let relevantAcknowledgements = if let requestedID { acknowledging.filter { $0.recordID == requestedID } }
+                else { acknowledging }
+            let unfinished = loadsGlobalCount ? try store.unfinishedCount(cancellation: cancellation) : 0
+            let current = ownedTrashOnly ? [] : try store.currentAcknowledgements(relevantAcknowledgements, cancellation: cancellation)
+            if request == .dismissibleReminders {
+                let batch = try store.dismissibleReminders(acknowledging: acknowledging, current: current, cancellation: cancellation)
+                try hooks.beforeFinalValidation?(); try unchanged(); try store.validateFiles()
+                return OperationRecoveryInspection(records: [], refusedEntries: [], nextCursor: nil, unfinishedCount: 0,
+                    readiness: .available(catalogVersion: store.inspectedCatalogVersion), legacyArchivesPresent: legacy,
+                    unfinishedCountIsComplete: false, currentAcknowledgements: current, reminderBatch: batch)
+            }
+            func summaries(after cursor: UUID?, attention: Bool, recordID: UUID? = nil) throws -> (records: [OperationRecoveryRecord], next: UUID?) {
+                try store.summaries(after: cursor, limit: recordID == nil ? limit : 1,
+                    excluding: attention ? Set(current.map(\.recordID)) : [],
+                    ownedTrashOnly: ownedTrashOnly, attentionOnly: attention, recordID: recordID,
+                    allowDownloadAdoptionUndoHint: allowDownloadAdoptionUndoHint,
+                    nativeArchiveUpdateVersions: nativeArchiveUpdateVersions,
+                    allowPublicDownloadUndoHint: allowPublicDownloadUndoHint,
+                    allowPublicZIPExtractionUndoHint: allowPublicZIPExtractionUndoHint,
+                    allowPublicTARExtractionUndoHint: allowPublicTARExtractionUndoHint,
+                    allowReceivedFolderUndoHint: allowReceivedFolderUndoHint,
+                    allowZIPTreeUndoHint: allowZIPTreeUndoHint,
+                    allowTARTreeUndoHint: allowTARTreeUndoHint)
+            }
+            let page = try summaries(after: after, attention: request == .attention, recordID: requestedID)
+            let attention = selectedIDs != nil ? try summaries(after: nil, attention: true) : nil
+            var retained: [OperationRecoveryRecord] = []
+            if let selectedIDs, !selectedIDs.isEmpty {
+                // Keep each older pane selection in the same checked catalog read.
+                let recentIDs = Set(page.records.map(\.id))
+                let older = selectedIDs.subtracting(recentIDs)
+                retained = attention?.records.filter { older.contains($0.id) } ?? []
+                for id in older.subtracting(retained.map(\.id)).sorted(by: { $0.uuidString < $1.uuidString }) {
+                    retained += try summaries(after: nil, attention: false, recordID: id).records
+                }
+            }
             try hooks.beforeFinalValidation?(); try unchanged(); try store.validateFiles()
             return OperationRecoveryInspection(records: page.records, refusedEntries: [], nextCursor: page.next,
                 unfinishedCount: unfinished, readiness: .available(catalogVersion: store.inspectedCatalogVersion),
-                legacyArchivesPresent: legacy)
+                legacyArchivesPresent: legacy, unfinishedCountIsComplete: loadsGlobalCount, currentAcknowledgements: current,
+                attentionRecords: attention?.records ?? [], nextAttentionCursor: attention?.next, retainedSelections: retained)
         } catch {
             if error is CancellationError { throw error }
             try cancellation.check()

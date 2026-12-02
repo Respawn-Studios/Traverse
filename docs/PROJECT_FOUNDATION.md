@@ -45,8 +45,12 @@ Cancellation ends owned work and releases readers, scopes and callbacks.
 Pane visits retain independent navigation and selection. App-scoped owners keep
 accepted transfers, history and connection lifetimes independent of a pane's UI.
 The shared window and theme layer is the place for changes that should apply to
-multiple tools. See [browser behavior](BROWSER_DESIGN.md) and
-[file operations](FILE_OPERATIONS.md).
+multiple tools. Use `NativeSidebarSplitView` for a collapsible sidebar with a
+divider. It owns tracking, release and restore motion, and system motion and
+transparency preferences. A sidebar that grows the window, such as Saved
+Servers, uses `SidebarCollapseAppearance` with the width actually revealed.
+Each controller keeps ownership of focus and its contents. See
+[browser behavior](BROWSER_DESIGN.md) and [file operations](FILE_OPERATIONS.md).
 
 ## Access and privacy
 

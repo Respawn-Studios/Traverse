@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import FileMemory
@@ -6,8 +7,17 @@ import Testing
     @Test func newCatalogIsOneBatchWithNoImportedAccess() async throws {
         let f = try MoveFixture(), ids = [UUID(), UUID()]
         let file = try writeImport(f, rows: [row(ids[0], "Orion", path: "/Generated/Example/not-an-access-request"), row(ids[1], "Orion")], locations: true)
+        let cloud = f.source.appendingPathComponent("cloUDSTOrage", isDirectory: true)
+        try FileManager().createDirectory(at: cloud, withIntermediateDirectories: false)
+        let cloudFile = cloud.appendingPathComponent(file.lastPathComponent)
+        try FileManager().copyItem(at: file, to: cloudFile)
         let session = NameImportSession(target: .newCatalog(directory: f.catalog))
-        let preview = try await session.preview(selectedFile: file)
+        await #expect(throws: NameImportFailure.unsupportedFile) { _ = try await session.preview(selectedFile: cloudFile) }
+        let preview = try await session.preview(selectedFile: file, probe: { phase in
+            if phase == .readOpened {
+                #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+            }
+        })
         #expect(preview.recordCount == 2 && preview.repeatedDescriptions == 1 && preview.discardedLocations == 1)
         #expect(!FileManager().fileExists(atPath: f.catalog.path))
         guard case .imported(let attempt) = await session.apply(preview) else { Issue.record("Whole new import did not succeed"); return }

@@ -140,8 +140,9 @@ enum AddressCompletionVerification {
         let primary = workspace.primaryBrowser
         var expectedRecords: Set<UUID> = [recordID]
         var newestLookupID = recordID
-        for scenario in ["sibling suspended", "review closed", "newer inspection", "lookup prefix", "lookup closed"] {
+        for scenario in ["sibling suspended", "review closed", "newer inspection", "exact lookup", "lookup closed"] {
             var entered = false
+            var selectedLookup: UUID?
             var continuation: CheckedContinuation<Void, Never>?
             primary.beforeRecoveryInspectionReturnsForVerification = {
                 entered = true
@@ -149,17 +150,15 @@ enum AddressCompletionVerification {
             }
             defer {
                 primary.beforeRecoveryInspectionReturnsForVerification = nil
-                primary.recoveryLookupPageSizeForVerification = nil
                 let pending = continuation; continuation = nil; pending?.resume()
             }
             if scenario == "review closed" { primary.showOperationRecovery(nil) }
-            else if scenario.hasPrefix("lookup") {
+            else if scenario.contains("lookup") {
                 // These controlled reviews are never ordered onto the screen.
                 // A fresh native window gives Close its real first transition.
                 primary.recoveryWindow?.close(); primary.recoveryWindow = nil
-                primary.recoveryLookupPageSizeForVerification = 1
-                primary.openOperationRecovery(recordID: scenario == "lookup prefix" ? newestLookupID : recordID,
-                                              presentingWindow: false)
+                primary.openOperationRecovery(recordID: scenario == "exact lookup" ? newestLookupID : recordID,
+                                              presentingWindow: false, onSelected: { selectedLookup = $0.id })
             }
             else { primary.inspectOperationRecovery() }
             guard let pending = primary.recoveryInspectionTask else {
@@ -199,16 +198,17 @@ enum AddressCompletionVerification {
             }
             let release = continuation; continuation = nil; release?.resume()
             await pending.value
-            if scenario == "lookup prefix" {
-                try UIVerification.require(Set(active.recoveryRecords.map(\.id)) == expectedRecords,
-                    "A specific-record lookup replaced previously loaded shared history with a partial prefix")
+            if scenario == "exact lookup" {
+                try UIVerification.require(selectedLookup == newestLookupID
+                    && Set(active.recoveryRecords.map(\.id)) == expectedRecords,
+                    "An exact lookup failed to select the requested job or replaced shared history")
                 try UIVerification.require(active.recoveryNextCursor == nil,
                     "A specific-record lookup reopened pagination for already loaded history")
             }
             if scenario == "lookup closed" {
                 await primary.recoveryInspectionTask?.value
-                try UIVerification.require(Set(active.recoveryRecords.map(\.id)) == expectedRecords,
-                    "Closing a specific-record lookup left the browser history stale")
+                try UIVerification.require(selectedLookup == nil && Set(active.recoveryRecords.map(\.id)) == expectedRecords,
+                    "Closing an exact lookup selected a stale record or left the browser history stale")
             }
         }
         try UIVerification.require(workspace.browsers.values.allSatisfy { $0.recoveryRecords.count == expectedRecords.count },

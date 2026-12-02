@@ -1,6 +1,6 @@
 import Foundation
 import ExplorerCore
-import LocalStorage
+@testable import LocalStorage
 import Testing
 
 private struct MonitorFixture {
@@ -103,6 +103,29 @@ private final class MonitorLease: Sendable {
     await observation.waitUntilStopped()
     #expect(!events.deliveredOnMain)
     #expect(events.errors.isEmpty)
+}
+
+@Test func homeTrashMonitorPinsAnOwnedDirectoryAndInvalidatesReplacement() async throws {
+    let fixture = try MonitorFixture()
+    defer { try? fixture.remove() }
+    let watched = fixture.root.appendingPathComponent("Generated Trash", isDirectory: true)
+    let retired = fixture.root.appendingPathComponent("Moved Trash", isDirectory: true)
+    let link = fixture.root.appendingPathComponent("Alias", isDirectory: true)
+    try FileManager().createDirectory(at: watched, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    try FileManager().createSymbolicLink(at: link, withDestinationURL: watched)
+    let monitor = DirectoryMonitor(), events = MonitorEvents()
+    let refused = monitor.observeNativeTrash(at: link) { _ in }
+    #expect(await refused.waitUntilStarted() == false)
+    await refused.waitUntilStopped()
+    let observation = monitor.observeNativeTrash(at: watched) { events.record($0) }
+    defer { observation.cancel() }
+    try #require(await observation.waitUntilStarted())
+    try Data().write(to: watched.appendingPathComponent("Generated.txt"), options: .withoutOverwriting)
+    try await events.waitForChange(after: 0)
+    try FileManager().moveItem(at: watched, to: retired)
+    try await events.waitForInvalidation()
+    await observation.waitUntilStopped()
+    #expect(events.invalidatedCount == 1 && events.errors.isEmpty)
 }
 
 @Test func monitorCancellationStopsCallbacksAndRetainsLeaseUntilWorkerCloses() async throws {

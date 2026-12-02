@@ -23,7 +23,9 @@ import StorageAnalysis
         }
         let fm = FileManager(), state = root.appendingPathComponent("State")
         try fm.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        for name in ["folder-views", "drive-protection", "profile-workspaces"] {
+        let payloadDirectory = ".operation-recovery-payloads"
+        let componentNames = ["folder-views", "drive-protection", "profile-workspaces", payloadDirectory]
+        for name in componentNames {
             let dir = state.appendingPathComponent(name)
             try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             try Data(repeating: 42, count: 2048).write(to: dir.appendingPathComponent("generated.json"), options: .withoutOverwriting)
@@ -38,7 +40,7 @@ import StorageAnalysis
         }
         let rootIdentity = try identity(state)
         var accumulator = StorageAnalysisAccumulator(rootIdentity: rootIdentity)
-        for name in ["folder-views", "drive-protection", "profile-workspaces"] {
+        for name in componentNames {
             let dir = state.appendingPathComponent(name)
             try require(accumulator.consume(.init(relativePath: Data(name.utf8), kind: .directory,
                                                    identity: .returned(try identity(dir)))) == .accepted, "Generated folder rejected")
@@ -61,6 +63,9 @@ import StorageAnalysis
         try require(rows.first { $0.title == "Saved launch profiles" }?.logical == FileSizeText.string(513), "Launch profile metadata missing")
         try require(rows.first { $0.title == "Operation history" }?.logical == "Not created"
             && !fm.fileExists(atPath: state.appendingPathComponent("operation-recovery").path), "Inventory created history")
+        let payloads = rows.first { $0.title == "Private Recovery staging and copies" }
+        try require(payloads?.logical == FileSizeText.string(2560) && payloads?.note.contains("retained Undo files") == true,
+            "The private payload directory was omitted or merged into the journal size")
         var empty = StorageAnalysisAccumulator(rootIdentity: rootIdentity)
         let unobserved = try AppStorageInventory.inspect(root: state, snapshot: empty.finish())
         try require(unobserved.first { $0.title == "Saved folder views" }?.logical == "Not observed", "Existing unobserved component became zero")
@@ -81,6 +86,12 @@ import StorageAnalysis
         let linkedWorkspace = try AppStorageInventory.inspect(root: state, snapshot: snapshot)
         try require(linkedWorkspace.first { $0.title == "Remembered profile workspaces" }?.logical == "Changed / unavailable", "Workspace symlink inherited totals")
         try fm.removeItem(at: workspaces)
+        let payloadLocation = state.appendingPathComponent(payloadDirectory)
+        try fm.moveItem(at: payloadLocation, to: root.appendingPathComponent("Retained Recovery payloads"))
+        try fm.createSymbolicLink(at: payloadLocation, withDestinationURL: moved)
+        let linkedPayloads = try AppStorageInventory.inspect(root: state, snapshot: snapshot)
+        try require(linkedPayloads.first { $0.title == "Private Recovery staging and copies" }?.logical == "Changed / unavailable",
+            "A replacement private stage inherited the old measurement")
         var absentSnapshot = StorageAnalysisAccumulator(rootIdentity: rootIdentity)
         let absent = try AppStorageInventory.inspect(root: state, snapshot: absentSnapshot.finish())
         try require(absent.first { $0.title == "Remembered profile workspaces" }?.logical == "Not created", "Missing workspaces were not distinguished from unobserved")
@@ -89,6 +100,7 @@ import StorageAnalysis
         let changedRoot = try AppStorageInventory.inspect(root: state, snapshot: snapshot)
         try require(changedRoot.count == 1 && changedRoot[0].logical == "Unavailable", "Replacement state root inherited old totals")
         return ["Saved profiles are shallow metadata; saved views/protection/profile workspaces include accepted lock and retained temporary bytes",
+                "Recovery's private staging subtotal is separate from journal size and rejects a replacement",
                 "Absent and existing-but-unobserved components stay distinct; inventory creates no history",
                 "Replaced folders and component symlinks cannot inherit accepted totals",
                 "A replaced state root refuses the entire earlier snapshot; no document or database is opened"]

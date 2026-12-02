@@ -3,8 +3,8 @@ import AppKit
 import Darwin
 import ExplorerCore
 import Foundation
+import LocalStorage
 import ObjectiveC
-import SwiftUI
 
 /// Same-process accessibility only. The bounded walk never requests another
 /// application's AX tree and never uses global input simulation.
@@ -52,7 +52,6 @@ import SwiftUI
         typealias Function = @convention(c) (AnyObject, Selector) -> CGRect
         return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector)
     }
-    // BEGIN native6 readiness
     static func isEnabled(_ title: String, in window: NSWindow) -> Bool {
         guard let object = named(title, in: window) else { return false }
         let selector = NSSelectorFromString("isAccessibilityEnabled")
@@ -63,12 +62,9 @@ import SwiftUI
         typealias Function = @convention(c) (AnyObject, Selector) -> ObjCBool
         return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector).boolValue
     }
-    // END native6 readiness
     static func press(_ title: String, in window: NSWindow) -> Bool {
-    // BEGIN native6 readiness
         guard window.isVisible, window.isKeyWindow, window.attachedSheet == nil,
               isEnabled(title, in: window) else { return false }
-    // END native6 readiness
         guard let object = named(title, in: window) else { return false }
         let selector = NSSelectorFromString("accessibilityPerformPress")
         guard let method = class_getInstanceMethod(type(of: object), selector), method_getNumberOfArguments(method) == 2 else { return false }
@@ -79,14 +75,6 @@ import SwiftUI
         return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector).boolValue
     }
 }
-
-
-#endif
-
-#if DEBUG
-import Darwin
-import ExplorerCore
-import LocalStorage
 
 private enum FolderCompositionFailure: Error { case stage(String) }
 @MainActor private final class FolderCompositionTerminationEvents { var count = 0 }
@@ -240,8 +228,8 @@ private actor FolderCompositionFakeSystem: FolderDefaultSystem {
               control.window === sheet, !control.isHidden, control.isEnabled else {
             throw FolderCompositionFailure.stage("owned-alert-button-affinity:" + title)
         }
-        // The qualified Native6 path for actual NSAlert controls. SwiftUI card
-        // presses still require their exact current AX press to return true.
+        // The confirmation is an NSAlert sheet. Settings card actions use
+        // the separate accessibility press on the current card.
         control.performClick(nil)
         try await wait("actual-consent-sheet-ended:" + title) { parent.attachedSheet == nil }
     }
@@ -328,7 +316,7 @@ private actor FolderCompositionFakeSystem: FolderDefaultSystem {
             try await press("Make Traverse Preview Default", in: windows[0]); try await respond("Make Traverse Preview Default", in: windows[0])
             try await wait("actual-pending-before-submission") { await system.held }
             try select(.appearance, in: windows[0])
-            // NativeToolPageHost still retains its outgoing General tree here.
+            // Changing the selected page revokes the permit before any view update.
             try need(service.presentationCountForQualification == 1, "synchronous-page-binding-revocation")
             await system.release(); try await wait("revoked-request-actual-drain") { !coordinator.isBusy }
             try need(await system.submissions == 0, "page-leave-refuses-native-entry")

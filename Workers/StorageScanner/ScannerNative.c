@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <string.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CFString.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -43,6 +45,43 @@ int b06_identity_at(int fd,const char *p,B06Identity *o) { struct stat s; if(fst
 int b06_bulk(int fd,void *b,size_t n) { struct attrlist a=attrs(); return getattrlistbulk(fd,&a,b,n,0); }
 int b06_metadata(int fd,const char *p,void *b,size_t n) { struct attrlist a=attrs(); return getattrlistat(fd,p,&a,b,n,FSOPT_NOFOLLOW|FSOPT_NOFOLLOW_ANY|FSOPT_RESOLVE_BENEATH); }
 void b06_sha256(const void *p,size_t n,uint8_t *o) { CC_SHA256(p,(CC_LONG)n,o); }
+
+static pthread_once_t filename_text_once = PTHREAD_ONCE_INIT;
+static struct {
+    CFStringRef (*create)(CFAllocatorRef, const UInt8 *, CFIndex, CFStringEncoding, Boolean);
+    CFRange (*find)(CFStringRef, CFStringRef, CFStringCompareFlags);
+    void (*release)(CFTypeRef);
+} filename_text;
+
+static void load_filename_text(void) {
+    // Only saved filename filters use CF. Keep the system image loaded for
+    // the lifetime of its strings, without linking it into every scan.
+    void *library = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                           RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+    if (!library) return;
+    filename_text.create = (typeof(filename_text.create))dlsym(library, "CFStringCreateWithBytes");
+    filename_text.find = (typeof(filename_text.find))dlsym(library, "CFStringFind");
+    filename_text.release = (typeof(filename_text.release))dlsym(library, "CFRelease");
+    if (!filename_text.create || !filename_text.find || !filename_text.release) {
+        memset(&filename_text, 0, sizeof(filename_text));
+        dlclose(library);
+    }
+}
+
+const void *b06_filename_text_create(const uint8_t *bytes, size_t length) {
+    if (length > PTRDIFF_MAX || pthread_once(&filename_text_once, load_filename_text) != 0 || !filename_text.create) {
+        return NULL;
+    }
+    return filename_text.create(NULL, bytes, (CFIndex)length, kCFStringEncodingUTF8, false);
+}
+
+int b06_filename_text_contains(const void *name, const void *query) {
+    return filename_text.find(name, query, kCFCompareCaseInsensitive | kCFCompareNonliteral).location != kCFNotFound;
+}
+
+void b06_filename_text_release(const void *value) {
+    filename_text.release(value);
+}
 
 /* Public F_GETPATH captures a namespace spelling, not confinement or authority. */
 int b06_root_path(int fd, char *output, size_t capacity) {

@@ -1,6 +1,7 @@
 import Darwin
 import ExplorerCore
 import Foundation
+@_spi(ArchiveProduction) import FileOperations
 
 public struct TARCompressedPreparationProgress: Sendable {
     public enum Phase: Sendable {
@@ -82,26 +83,28 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
 
     private let cacheDirectory: URL
     private let activity: FileActivityGate
+    private let allowsXZ: Bool
     private let beforeDecode: (@Sendable () throws -> Void)?
     private let lock = NSLock()
     private let worker = DispatchQueue(label: "Traverse.CompressedTAR.Preparation", qos: .utility)
     private let jobs = DispatchGroup()
     private var requests = [UUID: Request]()
     private var entries = [Entry]()
+    private enum CloseState: Equatable { case open, draining, closed(Bool) }
+    private var closeState = CloseState.open
     private var paused = false
-    private var closed = false
     private var storageUncertain = false
     private var hasStorage = false
     private var rootRetirementActivity: FileActivityGate.Lease?
     // Accessed only on the serial worker. Initial recovery runs once.
     private var storage: TARCompressedSpoolStorage?
 
-    public init(cacheDirectory: URL, activity: FileActivityGate) {
-        self.cacheDirectory = cacheDirectory; self.activity = activity; beforeDecode = nil
+    public init(cacheDirectory: URL, activity: FileActivityGate, allowsXZ: Bool = false) {
+        self.cacheDirectory = cacheDirectory; self.activity = activity; self.allowsXZ = allowsXZ; beforeDecode = nil
     }
     internal init(cacheDirectory: URL, activity: FileActivityGate,
                   beforeDecode: @escaping @Sendable () throws -> Void) {
-        self.cacheDirectory = cacheDirectory; self.activity = activity; self.beforeDecode = beforeDecode
+        self.cacheDirectory = cacheDirectory; self.activity = activity; self.beforeDecode = beforeDecode; allowsXZ = false
     }
 
     public var usage: TARCompressedPreparationUsage {
@@ -118,13 +121,14 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
     }
 
     internal func prepare(_ original: URL, excluding roots: [URL], publicQuarantineSource: Bool = false,
+                          verifying publication: ArchiveFilePublication? = nil,
                           retaining lifetime: (any Sendable)?,
                           progress: @escaping @Sendable (TARCompressedPreparationProgress) -> Void) async throws -> Prepared {
         let ticket = Ticket()
         let prepared = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Prepared, Error>) in
                 let accepted = lock.withLock { () -> Bool in
-                    guard !paused, !closed, !ticket.isCancelled, requests.count < 8 else { return false }
+                    guard !paused, closeState == .open, !ticket.isCancelled, requests.count < 8 else { return false }
                     requests[ticket.id] = .init(ticket: ticket, continuation: continuation,
                                                 progress: progress, lifetime: lifetime)
                     return true
@@ -138,12 +142,19 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
                         let admitted = try activity.begin(); defer { withExtendedLifetime(admitted) {} }
                         defer { withExtendedLifetime(lifetime) {} }
                         guard !ticket.isCancelled else { throw TARArchiveFailure.stopped }
-                        guard let codec = TARCompressedCodec.filename(original.lastPathComponent) else { throw TARArchiveFailure.unsupported }
+                        guard let codec = TARCompressedCodec.filename(original.lastPathComponent), codec != .xz || allowsXZ
+                        else { throw TARArchiveFailure.unsupported }
                         progress(.init(.checkingSource, 0))
                         let source = try PinnedLocalFileSource(original, excluding: roots)
                         guard source.observed.size >= 0,
                               UInt64(source.observed.size) <= TARCompressedDecoder.maximumBytes else { throw TARArchiveFailure.limited }
-                        guard codec.accepts(try source.read(0, min(4, Int(source.observed.size)), maximum: 4, check: {
+                        if let publication {
+                            try publication.verifyPackedSource(source) {
+                                guard !ticket.isCancelled else { throw TARArchiveFailure.stopped }
+                            }
+                        }
+                        let headerLimit = codec.headerByteLimit
+                        guard codec.accepts(try source.read(0, min(headerLimit, Int(source.observed.size)), maximum: headerLimit, check: {
                             guard !ticket.isCancelled else { throw TARArchiveFailure.stopped }
                         })) else { throw TARArchiveFailure.malformed }
                         let security = try TARCompressedOriginalProof.Security.observe(source,
@@ -169,7 +180,7 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
         var toRetire = [Entry]()
         try lock.withLock {
             if paused { return }
-            guard !closed else { throw TARArchiveFailure.closed }
+            if case .closed = closeState { throw TARArchiveFailure.closed }
             var admitted = [ObjectIdentifier: FileActivityGate.Lease]()
             for entry in entries where entry.retirementActivity == nil {
                 do { admitted[ObjectIdentifier(entry)] = try activity.begin() }
@@ -201,10 +212,13 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
     }
 
     public func resumeAfterQuiescence() {
-        lock.withLock {
-            if !closed { paused = false }
+        let mayRetryCloses = lock.withLock {
+            guard closeState != .draining else { return false }
+            if closeState == .open { paused = false }
             rootRetirementActivity = nil
+            return true
         }
+        guard mayRetryCloses else { return }
         retryPendingCloses()
         let retiring = lock.withLock { entries.filter { $0.retiring && !$0.working && $0.activeLeases == 0 } }
         retiring.forEach { scheduleRetirement($0) }
@@ -246,9 +260,25 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
     }
 
     public func closeAndDrain() async -> Bool {
-        do { try prepareForQuiescence() } catch { return false }
-        lock.withLock { closed = true }
-        return await drain()
+        let before = lock.withLock {
+            let before = closeState
+            if before == .open { closeState = .draining }
+            return before
+        }
+        if case .closed(let drained) = before { return drained }
+        guard before == .open else { return false }
+        let drained: Bool
+        do {
+            try prepareForQuiescence()
+            drained = await drain()
+        } catch { drained = false }
+        lock.withLock {
+            // A known held lease can retire after Quit is deferred. An
+            // uncertain descriptor or cache keeps the pool closed to new work.
+            let terminal = drained || storageUncertain || entries.contains(where: \.uncertain)
+            closeState = terminal ? .closed(drained) : .open
+        }
+        return drained
     }
 
     private func enqueueProbe(_ body: @escaping @Sendable () -> Void) {
@@ -283,7 +313,7 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
         var failure: Error?
         lock.withLock {
             guard let request = requests[id] else { return }
-            guard !paused, !closed, !request.ticket.isCancelled else { failure = TARArchiveFailure.stopped; return }
+            guard !paused, closeState == .open, !request.ticket.isCancelled else { failure = TARArchiveFailure.stopped; return }
             if let entry = entries.first(where: { $0.proof == proof }) {
                 guard !entry.retiring && !entry.uncertain else { failure = TARArchiveFailure.busy; return }
                 entry.waiters.insert(id)
@@ -374,7 +404,7 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
             for id in ids {
                 guard let request = requests.removeValue(forKey: id) else { continue }
                 let output: Result<Prepared, Error>
-                if paused || entry.retiring || request.ticket.isCancelled {
+                if paused || closeState != .open || entry.retiring || request.ticket.isCancelled {
                     output = .failure(TARArchiveFailure.stopped)
                 } else {
                     switch result {
@@ -482,6 +512,7 @@ public final class TARCompressedPreparationPool: @unchecked Sendable {
 
     private static func failure(_ error: Error) -> Error {
         if let failure = error as? TARArchiveFailure { return failure }
+        if (error as? FileOperationFailure) == .sourceChanged { return TARArchiveFailure.changed }
         if let failure = error as? ZIPArchiveFailure {
             switch failure {
             case .changed: return TARArchiveFailure.changed

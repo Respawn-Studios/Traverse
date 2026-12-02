@@ -3,6 +3,11 @@ import Combine
 import ExplorerCore
 import LocalStorage
 
+struct ArchiveFolderRefresh {
+    let path: [String]
+    let state: ArchiveBrowseState
+}
+
 enum ArchiveBrowsingGuidance {
     static var navigationHint: String {
         ArchiveExtractionActivation.available
@@ -13,6 +18,13 @@ enum ArchiveBrowsingGuidance {
         ArchiveExtractionActivation.available
             ? "Browse recorded names and sizes. Extract a selection to make a local copy."
             : "Browse names and sizes, or preview a supported file. Extraction is unavailable in this version."
+    }
+    static func pageText(offset: Int, count: Int, total: Int, matching: Bool = false) -> String {
+        switch total {
+        case 0: matching ? "No matching names" : "No items"
+        case 1: matching ? "1 matching name" : "1 item"
+        default: "\((offset + 1).formatted())–\((offset + count).formatted()) of \(total.formatted()) \(matching ? "matching names" : "items")"
+        }
     }
 }
 
@@ -100,6 +112,17 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         return format != .zip || !(ZIPOriginalUpdateFeature.available || ZIPTextEditorFeature.available
             || ZIPMemberRenameFeature.available)
     }
+    private var offersRenameInXZCopy: Bool { format == .tar && TARXZCreationFeature.offersRenameInCopy(source) }
+    private var offersEditInXZCopy: Bool { format == .tar && TARXZCreationFeature.offersTextCopy(source) }
+    private var offersRemovalInXZCopy: Bool { format == .tar && TARXZCreationFeature.offersRemovalInCopy(source) }
+    private var formatName: String {
+        format == .tar ? ArchiveActionNames.formatName(for: source) : format.rawValue.uppercased()
+    }
+    var archiveCaption: String {
+        if offersEditInXZCopy { return formatName + " · Copy actions" }
+        if offersRenameInXZCopy { return formatName + " · Rename in Copy" }
+        return formatName + (isReadOnly ? " · Read-only" : " Archive")
+    }
     let view = NSView()
     private(set) weak var browser: BrowserViewController?
     private(set) var isClosed = false
@@ -125,7 +148,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
     private let caption = NSTextField(labelWithString: "")
     private let actions = NSPopUpButton(frame: .zero, pullsDown: true)
     private let extractButton = NSButton(title: "Extract…", target: nil, action: nil)
-    private let progress = NSProgressIndicator()
+    private let progress = NativeActivityIndicator()
     private let range = NSTextField(labelWithString: "")
     private let notice = NSTextField(wrappingLabelWithString: "Opening archive…")
     private let previous = NSButton(title: "Previous", target: nil, action: nil)
@@ -198,14 +221,61 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         case nil: return nil
         }
     }
+    private var canCheckContents: Bool {
+        guard isPresented else { return false }
+        return switch model {
+        case .zip(let archive, _): archive.canCheckContents
+        case .tar(let archive, _): archive.canCheckContents
+        case nil: false
+        }
+    }
+
+    func updateFooter(in browser: BrowserViewController) {
+        guard isPresented else { browser.showStatusContext(""); return }
+        switch model {
+        case .zip(let archive, _) where archive.isChecking:
+            let progress = archive.contentProgress.map {
+                BrowserViewController.StatusContextProgress(completed: $0.completedEntries, total: $0.totalEntries)
+            }
+            let message = progress.map { "ZIP · Checking \($0.completed.formatted()) of \($0.total.formatted()) items" }
+                ?? "ZIP · Checking contents…"
+            browser.showStatusContext(message, progress: progress)
+            return
+        case .tar(let archive, _) where archive.isCheckingContents:
+            browser.showStatusContext("\(formatName) · Checking readability…")
+            return
+        default: break
+        }
+        let action = canCheckContents
+            ? browser.currentStatusAction(title: "Check Archive", description: "Check the entire \(formatName) archive") { [weak self] current in
+                guard let self, current.currentArchive === self else { return }
+                checkContents()
+            } : nil
+        if let member = selectedMemberObservation {
+            browser.showStatusContext(member.statusSummary, action: action)
+        } else if current {
+            let message = switch model {
+            case .zip(let archive, _):
+                archive.contentReport.map { report in
+                    let files = report.files == 1 ? "file" : "files"
+                    return "\(report.files.formatted()) \(files) passed content checks"
+                } ?? (action == nil ? "" : "CRC and length checks available")
+            case .tar(let archive, _):
+                archive.checkedContentSummary ?? (action == nil ? "" : "Readability check · No per-file checksums")
+            case nil: ""
+            }
+            browser.showStatusContext(message, action: action)
+        } else {
+            browser.showStatusContext("")
+        }
+    }
     var canOpen: Bool {
         guard current, selectedCount == 1 else { return false }
         switch model {
         case .zip(let m, _):
             return !m.isLoading && !m.isPaging && !m.isQueryPending && !m.isChecking && !m.isPreparingSelection
                 && (m.visibleItems.contains { m.selection.contains($0.id) && $0.folder != nil } || m.canPreviewSelected)
-        case .tar(let m, _): return !m.busy && !m.isPreparingPreview
-            && (m.items.contains { m.selection.contains($0.id) && $0.folder != nil } || m.canPreviewSelected)
+        case .tar(let m, _): return m.canOpenSelectedMember
         case nil: return false
         }
     }
@@ -219,6 +289,31 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         case nil: false
         }
     }
+
+    var selectedTextForPaneComparison: ArchiveTextComparisonMember? {
+        guard isPresented else { return nil }
+        switch model {
+        case .zip(let archive, _): return archive.selectedTextForPaneComparison
+        case .tar(let archive, _): return archive.selectedTextForPaneComparison
+        case nil: return nil
+        }
+    }
+
+    var folderForListingComparison: ArchiveLocation? {
+        guard isPresented, current, !busy, query.isEmpty, !presentingPreparation,
+              !ApplicationFileActivity.gate.isClosed else { return nil }
+        return visit
+    }
+
+    var listingForPaneComparison: ArchiveFolderListing? {
+        guard let location = folderForListingComparison else { return nil }
+        switch model {
+        case .zip(let archive, _): return archive.listingForPaneComparison(location)
+        case .tar(let archive, _): return archive.listingForPaneComparison(location)
+        case nil: return nil
+        }
+    }
+
     func compareSelectedText(relativeTo parent: NSWindow?) {
         guard isPresented else { return }
         switch model {
@@ -231,14 +326,22 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         return switch model { case .zip(let m, _): m.canExtractWhole; case .tar(let m, _): m.canExtract; case nil: false }
     }
     var canExtractSelected: Bool {
-        if ArchiveExtractionActivation.limitsToSingleZIPFile {
-            if case .zip(let model, _) = model { return model.canExtractSelected }
-            return false
+        canExtractSelected(presentation: .extract)
+    }
+    var canExtractBesideArchive: Bool { isPresented && canExtractSelected(presentation: .direct) }
+    private func canExtractSelected(presentation: ArchiveExtractionModel.Presentation) -> Bool {
+        return switch model {
+        case .zip(let archive, _): archive.canExtractSelection(archive.selection, presentation: presentation)
+        case .tar(let archive, _): archive.canExtractSelected(presentation: presentation)
+        case nil: false
         }
-        return switch model { case .zip(let m, _): m.canExtractSelected; case .tar(let m, _): m.canExtract && m.selectedSupported; case nil: false }
+    }
+    var canRenameSelection: Bool {
+        if case .tar(let model, _) = model { return model.canModifySelectedMembers }
+        return canRenameInCopy
     }
     var canRenameInCopy: Bool {
-        if case .tar(let model, _) = model { return model.canModifySelectedMembers }
+        if case .tar(let model, _) = model { return model.canRenameSelectedMemberInCopy }
         if case .zip(let model, _) = model { return model.canRenameMemberInCopy }
         return false
     }
@@ -336,15 +439,16 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
     }
     var canRemoveFromCopy: Bool {
         if case .zip(let model, _) = model { return model.canRemoveMembersInCopy }
-        if case .tar(let model, _) = model { return model.canModifySelectedMembers }
+        if case .tar(let model, _) = model { return model.canRemoveSelectedMembersInCopy }
         return false
     }
+    var canRemoveOriginal: Bool { allowsOriginalMutation && canRemoveFromCopy }
     func removeSelectionFromCopy() {
         guard isPresented else { return }
         switch model { case .zip(let m, _): m.removeMembersInCopy(m.selection); case .tar(let m, _): m.reviewMutation(.remove, updateOriginal: false); case nil: break }
     }
     func removeSelection() {
-        guard isPresented else { return }
+        guard isPresented, canRemoveOriginal else { return }
         switch model {
         case .zip(let m, _) where ZIPOriginalUpdateFeature.available: m.removeMembersInCopy(m.selection, updateOriginal: true)
         case .tar(let m, _): m.reviewMutation(.remove)
@@ -394,7 +498,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
     }
 
     private func buildView() {
-        caption.stringValue = format.rawValue.uppercased() + (isReadOnly ? " · Read-only" : " Archive")
+        caption.stringValue = archiveCaption
         InterfaceMetrics.setFont(caption, base: .systemFont(ofSize: 12, weight: .medium))
         caption.textColor = .secondaryLabelColor
         caption.lineBreakMode = .byTruncatingTail
@@ -402,15 +506,25 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         caption.toolTip = ArchiveBrowsingGuidance.contentHelp
         extractButton.target = self; extractButton.action = #selector(extractPrimary(_:)); extractButton.controlSize = .small
         actions.addItem(withTitle: "More")
-        for (title, action) in [("Extract Selected…", #selector(extractSelected(_:))),
+        for (title, action) in [(ArchiveActionNames.quickMemberExtraction, #selector(extractBesideArchive(_:))),
+            ("Extract Selected…", #selector(extractSelected(_:))),
             ("Extract All…", #selector(extractAll(_:)))] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self; actions.menu?.addItem(item)
         }
-        if format == .zip, ArchiveContentCheckActivation.available {
-            let item = NSMenuItem(title: "Test ZIP Contents", action: #selector(testZIPContents(_:)), keyEquivalent: "")
+        if ArchiveContentCheckActivation.available {
+            let title = format == .zip ? "Test ZIP Contents" : ArchiveActionNames.tarContentCheck
+            let item = NSMenuItem(title: title, action: #selector(testArchiveContents(_:)), keyEquivalent: "")
             item.target = self
-            item.toolTip = "Read and check ZIP checksums without extracting or changing files. This checks corruption, not malware or authenticity."
+            item.toolTip = format == .zip ? "Read and check ZIP checksums without extracting or changing files. This checks corruption, not malware or authenticity."
+                : ArchiveActionNames.tarContentCheckHelp
+            actions.menu?.addItem(item)
+        }
+        if ArchiveContentCheckActivation.available, format == .zip {
+            let item = NSMenuItem(title: ArchiveActionNames.selectedZIPContentCheck,
+                action: #selector(testSelectedZIPContents(_:)), keyEquivalent: "")
+            item.target = self
+            item.toolTip = "Verify stored CRC and length for the selected ZIP files and folders."
             actions.menu?.addItem(item)
         }
         actions.menu?.addItem(.separator())
@@ -427,8 +541,9 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
                                 ("Compare Text Files…", #selector(compareText(_:)))] {
             let item=NSMenuItem(title:title,action:action,keyEquivalent:"");item.target=self;actions.menu?.addItem(item)
         }
-        if format == .zip && ZIPTextEditorFeature.available || format == .tar && allowsOriginalMutation {
-            let item = NSMenuItem(title: "Edit in Traverse", action: #selector(editText(_:)), keyEquivalent: "")
+        if format == .zip && ZIPTextEditorFeature.available || format == .tar && (allowsOriginalMutation || offersEditInXZCopy) {
+            let title = offersEditInXZCopy ? ArchiveActionNames.editTextInXZCopy : "Edit in Traverse"
+            let item = NSMenuItem(title: title, action: #selector(editText(_:)), keyEquivalent: "")
             item.target = self; actions.menu?.addItem(item)
         }
         actions.controlSize = .small; actions.setAccessibilityLabel("Archive actions")
@@ -448,16 +563,22 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
                 item.target = self; actions.menu?.addItem(item)
             }
         }
-        if format == .zip && ZIPMemberRenameFeature.available || format == .tar && allowsOriginalMutation {
-            let item = NSMenuItem(title: "Rename in \(format.rawValue.uppercased()) Copy…", action: #selector(renameInCopy(_:)), keyEquivalent: "")
+        if format == .zip && ZIPMemberRenameFeature.available || format == .tar && (allowsOriginalMutation || offersRenameInXZCopy) {
+            let label = offersRenameInXZCopy ? formatName : format.rawValue.uppercased()
+            let item = NSMenuItem(title: "Rename in \(label) Copy…", action: #selector(renameInCopy(_:)), keyEquivalent: "")
             item.target = self; actions.menu?.addItem(item)
         }
-        if format == .zip && ZIPMemberRemovalFeature.available || format == .tar && allowsOriginalMutation {
-            let item = NSMenuItem(title: "Remove from \(format.rawValue.uppercased()) Copy…", action: #selector(removeFromCopy(_:)), keyEquivalent: "")
+        if format == .zip && ZIPMemberRemovalFeature.available || format == .tar && (allowsOriginalMutation || offersRemovalInXZCopy) {
+            let label = offersRemovalInXZCopy ? ArchiveActionNames.removeFromXZCopy : "Remove from \(format.rawValue.uppercased()) Copy…"
+            let item = NSMenuItem(title: label, action: #selector(removeFromCopy(_:)), keyEquivalent: "")
             item.target = self; actions.menu?.addItem(item)
         }
         if format == .zip && ZIPMemberAdditionFeature.available || format == .tar && allowsOriginalMutation {
             let item = NSMenuItem(title: "Add to \(format.rawValue.uppercased()) Copy…", action: #selector(addToCopy(_:)), keyEquivalent: "")
+            item.target = self; actions.menu?.addItem(item)
+        }
+        if format == .tar && TARXZCreationFeature.offersAdditionInCopy(source) {
+            let item = NSMenuItem(title: ArchiveActionNames.addFileToXZCopy, action: #selector(addFileToXZCopy(_:)), keyEquivalent: "")
             item.target = self; actions.menu?.addItem(item)
         }
         progress.style = .spinning; progress.controlSize = .small; progress.isDisplayedWhenStopped = false
@@ -499,7 +620,6 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         self.browser = browser; visit = location; desiredState = state; presentation = UUID(); restoresScroll = true
         if let model { present(model); ArchiveTabCatalogPool.shared.touch(self); return }
         guard opening == nil else { return }
-        progress.startAnimation(nil)
         opening = Task { [self] in
             defer { opening = nil; render() }
             guard await ArchiveTabCatalogPool.shared.admit(self), !isClosed, !Task.isCancelled,
@@ -511,6 +631,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
             installModel(browser: browser)
             if let model { present(model) }
         }
+        updateProgressFeedback()
     }
 
     func prepareForExplicitUserOpen(_ location: ArchiveLocation) {
@@ -596,7 +717,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
             m.embeddedUp = { [weak self] in self?.browser?.goUp(nil) }
             m.embeddedIsPresented = { [weak self] in self?.isPresented == true }
             model = .tar(m, rows); pin(rows, inside: body)
-            let preparation = InterfaceHostingView(content: CompressedArchivePreparationView(model: m))
+            let preparation = InterfaceHostingView(content: CompressedArchivePreparationView(model: m, showsInlineActivity: false))
             preparation.sizingOptions = []; preparation.isHidden = true
             preparationView = preparation; pin(preparation, inside: body)
             rows.table.commandValidation = { [weak self] in self?.browser?.fileResponderCommandEnabled($0) == true }
@@ -692,9 +813,11 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
     func render() {
         guard let browser, !isClosed else { return }
         let glass = browser.settings.navigationStyle == .glass && browser.settings.glassFileContent
-        let offset: Int, total: Int, count: Int, hasNext: Bool
+        let offset: Int, total: Int, count: Int, hasNext: Bool, matching: Bool
+        let publicationHelp: String?
         switch model {
         case .zip(let m, let rows):
+            publicationHelp = nil
             rows.table.behavior = browser.settings.behavior
             rows.configure(glass: glass, motion: browser.settings.motion, order: ArchiveOrderingActivation.available ? m.ordering : nil)
             rows.setExternalExportsReady(m.externalExportReady)
@@ -702,11 +825,13 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
             // visit is queried. It must not paint that page before the fade.
             rows.observe(m.viewIsCurrent ? m.visibleItems : [], selection: m.viewIsCurrent ? m.selection : [], showsLocation: m.isSearchResults)
             offset = m.visibleOffset; total = m.visibleTotal; count = m.visibleItems.count; hasNext = m.hasNextPage
+            matching = !m.filter.allSatisfy(\.isWhitespace)
             notice.stringValue = m.notice.isEmpty ? ArchiveBrowsingGuidance.navigationHint : m.notice
             if m.isChecking, let update = m.contentProgress {
                 notice.stringValue = "Checking \(update.completedEntries.formatted()) of \(update.totalEntries.formatted()) items…"
             }
         case .tar(let m, let rows):
+            publicationHelp = m.publicationUnavailableHelp
             let showsPreparation = m.showsCompressedPreparation
             let newlyShowingPreparation = showsPreparation && preparationView?.isHidden == true
             let newlyShowingRows = !showsPreparation && preparationView?.isHidden == false
@@ -714,24 +839,30 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
             rows.isHidden = showsPreparation
             if newlyShowingPreparation, let preparationView { ToolContentMotion.reveal(preparationView) }
             if newlyShowingRows { ToolContentMotion.reveal(rows.fileScrollView.contentView) }
-            caption.stringValue = m.formatName
-                + (m.allowsTextEditing ? " · Editing" : " · Read-only")
-            caption.toolTip = m.compressedSizeDescription.map { $0 + "\nArchive is the original compressed size. Prepared TAR includes headers and padding. Files is the sum of recorded member sizes." }
+            caption.stringValue = m.allowsTextEditing ? m.formatName + " · Editing" : archiveCaption
+            caption.toolTip = publicationHelp ?? m.compressedSizeDescription.map { $0 + "\nArchive is the original compressed size. Prepared TAR includes headers and padding. Files is the sum of recorded member sizes." }
                 ?? ArchiveBrowsingGuidance.contentHelp
             rows.update(m, settings: browser.settings, glassOverride: glass, showsOnlyCurrent: true)
             offset = m.offset; total = m.total; count = m.items.count; hasNext = m.hasNext
-            notice.stringValue = m.notice.isEmpty ? ArchiveBrowsingGuidance.navigationHint : m.notice
+            matching = !m.query.allSatisfy(\.isWhitespace)
+            notice.stringValue = showsPreparation ? "" : (m.notice.isEmpty ? publicationHelp ?? ArchiveBrowsingGuidance.navigationHint : m.notice)
         case nil:
-            offset = 0; total = 0; count = 0; hasNext = false
+            publicationHelp = nil
+            offset = 0; total = 0; count = 0; hasNext = false; matching = false
         }
         if let addressNotice { notice.stringValue = addressNotice }
-        if busy { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
-        range.stringValue = current ? "\(total == 0 ? 0 : offset + 1)–\(offset + count) of \(total.formatted()) items" : ""
+        updateProgressFeedback()
+        range.stringValue = current ? ArchiveBrowsingGuidance.pageText(offset: offset, count: count, total: total, matching: matching) : ""
         previous.isEnabled = current && !busy && offset > 0; next.isEnabled = current && !busy && hasNext
         extractButton.isEnabled = selectedCount > 0 ? canExtractSelected : canExtract
-        extractButton.toolTip = ArchiveExtractionActivation.available
-            ? (selectedCount > 0 ? "Review extraction of \(selectedCount) selected items" : "Review extraction of the entire archive")
-            : "Extraction is unavailable in this version. You can still browse and preview files."
+        let extractionHelp = switch selectedCount {
+        case 0: "Review extraction of the entire archive"
+        case 1: "Review extraction of the selected item"
+        default: "Review extraction of \(selectedCount.formatted()) selected items"
+        }
+        extractButton.toolTip = publicationHelp ?? (ArchiveExtractionActivation.available
+            ? extractionHelp
+            : "Extraction is unavailable in this version. You can still browse and preview files.")
         if restoresScroll, current, !busy, let scroll {
             restoresScroll = false; scroll.layoutSubtreeIfNeeded()
             let clip = scroll.contentView
@@ -740,6 +871,12 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
             captureScroll()
         }
     }
+
+    private func updateProgressFeedback() {
+        progress.show(!isClosed && isPresented && busy, delayingFor: presentation)
+    }
+
+    func hideActivityFeedback() { progress.show(false) }
 
     func refresh() {
         guard !isClosed else { return }
@@ -762,6 +899,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
     func closeAndDrain() async {
         if let closing { await closing.value; return }
         isClosed = true; stop()
+        updateProgressFeedback()
         let task = Task { [self] in
             if let opening { await opening.value }
             if let addressWork { await addressWork.value }
@@ -773,6 +911,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
                 rows.onNewFolder = nil; rows.canNewFolder = nil
                 rows.onGroup = nil; rows.canGroup = nil
                 rows.onNewFile = nil; rows.onCut = nil; rows.onCopyMembers = nil; rows.canCaptureClipboard = nil
+                rows.onCheckContents = nil; rows.canCheckContents = nil
                 rows.onPaste = nil; rows.canPaste = nil
                 rows.isCut = nil
                 rows.table.onCut = nil; rows.table.onCopy = nil; rows.table.onPaste = nil
@@ -804,7 +943,16 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         guard isPresented, case .tar(let model, _) = model else { return }
         model.prepareCompressed()
     }
-    @objc private func extractSelected(_ sender: Any?) { switch model { case .zip(let m, _): m.reviewExtraction(m.selection); case .tar(let m, _): m.extract(selected: true); case nil: break } }
+    @objc func extractBesideArchive(_ sender: Any?) { extractMembers(.direct) }
+    @objc private func extractSelected(_ sender: Any?) { extractMembers(.extract) }
+    private func extractMembers(_ presentation: ArchiveExtractionModel.Presentation) {
+        guard isPresented else { return }
+        switch model {
+        case .zip(let archive, _): archive.reviewExtraction(archive.selection, presentation: presentation)
+        case .tar(let archive, _): archive.extract(selected: true, presentation: presentation)
+        case nil: break
+        }
+    }
     @objc private func extractAll(_ sender: Any?) { switch model { case .zip(let m, _): m.extract(); case .tar(let m, _): m.extract(selected: false); case nil: break } }
     func previewSelection() {
         guard isPresented else { return }
@@ -814,13 +962,27 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
     @objc private func compareText(_ sender: Any?) { compareSelectedText(relativeTo: view.window) }
     @objc private func editText(_ sender: Any?) {
         guard isPresented else { return }
-        switch model { case .zip(let m, _): m.editSelectedText(); case .tar(let m, _): m.editSelectedText(); case nil: break }
+        switch model {
+        case .zip(let m, _): m.editSelectedText()
+        case .tar(let m, _): m.editSelectedText(inCopy: offersEditInXZCopy)
+        case nil: break
+        }
     }
     @objc private func previewHex(_ sender:Any?) {switch model{case .zip(let m,_):m.previewSelectedAsBytes();case .tar(let m,_):m.previewSelectedAsBytes();case nil:break}}
     @objc private func refreshArchive(_ sender: Any?) { refresh() }
-    @objc private func testZIPContents(_ sender: Any?) {
+    @objc private func testArchiveContents(_ sender: Any?) { checkContents() }
+
+    func checkContents() {
+        guard canCheckContents else { return }
+        switch model {
+        case .zip(let model, _): model.checkContents()
+        case .tar(let model, _): model.checkContents()
+        case nil: break
+        }
+    }
+    @objc private func testSelectedZIPContents(_ sender: Any?) {
         guard isPresented, case .zip(let model, _) = model else { return }
-        model.checkContents()
+        model.checkSelectedContents(model.selection)
     }
     @objc private func renameInCopy(_ sender: Any?) { renameSelectionInCopy() }
     @objc private func createZIPFolder(_ sender: Any?) { createFolder() }
@@ -837,6 +999,9 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         if case .zip(let model, _) = model { model.addMembersInCopy() }
         if case .tar(let model, _) = model { model.reviewMutation(.add, updateOriginal: false) }
     }
+    @objc private func addFileToXZCopy(_ sender: Any?) {
+        if isPresented, case .tar(let model, _) = model { model.reviewFileAdditionToXZCopy() }
+    }
     @objc private func stopArchive(_ sender: Any?) { stop() }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         guard !isClosed, browser?.isBrowserSuspended == false else { return false }
@@ -851,21 +1016,29 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         case #selector(createZIPFolder(_:)): canCreateFolder
         case #selector(groupZIPSelection(_:)): canGroupSelection
         case #selector(createZIPFile(_:)): canCreateFile
+        case #selector(extractBesideArchive(_:)): canExtractBesideArchive
         case #selector(extractSelected(_:)): canExtractSelected
         case #selector(extractAll(_:)): canExtract
         case #selector(renameInCopy(_:)): canRenameInCopy
         case #selector(renameOriginal(_:)): allowsOriginalMutation && canRenameInCopy
-        case #selector(removeOriginal(_:)): allowsOriginalMutation && canRemoveFromCopy
+        case #selector(removeOriginal(_:)): canRemoveOriginal
         case #selector(addOriginal(_:)): canAddCopiedFiles
         case #selector(removeFromCopy(_:)): canRemoveFromCopy
         case #selector(addToCopy(_:)): canAddCopiedFiles
+        case #selector(addFileToXZCopy(_:)):
+            if isPresented, case .tar(let model, _) = model { model.canAddFileToXZCopy } else { false }
         case #selector(previewText(_:)), #selector(previewHex(_:)): canPreview
         case #selector(compareText(_:)): canCompareSelectedText
         case #selector(editText(_:)):
-            switch model { case .zip(let m, _): m.canEditSelectedText; case .tar(let m, _): m.canEditSelectedText; case nil: false }
+            switch model {
+            case .zip(let m, _): m.canEditSelectedText
+            case .tar(let m, _): offersEditInXZCopy ? m.canEditSelectedTextInCopy : m.canEditSelectedText
+            case nil: false
+            }
         case #selector(refreshArchive(_:)): true
-        case #selector(testZIPContents(_:)):
-            if case .zip(let model, _) = model { isPresented && model.canCheckContents } else { false }
+        case #selector(testArchiveContents(_:)): canCheckContents
+        case #selector(testSelectedZIPContents(_:)):
+            if isPresented, case .zip(let model, _) = model { model.canCheckSelection(model.selection) } else { false }
         case #selector(prepareCompressedArchive(_:)):
             if case .tar(let model, _) = model { model.canPrepareCompressed } else { false }
         case #selector(stopArchive(_:)): busy
@@ -873,6 +1046,7 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         }
     }
     #if DEBUG
+    var showsProgressForVerification: Bool { progress.showsActivityForVerification }
     var hasRenderedCurrentRowsForVerification: Bool {
         switch model {
         case .zip(let model, let rows): model.viewIsCurrent && rows.rowIDsForVerification == model.visibleItems.map(\.id)

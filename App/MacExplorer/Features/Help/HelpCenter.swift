@@ -18,6 +18,14 @@ enum TraverseHelpPage: String, CaseIterable, Identifiable {
     }
 }
 
+extension TraverseReleaseNote {
+    func isVisible(in edition: ProductCapabilities.Edition, version: String?, build: Int?) -> Bool {
+        if state == .published || edition == .development { return true }
+        guard state == .preview, edition == .preview || edition == .privateBeta else { return false }
+        return self.version == version && self.build == build
+    }
+}
+
 @MainActor final class DiagnosticHistoryModel: ObservableObject {
     @Published var events: [DiagnosticEvent] = []
     @Published var selected: UUID?
@@ -311,23 +319,35 @@ private struct TraverseHelpView: View {
         #endif
     }
     private var releaseNotes: some View {
-        ScrollView {
+        let edition = AppFeatureAvailability.policy.edition
+        let notes = TraverseReleaseNotes.all.filter {
+            $0.isVisible(in: edition, version: bundleVersion, build: bundleBuild.flatMap(Int.init))
+        }
+        let installed = notes.first {
+            $0.era == .current && $0.version == bundleVersion && $0.build == bundleBuild.flatMap(Int.init)
+        }
+        let featured = installed ?? notes.first { $0.era == .current }
+        let recent = notes.filter { $0.era == .current && $0.id != featured?.id }
+        let early = notes.filter { $0.era == .beforePublicLaunch }
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 24) {
-                Text("Changes, fixes and improvements, version by version.")
-                    .interfaceFont(.callout).foregroundStyle(.secondary)
-                ForEach(TraverseReleaseNotes.all) { release in
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack {
-                            Text("\(release.version) (\(release.build))").interfaceFont(.headline)
-                            if release.state != .published { Text(release.state == .preview ? "Beta" : "In development").interfaceFont(.caption.bold()).padding(.horizontal, 7).padding(.vertical, 3).background(Color.accentColor.opacity(0.12), in: Capsule()) }
-                            Spacer(); Text(release.date).interfaceFont(.caption).foregroundStyle(.secondary)
+                if let featured { ReleaseNoteArticle(release: featured, edition: edition) }
+                if !recent.isEmpty {
+                    DisclosureGroup("Release history") {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(recent) { ReleaseNoteArticle(release: $0, edition: edition) }
                         }
-                        Text(release.title).interfaceFont(.title3.weight(.semibold))
-                        Text(release.summary).foregroundStyle(.secondary)
-                        ForEach(release.changes, id: \.self) { change in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) { Text("•").foregroundStyle(.secondary); Text(change).fixedSize(horizontal: false, vertical: true) }
+                        .padding(.top, 12)
+                    }
+                }
+                if !early.isEmpty {
+                    DisclosureGroup("Before the public launch") {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            Text("Early testing builds used separate version numbering. The first public release was Traverse 0.1.0 (93).")
+                                .foregroundStyle(.secondary)
+                            ForEach(early) { ReleaseNoteArticle(release: $0, edition: edition) }
                         }
-                        Divider().padding(.top, 9)
+                        .padding(.top, 12)
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -367,7 +387,11 @@ private struct TraverseHelpView: View {
                             Text("[\(event.level.rawValue.uppercased())] \(event.action.rawValue).\(event.phase.rawValue)")
                                 .interfaceFont(.system(.caption, design: .monospaced)).fontWeight(.medium)
                             Spacer()
-                            if let error = event.error { Text(error.symbol ?? "\(error.domain.rawValue):\(error.code)").interfaceFont(.caption.monospaced()).foregroundStyle(event.level == .error ? .red : .secondary) }
+                            if let error = event.error {
+                                Text(error.symbol ?? "\(error.domain.rawValue):\(error.code)")
+                                    .interfaceFont(.caption.monospaced())
+                                    .foregroundStyle(event.level == .error ? InterfaceStatusTone.error.textColor : .secondary)
+                            }
                         }
                         Text(Self.timestamp(event.utcMilliseconds) + "  " + (event.context?.checkpoint.rawValue ?? Self.phaseTitle(event)))
                             .interfaceFont(.caption.monospaced()).foregroundStyle(.secondary)
@@ -383,10 +407,16 @@ private struct TraverseHelpView: View {
             if history.unavailable || history.dropped > 0 || history.incomplete || !history.notice.isEmpty || !history.interruptedExportNotice.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        if history.unavailable { Text("Recording is unavailable. File work and recovery remain separate.").foregroundStyle(.orange) }
-                        if history.dropped > 0 || history.incomplete { Text("Some events are missing or unconfirmed. These logs are incomplete.").foregroundStyle(.orange) }
+                        if history.unavailable {
+                            Text("Recording is unavailable. File work and recovery remain separate.").foregroundStyle(InterfaceStatusTone.warning.textColor)
+                        }
+                        if history.dropped > 0 || history.incomplete {
+                            Text("Some events are missing or unconfirmed. These logs are incomplete.").foregroundStyle(InterfaceStatusTone.warning.textColor)
+                        }
                         if !history.notice.isEmpty { Text(history.notice).foregroundStyle(.secondary) }
-                        if !history.interruptedExportNotice.isEmpty { Text(history.interruptedExportNotice).foregroundStyle(.orange) }
+                        if !history.interruptedExportNotice.isEmpty {
+                            Text(history.interruptedExportNotice).foregroundStyle(InterfaceStatusTone.warning.textColor)
+                        }
                     }.interfaceFont(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: 64)
             }
@@ -405,6 +435,10 @@ private struct TraverseHelpView: View {
     private var bundleBuild: String? { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String }
 
     private var about: some View {
+        ScrollView { aboutContent.frame(maxWidth: .infinity, alignment: .leading) }
+    }
+
+    private var aboutContent: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 16) {
                 Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 64, height: 64)
@@ -421,17 +455,34 @@ private struct TraverseHelpView: View {
             Text("Made by Respawn Studios.").foregroundStyle(.secondary)
             Text("Free and open source · GNU GPLv3 · no warranty").interfaceFont(.callout).foregroundStyle(.secondary)
             Button("GNU GPLv3 License…") { ApplicationNotices.projectLicense.show(settings: settings) }
+            VStack(alignment: .leading, spacing: 9) {
+                Text("Third-Party Software").interfaceFont(.headline)
+                Text("Thanks to the developers of russh for SSH, smb2 for Windows file sharing, PLCrashReporter for local crash reports, and Sparkle for updates in direct builds.")
+                    .interfaceFont(.callout).foregroundStyle(.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { thirdPartyLinks }.fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 8) { thirdPartyLinks }
+                }.interfaceFont(.callout)
+                Button("Third-Party Licenses…") { ApplicationNotices.shared.show(settings: settings) }
+            }
             if Bundle.main.object(forInfoDictionaryKey: "MacExplorerDistributionChannel") as? String == "development-preview" {
-                Text("Local preview · separate from your installed beta").interfaceFont(.callout).foregroundStyle(.secondary)
+                Text("Local Preview uses its own settings and history.").interfaceFont(.callout).foregroundStyle(.secondary)
             } else if Bundle.main.object(forInfoDictionaryKey: "MacExplorerDistributionChannel") as? String == "development" {
                 Text("Development build · separate from your installed beta").interfaceFont(.callout).foregroundStyle(.secondary)
             }
             Text("Your feedback helps us make Traverse more reliable. What’s New describes this build’s features and limits.")
                 .interfaceFont(.callout).foregroundStyle(.secondary)
             Button("Visit Traverse ↗") { owner.open("") }
-            Spacer()
         }
     }
+
+    @ViewBuilder private var thirdPartyLinks: some View {
+        Link("russh ↗", destination: URL(string: "https://github.com/Eugeny/russh")!)
+        Link("smb2 ↗", destination: URL(string: "https://github.com/vdavid/smb2")!)
+        Link("PLCrashReporter ↗", destination: URL(string: "https://github.com/microsoft/plcrashreporter")!)
+        Link("Sparkle ↗", destination: URL(string: "https://github.com/sparkle-project/Sparkle")!)
+    }
+
     private var support: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Tell us what you expected, what happened and the steps that led to it. Review any diagnostic export or screenshot before sharing.").foregroundStyle(.secondary)
@@ -530,6 +581,41 @@ private struct TraverseHelpView: View {
     }()
     private static func timestamp(_ milliseconds: Int64) -> String {
         timestampFormatter.string(from: Date(timeIntervalSince1970: Double(milliseconds)/1000))
+    }
+}
+
+private struct ReleaseNoteArticle: View {
+    let release: TraverseReleaseNote
+    let edition: ProductCapabilities.Edition
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("\(release.version) (\(release.build))").interfaceFont(.headline)
+                if release.state != .published {
+                    Text(release.state == .unreleased ? "In development" : edition == .privateBeta ? "Private Beta" : "Preview")
+                        .interfaceFont(.caption.bold()).padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(InterfaceAccent.color.opacity(0.12), in: Capsule())
+                }
+                Spacer()
+                Text(release.date).interfaceFont(.caption).foregroundStyle(.secondary)
+            }
+            Text(release.title).interfaceFont(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(release.summary).foregroundStyle(.secondary)
+            ForEach(release.sections) { section in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(section.title).interfaceFont(.callout.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                    ForEach(section.changes.indices, id: \.self) { index in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("•").foregroundStyle(.secondary).accessibilityHidden(true)
+                            Text(section.changes[index]).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.top, 3)
+            }
+            Divider().padding(.top, 4)
+        }
     }
 }
 

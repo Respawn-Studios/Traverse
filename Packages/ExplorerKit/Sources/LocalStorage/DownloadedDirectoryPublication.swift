@@ -41,22 +41,23 @@ private final class DownloadedDirectoryProducer: PublicQuarantineTreeProducerV16
                 ? try ZIPSourceSecurity.extractionWitness(payload, url: url, allowingInheritance: true) : nil
             if privateStage != nil { _ = try OSManagedQuarantineCandidate.observeMarkedSource(payload, at: url) }
             let rootMark = try privateStage.map { try OSManagedQuarantineCandidate.prepareReceivedTreeNode(directory, at: $0) }
-            guard fchmod(directory, 0o755) == 0 else { throw Self.failure(errno) }
+            guard fchmod(directory, 0o755) == 0 else { throw DownloadDisk.treeProductionFailure(errno) }
             try security?.apply(to: directory)
             if let privateStage { try rootMark?.require(directory, at: privateStage) }
             var identities: [Data: DownloadDisk.Identity] = [Data(): try DownloadDisk.identity(directory)]
             for record in manifest.nodes.dropFirst() {
                 try check()
                 let node = record.node, parts = node.components, name = String(decoding: parts.last!, as: UTF8.self)
-                let created = try withNode(directory, parts: Array(parts.dropLast()), identities: identities, directory: true, check: check) { parent in
+                let created = try DownloadDisk.withVerifiedTreeNode(directory, parts: Array(parts.dropLast()),
+                    identities: identities, directory: true, check: check) { parent in
                     let output: Int32
                     if node.directory {
-                        guard mkdirat(parent, name, 0o700) == 0 else { throw Self.failure(errno) }
+                        guard mkdirat(parent, name, 0o700) == 0 else { throw DownloadDisk.treeProductionFailure(errno) }
                         output = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                     } else {
                         output = openat(parent, name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
                     }
-                    guard output >= 0 else { throw Self.failure(errno) }; defer { close(output) }
+                    guard output >= 0 else { throw DownloadDisk.treeProductionFailure(errno) }; defer { close(output) }
                     let identity = try DownloadDisk.identity(output)
                     let nodeURL = privateStage.map { $0.appendingPathComponent(node.relative, isDirectory: node.directory) }
                     let mark = try nodeURL.map { try OSManagedQuarantineCandidate.prepareReceivedTreeNode(output, at: $0) }
@@ -73,14 +74,14 @@ private final class DownloadedDirectoryProducer: PublicQuarantineTreeProducerV16
                                 while at < count {
                                     try check(); let written = pwrite(output, buffer.baseAddress!.advanced(by: at), count - at, off_t(offset) + off_t(at))
                                     if written < 0, errno == EINTR { continue }
-                                    guard written > 0 else { throw Self.failure(written == 0 ? EIO : errno) }; at += written
+                                    guard written > 0 else { throw DownloadDisk.treeProductionFailure(written == 0 ? EIO : errno) }; at += written
                                 }
                             }
                             hash.update(data: data); offset += UInt64(found); progress(UInt64(found), 0)
                         }
                         guard Data(hash.finalize()) == expectedHash else { throw FileOperationFailure.copyContentMismatch }
                     }
-                    guard fchmod(output, node.directory ? 0o755 : 0o644) == 0 else { throw Self.failure(errno) }
+                    guard fchmod(output, node.directory ? 0o755 : 0o644) == 0 else { throw DownloadDisk.treeProductionFailure(errno) }
                     try security?.apply(to: output)
                     if let nodeURL { try mark?.require(output, at: nodeURL) }
                     guard try DownloadDisk.identity(output) == identity else { throw FileOperationFailure.destinationChanged }
@@ -91,7 +92,7 @@ private final class DownloadedDirectoryProducer: PublicQuarantineTreeProducerV16
             // Directory ctimes change while children are created. Capture all
             // final receipts after construction, retaining every created ID.
             return try manifest.nodes.map { record in
-                try withNode(directory, parts: record.node.components, identities: identities,
+                try DownloadDisk.withVerifiedTreeNode(directory, parts: record.node.components, identities: identities,
                     directory: record.node.directory, check: check) { descriptor in
                     var s = stat(); guard fstat(descriptor, &s) == 0, s.st_uid == geteuid(),
                           s.st_mode & S_IFMT == (record.node.directory ? S_IFDIR : S_IFREG),
@@ -109,16 +110,20 @@ private final class DownloadedDirectoryProducer: PublicQuarantineTreeProducerV16
             }
         }
     }
-    private func withNode<T>(_ root: Int32, parts: [Data], identities: [Data: DownloadDisk.Identity], directory: Bool,
+    func finished() { source.release() }
+}
+
+extension DownloadDisk {
+    static func withVerifiedTreeNode<T>(_ root: Int32, parts: [Data], identities: [Data: Identity], directory: Bool,
         check: @Sendable () throws -> Void, body: (Int32) throws -> T) throws -> T {
         var held = dup(root)
-        guard held >= 0 else { throw Self.failure(errno) }; defer { close(held) }
+        guard held >= 0 else { throw Self.treeProductionFailure(errno) }; defer { close(held) }
         guard try DownloadDisk.identity(held) == identities[Data()] else { throw FileOperationFailure.destinationChanged }
         for (index, part) in parts.enumerated() {
             try check()
             let options = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (index < parts.count - 1 || directory ? O_DIRECTORY : 0)
             let next = openat(held, String(decoding: part, as: UTF8.self), options)
-            guard next >= 0 else { throw Self.failure(errno) }
+            guard next >= 0 else { throw Self.treeProductionFailure(errno) }
             close(held); held = next
             guard try DownloadDisk.identity(held) == identities[DownloadTreeManifest.pathKey(Array(parts.prefix(index + 1)))] else {
                 throw FileOperationFailure.destinationChanged
@@ -126,10 +131,16 @@ private final class DownloadedDirectoryProducer: PublicQuarantineTreeProducerV16
         }
         try check(); return try body(held)
     }
-    func finished() { source.release() }
-    private static func failure(_ code: Int32) -> FileOperationFailure {
-        switch code { case ENOSPC: .outOfSpace; case EDQUOT: .quotaExceeded; case EACCES, EPERM: .accessDenied
-        case EEXIST: .conflict; case ENOENT: .notFound; default: .ioFailure }
+
+    static func treeProductionFailure(_ code: Int32) -> FileOperationFailure {
+        switch code {
+        case ENOSPC: .outOfSpace
+        case EDQUOT: .quotaExceeded
+        case EACCES, EPERM: .accessDenied
+        case EEXIST: .conflict
+        case ENOENT: .notFound
+        default: .ioFailure
+        }
     }
 }
 

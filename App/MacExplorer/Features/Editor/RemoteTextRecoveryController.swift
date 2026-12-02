@@ -56,6 +56,10 @@ import FileOperations
         window.onStop = { [weak self] in self?.work?.cancel() }
         window.onWrapping = {}
         window.onLanguage = { [weak self] language in self?.present(language) }
+        window.surface.onPresentationOptionsChanged = { [weak self] in
+            guard let self else { return }
+            present(window.surface.textView.indentationLanguage)
+        }
         window.shouldClose = { [weak self] in
             guard let self, work == nil else { return false }
             Task { [self] in await closeAndDrain() }
@@ -67,7 +71,7 @@ import FileOperations
     func present(_ language: TextSyntaxLanguage) {
         guard !closed, closing == nil else { return }
         try? preparation.submit(.presentation(ticket: nil, surfaceGeneration: window.surface.generation,
-            text: contents.text, format: contents.format, language: language))
+            text: contents.text, format: contents.format, language: language, options: window.surface.preparationOptions))
     }
     func refresh() {
         window.update(displayName: retainedTitle, dirty: false, status: message, documentFormat: contents.format,

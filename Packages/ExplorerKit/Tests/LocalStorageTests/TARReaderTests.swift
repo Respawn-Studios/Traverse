@@ -109,6 +109,31 @@ struct TARReaderTests {
         await session.close()
     }
 
+    @Test func explicitContentCheckReadsEveryByteAndRejectsAChangedSource() async throws {
+        let original = try TARReaderTestFixture.bytes(), source = try TARReaderTestFixture.write(original)
+        let trace = Trace()
+        let reader = TARArchiveReader(probe: trace.probe)
+        let session = try await reader.open(source)
+        #expect(trace.snapshot.allSatisfy { $0.0 != "checkingContents" })
+        let report = try await reader.checkContents(in: session)
+        #expect(!report.verifiedCompression && report.archiveBytes == original.count && report.tarBytes == original.count)
+        let reads = trace.snapshot.filter { $0.0 == "checkingContents" }
+        var offset: UInt64 = 0
+        for (_, start, count) in reads {
+            #expect(start == offset && (1...65_536).contains(count))
+            offset += UInt64(count)
+        }
+        #expect(offset == report.archiveBytes && !trace.observations.mainThread)
+        #expect(try Data(contentsOf: source) == original)
+
+        trace.at("checkingContents") { try original.write(to: source, options: .atomic) }
+        await #expect(throws: TARArchiveFailure.changed) { _ = try await reader.checkContents(in: session) }
+        trace.clear()
+        await #expect(throws: TARArchiveFailure.changed) { _ = try await reader.checkContents(in: session) }
+        #expect(trace.snapshot.isEmpty)
+        await session.close()
+    }
+
     private final class Held: Sendable {}
     private final class WeakHeld: @unchecked Sendable { weak var value: Held?; init(_ value: Held) { self.value = value } }
     @Test func cancellationKeepsAccessAndActivityUntilNativeReadDrainsThenReaderReopens() async throws {

@@ -45,6 +45,55 @@ import FileOperations
     }
     private var closing: Task<SMBBrowserDrainResult, Never>?
     var hasPendingPages: Bool { pageTask != nil || pageDemand.hasQueued }
+    private struct StorageSpaceVisit: Equatable {
+        let visit: UUID
+        let snapshot: SMBDirectorySnapshot
+    }
+    private var storageSpaceTask: Task<Void, Never>?
+    private var storageSpace: (visit: StorageSpaceVisit, display: ConnectionStorageSpaceDisplay)?
+
+    private var storageSpaceVisit: StorageSpaceVisit? {
+        guard session.supportsShareCapacity, !closed, isVisible, desired == admitted, sourceObservation == nil,
+              navigationTask == nil, let browser, !browser.isBrowserSuspended,
+              let snapshot = rows.cache.snapshot, snapshot.state == .complete, snapshot.readID == readID else { return nil }
+        let update = session.latest
+        guard update.failure == nil, update.directoryRejection == nil, update.snapshot == snapshot else { return nil }
+        return .init(visit: browser.sessionID, snapshot: snapshot)
+    }
+    var canCheckStorageSpace: Bool {
+        storageSpaceTask == nil && storageSpaceVisit != nil && !hasPendingPages && session.latest.idle
+    }
+    var storageSpaceDisplay: ConnectionStorageSpaceDisplay? {
+        guard let storageSpace, storageSpace.visit == storageSpaceVisit else { return nil }
+        return storageSpace.display
+    }
+    func checkStorageSpace() {
+        guard canCheckStorageSpace, let visit = storageSpaceVisit else { return }
+        storageSpace = (visit, .checking)
+        let session = session
+        storageSpaceTask = Task { [weak self] in
+            defer {
+                self?.storageSpaceTask = nil
+                if case .checking? = self?.storageSpace?.display { self?.storageSpace = nil }
+                self?.browser?.updateConnectionStatusIndicator()
+            }
+            let display: ConnectionStorageSpaceDisplay?
+            do {
+                let capacity = try await session.checkShareCapacity(expecting: visit.snapshot)
+                display = capacity.map { .reported(available: $0.availableBytes, total: $0.totalBytes,
+                    measuredAt: Date(), readOnly: false) } ?? .unavailable
+            } catch SMBBrowserFailure.busy {
+                display = nil
+            } catch is CancellationError {
+                display = nil
+            } catch {
+                display = .unavailable
+            }
+            guard !Task.isCancelled, let self, storageSpaceVisit == visit else { return }
+            storageSpace = display.map { (visit, $0) }
+        }
+        browser?.updateConnectionStatusIndicator()
+    }
     private(set) var drain: SMBBrowserDrainResult?
     var connectionID: UUID { session.id }
     var root: SMBBrowserLocation {
@@ -464,7 +513,7 @@ import FileOperations
         let updates = session.updates
         updatesTask = Task { [weak self] in for await update in updates { guard let self else { break }; self.observe(update) } }
     }
-    isolated deinit { updatesTask?.cancel(); navigationTask?.cancel(); pageTask?.cancel(); sourceRestoration?.cancel() }
+    isolated deinit { updatesTask?.cancel(); navigationTask?.cancel(); pageTask?.cancel(); sourceRestoration?.cancel(); storageSpaceTask?.cancel() }
     func attach(to browser: BrowserViewController, location: SMBBrowserLocation, refresh: Bool = false) {
         browser.configureRemoteClipboard(on: self)
         rows.table.behavior = browser.settings.behavior
@@ -476,6 +525,10 @@ import FileOperations
                 : "Connection closed. Connect to Server to browse again.")
             browser.renderSMBStatus(session.latest); return
         }
+        if desired != location || refresh {
+            storageSpace = nil
+            storageSpaceTask?.cancel()
+        }
         if desired != location { rows.setFindQuery(""); uploadNotice = nil }
         desired = location
         guard sourceObservation == nil else { return }
@@ -483,7 +536,11 @@ import FileOperations
         rows.loading(); browser.renderSMBStatus(session.latest)
         guard navigationTask == nil else { return }
         navigationTask = Task { [weak self] in
-            guard let self else { return }; defer { self.navigationTask = nil }
+            guard let self else { return }
+            defer {
+                self.navigationTask = nil
+                if self.isVisible, session.supportsShareCapacity { self.browser?.updateConnectionStatusIndicator() }
+            }
             while !self.closed, let desired = self.desired, let path = self.references.resolve(desired) {
                 let diagnostic = ApplicationDiagnostics.shared.begin(.remoteBrowse)
                 do {
@@ -625,6 +682,8 @@ import FileOperations
         browser?.clearRemoteClipboard(for: self)
         if let closing { return closing }
         closed = true; references.close()
+        storageSpace = nil
+        storageSpaceTask?.cancel()
         timedRead = nil
         pageDemand.clear()
         updatesTask?.cancel(); navigationTask?.cancel(); pageTask?.cancel()

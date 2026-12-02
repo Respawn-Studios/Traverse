@@ -2122,7 +2122,7 @@ impl Inner {
         let policy=self.b12_download_policy.lock().unwrap().clone();
         let folder=self.b12_folder_policy.lock().unwrap().clone();
         let upload=self.b12_upload_policy.lock().unwrap().clone();
-        let allowed=upload.map_or_else(||folder.map_or_else(||policy.map_or_else(||[0,1,2,3,4,5,6,12,13,14].contains(&code),|p|p.allows_command(code)),|p|p.allows_command(code)),|p|p.allows_command(code));
+        let allowed=upload.map_or_else(||folder.map_or_else(||policy.map_or_else(||[0,1,2,3,4,5,6,12,13,14,16].contains(&code),|p|p.allows_command(code)),|p|p.allows_command(code)),|p|p.allows_command(code));
         if code >= 19 || !allowed
             || (!bytes.starts_with(b"\xfdSMB") && !self.permitted_plaintext(bytes)) {
             return Err(Error::invalid_data("B10 submission command refused"));

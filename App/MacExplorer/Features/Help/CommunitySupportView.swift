@@ -29,10 +29,6 @@ struct CommunitySupportView: View {
                 }
                 Button("GNU GPLv3 License…") { ApplicationNotices.projectLicense.show(settings: settings) }
                 Button("Continue Browsing", action: close).keyboardShortcut(.cancelAction)
-                Toggle("Don't show this message after updates", isOn: Binding(
-                    get: { !settings.supportReminders.enabled }, set: { settings.supportReminders.enabled = !$0 }))
-                    .interfaceFont(.callout)
-                    .help("The choice and release history stay on this Mac. Support Traverse is always available in Help.")
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityIdentifier("community-support")

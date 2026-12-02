@@ -40,6 +40,7 @@ extension BrowserViewController {
 
     func loadArchiveLocation(_ value: ArchiveLocation) {
         isLoading = false; folderLoadingFeedbackTask?.cancel(); folderLoadingFeedbackTask = nil
+        loadingIndicator.show(false)
         restoringScroll = false; overlay.isHidden = true
         if GeneratedArchiveDriveReview.requested,
            !GeneratedArchiveDriveReview.permitsFixtureLocations([value.source]) {
@@ -66,6 +67,7 @@ extension BrowserViewController {
     func renderCurrentArchiveStatus() {
         guard isArchiveLocation else { return }
         overlay.isHidden = true
+        loadingIndicator.show(false)
         if let owner = currentArchive {
             archiveHost.layoutSubtreeIfNeeded()
             owner.view.layoutSubtreeIfNeeded()
@@ -76,14 +78,15 @@ extension BrowserViewController {
                 excludingHeader: owner.presentingPreparation ? nil : owner.table?.headerView,
                 topInset: owner.scroll == nil ? InterfaceMetrics.points(28) : 0)
             canvasTransition?.stageIncomingForeground()
-            if owner.busy { loadingIndicator.startAnimation(nil) } else { loadingIndicator.stopAnimation(nil) }
-            status.stringValue = owner.format.rawValue.uppercased() + " archive" + (owner.isReadOnly ? " · Read-only" : "")
+            status.stringValue = owner.archiveCaption
                 + (owner.selectedCount > 0 ? " · \(owner.selectedCount) selected" : "")
             if filterField.currentEditor() == nil, filterField.stringValue != owner.query { filterField.stringValue = owner.query }
             if owner.current || owner.presentingPreparation { canvasTransition?.reveal() }
-        } else { loadingIndicator.stopAnimation(nil); status.stringValue = "Opening archive…" }
+        } else { status.stringValue = "Opening archive…" }
+        updateLocalStatusContext()
         folderFilter.synchronize()
         validateNavigationButtons()
+        workspace?.refreshPaneDividerControls()
     }
 
     func updateArchiveBreadcrumbs() -> Bool {
@@ -154,7 +157,7 @@ extension BrowserViewController {
         switch action {
         case #selector(openSelection(_:)): return currentArchive?.canOpen == true
         case #selector(showQuickLook(_:)): return currentArchive?.canPreview == true
-        case #selector(renameSelection(_:)): return currentArchive?.canRenameInCopy == true
+        case #selector(renameSelection(_:)): return currentArchive?.canRenameSelection == true
         case #selector(duplicateSelection(_:)): return canDuplicateSelection
         case #selector(showProperties(_:)), #selector(copyPath(_:)), #selector(copyNames(_:)):
             return observedArchiveMember != nil
@@ -164,6 +167,7 @@ extension BrowserViewController {
         case #selector(cutFileURLs(_:)): return canCaptureArchiveClipboard(.move)
         case #selector(copyFileURLs(_:)): return canCaptureArchiveClipboard(.copy)
         case #selector(pasteFileURLs(_:)): return canPasteLocalCopiesIntoArchive
+        case #selector(extractArchiveDirect(_:)): return canExtractArchiveDirect && !(view.window?.firstResponder is NSTextView)
         case #selector(trashSelection(_:)): return canTrashCurrentSelection
         case #selector(focusFilter(_:)), #selector(chooseDirectFilter(_:)), #selector(showMetadataSearch(_:)):
             return !isBrowserSuspended
@@ -173,7 +177,7 @@ extension BrowserViewController {
              #selector(uploadToSFTPPane(_:)), #selector(openWithSelection(_:)), #selector(shareSelection(_:)), #selector(sendViaAirDrop(_:)),
              #selector(revealInFinder(_:)),
              #selector(editPrivateNames(_:)), #selector(openSelectionInNewTab(_:)), #selector(openContainingFolder(_:)),
-             #selector(browseZIP(_:)), #selector(extractArchive(_:)), #selector(extractArchiveDirect(_:)),
+             #selector(browseZIP(_:)), #selector(extractArchive(_:)),
              #selector(createZIP(_:)), #selector(compressSelection(_:)), #selector(batchRenameSelection(_:)),
              #selector(changeViewMode(_:)), #selector(changeSort(_:)), #selector(toggleAscending(_:)),
              #selector(toggleFoldersFirst(_:)), #selector(toggleColumn(_:)), #selector(saveFolderView(_:)),

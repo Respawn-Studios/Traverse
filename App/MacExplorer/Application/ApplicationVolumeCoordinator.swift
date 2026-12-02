@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import ExplorerCore
-import LocalStorage
+@_spi(ApplicationOwnership) import LocalStorage
 
 struct DriveJobSummary: Identifiable, Equatable {
     let id: UUID
@@ -48,6 +48,7 @@ final class ApplicationVolumeCoordinator: ObservableObject {
     private var formatRequestID: UUID?
     private var formatProtectionSnapshot: DriveProtectionStore.Snapshot?
     @Published private(set) var isFormatting = false
+    @Published private(set) var isRenamingVolume = false
     @Published private(set) var formatBlockerNotice = ""
     @Published private(set) var volumes: [ManagedVolume] = []
     @Published private var offlineVolumes: [UUID: ManagedVolume] = [:]
@@ -56,8 +57,8 @@ final class ApplicationVolumeCoordinator: ObservableObject {
     @Published private(set) var isPreparing = false
     @Published private(set) var message = ""
     private(set) var lastResult: VolumeActionResult?
-    var isBusy: Bool { isPreparing || pending != nil || isEditingProtection || isFormatting }
-    var hasDriveRequest: Bool { isPreparing || pending != nil || isFormatting }
+    var isBusy: Bool { hasDriveRequest || isEditingProtection }
+    var hasDriveRequest: Bool { isPreparing || pending != nil || isFormatting || isRenamingVolume }
     var pendingActionTitle: String {
         switch pending?.plan.action {
         case .mount: "Mount"
@@ -300,14 +301,14 @@ final class ApplicationVolumeCoordinator: ObservableObject {
     func drainProtection() async { await protectionTask?.value; await protectionStore.drain() }
 
     func canReviewOrdinaryFormat(_ target: ManagedVolume) -> Bool {
-        (GeneratedDriveImageReview.requested
+        let admitted = GeneratedDriveImageReview.requested
             ? GeneratedDriveImageReview.signedFormatTargetAvailable(target)
-            : NativeAPFSFormatFeature.ordinaryEnabled)
-            && !isBusy && nativeDriveJobLoaded && nativeDriveJobReady
-            && protectionReady && target.deviceKind == .diskImage && target.isInternal == false
+            : NativeAPFSFormatFeature.ordinaryEnabled && target.deviceKind == .diskImage && target.isInternal == false
+        return admitted && !isBusy && nativeDriveJobLoaded && nativeDriveJobReady
+            && protectionReady
             && target.volumeUUID != nil && target.mediaID != nil && target.group != nil && target.url != nil
             && volumes.contains(target) && permitsRemoval(target, action: .eject)
-            && !formatContainsProtectedStorage(target)
+            && !containsProtectedStorage(target)
     }
 
     /// Reserve mutation admission without closing file activity. The durable
@@ -320,7 +321,7 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         formatBlockerNotice = ""
         do {
             guard let expected = protectionSnapshot else { throw APFSVolumeFormatFailure.protected }
-            try await verifyFormatProtection(expected, target: target)
+            try await verifyDriveProtection(expected, target: target)
             try Task.checkCancellation()
             let id = UUID()
             guard operations.beginVolumeBarrier(id) else { throw APFSVolumeFormatFailure.busy }
@@ -335,13 +336,12 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         }
     }
 
-    private func verifyFormatProtection(_ expected: DriveProtectionStore.Snapshot,
-                                        target: ManagedVolume) async throws {
+    private func verifyDriveProtection(_ expected: DriveProtectionStore.Snapshot, target: ManagedVolume) async throws {
         let loaded: DriveProtectionStore.Snapshot
         do { loaded = try await protectionStore.load() }
         catch {
             protectionReady = false
-            protectionIssue = "Saved drive protection could not be verified. Format remains blocked."
+            protectionIssue = "Saved drive protection could not be verified. Drive changes are unavailable."
             throw APFSVolumeFormatFailure.protected
         }
         guard loaded.bytes == expected.bytes, loaded.library == expected.library else {
@@ -351,15 +351,42 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         }
         guard protectionReady, volumes.contains(target), target.group != nil,
               permitsRemoval(target, action: .eject),
-              !formatContainsProtectedStorage(target) else { throw APFSVolumeFormatFailure.protected }
+              !containsProtectedStorage(target) else { throw APFSVolumeFormatFailure.protected }
     }
 
-    private func formatContainsProtectedStorage(_ target: ManagedVolume) -> Bool {
+    private func containsProtectedStorage(_ target: ManagedVolume) -> Bool {
         let paths = operations.protectedStorageLocations.map { $0.standardizedFileURL.pathComponents }
         return volumes.filter { $0.group == target.group }.contains { member in
             guard let root = member.url?.standardizedFileURL.pathComponents else { return false }
             return paths.contains { $0.starts(with: root) }
         }
+    }
+
+    func canRenameMountedImage(_ target: ManagedVolume) -> Bool {
+        !isBusy && protectionReady && target.deviceKind == .diskImage && target.isInternal != true
+            && target.group != nil && target.volumeUUID != nil && target.mediaID != nil && target.url != nil
+            && volumes.contains(target) && permitsRemoval(target, action: .eject) && !containsProtectedStorage(target)
+    }
+
+    func renameMountedImage(_ plan: APFSVolumeLabel.Plan, using worker: APFSVolumeLabel) async throws -> APFSVolumeLabel.Outcome {
+        let target = plan.selected
+        guard canRenameMountedImage(target), let root = target.url, let expected = protectionSnapshot else {
+            throw APFSVolumeCreationFailure.unavailable
+        }
+        isRenamingVolume = true
+        defer { isRenamingVolume = false }
+        try await verifyDriveProtection(expected, target: target)
+        try Task.checkCancellation()
+        let id = UUID(), activity = ApplicationFileActivity.gate
+        guard !ApplicationLocalTextEditors.shared.hasDocuments(under: root), !ApplicationNativeSharing.hasActiveHandoff,
+              activity.activeCount == 0, operations.beginVolumeBarrier(id) else { throw APFSVolumeCreationFailure.busy }
+        defer { operations.finishVolumeBarrier(id) }
+        guard let token = activity.closeAdmission() else { throw APFSVolumeCreationFailure.busy }
+        defer { activity.reopen(token) }
+        guard activity.ownsDrainedAdmission(token) else { throw APFSVolumeCreationFailure.busy }
+        return await worker.perform(plan, permitted: { [store = protectionStore] in
+            activity.ownsDrainedAdmission(token) && store.matchesSaved(expected)
+        })
     }
 
     private enum ReaderDrainFailure { case health, sharing, archive }
@@ -383,6 +410,7 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         await ApplicationBatchRename.shared.closeAndDrain()
         await ApplicationArchiveExtraction.shared.closeAndDrain()
         await ApplicationArchiveCreation.shared.closeAndDrain()
+        await ApplicationDriveDetails.shared.drainAPFSInquiry()
         await ApplicationDriveDetails.shared.drainHealth()
         guard !ApplicationDriveDetails.shared.hasUncertainHealthState else { return .health }
         await SelectionGroupResultsWindow.closeAllAndDrain()
@@ -406,7 +434,7 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         guard formatRequestID == id, isFormatting, operations.volumeBarrierOwner == id,
               let expected = formatProtectionSnapshot,
               volumes.contains(target), permitsRemoval(target, action: .eject),
-              !formatContainsProtectedStorage(target) else { throw APFSVolumeFormatFailure.protected }
+              !containsProtectedStorage(target) else { throw APFSVolumeFormatFailure.protected }
         guard !ApplicationLocalTextEditors.shared.hasManagedDocuments,
               !ApplicationRemoteTextEditors.shared.hasManagedDocuments else {
             formatBlockerNotice = "Close open text documents and saved-version reviews before formatting. Their buffers remain available."
@@ -452,7 +480,7 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         guard !Task.isCancelled, drained, ApplicationFileActivity.gate.ownsDrainedAdmission(token),
               formatRequestID == id, operations.volumeBarrierOwner == id,
               volumes.contains(target), permitsRemoval(target, action: .eject),
-              !formatContainsProtectedStorage(target),
+              !containsProtectedStorage(target),
               !ApplicationLocalTextEditors.shared.hasManagedDocuments,
               !ApplicationRemoteTextEditors.shared.hasManagedDocuments,
               !ApplicationNativeSharing.hasActiveHandoff else {
@@ -463,7 +491,7 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         // The saved policy read runs on its utility queue after all readers
         // drain. The same exact bytes and decoded policy are checked again on
         // the APFS tool queue at the final Process.run gate.
-        try await verifyFormatProtection(expected, target: target)
+        try await verifyDriveProtection(expected, target: target)
         try Task.checkCancellation()
         guard ApplicationFileActivity.gate.ownsDrainedAdmission(token),
               formatRequestID == id, operations.volumeBarrierOwner == id else {
@@ -507,11 +535,13 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         // Advanced force is deliberately unavailable until its separate native
         // qualification. Normal requests never silently escalate to force.
         guard action != .forceUnmountAndEject else {
-            message = "Force Unmount and Eject is awaiting separate qualification. Use Disk Utility for advanced device recovery."
+            message = "Use Disk Utility to force unmount or eject this drive."
             return
         }
         guard operations.copyPreviewOwner == nil else {
-            message = "Finish or cancel Copy preview setup before starting a drive request."
+            message = operations.isPreparingOperationHistory
+                ? "Finish or stop preparing operation history before starting a drive request."
+                : "Finish or cancel Copy preview setup before starting a drive request."
             return
         }
         guard action == .mount || protectionReady else { message = "Saved drive protection needs verification. Open Drives and choose Reload Protection."; return }
@@ -701,6 +731,8 @@ extension BrowserViewController {
         cancelDirectoryObservation()
         listingTask?.cancel(); orderingTask?.cancel()
         sidebarTasks.forEach { $0.cancel() }; sidebarTasks.removeAll()
-        recoveryInspectionTask?.cancel(); retentionInspectionTask?.cancel()
+        operationHistory.recoveryInspectionTask?.cancel()
+        recoveryLookupTask?.cancel(); retentionInspectionTask?.cancel()
+        recoveryWindow?.cancelLocationCheck()
     }
 }

@@ -1,5 +1,4 @@
 import Foundation
-import ExplorerCore
 
 /// Release-owned links. Never substitute a paid pass for voluntary support.
 enum CommunitySupportLinks {
@@ -12,13 +11,6 @@ enum CommunitySupportLinks {
             ?? URL(string: "https://github.com/Respawn-Studios/Traverse")
     }
     static let discord = URL(string: "https://discord.gg/UdKp2uQBQy")
-    static var isPublicLaunch: Bool {
-        AppFeatureAvailability.policy.edition == .directPublic
-            && DirectPublicEditionIdentity.isShipping(identifier: Bundle.main.bundleIdentifier,
-                                                       info: Bundle.main.infoDictionary ?? [:])
-            && funding != nil && source != nil
-    }
-
     private static func url(_ key: String, hosts: Set<String>) -> URL? {
         guard let text = Bundle.main.object(forInfoDictionaryKey: key) as? String,
               let parts = URLComponents(string: text), parts.scheme == "https",

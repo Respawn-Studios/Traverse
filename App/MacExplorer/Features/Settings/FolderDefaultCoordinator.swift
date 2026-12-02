@@ -9,9 +9,7 @@ import Foundation
     enum Notice {
         case none, observationUnavailable, recoveryUnavailable, changed, notSubmitted
         case selected, selectedWithError, cancelled, failed, unconfirmed, closing
-    // BEGIN quota3 admission
         case storageCapacity, recordingCapacity
-    // END quota3 admission
     }
     struct Consent: Equatable {
         fileprivate let owner: UUID, nonce: UUID, generation: UUID, presentation: UUID
@@ -95,12 +93,10 @@ import Foundation
         case .failed: return "macOS reported a problem. Review the current observation before trying again."
         case .unconfirmed: return "The requested choice could not be confirmed. The previous app is still saved for review."
         case .closing: return "Waiting for the existing request to finish before quitting."
-    // BEGIN quota3 admission
         case .storageCapacity:
             return "Traverse couldn’t save the previous app because its settings storage is full. Your folder app wasn’t changed."
         case .recordingCapacity:
             return "macOS finished, but Traverse couldn’t save the result. The previous app is kept for review. Refresh to check the current folder app."
-    // END quota3 admission
         case .none: break
         }
         if !permitsChanges { return "Open selected folders in Traverse using Finder’s Services menu." }
@@ -196,7 +192,6 @@ import Foundation
                 attemptID: UUID(), direction: consent.direction, stage: .pending)
             try await store.replace(expected: consent.recovery, with: pending)
             recovery = pending; recoveryIsLoaded = true
-    // BEGIN quota3 admission
         } catch let error as FolderDefaultWriteAdmissionFailure {
             recoveryIsLoaded = false
             switch error {
@@ -204,7 +199,6 @@ import Foundation
             case .unsafeTemporaryMetadata, .temporaryInventoryUnavailable: notice = .recoveryUnavailable
             }
             return
-    // END quota3 admission
         } catch { recoveryIsLoaded = false; notice = .recoveryUnavailable; return }
         if !accepting || !presentations.contains(consent.presentation) { permit.cancelBeforeSubmission() }
         phase = .requesting
@@ -237,7 +231,6 @@ import Foundation
         do {
             try await store.replace(expected: pending, with: settled)
             recovery = settled; recoveryIsLoaded = true
-    // BEGIN quota3 admission
         } catch let error as FolderDefaultWriteAdmissionFailure {
             recoveryIsLoaded = false; current = nil
             switch error {
@@ -245,7 +238,6 @@ import Foundation
             case .unsafeTemporaryMetadata, .temporaryInventoryUnavailable: notice = .recoveryUnavailable
             }
             return
-    // END quota3 admission
         } catch {
             // Native entry may already have happened. Keep the durable pending
             // record and do not turn a memory-only observation into completion.

@@ -21,7 +21,7 @@ let package = Package(
         .target(name: "LocalStorage", dependencies: ["ExplorerCore", "FileOperations", "SSHConfiguration", "BoundedArchiveCodecs", "DriveHealthNative"]),
         .target(name: "DriveHealthNative", publicHeadersPath: "include", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
         .executableTarget(name: "DriveHealthWorker", dependencies: ["DriveHealthNative"]),
-        .target(name: "BoundedArchiveCodecs", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z"), .linkedLibrary("bz2")]),
+        .target(name: "BoundedArchiveCodecs", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z"), .linkedLibrary("bz2"), .linkedLibrary("compression")]),
         .target(name: "SSHConfiguration"),
         .target(name: "FileOperations", dependencies: ["ExplorerCore"]),
         .target(name: "Search", dependencies: ["ExplorerCore"]),

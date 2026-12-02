@@ -50,9 +50,9 @@ impl StackPayload {
         }Ok(out)
     }
 }
-fn expand_payload(bytes:&[u8])->Result<Vec<u8>> {
+fn expand_payload(bytes:&[u8])->Result<[u8;52]> {
     if bytes.first()!=Some(&1) || bytes.len()>45{return Err("store_codec");}
-    let mut result=vec![0;52];let mut cursor=1;
+    let mut result=[0;52];let mut cursor=1;
     for metric in 0..4 {
         let state=*bytes.get(cursor).ok_or("store_codec")?;cursor+=1;let offset=metric*13;result[offset]=state;
         match state {

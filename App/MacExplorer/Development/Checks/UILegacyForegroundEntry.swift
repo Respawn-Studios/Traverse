@@ -57,38 +57,40 @@ import StorageAnalysis
         return false
     }
 
-    static func legacyGlassReview(_ context: UILegacyWorkflowContext) async throws {
+    static func legacyGlassReview(_ context: UILegacyWorkflowContext) async throws -> Bool {
+        guard context.admitted.args.contains("--qualify-glass") else { return false }
         let browser = context.admitted.windowController.browser
         let windowController = context.admitted.windowController
-        let args = context.admitted.args
         let root = context.admitted.fixture.root, output = context.admitted.fixture.output
         let state = context.admitted.state
-            if args.contains("--qualify-glass") {
-                try GlassVerification.verifyBrowser(browser, output: output)
-                let probe = GlassVerification.makeProbeWindow()
-                defer { probe.orderOut(nil) }
-                try await waitUntil("Glass probe focus") { NSApplication.shared.keyWindow === probe }
-                try await Task.sleep(for: .milliseconds(450))
-                let capture = output.appendingPathComponent("glass-probe.png")
-                let number = probe.windowNumber
-                try await Task.detached {
-                    let process = Process()
-                    process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                    process.arguments = ["-x", "-o", "-l", String(number), capture.path]
-                    try process.run()
-                    process.waitUntilExit()
-                    guard process.terminationStatus == 0 else { throw Failure(message: "Exact app-window glass capture was unavailable; no desktop capture or permission change attempted") }
-                }.value
-                _ = try GlassVerification.verifyCompositedProbeCapture(at: capture, for: probe)
-                probe.orderOut(nil)
-                windowController.window?.makeKeyAndOrderFront(nil)
-                browser.navigate(to: .directory(root))
-                try await settled(browser)
-                _ = try await GlassVerification.verifyBrowserBackdrop(browser, fixture: root, output: output)
-                browser.navigate(to: .computer)
-                try await settled(browser)
-                state.checks.append("Exact owned-window glass captures: native Regular material and actual browser backdrop comparison; file rows stay opaque")
-            }
+        try require(windowController.isWorkspacePresentation && browser.workspace === windowController.workspace,
+            "The Glass check must use the production browser workspace.")
+        try GlassVerification.verifyBrowser(browser, output: output)
+        if context.admitted.args.contains("--glass-in-window") {
+            browser.navigate(to: .directory(root))
+            try await settled(browser)
+            try await GlassVerification.verifyBrowserBackdrop(browser, fixture: root, output: output, inWindow: true)
+            state.checks.append("The real navigation responded to a same-window stimulus while the opaque file rows stayed stable")
+            try await GlassVerification.verifyStatusFooter(browser, output: output)
+            state.checks.append("The current footer expanded with owned-window Glass, fit its controls at 100% and 150%, and retired them with focus restored")
+            try await legacyForegroundReport(context, plainCount: browser.table.numberOfRows)
+            return true
+        }
+        let probe = GlassVerification.makeProbeWindow()
+        defer { probe.close() }
+        try await waitUntil("Glass probe focus") { NSApplication.shared.keyWindow === probe }
+        try await Task.sleep(for: .milliseconds(450))
+        let capture = output.appendingPathComponent("glass-probe.png")
+        try await GlassVerification.captureOwnedWindow(probe, to: capture)
+        _ = try GlassVerification.verifyCompositedProbeCapture(at: capture, for: probe)
+        probe.orderOut(nil)
+        windowController.window?.makeKeyAndOrderFront(nil)
+        browser.navigate(to: .directory(root))
+        try await settled(browser)
+        _ = try await GlassVerification.verifyBrowserBackdrop(browser, fixture: root, output: output)
+        state.checks.append("Owned-window Glass captures checked native Regular material, the independent transparent control, and stable file rows")
+        try await legacyForegroundReport(context, plainCount: browser.table.numberOfRows)
+        return true
     }
 
 }

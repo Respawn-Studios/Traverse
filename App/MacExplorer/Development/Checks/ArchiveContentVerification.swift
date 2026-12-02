@@ -20,7 +20,8 @@ import LocalStorage
         browser.settings.navigationStyle = .glass; browser.settings.appearance = .dark
         browser.navigate(to: .directory(root.appendingPathComponent("source")))
         try await wait { !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[source] != nil }
-        browser.reloadFileRows(preserving: [source]); browser.browseZIP(nil)
+        browser.reloadFileRows(preserving: [source])
+        ApplicationZIPBrowser.shared.show(source, from: browser)
         guard let controller = ApplicationZIPBrowser.shared.controller else { throw UIVerification.Failure(message: "Native archive tool missing") }
         let model = controller.model
         controller.window?.title = "Generated archive content check · " + root.lastPathComponent.prefix(8)
@@ -28,6 +29,22 @@ import LocalStorage
         try await Task.sleep(for: .milliseconds(100))
         try UIVerification.require(!model.isChecking && model.contentReport == nil && model.contentProgress == nil && model.canCheckContents,
             "Metadata browsing started a content check or failed explicit admission")
+        if !drive {
+            guard let rows = model.rowsForVerification, let row = model.visibleItems.firstIndex(where: { $0.name == "Stream 01.bin" }),
+                  let item = rows.table.menu?.item(withTitle: ArchiveActionNames.selectedZIPContentCheck),
+                  let action = item.action else { throw UIVerification.Failure(message: "Selected ZIP check is missing") }
+            try UIVerification.require(!rows.validateMenuItem(item), "An empty selection offered a ZIP content check")
+            rows.table.selectRowIndexes([row], byExtendingSelection: false)
+            try await wait { rows.validateMenuItem(item) && model.selection == [model.visibleItems[row].id] }
+            try UIVerification.require(NSApp.sendAction(action, to: rows, from: item), "Selected ZIP check did not route")
+            try await wait { !model.isChecking && model.notice.hasPrefix("Selection checked") }
+            let memberBytes = scale ? 4 * 1_024 * 1_024 : 128 * 1_024
+            try UIVerification.require(model.notice.contains("1 file")
+                && model.notice.contains(ArchiveBrowserModel.size(UInt64(memberBytes)))
+                && model.contentReport == nil && model.checkedAt == nil,
+                "A selected ZIP result looked like a whole-archive receipt")
+            try await verifySelectionStatus(model, rows: rows, checkedRow: row)
+        }
         let baseline = resident(), heartbeat = Heartbeat(), began = ProcessInfo.processInfo.systemUptime
         heartbeat.start()
         try await Task.sleep(for: .milliseconds(25))
@@ -69,6 +86,31 @@ import LocalStorage
         await ApplicationZIPBrowser.shared.stopAndDrain()
         try UIVerification.require(ApplicationZIPBrowser.shared.controller == nil && ApplicationFileActivity.gate.activeCount == 0,
             "Closing an active checker retained its actual I/O owner")
+        if !drive, InlineArchiveFeature.available {
+            browser.reloadFileRows(preserving: [source]); browser.browseZIP(nil)
+            try await wait { browser.currentArchive?.hasRenderedCurrentRowsForVerification == true }
+            guard let tab = browser.currentArchive, let model = tab.zipModelForVerification,
+                  let rows = model.rowsForVerification,
+                  let row = model.visibleItems.firstIndex(where: { $0.name == "Stream 01.bin" }),
+                  let check = UIVerification.viewTree(from: tab.view).compactMap({ $0 as? NSPopUpButton })
+                    .compactMap({ $0.menu?.item(withTitle: ArchiveActionNames.selectedZIPContentCheck) }).first,
+                  let action = check.action else {
+                throw UIVerification.Failure(message: "Archive tab selected-check menu missing")
+            }
+            rows.table.selectRowIndexes([row], byExtendingSelection: false)
+            try await wait { tab.validateMenuItem(check) }
+            try UIVerification.require(NSApp.sendAction(action, to: check.target, from: check),
+                "Archive tab did not route Check Selected ZIP Contents")
+            try await wait { !model.isChecking && model.notice.hasPrefix("Selection checked") }
+            try UIVerification.require(model.contentReport == nil && model.checkedAt == nil && model.notice.contains("1 file"),
+                "Archive tab reported the selection as a complete archive")
+            try await verifySelectionStatus(model, rows: rows, checkedRow: row)
+            if let window = browser.view.window, !browser.isControlledVerification {
+                try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/content-selected-native.png"))
+            }
+            browser.goBack(nil)
+            await tab.drain()
+        }
         try UIVerification.require(try await digest(source) == before, "Content checking changed its source")
         let names = try await Task.detached { try FileManager().contentsOfDirectory(atPath: root.appendingPathComponent("source").path) }.value
         try UIVerification.require(names == ["Generated.zip"], "Content checking materialized a member")
@@ -78,9 +120,26 @@ import LocalStorage
             "baselineRSS": baseline, "peakRSS": max(heartbeat.peak, peakResident()), "addedRSS": added,
             "heartbeatP95Milliseconds": p95, "heartbeatWorstMilliseconds": worst, "heartbeatSamples": heartbeat.count,
             "stopDrainMilliseconds": drain, "sourceUnchanged": true, "membersMaterialized": false, "physicalInput": drive,
+            "selectedMemberCheckedNatively": !drive,
+            "selectedMemberCheckedInArchiveTab": !drive && InlineArchiveFeature.available,
+            "selectedReceiptFollowsSelection": !drive,
             "ordinaryActivation": ArchiveContentCheckActivation.enabled, "streamedDescriptors": args.contains("--zip-content-streamed"),
             "notExercised": ["Extraction", "Minimum OS", "Personal archives", "Device removal"]
                 + (args.contains("--zip-content-streamed") ? [] : ["Data descriptors"])]
+    }
+    private static func verifySelectionStatus(_ model: ArchiveBrowserModel, rows: ArchiveMetadataRows,
+                                              checkedRow: Int) async throws {
+        guard let other = model.visibleItems.firstIndex(where: { $0.name == "Empty.txt" }) else {
+            throw UIVerification.Failure(message: "Second generated archive row is missing")
+        }
+        rows.table.selectRowIndexes([other], byExtendingSelection: false)
+        try await wait { model.selection == [model.visibleItems[other].id] }
+        try UIVerification.require(model.notice.hasPrefix("Earlier selection checked"),
+            "The unchecked row inherited another selection's content result")
+        rows.table.selectRowIndexes([checkedRow], byExtendingSelection: false)
+        try await wait { model.selection == [model.visibleItems[checkedRow].id] }
+        try UIVerification.require(model.notice.hasPrefix("Selection checked"),
+            "Returning to the checked selection lost its receipt")
     }
     private static func digest(_ source: URL) async throws -> Data {
         try await Task.detached {

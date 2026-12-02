@@ -204,12 +204,7 @@ import FileOperations
         return true
     }
     private func finish(_ value: RemoteDownloadBatchPresentation, browser: BrowserViewController) {
-        browser.lastOperationResult = value.result; browser.operationHistory.downloadBatch = value
-        browser.lastRecoveryRecordID = nil; browser.lastRecoveryAction = nil
-        browser.lastTransferContinuation = nil; browser.continuationMoveClipboard = nil
-        browser.operationResultsButton.isHidden = false; browser.status.stringValue = value.summary
-        browser.operationCoordinator.reloadLocalDirectory(value.parent)
-        browser.inspectOperationRecovery()
+        browser.recordRemoteDownloadBatch(value)
         #if DEBUG
         lastNotice = value.summary
         #endif

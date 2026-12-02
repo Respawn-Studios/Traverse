@@ -10,15 +10,18 @@ struct EditorOpenFile {
 }
 
 enum EditorSidebarMode: Int, CaseIterable {
-    case files, open, outline
+    case files, open, outline, problems
 
     var title: String {
         switch self {
         case .files: "Files"
         case .open: "Open"
         case .outline: "Outline"
+        case .problems: "Problems"
         }
     }
+
+    var showsSearch: Bool { self == .outline || self == .problems }
 }
 
 struct EditorSidebarVisit {
@@ -50,16 +53,27 @@ struct EditorSidebarVisit {
         init(_ entry: EditorDocumentOutline.Entry) { self.entry = entry }
     }
 
+    private final class Problem {
+        let issue: EditorDiagnostic
+        let generation: UUID
+
+        init(_ issue: EditorDiagnostic, generation: UUID) {
+            self.issue = issue
+            self.generation = generation
+        }
+    }
+
     let view = NSView()
     let outline = EditorFilesOutline()
     private let scroll = NSScrollView()
     let modeControl = NSSegmentedControl(labels: EditorSidebarMode.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     let compactModeControl = NSPopUpButton(frame: .zero, pullsDown: false)
     private let folderLabel = NSTextField(labelWithString: "")
-    let outlineSearch = NSSearchField()
-    private let outlineInput = NativeQueryInput()
+    let searchField = NSSearchField()
+    private let searchInput = NativeQueryInput()
     private let status = NSTextField(wrappingLabelWithString: "")
     private let refreshButton = NSButton(frame: .zero)
+    private let revealOutlineButton = NSButton(frame: .zero)
     private let fileSystem: LocalFileSystem
     private let folderAccess: FolderAccessController
     private let settings: BrowserSettings
@@ -77,8 +91,12 @@ struct EditorSidebarVisit {
     private var openItems: [Item] = []
     private weak var text: NativeTextEditorSurface?
     private var shownOutline: EditorDocumentOutline?
+    private var currentOutlineItem: EditorDocumentOutline.Entry?
     private var sections: [Section] = []
     private var outlineQuery = ""
+    private var shownProblems: EditorDiagnostics?
+    private var problems: [Problem] = []
+    private var problemQuery = ""
     private var edited = Set<URL>()
     private var queued: [Item] = []
     private var loadedFolders = 0
@@ -152,9 +170,19 @@ struct EditorSidebarVisit {
         refreshButton.target = self
         refreshButton.action = #selector(refreshFiles(_:))
         refreshButton.isHidden = mode != .files
+        let revealTitle = "Reveal Current Item in Outline"
+        revealOutlineButton.image = NSImage(systemSymbolName: "scope", accessibilityDescription: revealTitle)
+        revealOutlineButton.bezelStyle = .recessed
+        revealOutlineButton.toolTip = revealTitle
+        revealOutlineButton.setAccessibilityLabel(revealTitle)
+        revealOutlineButton.setAccessibilityIdentifier("editor-reveal-current-outline-item")
+        revealOutlineButton.target = self
+        revealOutlineButton.action = #selector(revealCurrentOutlineItem(_:))
+        revealOutlineButton.isHidden = mode != .outline
+        revealOutlineButton.isEnabled = false
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let controls = NSStackView(views: [modeControl, compactModeControl, spacer, refreshButton])
+        let controls = NSStackView(views: [modeControl, compactModeControl, spacer, refreshButton, revealOutlineButton])
         controls.spacing = 4
         controls.alignment = .centerY
         controls.orientation = .horizontal
@@ -166,6 +194,7 @@ struct EditorSidebarVisit {
         status.textColor = .secondaryLabelColor
         status.maximumNumberOfLines = 3
         status.isHidden = true
+        status.setAccessibilityIdentifier("editor-sidebar-status")
         outline.headerView = nil
         outline.style = .sourceList
         outline.backgroundColor = .clear
@@ -193,15 +222,12 @@ struct EditorSidebarVisit {
         scroll.contentView.postsBoundsChangedNotifications = true
         scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
         let heading = NSView()
-        outlineSearch.placeholderString = "Find in Outline"
-        outlineSearch.setAccessibilityLabel("Find in Document Outline")
-        outlineSearch.setAccessibilityIdentifier("editor-outline-search")
-        outlineSearch.sendsSearchStringImmediately = true
-        outlineSearch.delegate = outlineInput
-        InterfaceMetrics.setFont(outlineSearch, base: .systemFont(ofSize: 11))
-        outlineInput.onChange = { [weak self] in self?.searchOutline($0) }
-        outlineInput.onCommand = { [weak self] in self?.outlineCommand($0) == true }
-        for content in [folderLabel, outlineSearch] {
+        searchField.sendsSearchStringImmediately = true
+        searchField.delegate = searchInput
+        InterfaceMetrics.setFont(searchField, base: .systemFont(ofSize: 11))
+        searchInput.onChange = { [weak self] in self?.searchSidebar($0) }
+        searchInput.onCommand = { [weak self] in self?.searchCommand($0) == true }
+        for content in [folderLabel, searchField] {
             content.translatesAutoresizingMaskIntoConstraints = false
             heading.addSubview(content)
             NSLayoutConstraint.activate([
@@ -245,7 +271,7 @@ struct EditorSidebarVisit {
             return width + segment
         }
         // Reserve Refresh's space in every mode so the switch never moves when
-        // Files, Open and Outline replace one another at the same divider width.
+        // The control stays put when modes switch at the same divider width.
         let compact = availableWidth < required + max(32, refreshButton.fittingSize.width) + 26
         guard compact != modeControl.isHidden else { return }
         let old: NSControl = compact ? modeControl : compactModeControl
@@ -262,9 +288,11 @@ struct EditorSidebarVisit {
         guard document != url else { return }
         document = url
         outlineQuery = ""
-        outlineSearch.stringValue = ""
+        problemQuery = ""
+        searchField.stringValue = ""
         resetTree(preserveExpansion: false)
         refreshOpenFiles()
+        refreshProblems(forceReload: true)
     }
 
     var projectFolder: URL {
@@ -305,7 +333,7 @@ struct EditorSidebarVisit {
         return directory
     }
 
-    func bindOutline(to surface: NativeTextEditorSurface) {
+    func bindText(to surface: NativeTextEditorSurface) {
         text = surface
         surface.onOutlineChanged = { [weak self] in self?.refreshOutline() }
     }
@@ -316,6 +344,7 @@ struct EditorSidebarVisit {
         if value {
             refreshOpenFiles()
             if mode == .outline { refreshOutline(forceReload: true) }
+            if mode == .problems { refreshProblems(forceReload: true) }
             enqueueVisibleFolders()
             startRead()
         } else {
@@ -323,6 +352,8 @@ struct EditorSidebarVisit {
             work?.cancel()
             queued.removeAll()
             clearGitBadges()
+            clearProblems()
+            if mode == .problems { outline.reloadData() }
         }
     }
 
@@ -337,7 +368,7 @@ struct EditorSidebarVisit {
     }
 
     private func refreshOpenFiles() {
-        guard visible, mode != .outline else { return }
+        guard visible, !mode.showsSearch else { return }
         let files = openFiles()
         let nextEdited = Set(files.lazy.filter(\.isEdited).map { $0.url.standardizedFileURL })
         let changedEdits = edited.symmetricDifference(nextEdited)
@@ -373,12 +404,19 @@ struct EditorSidebarVisit {
         guard mode != choice else { return }
         let previous = selected?.url ?? document
         if mode == .files { recordExpanded() }
+        if mode == .problems { clearProblems() }
         mode = choice
         modeControl.selectedSegment = mode.rawValue
         compactModeControl.selectItem(at: mode.rawValue)
         refreshButton.isHidden = mode != .files
+        revealOutlineButton.isHidden = mode != .outline
         updateHeading()
-        outline.setAccessibilityLabel(mode == .outline ? "Document outline" : "Editor files")
+        let outlineLabel = switch mode {
+        case .outline: "Document outline"
+        case .problems: "Problems in this draft"
+        case .files, .open: "Editor files"
+        }
+        outline.setAccessibilityLabel(outlineLabel)
         showStatus(nil)
         switch mode {
         case .open:
@@ -386,6 +424,9 @@ struct EditorSidebarVisit {
         case .outline:
             clearGitBadges()
             refreshOutline(forceReload: true)
+        case .problems:
+            clearGitBadges()
+            refreshProblems(forceReload: true)
         case .files:
             outline.reloadData()
             updateFolderHeading()
@@ -398,8 +439,13 @@ struct EditorSidebarVisit {
     }
 
     private func updateHeading() {
-        outlineSearch.isHidden = mode != .outline
-        folderLabel.isHidden = mode == .outline
+        searchField.isHidden = !mode.showsSearch
+        folderLabel.isHidden = mode.showsSearch
+        let isProblems = mode == .problems
+        searchField.placeholderString = isProblems ? "Filter Problems" : "Find in Outline"
+        searchField.setAccessibilityLabel(isProblems ? "Filter Problems in This Draft" : "Find in Document Outline")
+        searchField.setAccessibilityIdentifier(isProblems ? "editor-problems-search" : "editor-outline-search")
+        setSearchText(isProblems ? problemQuery : outlineQuery)
     }
 
     private func updateFolderHeading() {
@@ -415,44 +461,75 @@ struct EditorSidebarVisit {
     var folderHeadingForVerification: String { folderLabel.stringValue }
     #endif
 
-    func focusOutlineSearch() {
-        if view.window?.makeFirstResponder(outlineSearch) == true { outlineSearch.selectText(nil) }
+    func focusSearch() {
+        if view.window?.makeFirstResponder(searchField) == true { searchField.selectText(nil) }
     }
 
     func ownsFocus(_ responder: NSResponder?) -> Bool {
-        if let editor = outlineSearch.currentEditor(), responder === editor { return true }
+        if let editor = searchField.currentEditor(), responder === editor { return true }
         return (responder as? NSView)?.isDescendant(of: view) == true
     }
 
-    private func searchOutline(_ text: String) {
+    private func searchSidebar(_ text: String) {
         let next = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard next != outlineQuery else { return }
-        outlineQuery = next
-        refreshOutline(forceReload: true)
-        if outline.selectedRow < 0 { selectOutlineRow(0) }
+        if mode == .problems {
+            guard next != problemQuery else { return }
+            problemQuery = next
+            refreshProblems(forceReload: true)
+        } else {
+            guard mode == .outline, next != outlineQuery else { return }
+            outlineQuery = next
+            refreshOutline(forceReload: true)
+        }
+        if outline.selectedRow < 0 { selectSidebarRow(0) }
     }
 
-    private func selectOutlineRow(_ row: Int) {
-        guard sections.indices.contains(row) else { return }
+    private func setSearchText(_ text: String) {
+        searchField.stringValue = text
+        (searchField.currentEditor() as? NSTextView)?.string = text
+    }
+
+    private func selectSidebarRow(_ row: Int) {
+        guard (0..<outline.numberOfRows).contains(row) else { return }
         outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         outline.scrollRowToVisible(row)
     }
 
-    private func outlineCommand(_ command: NativeQueryInput.Command) -> Bool {
-        guard visible, mode == .outline else { return false }
+    func updateOutlineCaret() {
+        guard visible, mode == .outline else { return }
+        let previous = currentOutlineItem
+        currentOutlineItem = text?.currentOutlineItem
+        revealOutlineButton.isEnabled = currentOutlineItem.map { item in sections.contains { $0.entry == item } } ?? false
+        guard previous != currentOutlineItem else { return }
+        // Update only the old and new marks. Native selection, search focus
+        // and the user's scroll position are independent of the source caret.
+        for (row, section) in sections.enumerated() where section.entry == previous || section.entry == currentOutlineItem {
+            let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? EditorFileCell
+            cell?.setOutlineCurrent(section.entry == currentOutlineItem, entry: section.entry)
+        }
+    }
+
+    @objc private func revealCurrentOutlineItem(_ sender: Any?) {
+        guard visible, mode == .outline, let item = text?.currentOutlineItem,
+              let row = sections.firstIndex(where: { $0.entry == item }) else { return }
+        selectSidebarRow(row)
+    }
+
+    private func searchCommand(_ command: NativeQueryInput.Command) -> Bool {
+        guard visible, mode.showsSearch else { return false }
         switch command {
         case .submit:
-            if outline.selectedRow < 0 { selectOutlineRow(0) }
+            if outline.selectedRow < 0 { selectSidebarRow(0) }
             openSelection(nil)
         case .cancel:
-            if outlineQuery.isEmpty { view.window?.makeFirstResponder(text?.textView) }
+            let query = mode == .problems ? problemQuery : outlineQuery
+            if query.isEmpty { view.window?.makeFirstResponder(text?.textView) }
             else {
-                outlineSearch.stringValue = ""
-                (outlineSearch.currentEditor() as? NSTextView)?.string = ""
-                searchOutline("")
+                setSearchText("")
+                searchSidebar("")
             }
-        case .up: selectOutlineRow(max(0, outline.selectedRow - 1))
-        case .down: selectOutlineRow(min(sections.count - 1, outline.selectedRow + 1))
+        case .up: selectSidebarRow(max(0, outline.selectedRow - 1))
+        case .down: selectSidebarRow(min(outline.numberOfRows - 1, outline.selectedRow + 1))
         }
         return true
     }
@@ -473,7 +550,8 @@ struct EditorSidebarVisit {
             let entries = value?.entries ?? []
             if outlineQuery.isEmpty { sections = entries.map(Section.init) }
             else if outlineQuery.utf8.count <= 256 {
-                sections = entries.filter { $0.title.localizedStandardContains(outlineQuery) }.map(Section.init)
+                sections = entries.filter { $0.title.localizedStandardContains(outlineQuery)
+                    || $0.headingDetail?.localizedStandardContains(outlineQuery) == true }.map(Section.init)
             } else { sections = [] }
             outline.reloadData()
             if let selected, let row = sections.firstIndex(where: { $0.entry.title == selected.title && $0.entry.line == selected.line }) {
@@ -485,6 +563,7 @@ struct EditorSidebarVisit {
             }
         }
         outline.setAccessibilityLabel("Document outline")
+        updateOutlineCaret()
         guard let presentation, presentation.generation == text?.generation else {
             showStatus("Updating outline…")
             return
@@ -495,6 +574,37 @@ struct EditorSidebarVisit {
             : "Showing the available outline within the document limits.")
         case .ready: showStatus(sections.isEmpty ? (outlineQuery.isEmpty ? "No outline entries yet." : "No matching entries.") : nil)
         }
+    }
+
+    private func clearProblems() {
+        shownProblems = nil
+        problems.removeAll()
+    }
+
+    func refreshProblems(forceReload: Bool = false) {
+        guard visible, mode == .problems, let text else { return }
+        let report = text.currentReportedIssues
+        if forceReload || report != shownProblems {
+            let selected = outline.selectedRow < 0 ? nil : (outline.item(atRow: outline.selectedRow) as? Problem)?.issue
+            shownProblems = report
+            let issues = report?.issues ?? []
+            let shown: [EditorDiagnostic] = if problemQuery.isEmpty { issues }
+            else if problemQuery.utf8.count <= 256 { issues.filter { $0.message.localizedStandardContains(problemQuery) } }
+            else { [] }
+            problems = shown.map { Problem($0, generation: text.generation) }
+            outline.reloadData()
+            if let selected, let row = problems.firstIndex(where: { $0.issue == selected }) {
+                outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+        }
+        outline.setAccessibilityLabel("Problems in this draft")
+        let message: String? = if let report {
+            if problems.isEmpty {
+                if report.hasMore { "No matching issues among the reported results. More issues may be present." }
+                else { report.issues.isEmpty ? "The current check reported no issues." : "No matching problems." }
+            } else { report.hasMore ? "Showing \(problems.count.formatted()) results. The check reports additional issues." : nil }
+        } else { "No current check has reported issues for this draft." }
+        showStatus(message)
     }
 
     @objc private func refreshFiles(_ sender: Any?) { resetTree(preserveExpansion: true) }
@@ -578,7 +688,7 @@ struct EditorSidebarVisit {
             checkoutHead = checkout?.head
             root = item
             install(snapshot, at: item)
-        } catch { if !Task.isCancelled, revision == version { showStatus(readMessage(error)) } }
+        } catch { if !Task.isCancelled, revision == version, mode == .files { showStatus(readMessage(error)) } }
     }
 
     private func read(_ item: Item, within root: Item, revision: UUID) async {
@@ -588,7 +698,7 @@ struct EditorSidebarVisit {
             let snapshot = try await list(item, within: root)
             guard !Task.isCancelled, revision == version else { return }
             install(snapshot, at: item)
-        } catch { if !Task.isCancelled, revision == version { showStatus(readMessage(error)) } }
+        } catch { if !Task.isCancelled, revision == version, mode == .files { showStatus(readMessage(error)) } }
     }
 
     private func list(_ item: Item, within root: Item) async throws -> BoundedFolderListing {
@@ -697,7 +807,7 @@ struct EditorSidebarVisit {
     }
 
     private func visibleGitBadgeURLs(in repository: GitRepositoryLocation) -> [URL] {
-        guard visible, mode != .outline, view.window?.isKeyWindow == true, settings.showsGitControls,
+        guard visible, !mode.showsSearch, view.window?.isKeyWindow == true, settings.showsGitControls,
               self.repository == repository else { return [] }
         let viewport = outline.rows(in: outline.visibleRect)
         guard viewport.location != NSNotFound, viewport.length > 0 else { return [] }
@@ -722,6 +832,12 @@ struct EditorSidebarVisit {
 
     @objc private func openSelection(_ sender: Any?) {
         guard visible else { return }
+        if mode == .problems {
+            guard outline.selectedRow >= 0, let problem = outline.item(atRow: outline.selectedRow) as? Problem,
+                  let text, text.currentReportedIssues == shownProblems else { return }
+            _ = text.goToDiagnostic(problem.issue, generation: problem.generation)
+            return
+        }
         if mode == .outline {
             guard outline.selectedRow >= 0, let section = outline.item(atRow: outline.selectedRow) as? Section,
                   let text, let presentation = text.outlinePresentation,
@@ -734,6 +850,24 @@ struct EditorSidebarVisit {
             if outline.isItemExpanded(selected) { outline.collapseItem(selected) }
             else { outline.expandItem(selected) }
         } else { open(selected.url, nil, nil) }
+    }
+
+    private func currentProblem(for sender: NSMenuItem) -> Problem? {
+        guard visible, mode == .problems, let offered = sender.representedObject as? Problem,
+              outline.selectedRow >= 0, outline.item(atRow: outline.selectedRow) as? Problem === offered,
+              let text, text.currentReportedIssues == shownProblems else { return nil }
+        return offered
+    }
+
+    @objc private func goToFirstProperty(_ sender: NSMenuItem) {
+        guard let window = view.window, window.isKeyWindow, window.attachedSheet == nil,
+              let offered = currentProblem(for: sender), let text else { return }
+        _ = text.goToDiagnostic(offered.issue, generation: offered.generation, firstProperty: true)
+    }
+
+    @objc private func repairProblem(_ sender: NSMenuItem) {
+        guard let offered = currentProblem(for: sender), let text else { return }
+        text.repairDiagnostic(offered.issue, generation: offered.generation, reveal: true)
     }
 
     @objc private func historySelection(_ sender: Any?) {
@@ -758,10 +892,12 @@ struct EditorSidebarVisit {
 
     func outlineView(_ view: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         if mode == .outline { return item == nil ? sections.count : 0 }
+        if mode == .problems { return item == nil ? problems.count : 0 }
         return (item as? Item).map { $0.children?.count ?? 0 } ?? rows.count
     }
     func outlineView(_ view: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
         if mode == .outline { return sections[index] }
+        if mode == .problems { return problems[index] }
         if let parent = item as? Item { return parent.children![index] }
         return rows[index]
     }
@@ -781,13 +917,36 @@ struct EditorSidebarVisit {
         if let entry = item as? Item {
             cell.configure(name: entry.name, folder: entry.folder, edited: edited.contains(entry.url), location: entry.url.path,
                 git: settings.showsGitControls ? gitBadges.badge(for: entry.url) : nil)
-        } else if let section = item as? Section { cell.configure(outline: section.entry) }
-        else { return nil }
+        } else if let section = item as? Section {
+            cell.configure(outline: section.entry, current: section.entry == currentOutlineItem)
+        } else if let problem = item as? Problem {
+            cell.configure(problem: problem.issue)
+        } else { return nil }
         return cell
     }
 
     func menu(forRow row: Int) -> NSMenu? {
-        guard row >= 0, let item = outline.item(atRow: row) as? Item else { return nil }
+        guard (0..<outline.numberOfRows).contains(row) else { return nil }
+        let selected = outline.item(atRow: row)
+        if let problem = selected as? Problem {
+            guard let text, problem.generation == text.generation, text.currentReportedIssues == shownProblems else { return nil }
+            outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            let menu = NSMenu()
+            menu.addItem(BrowserMenus.item("Go to Issue", #selector(openSelection(_:)), target: self))
+            if problem.issue.firstProperty != nil {
+                let title = text.textView.indentationLanguage == .yaml ? "Go to First Key" : "Go to First Property"
+                let item = BrowserMenus.item(title, #selector(goToFirstProperty(_:)), target: self)
+                item.representedObject = problem
+                menu.addItem(item)
+            }
+            if text.textView.isEditable, let repair = problem.issue.repair(in: text.textView.indentationLanguage) {
+                let item = BrowserMenus.item(repair.title, #selector(repairProblem(_:)), target: self)
+                item.representedObject = problem
+                menu.addItem(item)
+            }
+            return menu
+        }
+        guard let item = selected as? Item else { return nil }
         outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         let menu = NSMenu()
         if item.folder {
@@ -821,7 +980,7 @@ struct EditorSidebarVisit {
             imageView = icon
             textField = label
             mark.image = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: "Unsaved edits")
-            mark.contentTintColor = .controlAccentColor
+            mark.contentTintColor = InterfaceAccent.nativeColor
             mark.setAccessibilityElement(false)
             trailingNote.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
             trailingNote.textColor = .secondaryLabelColor
@@ -860,14 +1019,32 @@ struct EditorSidebarVisit {
             InterfacePresentation.shared.apply(in: self)
         }
 
-        func configure(outline entry: EditorDocumentOutline.Entry) {
+        func configure(outline entry: EditorDocumentOutline.Entry, current: Bool) {
             let line = "Line \(entry.line)"
-            configure(name: entry.title, folder: false, edited: false, location: line, git: nil)
+            configure(name: entry.displayTitle, folder: false, edited: false, location: line, git: nil)
+            if let detail = entry.headingDetail { toolTip = detail + " · " + line }
             rowLeading.constant = 2 + CGFloat(min(6, entry.depth)) * 10
             imageView?.image = NSImage(systemSymbolName: entry.kind.icon, accessibilityDescription: nil)
-            setAccessibilityLabel(entry.title + ", " + line)
             trailingNote.stringValue = String(entry.line)
             trailingNote.isHidden = false
+            setOutlineCurrent(current, entry: entry)
+        }
+
+        func configure(problem issue: EditorDiagnostic) {
+            let location = "Line \(issue.line.formatted()), column \(issue.column.formatted())"
+            let first = issue.firstProperty.map { " First occurrence on line \($0.line.formatted()), column \($0.column.formatted())." } ?? ""
+            configure(name: issue.message, folder: false, edited: false, location: location, git: nil)
+            imageView?.image = NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: nil)
+            imageView?.contentTintColor = InterfaceStatusTone.error.nativeColor
+            trailingNote.stringValue = "\(issue.line.formatted()):\(issue.column.formatted())"
+            trailingNote.isHidden = false
+            toolTip = "\(location) · \(issue.message)\(first)"
+            setAccessibilityLabel("\(location). \(issue.message)\(first)")
+        }
+
+        func setOutlineCurrent(_ current: Bool, entry: EditorDocumentOutline.Entry) {
+            imageView?.contentTintColor = current ? InterfaceAccent.nativeColor : .secondaryLabelColor
+            setAccessibilityLabel("\(entry.displayTitle), Line \(entry.line)" + (current ? ", Current text position" : ""))
         }
     }
 

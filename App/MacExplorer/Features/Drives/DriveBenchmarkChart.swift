@@ -41,7 +41,7 @@ struct DriveBenchmarkChart: View {
                         .foregroundStyle(by: .value("Operation", sample.phase == .writing ? "Write" : "Read & verify"))
                         .lineStyle(.init(lineWidth: 2))
                 }
-                .chartForegroundStyleScale(["Write": Color.accentColor, "Read & verify": Color.teal])
+                .chartForegroundStyleScale(["Write": InterfaceAccent.color, "Read & verify": Color.teal])
                 .chartYAxisLabel(metric.unit).chartXAxisLabel("Elapsed seconds")
                 .chartYScale(domain: .automatic(includesZero: true))
                 .chartXSelection(value: $selectedTime)

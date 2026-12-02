@@ -295,7 +295,7 @@ private final class HeldProgressConsumer: @unchecked Sendable {
         #expect(try readMaturityRecord(fixture.journal, id: id).state == "undone")
     }
 
-    @Test func stopBeforePublicationPreservesSourceAndSurfacesStagingReview() async throws {
+    @Test func stopBeforePublicationPreservesSourceAndKeepsVerifiedStagingInHistory() async throws {
         let fixture = try MaturityFixture(); defer { fixture.remove() }
         let source = try fixture.file("staged")
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
@@ -307,11 +307,11 @@ private final class HeldProgressConsumer: @unchecked Sendable {
         #expect(result.result.disposition == .cancelled)
         #expect(FileManager().fileExists(atPath: source.path))
         #expect(!FileManager().fileExists(atPath: fixture.destination.appendingPathComponent("staged").path))
-        let review = try await service.recoveryRecords()
-        #expect(review.records.first?.state == "needsReview")
-        #expect(review.unfinishedCount == 1)
-        #expect(review.records.first?.canUndo == false)
-        #expect(review.records.first?.locations.contains { FileManager().fileExists(atPath: $0.appendingPathComponent("payload").path) } == true)
+        let report = try await service.recoveryRecords()
+        let record = try #require(report.records.first)
+        #expect(record.state == "committed" && !record.canRecover && !record.canUndo)
+        #expect(report.unfinishedCount == 0)
+        #expect(record.locations.contains { FileManager().fileExists(atPath: $0.appendingPathComponent("payload").path) })
     }
 
     @Test func stopDuringKnownTrashDrainsResultAndKeepsCompletedItemUndoable() async throws {

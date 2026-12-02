@@ -67,7 +67,7 @@ enum BatchRenameActivation {
             guard let browser else { releasePreparation(); return }
             let access = await browser.accessLifetime(for: sources + [parent])
             do {
-                let observed = try await engine.observeSelection(sources)
+                let observed = try await engine.observeSelection(sources, preventingMaterialization: true)
                 guard !closed, !Task.isCancelled else { return }
                 lifetime = access; observation = observed; notice = "Preview only. Nothing has been renamed."
             } catch { if !closed { notice = Self.message(error) }; releasePreparation() }
@@ -153,7 +153,7 @@ enum BatchRenameActivation {
         browser.lastTransferContinuation = nil; browser.continuationMoveClipboard = nil
         browser.status.stringValue = OperationResultDescription(result: value).summary
         browser.operationResultsButton.isHidden = false
-        for current in coordinator.liveBrowsers where !current.isBrowserSuspended && current.location.directoryURL == parent { current.loadLocation() }
+        coordinator.reloadLocalDirectory(parent)
         browser.inspectOperationRecovery()
     }
     private static func status(_ status: FileOperationStatus?, hasRecord: Bool) -> String {
@@ -179,14 +179,14 @@ private struct BatchRenameView: View {
                     Text("\(model.sources.count) selected items · \(model.parent.lastPathComponent)").interfaceFont(.caption).foregroundStyle(.secondary).help(model.parent.path)
                 }
                 Spacer()
-                if model.isPreparing || model.isRunning { ProgressView().controlSize(.small) }
+                DelayedActivityIndicator(active: model.isPreparing || model.isRunning)
             }.padding(18)
             Divider()
             BatchRenameRuleFields(options: $model.options, settings: model.settings)
                 .padding(18).disabled(model.isPreparing || model.isRunning || model.result != nil)
             HStack {
                 Text(model.validation.isEmpty ? model.notice : model.validation).interfaceFont(.callout).textSelection(.enabled)
-                    .foregroundStyle(model.validation.isEmpty ? Color.secondary : Color.orange)
+                    .foregroundStyle(model.validation.isEmpty ? Color.secondary : InterfaceStatusTone.warning.textColor)
                 Spacer()
             }.padding(.horizontal, 18).padding(.bottom, 12)
             BatchRenamePreviewTable(rows: model.rows, selection: $model.selection).frame(minHeight: 220)
@@ -261,10 +261,11 @@ private struct BatchRenameView: View {
 
 @MainActor extension BrowserViewController {
     var canBatchRename: Bool {
-        BatchRenameActivation.available && canModifyCurrentFolder && recoverableFileOperations != nil && (2...512).contains(orderedSelectedURLs.count)
+        BatchRenameActivation.available && canModifyCurrentFolder && !ordinaryRenameRequiresFinder
+            && recoverableFileOperations != nil && (2...512).contains(orderedSelectedURLs.count)
             && orderedSelectedURLs.allSatisfy { url in
                 guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return false }
-                return [.file, .directory, .package].contains(displayedEntries[row].kind)
+                return !displayedEntries[row].isDataless && [.file, .directory, .package].contains(displayedEntries[row].kind)
             }
     }
     @objc func batchRenameSelection(_ sender: Any?) { ApplicationBatchRename.shared.show(from: self) }

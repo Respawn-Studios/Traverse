@@ -66,6 +66,41 @@ private final class SidebarMenuTrackingReceipt {
 
 @MainActor
 extension UIVerification {
+    static func verifyStandaloneSidebar() throws {
+        let browser = BrowserViewController(settings: BrowserSettings(persist: false))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 900, height: 620),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = browser
+        defer { window.contentViewController = nil; window.close() }
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard let split = browser.standaloneSidebarSplit, let sidebar = browser.sidebarSurface,
+              let files = browser.contentSurface else {
+            throw Failure(message: "Standalone browser has no shared native split")
+        }
+        let menu = NSMenuItem(title: "", action: #selector(BrowserViewController.toggleSidebar(_:)), keyEquivalent: "")
+        try require(browser.validateMenuItem(menu) && menu.title == "Hide Sidebar"
+                    && sidebar.isDescendant(of: split) && files.superview === split && files.frame.minX > 180,
+                    "Standalone browser did not install both native surfaces")
+        browser.toggleSidebar(nil)
+        try require(split.isSidebarCollapsed && split.sidebarPosition == 0 && files.frame.minX == 0
+                    && browser.validateMenuItem(menu) && menu.title == "Show Sidebar",
+                    "Standalone sidebar did not give its space back to the file pane")
+        browser.toggleSidebar(nil)
+        try require(!split.isSidebarCollapsed && files.frame.minX > 180 && sidebar.isDescendant(of: split),
+                    "Restoring the standalone sidebar replaced or lost a surface")
+
+        window.contentViewController = nil
+        let workspace = BrowserWorkspaceController(primaryBrowser: browser)
+        window.contentViewController = workspace
+        window.contentView?.layoutSubtreeIfNeeded()
+        try require(browser.standaloneSidebarSplit == nil && split.superview == nil
+                    && files.superview === browser.paneContentView && files.frame.minX == 0
+                    && sidebar.isDescendant(of: workspace.view) && !sidebar.isDescendant(of: browser.view)
+                    && browser.outline.isDescendant(of: sidebar),
+                    "Workspace adoption did not keep exactly one current sidebar and file surface")
+    }
+
     /// Measures the actual outline group rows, including the native disclosure
     /// control and rendered label. App-owned rendering excludes compositor Glass.
     static func verifySidebarLayout(_ browser: BrowserViewController, output: URL,
@@ -337,10 +372,12 @@ extension UIVerification {
         }
         try require(!reloaded.showsContextHighlight && !reloaded.showsHoverOutline,
             "Reload reused a stale hover or contextual highlight")
-        try require(outline.selectedRowIndexes == selected && browser.sessionID == visit && browser.location == location
-            && expanded == browser.sidebarRoots.filter { outline.isItemExpanded($0) }.map(ObjectIdentifier.init)
-            && outline.rect(ofRow: index) == geometry && outline.frameOfOutlineCell(atRow: index) == disclosure,
-            "Pointer/menu feedback navigated, selected, expanded or moved a native sidebar row")
+        try require(browser.sessionID == visit && browser.location == location, "Sidebar pointer feedback changed the browser visit")
+        try require(outline.selectedRowIndexes == selected, "Sidebar pointer feedback changed the selection")
+        try require(expanded == browser.sidebarRoots.filter { outline.isItemExpanded($0) }.map(ObjectIdentifier.init),
+            "Sidebar pointer feedback changed group expansion")
+        try require(outline.rect(ofRow: index) == geometry && outline.frameOfOutlineCell(atRow: index) == disclosure,
+            "Sidebar pointer feedback changed row or disclosure geometry")
         return ["nativeRowEvents": true, "threeDistinctRowRenders": true,
             "preservedSelectionVisitAndDisclosure": true, "scopedMenuLifetime": true,
             "nativeDragCallbackDecorationExclusion": true, "animationInstalled": false,

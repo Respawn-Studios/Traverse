@@ -40,9 +40,13 @@ import FileOperations
             native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings)
         })
         window.surface.install(contents); window.configureReadOnlyPresentation()
-        window.bindKeyboardBehavior(to: settings)
+        window.bindPreferences(to: settings)
         window.onLanguage = { [weak self] language in
             guard let self else { return }; languageOverride = true; present(language)
+        }
+        window.surface.onPresentationOptionsChanged = { [weak self] in
+            guard let self else { return }
+            present(window.surface.textView.indentationLanguage)
         }
         window.onWrapping = { [weak self] in self?.wrappingOverride = true }
         window.shouldClose = { [weak self] in
@@ -60,23 +64,23 @@ import FileOperations
     }
     private func apply(_ value: EditorPreferences) {
         guard !closed else { return }
-        window.applyEditorPreferences(value, pointSize: CGFloat(value.basePointSize) * InterfaceMetrics.scale,
+        window.applyEditorPreferences(value, pointSize: CGFloat(value.basePointSize) * settings.interfaceSize.scale,
             applyWrapping: !wrappingOverride)
-        InterfaceMetrics.setFont(window.surface.textView,
-            base: .monospacedSystemFont(ofSize: CGFloat(value.basePointSize), weight: .regular))
         if !languageOverride { present(value.language(forFilename: filename)) }
     }
     private func present(_ language: TextSyntaxLanguage) {
         guard !closed, closing == nil, let contents else { return }
-        window.language.selectItem(at: TextSyntaxLanguage.allCases.firstIndex(of: language) ?? 0)
+        window.selectLanguage(language)
         try? preparation.submit(.presentation(ticket: nil, surfaceGeneration: window.surface.generation,
-            text: contents.text, format: contents.format, language: language))
+            text: contents.text, format: contents.format, language: language, options: window.surface.preparationOptions))
     }
     func show(visible: Bool = true) {
         guard visible, !closed, closing == nil else { return }
         if let group { window.presentEditor(in: group, arrangement: settings.editorPreferences.windowArrangement) }
         else { window.showWindow(nil); window.window?.makeKeyAndOrderFront(nil) }
     }
+    var capturedContents: TextDocumentValue? { closing == nil ? contents : nil }
+
     func updateStatus(_ status: String) {
         guard let contents else { return }
         window.update(displayName: displayName, dirty: false,

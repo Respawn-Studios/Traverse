@@ -3,6 +3,11 @@ import Foundation
 
 /// Isolated selectionGroupV2 candidate. Member data is never a journal guard.
 internal struct SelectionGroupManifest: Codable, Equatable, Sendable {
+    struct StorageRoot: Codable, Equatable, Sendable {
+        let url: URL
+        let identity: EntrySnapshot
+    }
+
     let owner: UUID
     let id: UUID
     let createdAt: Date
@@ -12,9 +17,12 @@ internal struct SelectionGroupManifest: Codable, Equatable, Sendable {
     let folderName: Data
     let areaName: String
     let members: [NativeRenameEntry]
+    var privateStorage: StorageRoot? = nil
 
     var folder: URL { parent.appendingPathComponent(String(decoding: folderName, as: UTF8.self)) }
-    var area: URL { parent.appendingPathComponent(areaName) }
+    var areaParent: URL { privateStorage?.url ?? parent }
+    var areaParentIdentity: EntrySnapshot { privateStorage?.identity ?? parentIdentity }
+    var area: URL { areaParent.appendingPathComponent(areaName) }
     func source(_ ordinal: Int) -> URL { parent.appendingPathComponent(members[ordinal].name) }
     func destination(_ ordinal: Int) -> URL { folder.appendingPathComponent(members[ordinal].name) }
 
@@ -27,6 +35,12 @@ internal struct SelectionGroupManifest: Codable, Equatable, Sendable {
               Data(name.utf8) == folderName, areaName == ".mac-explorer-selection-" + id.uuidString,
               createdAt.timeIntervalSinceReferenceDate.isFinite else { throw FileOperationFailure.invalidRequest }
         try validateName(name)
+        if let privateStorage {
+            try OperationJournal.validateLocation(privateStorage.url)
+            guard privateStorage.url.path.utf8.count <= 8192, privateStorage.identity.isDirectory,
+                  privateStorage.identity.device == volume.device, !parentIdentity.sameObject(as: privateStorage.identity)
+            else { throw FileOperationFailure.invalidRequest }
+        }
         var slots = Set<Data>(), entries = Set<String>()
         for entry in members {
             try entry.validateRepresentation()
@@ -230,6 +244,7 @@ internal struct CoreSelectionGroupPlan: Sendable {
     let engine: UUID
     let use: ContinuationUse
     var history: SelectionGroupHistoryIdentity? = nil
+    var cloudAccess = OrdinaryCloudAccess(chosenCloudRoots: [])
 }
 
 internal enum SelectionGroupObservedLocation: String, Sendable { case original, destination, unavailable, denied, disconnectedOrUnavailable, unsupported, changed, conflict, unreadable }
@@ -260,7 +275,7 @@ internal struct SelectionGroupEmptyCustody: Codable, Equatable, Sendable {
     func validate(record: SelectionGroupManifest, state: SelectionGroupProjection) throws {
         try area.validateRepresentation(); try marker.validateRepresentation()
         guard let expected = state.area, area.identity.sameObject(as: expected), area.identity.isDirectory,
-              area.parentID == UInt64(record.parentIdentity.inode), area.nameBytes == Data(record.areaName.utf8),
+              area.parentID == UInt64(record.areaParentIdentity.inode), area.nameBytes == Data(record.areaName.utf8),
               marker.identity.type == S_IFREG, state.marker.map({ marker.sameEntry(as: $0) }) == true, marker.parentID == area.fileID, marker.nameBytes == Data("owner".utf8) else {
             throw FileOperationFailure.recoveryUncertain
         }

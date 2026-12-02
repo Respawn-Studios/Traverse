@@ -5,6 +5,31 @@ import Testing
 @testable import LocalStorage
 
 struct TARExportRootTests {
+    @Test(arguments: ["Generated", "generated"]) func wholeArchiveMatchesThePreferredRootByExactSpelling(_ preferred: String) async throws {
+        let fixture = try TARTestFixture(), body = Data("Generated\n".utf8)
+        let bytes = TARTestFixture.member("Generated/Report.txt", body: body)
+            + TARTestFixture.member("Generated/Empty/", body: Data(), type: 53)
+            + Data(repeating: 0, count: 1024)
+        try bytes.write(to: fixture.source)
+        let session = try await TARArchiveReader().open(fixture.source)
+        let selection = try await session.selectionForWholeExtraction()
+        await session.close()
+        let history = fixture.root.appendingPathComponent("history")
+        let engine = RecoverableFileOperations(journalDirectory: history)
+        let source = try await engine.observeSelection([fixture.source])
+        let plan = try await engine.prepareTARExtraction(source: fixture.source, parent: fixture.root,
+            name: "Generated 2", observing: source, members: selection, preferRootNamed: preferred)
+        let result = await engine.performArchiveExtraction(plan)
+        #expect(result.result.disposition == .succeeded)
+        let output = preferred == "Generated" ? plan.destination : plan.destination.appendingPathComponent("Generated")
+        #expect(try Data(contentsOf: output.appendingPathComponent("Report.txt")) == body)
+        #expect(try FileManager().contentsOfDirectory(atPath: output.appendingPathComponent("Empty").path).isEmpty)
+        let cold = RecoverableFileOperations(journalDirectory: history)
+        #expect(await cold.undo(recordID: try #require(result.recordID)).result.disposition == .succeeded)
+        #expect(!FileManager().fileExists(atPath: plan.destination.path))
+        #expect(try Data(contentsOf: fixture.source) == bytes)
+    }
+
     @Test func capturesAbsorbedRootsAndRefusesForeignOrClosedIDs() async throws {
         let fixture = try TARTestFixture()
         let bytes = TARTestFixture.member("Folder/Report.txt", body: Data("generated report".utf8))

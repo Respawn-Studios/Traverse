@@ -51,3 +51,10 @@ d	0	/System/Volumes/Data2/Users/X/Library/Mail
 d	1	/System/Volumes/Data/Library/Application Support/com.apple.TCC
 d	1	/System/Volumes/Data/Network/share
 d	0	/System/Volumes/Data
+d	1	/Volumes/Example/.traverse-copy-storage-00112233-4455-6677-8899-AABBCCDDEEFF
+d	1	/Volumes/Example/.TRAVERSE-COPY-SETUP-00112233-4455-6677-8899-aabbccddeeff/staged
+d	0	/Volumes/Example/.traverse-copy-storage-00112233-4455-6677-8899-AABBCCDDEEFF-old
+d	0	/Volumes/Example/.traverse-copy-setup-not-an-identifier
+d	1	/Volumes/Example/.mac-explorer-recovery-00112233-4455-6677-8899-AABBCCDDEEFF
+d	1	/Volumes/Example/.MAC-EXPLORER-RECOVERY-00112233-4455-6677-8899-aabbccddeeff/child
+d	0	/Volumes/Example/.mac-explorer-recovery-00112233-4455-6677-8899-AABBCCDDEEFF-old

@@ -38,6 +38,7 @@ final class BrowserSidebarOutlineView: NSOutlineView {
     var onSavedServerMenu: ((WorkspaceConnectionBookmark) -> NSMenu?)?
     var onSidebarLayoutMenu: ((SidebarNode, NSMenu?) -> NSMenu?)?
     var onFileDragExited: (() -> Void)?
+    var disclosureMotion: (() -> BrowserMotionPreferences)?
     private(set) var isFileDragActive = false
     private weak var hoveredItem: SidebarNode?
     private weak var contextItem: SidebarNode?
@@ -58,7 +59,7 @@ final class BrowserSidebarOutlineView: NSOutlineView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let y = layoutInsertionY else { return }
-        let color = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? NSColor.labelColor : .controlAccentColor
+        let color = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? NSColor.labelColor : InterfaceAccent.nativeColor
         color.setStroke(); color.setFill()
         let line = NSBezierPath()
         line.move(to: .init(x: bounds.minX + 12, y: y))
@@ -97,9 +98,36 @@ final class BrowserSidebarOutlineView: NSOutlineView {
         guard !isFileDragActive, index >= 0 else { return }
         if node.group {
             guard clickCount == 1, isExpandable(node) else { return }
-            if isItemExpanded(node) { collapseItem(node) } else { expandItem(node) }
+            setUserExpansion(of: node, expanded: !isItemExpanded(node))
         } else if delegate?.outlineView?(self, shouldSelectItem: node) != false {
             selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        }
+    }
+
+    func setUserExpansion(of node: SidebarNode, expanded: Bool) {
+        guard !isFileDragActive, row(forItem: node) >= 0, isExpandable(node), isItemExpanded(node) != expanded else { return }
+        withDisclosureMotion {
+            if expanded { expandItem(node) }
+            else { collapseItem(node) }
+        }
+    }
+
+    func withDisclosureMotion<Value>(_ action: () -> Value) -> Value {
+        guard let motion = disclosureMotion?(), motion.allows(.panes), window?.isVisible == true,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, !isFileDragActive else { return action() }
+        NSAnimationContext.beginGrouping()
+        defer { NSAnimationContext.endGrouping() }
+        NSAnimationContext.current.duration = 0.18 * motion.mode.durationScale
+        NSAnimationContext.current.allowsImplicitAnimation = true
+        return action()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if (event.keyCode == 123 || event.keyCode == 124),
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            withDisclosureMotion { super.keyDown(with: event) }
+        } else {
+            super.keyDown(with: event)
         }
     }
 
@@ -164,6 +192,7 @@ final class BrowserSidebarOutlineView: NSOutlineView {
 
     func configurePointerRow(_ row: BrowserSidebarRowView, item: SidebarNode) {
         row.isEmphasized = BrowserSelectionFocus.isEmphasized(in: self)
+        row.isSidebarCategory = item.group
         row.showsHoverOutline = !isFileDragActive && item === hoveredItem
         row.showsContextHighlight = !isFileDragActive && item === contextItem
     }
@@ -272,10 +301,16 @@ final class BrowserSidebarOutlineView: NSOutlineView {
 final class BrowserSidebarRowView: NSTableRowView {
     /// Cached by the delegate from presentation-only selectability metadata.
     var acceptsPointerFeedback = false
+    var isSidebarCategory = false
     var showsHoverOutline = false { didSet { if oldValue != showsHoverOutline { needsDisplay = true } } }
     var showsContextHighlight = false { didSet { if oldValue != showsContextHighlight { needsDisplay = true } } }
     private var highlightPath: NSBezierPath {
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 3, dy: 1), xRadius: 5, yRadius: 5)
+        // Category chevrons are drawn before the row's ordinary content inset.
+        // Give the disclosure and its label a single continuous highlight.
+        let rect = isSidebarCategory
+            ? NSRect(x: bounds.minX + 1, y: bounds.minY + 2, width: max(0, bounds.width - 4), height: max(0, bounds.height - 4))
+            : bounds.insetBy(dx: 3, dy: 1)
+        return NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5)
     }
     override func drawBackground(in dirtyRect: NSRect) {
         super.drawBackground(in: dirtyRect)
@@ -289,7 +324,7 @@ final class BrowserSidebarRowView: NSTableRowView {
         super.draw(dirtyRect)
         if showsHoverOutline || showsContextHighlight {
             let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-            (contrast ? NSColor.labelColor : NSColor.controlAccentColor.withAlphaComponent(showsContextHighlight ? 0.85 : 0.55)).setStroke()
+            (contrast ? NSColor.labelColor : InterfaceAccent.nativeColor.withAlphaComponent(showsContextHighlight ? 0.85 : 0.55)).setStroke()
             let path = highlightPath; path.lineWidth = contrast ? 2 : 1; path.stroke()
         }
     }
@@ -304,6 +339,11 @@ final class BrowserSidebarRowView: NSTableRowView {
 extension BrowserViewController {
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: any NSDraggingInfo,
                      proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
+        if index == NSOutlineViewDropOnItemIndex, (item as? SidebarNode)?.action == .openTrash {
+            let operation = dragDrop.validateTrashDrop(info, onto: item)
+            if !operation.isEmpty { outlineView.setDropItem(item, dropChildIndex: NSOutlineViewDropOnItemIndex) }
+            return operation
+        }
         if let layout = sidebarLayoutValidateDrop(info, outline: outlineView, item: item, childIndex: index) { return layout }
         if (item as? SidebarNode)?.acceptsFolderPins == true {
             let operation = pinDrop.validate(info, target: item)
@@ -319,6 +359,9 @@ extension BrowserViewController {
 
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: any NSDraggingInfo,
                      item: Any?, childIndex index: Int) -> Bool {
+        if index == NSOutlineViewDropOnItemIndex, (item as? SidebarNode)?.action == .openTrash {
+            return dragDrop.acceptTrashDrop(info, onto: item)
+        }
         if let layout = sidebarLayoutAcceptDrop(info, outline: outlineView, item: item, childIndex: index) { return layout }
         if (item as? SidebarNode)?.acceptsFolderPins == true { return pinDrop.accept(info, target: item) }
         guard index == NSOutlineViewDropOnItemIndex,

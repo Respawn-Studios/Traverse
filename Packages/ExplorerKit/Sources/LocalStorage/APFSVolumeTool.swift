@@ -60,6 +60,10 @@ final class APFSVolumeTool: Sendable {
     func inquire(_ arguments: [String], cancellation: Cancellation? = nil) async throws -> Data {
         let allowed = arguments.count == 3 && arguments.prefix(2) == ["info", "-plist"] && APFSContainerObservation.validDevice(arguments[2])
             || arguments.count == 4 && arguments.prefix(3) == ["apfs", "list", "-plist"] && APFSContainerObservation.validContainer(arguments[3])
+            || arguments.count == 4 && arguments.prefix(3) == ["apfs", "listSnapshots", "-plist"]
+                && APFSSnapshotInventoryReader.validDevice(arguments[3])
+            || arguments.count == 5 && arguments.prefix(2) == ["apfs", "resizeContainer"]
+                && APFSContainerObservation.validContainer(arguments[2]) && arguments.suffix(2) == ["limits", "-plist"]
         guard allowed else { throw APFSVolumeCreationFailure.unsupported }
         let result = try await run(arguments, mutation: false, cancellation: cancellation)
         guard result.status == 0, !result.overflow, !result.stopped else { throw Failure.inquiry }

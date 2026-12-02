@@ -170,7 +170,6 @@ final class BundledNoticeReader: Sendable {
         } else {
             ToolWindowChrome.position(window, relativeTo: presentationOwner)
             window.makeKeyAndOrderFront(nil)
-            ToolContentMotion.reveal(host.view, effect: .windows)
         }
         isLoading = true
         didLoad = false

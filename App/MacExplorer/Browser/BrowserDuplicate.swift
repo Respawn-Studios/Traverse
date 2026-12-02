@@ -14,6 +14,18 @@ enum DuplicateActivation {
 
 @MainActor extension BrowserViewController {
     var canDuplicateSelection: Bool {
+        if isGoogleDriveLocation {
+            return currentGoogleDriveTab?.canDuplicateFolder == true || currentGoogleDriveTab?.canDuplicateFile == true
+        }
+        if isDropboxLocation {
+            return currentDropboxTab?.canDuplicateSelectedFile == true || currentDropboxTab?.canDuplicateSelectedFolder == true
+        }
+        if isOneDriveLocation {
+            return currentOneDriveTab?.canDuplicateSelectedFile == true || currentOneDriveTab?.canDuplicateSelectedFolder == true
+        }
+        if isSeafileLocation { return currentSeafileTab?.canDuplicateFile == true }
+        if isWebDAVLocation { return currentWebDAVTab?.canDuplicateSelection == true }
+        if isS3BucketLocation { return currentS3BucketTab?.canDuplicateSelection == true }
         if isArchiveLocation {
             return !isBrowserSuspended && !(view.window?.firstResponder is NSTextView)
                 && currentArchive?.canDuplicate == true
@@ -23,9 +35,28 @@ enum DuplicateActivation {
         return DuplicateActivation.available && canAdmitTransfer && recoverableFileOperations != nil
             && (1...1_024).contains(selectedItemCount) && !showsComputerVolumes
             && !(view.window?.firstResponder is NSTextView)
+            && !ordinaryOperationRequiresFinder(selectedURLs)
     }
 
     @objc func duplicateSelection(_ sender: Any?) {
+        if isGoogleDriveLocation {
+            if currentGoogleDriveTab?.canDuplicateFolder == true { currentGoogleDriveTab?.duplicateFolder() }
+            else { currentGoogleDriveTab?.duplicateFile() }
+            return
+        }
+        if isDropboxLocation {
+            if currentDropboxTab?.canDuplicateSelectedFolder == true { currentDropboxTab?.duplicateSelectedFolder() }
+            else { currentDropboxTab?.duplicateSelectedFile() }
+            return
+        }
+        if isOneDriveLocation {
+            if currentOneDriveTab?.canDuplicateSelectedFolder == true { currentOneDriveTab?.duplicateSelectedFolder() }
+            else { currentOneDriveTab?.duplicateSelectedFile() }
+            return
+        }
+        if isSeafileLocation { currentSeafileTab?.duplicateSelectedFile(); return }
+        if isWebDAVLocation { currentWebDAVTab?.duplicateSelection(); return }
+        if isS3BucketLocation { currentS3BucketTab?.duplicateSelection(); return }
         if isArchiveLocation {
             if canDuplicateSelection { currentArchive?.duplicateSelection() }
             return

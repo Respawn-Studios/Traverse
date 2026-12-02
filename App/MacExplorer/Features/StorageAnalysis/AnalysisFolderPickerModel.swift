@@ -26,6 +26,17 @@ struct NativeAnalysisPickerReader: AnalysisPickerReading {
 /// its slot until both the backend and its off-main processing actually finish.
 @MainActor
 final class AnalysisFolderPickerModel {
+    enum Purpose {
+        case analysis
+        case cloud(roots: [URL])
+
+        func permits(_ url: URL) -> Bool {
+            if case .cloud(let roots) = self, roots.contains(where: { url.pathComponents.starts(with: $0.pathComponents) }) {
+                return !AutomaticMetadataPolicy.excludes(url)
+            }
+            return !StorageAnalysisPolicy.excludes(url)
+        }
+    }
     struct Level: Identifiable {
         let id: UUID
         let location: BrowserLocation
@@ -39,6 +50,7 @@ final class AnalysisFolderPickerModel {
     let access: FolderAccessController
     let showsHidden: Bool
     private let reader: any AnalysisPickerReading
+    private let purpose: Purpose
     private var tab: BrowserTab
     private(set) var levels: [Level] = []
     private(set) var selectedURL: URL?
@@ -60,13 +72,15 @@ final class AnalysisFolderPickerModel {
     var isDrained: Bool { activeRead == nil }
     var confirmationURL: URL? {
         guard let current = levels.last, current.readable, !current.loading else { return nil }
-        return selectedURL ?? current.location.directoryURL
+        return (selectedURL ?? current.location.directoryURL).flatMap { purpose.permits($0) ? $0 : nil }
     }
 
     init(initialDirectory: URL?, volumes: [VolumeInfo], access: FolderAccessController,
-         showsHidden: Bool = false, reader: any AnalysisPickerReading = NativeAnalysisPickerReader()) {
+         showsHidden: Bool = false, purpose: Purpose = .analysis,
+         reader: any AnalysisPickerReading = NativeAnalysisPickerReader()) {
         tab = BrowserTab(location: initialDirectory.map(BrowserLocation.directory) ?? .computer)
         self.volumes = volumes; self.access = access; self.showsHidden = showsHidden; self.reader = reader
+        self.purpose = purpose
     }
 
     func start() { replace(location, appendAfter: nil) }
@@ -105,8 +119,8 @@ final class AnalysisFolderPickerModel {
             level.entries = volumes.map { FileEntry(url: $0.url, name: $0.name, kind: .directory) }
             level.loading = false; level.readable = true
             level.message = volumes.isEmpty ? "No mounted locations are available in this session." : "Select a drive, or open it to browse folders."
-        } else if let root = target.directoryURL, StorageAnalysisPolicy.excludes(root) {
-            level.loading = false; level.message = "This folder is excluded by the current analysis privacy policy."
+        } else if let root = target.directoryURL, !purpose.permits(root) {
+            level.loading = false; level.message = "This folder is unavailable in the folder picker."
         }
         levels.append(level)
         if level.loading, let root = target.directoryURL {

@@ -36,14 +36,14 @@ internal struct CopySecurity: Equatable, Sendable {
     static let provenanceName = "com.apple.provenance"
     var quarantine: SecurityAttribute?
     var provenance: SecurityAttribute?
-    static func read(_ fd: Int32) throws -> Self {
+    static func read(_ fd: Int32, maximumAttributeBytes: Int = 16_777_216) throws -> Self {
         func attribute(_ name: String) throws -> SecurityAttribute? {
             let length = fgetxattr(fd, name, nil, 0, 0, 0)
             if length < 0 {
                 if errno == ENOATTR { return nil }
                 throw posixFailure()
             }
-            guard length <= 16_777_216 else { throw FileOperationFailure.unsupported }
+            guard length <= maximumAttributeBytes else { throw FileOperationFailure.unsupported }
             var bytes = Data(count: length)
             let count = bytes.withUnsafeMutableBytes { fgetxattr(fd, name, $0.baseAddress, length, 0, 0) }
             guard count >= 0 else { throw errno == ERANGE || errno == ENOATTR ? FileOperationFailure.sourceChanged : posixFailure() }
@@ -51,6 +51,22 @@ internal struct CopySecurity: Equatable, Sendable {
             return SecurityAttribute(bytes)
         }
         return try Self(quarantine: attribute(quarantineName), provenance: attribute(provenanceName))
+    }
+
+    func requireOnlyProvenanceAttributes(on fd: Int32, allowProvenance: Bool) throws {
+        guard quarantine == nil, allowProvenance || provenance == nil else { throw FileOperationFailure.copyMetadataMismatch }
+        let length = flistxattr(fd, nil, 0, 0)
+        guard length >= 0, length <= 256 else { throw FileOperationFailure.copyMetadataMismatch }
+        var names = [CChar](repeating: 0, count: max(1, length))
+        guard flistxattr(fd, &names, length, 0) == length else { throw FileOperationFailure.copyMetadataMismatch }
+        let attributes = names.prefix(length).split(separator: 0)
+        if provenance == nil {
+            guard attributes.isEmpty else { throw FileOperationFailure.copyMetadataMismatch }
+        } else {
+            guard attributes.count == 1, attributes[0].map({ UInt8(bitPattern: $0) }).elementsEqual(Self.provenanceName.utf8) else {
+                throw FileOperationFailure.copyMetadataMismatch
+            }
+        }
     }
 }
 internal struct CopyOwnership: Equatable, Sendable {

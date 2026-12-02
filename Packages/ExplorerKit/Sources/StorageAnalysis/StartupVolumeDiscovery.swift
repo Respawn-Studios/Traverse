@@ -55,7 +55,9 @@ public final class StartupVolumeDiscovery: @unchecked Sendable {
         try queue.sync {
             let activity = try gate.begin(); defer { withExtendedLifetime(activity) {} }
             guard !scanner.cancelled else { throw CancellationError() }
-            try Self.validate(plan, control: control)
+            try DatalessFilePolicy.withoutMaterialization(unavailable: StartupStorageFailure.unavailable) {
+                try Self.validate(plan, control: control)
+            }
             guard !scanner.cancelled else { throw CancellationError() }
         }
     }
@@ -77,7 +79,9 @@ public final class StartupVolumeDiscovery: @unchecked Sendable {
                     do {
                         let activity = try gate.begin(); defer { withExtendedLifetime(activity) {} }
                         guard !control.cancelled else { throw CancellationError() }
-                        let value = try body(control)
+                        let value = try DatalessFilePolicy.withoutMaterialization(unavailable: StartupStorageFailure.unavailable) {
+                            try body(control)
+                        }
                         guard !control.cancelled else { throw CancellationError() }
                         result = .success(value)
                     } catch { result = .failure(error) }
@@ -103,9 +107,6 @@ public final class StartupVolumeDiscovery: @unchecked Sendable {
     }
     private static func discover(control: ScannerProcessControl) throws -> StartupStoragePlan {
         guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 else { throw StartupStorageFailure.unsupportedSchema }
-        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-        defer { if previous >= 0 { _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous) } }
-        guard previous >= 0, setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { throw StartupStorageFailure.unavailable }
         let watch = try StartupTopologyWatch.shared.register()
         watch.whenInvalidated { control.cancel() }
         defer { watch.whenInvalidated(nil) }

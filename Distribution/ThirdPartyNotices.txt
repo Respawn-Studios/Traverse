@@ -40440,4 +40440,11 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+
+exFAT recommended up-case table
+Copyright Microsoft Corporation and contributors.
+Table 25 of the exFAT file system specification, encoded as little-endian bytes.
+https://learn.microsoft.com/windows/win32/fileio/exfat-specification#7251-recommended-up-case-table
+Creative Commons Attribution 4.0 International. https://creativecommons.org/licenses/by/4.0/
+
 The system SQLite, zlib and Apple frameworks are dynamically supplied by macOS, not bundled copies.

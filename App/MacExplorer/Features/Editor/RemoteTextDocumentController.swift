@@ -50,8 +50,6 @@ enum RemoteTextSaveBoundary {
     var language = TextSyntaxLanguage.plain
     var preferences = EditorPreferences()
     var languageOverride = false, wrappingOverride = false
-    var pendingEdit: TextEditTicket?
-    var capturePresentationGeneration: (capture: UUID, generation: UUID)?
     var work: Task<Void, Never>?, stopWork: Task<Void, Never>?, closingWork: Task<Bool, Never>?
     var copying: (capture: TextCopyCapture, destination: EditorSaveDestination)?
     var choosing = false, closed = false, disconnected = false, needsReview = false
@@ -113,7 +111,7 @@ enum RemoteTextSaveBoundary {
             guard let self, !closed, closingWork == nil, !isBusy,
                   let baseline = state.comparisonBaseline else { return nil }
             return .init(baseline: baseline, current: window.surface.textView.string,
-                format: state.value.format, language: language, currentEditor: window.editableBufferIdentity)
+                format: state.draftFormat, language: language, currentEditor: window.editableBufferIdentity)
         }
         // A remote Save As must not imply remote creation or switch targets.
         window.onSaveAs = { [weak self] in self?.saveTextCopy() }
@@ -129,6 +127,10 @@ enum RemoteTextSaveBoundary {
         }
         window.onWrapping = { [weak self] in self?.wrappingOverride = true }
         window.surface.onEdit = { [weak self] _, _ in self?.edited() }
+        window.surface.onPresentationOptionsChanged = { [weak self] in
+            guard let self, closingWork == nil else { return }
+            present()
+        }
         window.surface.onRejectedEdit = { [weak self] _ in self?.message = "Text exceeds the editor limit. Your current text is kept."; self?.refresh() }
         window.shouldClose = { [weak self] in self?.requestClose(); return false }
         window.didClose = { [weak self] in self?.nativeDidClose = true }
@@ -147,8 +149,8 @@ enum RemoteTextSaveBoundary {
     func edited() {
         guard !closed, closingWork == nil else { return }
         do {
-            pendingEdit = try state.beginEdit()
-            if !isBusy && state.unresolvedSave == nil { message = "Edited" }
+            try state.beginEdit(format: window.surface.documentFormat)
+            if !isBusy && !disconnected && state.unresolvedSave == nil { message = "Edited" }
             present()
         }
         catch { message = "The editor could not validate this change. Keep this window open." }
@@ -156,9 +158,10 @@ enum RemoteTextSaveBoundary {
     }
     func present() {
         guard !closed else { return }
-        do { try preparation.submit(.presentation(ticket: pendingEdit, surfaceGeneration: window.surface.generation,
-            text: window.surface.textView.string, format: state.value.format, language: language,
-            detectsLanguage: shouldDetectLanguage, baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline))) }
+        do { try preparation.submit(.presentation(ticket: state.pendingEdit, surfaceGeneration: window.surface.generation,
+            text: window.surface.textView.string, format: state.draftFormat, language: language,
+            detectsLanguage: shouldDetectLanguage, baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline),
+            options: window.surface.preparationOptions)) }
         catch { message = "This text could not be prepared. Your visible text is kept." }
     }
     private var shouldDetectLanguage: Bool {
@@ -172,13 +175,18 @@ enum RemoteTextSaveBoundary {
             guard generation == window.surface.generation else { return }
             switch result {
             case .presentation(let prepared):
-                if let ticket { do { try state.acceptEdit(ticket, value: prepared.value); pendingEdit = nil } catch { return } }
+                if let ticket, ticket == state.pendingEdit {
+                    do {
+                        try state.acceptEdit(ticket, value: prepared.value)
+                        if !state.isDirty && !disconnected && message == "Edited" { message = "Ready · " + remote.protocolName }
+                    } catch { return }
+                }
                 if window.surface.present(prepared, for: generation),
                    let detected = prepared.detectedLanguage, shouldDetectLanguage {
                     language = detected; window.selectLanguage(detected)
                 }
             case .invalid(let failure):
-                if let ticket { try? state.rejectEdit(ticket, failure: failure); pendingEdit = nil }
+                if let ticket, ticket == state.pendingEdit { try? state.rejectEdit(ticket, failure: failure) }
                 message = "This text could not be validated within the editor limits. Your visible text is kept."
             default: break
             }
@@ -195,12 +203,7 @@ enum RemoteTextSaveBoundary {
                 case .invalid(let failure): validation = .failure(failure)
                 default: validation = .failure(.invalidReceipt) }
                 do {
-                    let acknowledgesEdit = !state.stopRequested
-                        && capturePresentationGeneration?.capture == capture.id
-                        && capturePresentationGeneration?.generation == state.currentGeneration
                     let snapshot = try state.finishCapture(capture, prepared: validation)
-                    // A newer native edit has a different generation and stays pending.
-                    if acknowledgesEdit { pendingEdit = nil }
                     if let snapshot { startSave(snapshot) }
                     else if state.closeDisposition == .ready {
                         noteSaveBoundary(.unchanged, generation: capture.id)
@@ -215,7 +218,6 @@ enum RemoteTextSaveBoundary {
                     message = "Save could not be prepared. Your visible text is kept."
                 }
             }
-            capturePresentationGeneration = nil
             present()
             finishChosenSaveForCloseIfIdle()
         case .copy(let capture, _):
@@ -237,7 +239,7 @@ enum RemoteTextSaveBoundary {
             : saveExplanation
         window.update(displayName: displayName + (remoteBodyHandoffAttempted ? " · Local Recovery" : " · " + remote.protocolName),
             dirty: state.isDirty, status: copyNotice ?? message,
-            documentFormat: state.value.format, canSave: !remoteBodyHandoffAttempted && !unavailable && !disconnected && !needsReview
+            documentFormat: state.draftFormat, canSave: !remoteBodyHandoffAttempted && !unavailable && !disconnected && !needsReview
                 && saveRefusal?.requiresReopen != true && !closed,
             working: unavailable, canReload: false, needsRecovery: needsReview, explanation: explanation,
             canReviewVersions: !remoteBodyHandoffAttempted, canSaveTextCopy: !unavailable && !closed && protectedCopies.count < 8,

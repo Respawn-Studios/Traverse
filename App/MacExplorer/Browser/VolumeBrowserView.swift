@@ -1,6 +1,7 @@
 import AppKit
 import LocalStorage
 import ExplorerCore
+import QuartzCore
 
 /// A view of supplied volume observations. It never queries volumes or writes to the clipboard.
 @MainActor
@@ -45,6 +46,7 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
     let collectionView = VolumeCollectionView()
     let scrollView = NSScrollView()
     let connectedServers = ConnectedServersView(frame: .zero)
+    private var showsEmptyNetworkStorage = true
     private let document = ThisMacDocumentView()
     private let heading = label("Devices and drives (0)", size: 15, weight: .medium)
     private let flow = BrowserLocationFlowLayout()
@@ -68,8 +70,32 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
     }
 
     var selectedCount: Int { selectedURLs.count }
+    var singleSelectedVolume: VolumeInfo? {
+        let selection = collectionView.selectionIndexPaths
+        guard selection.count == 1, let index = selection.first?.item, volumes.indices.contains(index) else { return nil }
+        return volumes[index]
+    }
     var tileCount: Int { volumes.count }
     var visibleTiles: [VolumeTileItem] { collectionView.visibleItems().compactMap { $0 as? VolumeTileItem } }
+    var driveHeading: NSView { heading }
+
+    struct GridReflow {
+        let drives: [ObjectIdentifier: NSPoint]
+        let connections: [ObjectIdentifier: NSPoint]
+    }
+
+    func captureGridReflow() -> GridReflow? {
+        guard WorkspaceReflowAnimation.isEnabled(in: self, motion: motion) else { return nil }
+        let drives = WorkspaceReflowAnimation.capture(in: collectionView, relativeTo: self)
+        let connections = connectedServers.captureGridReflow(relativeTo: self)
+        return drives.isEmpty && connections.isEmpty ? nil : .init(drives: drives, connections: connections)
+    }
+
+    func playGridReflow(_ captured: GridReflow) {
+        guard WorkspaceReflowAnimation.isEnabled(in: self, motion: motion) else { return }
+        WorkspaceReflowAnimation.moveCapturedItems(in: collectionView, relativeTo: self, from: captured.drives, motion: motion)
+        connectedServers.playGridReflow(captured.connections, relativeTo: self)
+    }
     var visibleDropURLs: [URL] {
         collectionView.indexPathsForVisibleItems().sorted { $0.item < $1.item }.compactMap {
             guard volumes.indices.contains($0.item), volumes[$0.item].isReadOnly != true else { return nil }
@@ -124,7 +150,7 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
         scrollView.autoresizingMask = [.width, .height]
         addSubview(scrollView)
         document.addSubview(heading); document.addSubview(collectionView)
-        document.addSubview(connectedServers); connectedServers.isHidden = true
+        document.addSubview(connectedServers)
         NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged(_:)),
                                                name: NSWindow.didBecomeKeyNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(windowFocusChanged(_:)),
@@ -145,11 +171,17 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
         heading.frame = NSRect(x: padding, y: InterfaceMetrics.points(10), width: width, height: headingHeight)
         let top = heading.frame.maxY + InterfaceMetrics.points(8)
         let driveHeight = flow.contentHeight(items: volumes.count, width: width)
-        collectionView.frame = NSRect(x: padding, y: top, width: width, height: driveHeight)
+        collectionView.updateGridFrame(NSRect(x: padding, y: top, width: width, height: driveHeight), flow: flow, motion: motion)
         var end = collectionView.frame.maxY
         if !connectedServers.isHidden {
             let serverHeight = connectedServers.preferredHeight(for: width)
-            connectedServers.frame = NSRect(x: padding, y: end + InterfaceMetrics.points(20), width: width, height: serverHeight)
+            let frame = NSRect(x: padding, y: end + InterfaceMetrics.points(20), width: width, height: serverHeight)
+            if connectedServers.frame.height > 0, connectedServers.frame.minY != frame.minY,
+               WorkspaceReflowAnimation.isEnabled(in: connectedServers, motion: motion) {
+                let start = WorkspaceReflowAnimation.position(of: connectedServers)
+                connectedServers.frame = frame
+                WorkspaceReflowAnimation.move(connectedServers, from: start, motion: motion)
+            } else { connectedServers.frame = frame }
             connectedServers.needsLayout = true
             end = connectedServers.frame.maxY
         }
@@ -160,13 +192,47 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
     func updateConnections(_ values: [BrowserConnectedLocation], saved: [WorkspaceConnectionBookmark] = [],
                            notice: String = "", progress: [WorkspaceConnectionBookmark: String] = [:]) {
         connectedServers.update(values, saved: saved, notice: notice, progress: progress)
-        connectedServers.isHidden = connectedServers.itemCount == 0
+        updateNetworkSection()
+    }
+
+    func updateCloudConnections(_ values: [BrowserCloudConnectionTile]) {
+        connectedServers.updateCloud(values)
+        updateNetworkSection()
+    }
+
+    func updateNetworkVisibility(showsWhenEmpty: Bool, expanded: Bool) {
+        showsEmptyNetworkStorage = showsWhenEmpty
+        connectedServers.setExpanded(expanded)
+        updateNetworkSection()
+    }
+
+    private func updateNetworkSection() {
+        let hidesSection = !showsEmptyNetworkStorage && connectedServers.itemCount == 0
+        if hidesSection, let responder = window?.firstResponder as? NSView,
+           responder.isDescendant(of: connectedServers) {
+            focus()
+        }
+        connectedServers.isHidden = hidesSection
         needsLayout = true
     }
 
     func update(volumes: [VolumeInfo]) {
+        let previous = self.volumes
+        guard previous != volumes else { return }
         let retained = Set(selectedURLs)
         self.volumes = volumes
+        if previous.map(\.id) == volumes.map(\.id) {
+            for tile in visibleTiles {
+                guard let index = collectionView.indexPath(for: tile)?.item, volumes.indices.contains(index),
+                      previous[index] != volumes[index] else { continue }
+                tile.configure(volumes[index], emphasized: selectionIsEmphasized, keepingInteraction: true)
+            }
+            if let dropTarget, !volumes.contains(where: { $0.url == dropTarget && $0.isReadOnly != true }) {
+                setDropTarget(nil)
+            }
+            onVisibleDestinationsChanged?()
+            return
+        }
         heading.stringValue = "Devices and drives (\(volumes.count))"
         setDropTarget(nil)
         collectionView.reloadData()
@@ -176,9 +242,11 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
     }
 
     func setSelection(_ urls: Set<URL>) {
-        collectionView.selectionIndexPaths = Set(volumes.indices.compactMap {
+        let paths = Set(volumes.indices.compactMap {
             urls.contains(volumes[$0].url) ? IndexPath(item: $0, section: 0) : nil
         })
+        guard collectionView.selectionIndexPaths != paths else { return }
+        collectionView.selectionIndexPaths = paths
         updateSelectionAppearance()
         onSelectionChange?()
     }
@@ -316,10 +384,21 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
 
 @MainActor
 final class VolumeCollectionView: NSCollectionView {
+    func updateGridFrame(_ layoutFrame: NSRect, flow: BrowserLocationFlowLayout, motion: BrowserMotionPreferences) {
+        guard layoutFrame != frame else { return }
+        let movesRows = frame.width > 0 && flow.columns(for: frame.width) != flow.columns(for: layoutFrame.width)
+        guard movesRows, WorkspaceReflowAnimation.isEnabled(in: self, motion: motion) else { frame = layoutFrame; return }
+        let starts = WorkspaceReflowAnimation.positions(in: self)
+        frame = layoutFrame
+        flow.invalidateLayout()
+        layoutSubtreeIfNeeded()
+        WorkspaceReflowAnimation.moveItems(in: self, from: starts, motion: motion)
+    }
     var onShortcut: ((NSEvent) -> Bool)?
     private let pointerSelection = BrowserPointerSelection()
     var behavior = BrowserBehaviorPreferences.explorer { didSet { if behavior != oldValue { pointerSelection.cancel() } } }
     override func mouseDown(with event: NSEvent) {
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(event.locationInWindow, from: nil), in: self) else { return }
         super.mouseDown(with: pointerSelection.begin(event, in: self, behavior: behavior,
             isEditingText: BrowserPointerSelection.isEditingText(in: self)))
     }
@@ -341,10 +420,18 @@ final class VolumeCollectionView: NSCollectionView {
     var onFileDragExited: (() -> Void)?
 
     override func wantsPeriodicDraggingUpdates() -> Bool { true }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { onValidateFileDrop?(sender) ?? [] }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { onValidateFileDrop?(sender) ?? [] }
-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !(onValidateFileDrop?(sender) ?? []).isEmpty }
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool { onAcceptFileDrop?(sender) ?? false }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { draggingUpdated(sender) }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(sender.draggingLocation, from: nil), in: self) else {
+            onFileDragExited?(); return []
+        }
+        return onValidateFileDrop?(sender) ?? []
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !draggingUpdated(sender).isEmpty }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(sender.draggingLocation, from: nil), in: self) else { return false }
+        return onAcceptFileDrop?(sender) ?? false
+    }
     override func draggingExited(_ sender: NSDraggingInfo?) { onFileDragExited?() }
     override func draggingEnded(_ sender: NSDraggingInfo) { onFileDragExited?() }
 
@@ -385,6 +472,7 @@ final class VolumeCollectionView: NSCollectionView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(event.locationInWindow, from: nil), in: self) else { return nil }
         if BrowserPointerSelection.isSelectionAlias(event, in: self, behavior: behavior,
             isEditingText: BrowserPointerSelection.isEditingText(in: self)) { return nil }
         return onContextMenu?(event)
@@ -468,9 +556,14 @@ final class VolumeTileItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
         tile.addGestureRecognizer(doubleClick)
     }
 
-    func configure(_ volume: VolumeInfo, emphasized: Bool) {
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        WorkspaceReflowAnimation.finish(view)
+    }
+
+    func configure(_ volume: VolumeInfo, emphasized: Bool, keepingInteraction: Bool = false) {
         _ = view
-        (view as? BrowserLocationTileBackground)?.setHovered(false, animated: false)
+        if !keepingInteraction { (view as? BrowserLocationTileBackground)?.setHovered(false, animated: false) }
         self.volume = volume
         self.emphasized = emphasized
         nameLabel.stringValue = volume.name
@@ -608,7 +701,7 @@ final class BrowserLocationTileBackground: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin(); CATransaction.setDisableActions(true)
             hoverOutline.path = CGPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), cornerWidth: 5, cornerHeight: 5, transform: nil)
-            hoverOutline.strokeColor = (contrast ? NSColor.labelColor : NSColor.controlAccentColor.withAlphaComponent(0.55)).cgColor
+            hoverOutline.strokeColor = (contrast ? NSColor.labelColor : InterfaceAccent.nativeColor.withAlphaComponent(0.55)).cgColor
             hoverOutline.lineWidth = contrast ? 2 : 1
             CATransaction.commit()
         }
@@ -622,9 +715,7 @@ final class BrowserLocationTileBackground: NSView {
             rect.fill()
         }
         if isDropTarget {
-            NSColor.controlAccentColor.setStroke()
-            rect.lineWidth = 2
-            rect.stroke()
+            FileDropAppearance.draw(rect)
         }
     }
 }
@@ -633,6 +724,12 @@ final class BrowserLocationTileBackground: NSView {
 /// native wrapping/navigation but anchor each column at the requested spacing.
 @MainActor
 final class BrowserLocationFlowLayout: NSCollectionViewFlowLayout {
+    func columns(for width: CGFloat) -> Int {
+        let available = max(1, width)
+        let width = min(InterfaceMetrics.points(300), available)
+        let gap = InterfaceMetrics.points(12)
+        return max(1, Int((available + gap) / (width + gap)))
+    }
     func configure(width: CGFloat) {
         let size = NSSize(width: min(InterfaceMetrics.points(300), max(1, width)), height: InterfaceMetrics.points(76))
         minimumInteritemSpacing = InterfaceMetrics.points(12); minimumLineSpacing = InterfaceMetrics.points(8)
@@ -640,7 +737,7 @@ final class BrowserLocationFlowLayout: NSCollectionViewFlowLayout {
     }
     func contentHeight(items: Int, width: CGFloat) -> CGFloat {
         guard items > 0 else { return 1 }
-        let columns = max(1, Int((max(1, width) + minimumInteritemSpacing) / (itemSize.width + minimumInteritemSpacing)))
+        let columns = columns(for: width)
         let rows = (items + columns - 1) / columns
         return CGFloat(rows) * (itemSize.height + minimumLineSpacing) - minimumLineSpacing
     }
@@ -650,7 +747,7 @@ final class BrowserLocationFlowLayout: NSCollectionViewFlowLayout {
         guard attributes.representedElementCategory == .item, let indexPath = attributes.indexPath,
               let collectionView else { return attributes }
         let available = max(1, collectionView.bounds.width - sectionInset.left - sectionInset.right)
-        let columns = max(1, Int((available + minimumInteritemSpacing) / (itemSize.width + minimumInteritemSpacing)))
+        let columns = columns(for: available)
         let column = indexPath.item % columns
         attributes.frame.origin.x = sectionInset.left + CGFloat(column) * (itemSize.width + minimumInteritemSpacing)
         attributes.frame.size.width = min(itemSize.width, available)
@@ -669,6 +766,85 @@ final class BrowserLocationFlowLayout: NSCollectionViewFlowLayout {
     }
 }
 
+/// Animate the already laid-out native view. Collection selection and drop
+/// geometry continue to use the current layout while its cards move.
+@MainActor enum WorkspaceReflowAnimation {
+    private static let key = "workspaceReflow"
+
+    static func isEnabled(in view: NSView, motion: BrowserMotionPreferences) -> Bool {
+        motion.allows(.panes) && view.window?.isVisible == true && !view.isHiddenOrHasHiddenAncestor
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    static func position(of view: NSView) -> NSPoint {
+        let center = NSPoint(x: view.frame.midX, y: view.frame.midY)
+        guard let layer = view.layer, let visible = layer.presentation() else { return center }
+        return .init(x: center.x + visible.position.x - layer.position.x,
+                     y: center.y + visible.position.y - layer.position.y)
+    }
+
+    static func positions(in collection: NSCollectionView) -> [IndexPath: NSPoint] {
+        var result: [IndexPath: NSPoint] = [:]
+        for item in collection.visibleItems() {
+            guard let index = collection.indexPath(for: item) else { continue }
+            result[index] = position(of: item.view)
+        }
+        return result
+    }
+
+    static func moveItems(in collection: NSCollectionView, from previous: [IndexPath: NSPoint],
+                          motion: BrowserMotionPreferences) {
+        for item in collection.visibleItems() {
+            guard let index = collection.indexPath(for: item), let start = previous[index] else { continue }
+            move(item.view, from: start, motion: motion)
+        }
+    }
+
+    /// Capture before a pane reparents its collection. Resolving its final
+    /// layout later still uses the same native card and its pane coordinates.
+    static func capture(in collection: NSCollectionView, relativeTo reference: NSView) -> [ObjectIdentifier: NSPoint] {
+        Dictionary(uniqueKeysWithValues: collection.visibleItems().compactMap { item in
+            guard let host = item.view.superview else { return nil }
+            return (ObjectIdentifier(item), host.convert(position(of: item.view), to: reference))
+        })
+    }
+
+    static func moveCapturedItems(in collection: NSCollectionView, relativeTo reference: NSView,
+                                  from previous: [ObjectIdentifier: NSPoint], motion: BrowserMotionPreferences) {
+        for item in collection.visibleItems() {
+            guard let start = previous[ObjectIdentifier(item)], let host = item.view.superview else { continue }
+            move(item.view, from: host.convert(start, from: reference), motion: motion)
+        }
+    }
+
+    static func finish(_ view: NSView) { view.layer?.removeAnimation(forKey: key) }
+
+    /// The native collection resolves hit tests against its final layout.
+    /// Ignore a pointer action while the moving tile at that point differs.
+    static func matchesVisibleItems(at point: NSPoint, in collection: NSCollectionView) -> Bool {
+        for item in collection.visibleItems() where item.view.layer?.animation(forKey: key) != nil {
+            let frame = collection.convert(item.view.bounds, from: item.view)
+            let visible = position(of: item.view)
+            let apparentFrame = frame.offsetBy(dx: visible.x - item.view.frame.midX, dy: visible.y - item.view.frame.midY)
+            if frame.contains(point) != apparentFrame.contains(point) { return false }
+        }
+        return true
+    }
+
+    static func move(_ view: NSView, from position: NSPoint, motion: BrowserMotionPreferences) {
+        let offset = NSPoint(x: position.x - view.frame.midX, y: position.y - view.frame.midY)
+        guard abs(offset.x) > 0.5 || abs(offset.y) > 0.5 else { finish(view); return }
+        view.wantsLayer = true
+        let animation = CABasicAnimation(keyPath: "position")
+        animation.isAdditive = true
+        animation.fromValue = NSValue(point: offset)
+        animation.toValue = NSValue(point: .zero)
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        animation.duration = 0.20 * motion.mode.durationScale
+        view.layer?.add(animation, forKey: key)
+    }
+}
+
 @MainActor
 private final class VolumeUsageBar: NSView {
     var fraction: Double = 0 { didSet { needsDisplay = true } }
@@ -679,7 +855,7 @@ private final class VolumeUsageBar: NSView {
         (selected ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.25) : .quaternaryLabelColor).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).fill()
         let used = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width * CGFloat(fraction), height: bounds.height)
-        (selected ? NSColor.alternateSelectedControlTextColor : .controlAccentColor).setFill()
+        (selected ? NSColor.alternateSelectedControlTextColor : InterfaceAccent.nativeColor).setFill()
         NSBezierPath(roundedRect: used, xRadius: 2, yRadius: 2).fill()
     }
 }

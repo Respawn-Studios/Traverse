@@ -215,8 +215,13 @@ class StorageWorkerBuildCacheTests(unittest.TestCase):
             worker._main_locked(True)
             self.assertEqual(publications, [1], "An unchanged signed product should retain exact bytes")
             value = json.loads((self.output / "build.json").read_bytes())
+            self.assertEqual(len(value["embeds"]), 1)
+            value["embed"] = value.pop("embeds")[0]
             self.assertEqual(value["embed"]["signing"]["arguments"],
                 ["--force", "--sign", "-", "--timestamp=none", "--identifier", helper.name])
+            (self.output / "build.json").write_text(json.dumps(value))
+            self.assertIsNotNone(worker.embedded_provenance(helper, current=True),
+                "An existing single-product receipt should remain usable")
             value["embed"]["signing"]["arguments"] = value["embed"]["signing"]["arguments"][:-2]
             (self.output / "build.json").write_text(json.dumps(value))
             self.assertIsNone(worker.embedded_provenance(helper, current=True),
@@ -227,7 +232,7 @@ class StorageWorkerBuildCacheTests(unittest.TestCase):
             worker._main_locked(True)
             self.assertEqual(publications, [1, 2, 3], "Changed helper bytes must force signing")
             value = json.loads((self.output / "build.json").read_bytes())
-            value["embed"]["signing"]["identity"] = "0" * 40
+            value["embeds"][0]["signing"]["identity"] = "0" * 40
             (self.output / "build.json").write_text(json.dumps(value))
             worker._main_locked(True)
             self.assertEqual(publications, [1, 2, 3, 4], "Changed signing input must force signing")
@@ -237,6 +242,43 @@ class StorageWorkerBuildCacheTests(unittest.TestCase):
                 worker._main_locked(True)
                 worker._main_locked(True)
             self.assertEqual(publications, [1, 2, 3, 4, 5, 6], "A different team cannot establish a reuse receipt")
+
+    def test_embedding_another_product_preserves_the_exact_helper_proof(self) -> None:
+        binary = worker.build()
+        debug = self.root / "Debug/storage-scanner-worker"
+        release = self.root / "Release/storage-scanner-worker"
+        for helper in (debug, release):
+            helper.parent.mkdir()
+            helper.write_bytes(helper.parent.name.encode())
+        facts = dict(identifier=binary.name, team="not set", adhoc=True, runtime=False)
+        signing = worker.embed_signing_input("-", ["/usr/bin/codesign", "--force", "--sign", "-",
+            "--timestamp=none", "--identifier", binary.name], symbols=False, sandbox=False, environment={})
+        self.assertIsNotNone(signing)
+        with mock.patch.object(worker, "signed_facts", return_value=facts):
+            for helper in (release, debug):
+                worker._record_embed(binary, helper, signing, facts)
+            self.assertIsNotNone(worker.embedded_provenance(release, current=True))
+            self.assertIsNotNone(worker.embedded_provenance(debug, current=True))
+
+            release.write_bytes(b"replacement Release helper")
+            self.assertIsNone(worker.embedded_provenance(release, current=True))
+            worker._record_embed(binary, release, signing, facts)
+            self.assertIsNotNone(worker.embedded_provenance(debug, current=True))
+            self.assertIsNotNone(worker.embedded_provenance(release, current=True))
+
+            unrelated = self.root / "Unrelated/storage-scanner-worker"
+            unrelated.parent.mkdir()
+            unrelated.write_bytes(release.read_bytes())
+            self.assertIsNone(worker.embedded_provenance(unrelated, current=True))
+            with mock.patch.object(worker, "EMBED_RECEIPT_LIMIT", 2):
+                worker._record_embed(binary, unrelated, signing, facts)
+                self.assertIsNone(worker.embedded_provenance(debug, current=True))
+                self.assertIsNotNone(worker.embedded_provenance(release, current=True))
+                self.assertIsNotNone(worker.embedded_provenance(unrelated, current=True))
+
+            (self.source / "policy-vectors.tsv").write_bytes(b"different source input")
+            self.assertIsNone(worker.embedded_provenance(release, current=True))
+            self.assertIsNone(worker.embedded_provenance(unrelated, current=True))
 
     def test_signed_helper_facts_require_role_team_flags_and_empty_rights(self) -> None:
         helper = self.root / "storage-scanner-worker"; helper.write_bytes(b"signed mock")

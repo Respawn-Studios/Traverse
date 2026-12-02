@@ -163,6 +163,17 @@ public final class VolumeLifecycle: VolumeLifecycleManaging, VolumeInspecting, D
         return IORegistryEntryGetRegistryEntryID(media, &value) == KERN_SUCCESS ? value : nil
     }
 
+    private static func partitionStart(_ disk: DADisk, expecting expected: UInt64) -> UInt64? {
+        let media = DADiskCopyIOMedia(disk)
+        guard media != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(media) }
+        var identity: UInt64 = 0
+        guard IORegistryEntryGetRegistryEntryID(media, &identity) == KERN_SUCCESS, identity == expected else { return nil }
+        // kIOMediaBaseKey is the byte offset relative to the provider media.
+        let property = IORegistryEntryCreateCFProperty(media, "Base" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        return VolumeInspection.Fields.unsigned(property)
+    }
+
     private func observe(_ disk: DADisk, publishUpdate: Bool = true) {
         guard let bsd = DADiskGetBSDName(disk), let data = DADiskCopyDescription(disk) as NSDictionary?,
               let registryID = Self.registryID(disk) else { return }
@@ -279,13 +290,15 @@ public final class VolumeLifecycle: VolumeLifecycleManaging, VolumeInspecting, D
                     }
                     let outer = verifiedOuter.flatMap { DADiskCopyDescription($0) } as NSDictionary?
                     let fields = VolumeInspection.Fields.read(data, outer: outer)
+                    let (space, fatMount) = VolumeInspection.mountedFacts(target, deviceName: pair.key)
                     guard Self.registryID(pair.value.disk) == media,
                           let after = DADiskCopyDescription(pair.value.disk) as NSDictionary?,
                           Self.matchesInspectionMount(after, target: target), records[pair.key]?.value == target,
                           verifiedOuter.map({ Self.registryID($0) == device?.scope.outerWhole }) != false else {
                         throw VolumeLifecycleFailure.changed
                     }
-                    continuation.resume(returning: VolumeInspection(volume: target, deviceName: pair.key, fields: fields))
+                    continuation.resume(returning: VolumeInspection(volume: target, deviceName: pair.key, fields: fields,
+                        space: space, fatMount: fatMount))
                 } catch { continuation.resume(throwing: error) }
             }
         }
@@ -350,16 +363,21 @@ public final class VolumeLifecycle: VolumeLifecycleManaging, VolumeInspecting, D
                               let data = DADiskCopyDescription(record.disk) as NSDictionary?,
                               Self.sameTopologyLocation(data, target: record.value) else { throw VolumeLifecycleFailure.changed }
                         let resolution = try? NativeDeviceReader.observe(record.disk, session: session)
-                        let media = resolution?.scope.nodes.filter(\.isMedia) ?? []
+                        let scope = resolution?.scope
+                        let media = scope?.nodes.filter(\.isMedia) ?? []
                         let outer = resolution.flatMap { DADiskCopyDescription($0.ejectDisk) } as NSDictionary?
                         let fields = VolumeInspection.Fields.read(data, outer: outer)
                         let kind: DriveTopologyNode.Kind
-                        if resolution?.scope.outerWhole == record.registryID { kind = .device }
+                        if scope?.outerWhole == record.registryID { kind = .device }
                         else if media.first?.whole == true && media.first?.apfsSynthesized == true { kind = .apfsContainer }
                         else if data[kDADiskDescriptionVolumeMountableKey] as? Bool == true || record.value.url != nil { kind = .volume }
                         else if resolution != nil { kind = .partition }
                         else { kind = .unresolved }
                         let parent = media.dropFirst().first?.id
+                        let isPhysicalSlice = scope.map {
+                            parent == $0.outerWhole && $0.nearestWhole == $0.outerWhole && media.first?.whole == false
+                        } == true
+                        let partitionStart = isPhysicalSlice ? Self.partitionStart(record.disk, expecting: record.registryID) : nil
                         let rawName = data[kDADiskDescriptionVolumeNameKey] as? String
                             ?? data[kDADiskDescriptionMediaNameKey] as? String ?? fields.model ?? "Unnamed storage"
                         let name = rawName.utf8.count <= 512
@@ -367,11 +385,12 @@ public final class VolumeLifecycle: VolumeLifecycleManaging, VolumeInspecting, D
                             && !rawName.isEmpty ? rawName : "Unnamed storage"
                         nodes.append(.init(id: record.registryID, parentID: parent, kind: kind, name: name,
                             deviceName: key, capacity: fields.mediaBytes, fields: fields, volume: record.value,
-                            relationshipVerified: resolution != nil))
+                            relationshipVerified: resolution != nil, partitionStartByte: partitionStart))
                         guard Self.registryID(record.disk) == record.registryID,
                               let after = DADiskCopyDescription(record.disk) as NSDictionary?,
                               Self.sameTopologyLocation(after, target: record.value),
                               VolumeInspection.Fields.read(after, outer: outer) == fields,
+                              !isPhysicalSlice || Self.partitionStart(record.disk, expecting: record.registryID) == partitionStart,
                               resolution.map({ Self.registryID($0.ejectDisk) == $0.scope.outerWhole }) != false
                         else { throw VolumeLifecycleFailure.changed }
                     }

@@ -53,7 +53,9 @@ public final class AnalysisTemporaryStorageReader: @unchecked Sendable {
                     do {
                         let activity = try gate.begin(); defer { withExtendedLifetime(activity) {} }
                         guard !control.cancelled else { throw CancellationError() }
-                        let value = try Self.inspect(directory, maximumSessions: maximumSessions, cancelled: { control.cancelled }, afterInventory: hook)
+                        let value = try DatalessFilePolicy.withoutMaterialization(unavailable: StorageScanFailure.unsupportedLocation) {
+                            try Self.inspect(directory, maximumSessions: maximumSessions, cancelled: { control.cancelled }, afterInventory: hook)
+                        }
                         guard !control.cancelled else { throw CancellationError() }
                         result = .success(value)
                     } catch { result = .failure(error) }
@@ -122,11 +124,6 @@ public final class AnalysisTemporaryStorageReader: @unchecked Sendable {
         guard directory.hasStandardizedFilePath, directory.host == nil || directory.host == "",
               directory.query == nil, directory.fragment == nil,
               directory.path.utf8.count < 1024 else { throw StorageScanFailure.unsupportedLocation }
-        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-        guard previous >= 0 else { throw StorageScanFailure.unsupportedLocation }
-        defer { _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous) }
-        guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0,
-              getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF else { throw StorageScanFailure.unsupportedLocation }
         let root = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         if root < 0 { if errno == ENOENT { return Totals().observation(exists: false) }; throw nativeError() }
         defer { close(root) }

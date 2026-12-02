@@ -42,7 +42,7 @@ struct GitStatusBadge: Equatable {
 /// repository, visit or preference change.
 @MainActor final class GitViewportBadges {
     static let maximumVisibleFiles = 96
-    fileprivate static let indexChanged = Notification.Name("Traverse.GitIndexChanged")
+    static let indexChanged = Notification.Name("Traverse.GitIndexChanged")
     struct Request {
         let access: GitReviewAccess
         let urls: [URL]
@@ -247,6 +247,10 @@ struct GitStatusBadge: Equatable {
         }
     }
 
+    func indexSummary() async throws -> GitIndexSummary {
+        try await read { try await fileSystem.gitIndexSummary(in: location, scratch: scratch, retaining: $0) }
+    }
+
     func compareIndex(against revision: GitRevisionSelection?, wholeRepository: Bool) async throws -> GitStagedComparison {
         try await read {
             try await fileSystem.compareGitIndex(in: location, against: revision,
@@ -281,6 +285,12 @@ struct GitStatusBadge: Equatable {
             wholeRepository: wholeRepository, scratch: scratch, retaining: $0) }
     }
 
+    func firstParentChanges(in commit: GitObjectID) async throws -> GitCommitChanges {
+        try await read {
+            try await fileSystem.readGitFirstParentChanges(in: location, commit: commit, scratch: scratch, retaining: $0)
+        }
+    }
+
     func folders(left: GitObjectID, right: GitObjectID, at path: GitSnapshotPath?) async throws -> GitRevisionFolders {
         try await read { try await fileSystem.readGitFolders(in: location, left: left, right: right, at: path,
             scratch: scratch, retaining: $0) }
@@ -296,7 +306,7 @@ struct GitStatusBadge: Equatable {
     func workingComparison(_ selection: GitWorkingFolder.TextSelection) async throws -> EditorComparisonCapture {
         do {
             let pair = try await read { try await fileSystem.readGitWorkingFolderText(selection, scratch: scratch, retaining: $0) }
-            let language = TextSyntaxLanguage.inferred(extension: EditorOpeningSupport.key(forFilename: selection.path.name) ?? "")
+            let language = EditorOpeningSupport.syntax(forFilename: selection.path.name)
             return .init(documents: pair, leftLanguage: language, rightLanguage: language)
         } catch is CancellationError {
             throw CancellationError()
@@ -402,7 +412,7 @@ struct GitStatusBadge: Equatable {
 
     private func language(for member: GitSnapshotMember?) -> TextSyntaxLanguage {
         let name = member?.path.display.split(separator: "/").last.map(String.init) ?? ""
-        return .inferred(extension: EditorOpeningSupport.key(forFilename: name) ?? "")
+        return EditorOpeningSupport.syntax(forFilename: name)
     }
 
     static func message(for error: Error) -> String {

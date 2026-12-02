@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
 import StorageAnalysis
 
 // Metadata preparation for the shared app-storage presentation. The existing
@@ -80,22 +81,27 @@ enum AppStorageInventory {
                     note: "Shallow POSIX metadata observed after the scan; allocated blocks are not exclusive or reclaimable space."))
             }
         }
-        if let history = snapshot.folders.first(where: { $0.relativePath == Data("operation-recovery".utf8) }) {
+        let journal = root.appendingPathComponent("operation-recovery", isDirectory: true)
+        let journalName = journal.lastPathComponent
+        if let history = snapshot.folders.first(where: { $0.relativePath == Data(journalName.utf8) }) {
             var live = stat()
-            let same = "operation-recovery".withCString { fstatat(descriptor, $0, &live, AT_SYMLINK_NOFOLLOW) } == 0
+            let same = journalName.withCString { fstatat(descriptor, $0, &live, AT_SYMLINK_NOFOLLOW) } == 0
                 && live.st_mode & S_IFMT == S_IFDIR
                 && history.identity.value == AnalysisObjectIdentity(device: UInt64(UInt32(bitPattern: live.st_dev)), inode: live.st_ino)
-            rows.append(.init(title: "Operation history and local retained files",
+            rows.append(.init(title: "Operation history",
                 logical: same ? storageMetricText(history.namespaceSubtotals.dataLogical, files: history.counts.regularFiles) : "Changed / unavailable",
                 allocation: same ? storageMetricText(history.namespaceSubtotals.allForkAllocated, files: history.counts.regularFiles) : "—",
                 note: "Scan-time namespace subtotal, \(history.isComplete ? "complete observation" : "partial observation"). No database was opened. Recovery payloads elsewhere are excluded."))
         } else {
             var history = stat()
-            let result = "operation-recovery".withCString { fstatat(descriptor, $0, &history, AT_SYMLINK_NOFOLLOW) }
+            let result = journalName.withCString { fstatat(descriptor, $0, &history, AT_SYMLINK_NOFOLLOW) }
             rows.append(.init(title: "Operation history", logical: result != 0 && errno == ENOENT ? "Not created" : "Not observed",
                 allocation: "—", note: "No accepted history-folder subtotal is available. No database was opened."))
         }
+        let payloads = RecoverableFileOperations.privatePayloadDirectory(forJournal: journal).lastPathComponent
         rows.append(contentsOf: [
+            savedComponent(payloads, title: "Private Recovery staging and copies", root: descriptor, snapshot: snapshot,
+                contents: "Includes observed staging and retained Undo files."),
             savedComponent("folder-views", title: "Saved folder views", root: descriptor, snapshot: snapshot),
             savedComponent("drive-protection", title: "Drive protection", root: descriptor, snapshot: snapshot),
             savedComponent("profile-workspaces", title: "Remembered profile workspaces", root: descriptor, snapshot: snapshot),
@@ -106,12 +112,13 @@ enum AppStorageInventory {
             .init(title: "Content index", logical: "Not created", allocation: "—", note: "Saved-name search keys are reported with the private catalog above. No file-content index exists. Spotlight storage belongs to macOS and is not included."),
             .init(title: "Folder-summary cache", logical: "Session memory only", allocation: "—", note: "Bounded in-memory observations; no disk cache is created by this feature."),
             .init(title: "Installed app / developer tooling", logical: "Outside this scan", allocation: "—", note: "The app bundle, repo fixtures, compiler/toolchain caches and build products are separate from local app state."),
-            .init(title: "Recovery files on other volumes", logical: "Not measured", allocation: "—", note: "Historical locations do not grant scan access. No additional root or saved bookmark was activated.")])
+            .init(title: "Recovery files outside app storage", logical: "Not measured", allocation: "—", note: "Historical locations do not grant scan access. No additional root or saved bookmark was activated.")])
         return rows
     }
 
     private static func savedComponent(_ name: String, title: String, root: Int32,
-                                       snapshot: StorageAnalysisSnapshot) -> AppStorageComponent {
+                                       snapshot: StorageAnalysisSnapshot,
+                                       contents: String = "Includes observed lock/temporary files; no document was opened.") -> AppStorageComponent {
         var current = stat()
         let result = name.withCString { fstatat(root, $0, &current, AT_SYMLINK_NOFOLLOW) }
         let missing = result != 0 && errno == ENOENT
@@ -125,7 +132,7 @@ enum AppStorageInventory {
         return .init(title: title,
                      logical: same ? storageMetricText(observed.namespaceSubtotals.dataLogical, files: observed.counts.regularFiles) : "Changed / unavailable",
                      allocation: same ? storageMetricText(observed.namespaceSubtotals.allForkAllocated, files: observed.counts.regularFiles) : "—",
-                     note: "Scan-time namespace subtotal, \(observed.isComplete ? "complete observation" : "partial observation"). Includes observed lock/temporary files; no document was opened. Current saves can change size after this scan. Allocation is not exclusive or reclaimable space.")
+                     note: "Scan-time namespace subtotal, \(observed.isComplete ? "complete observation" : "partial observation"). \(contents) Current saves can change size after this scan. Allocation is not exclusive or reclaimable space.")
     }
 
     private static func privateNames(_ root: Int32) -> AppStorageComponent {

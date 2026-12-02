@@ -11,6 +11,8 @@ public struct TARArchiveItem: Identifiable, Sendable {
     public let kind: TARMemberKind
     public let logicalBytes: UInt64
     public let modification: ArchiveMemberModification?
+    /// Plain archived text. The catalog never resolves or materializes it.
+    public let linkTarget: String?
     public let folder: TARFolderID?
 }
 public struct TARArchiveSummary: Sendable {

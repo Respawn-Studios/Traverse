@@ -1,10 +1,205 @@
 #if DEBUG
 import AppKit
+import Combine
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// One UI flow in the existing native runner; callbacks only, no Trash or file
 /// action. The engine's generated protocol/native acceptance stays separate.
 @MainActor
 enum OwnedTrashWindowVerification {
+    static func verifyIndicatorChangeDelivery() async throws {
+        let older = Data(#"{"metric":"File size","items":[2,20,200],"megabytes":[4,40,400]}"#.utf8)
+        var preferences = try JSONDecoder().decode(TrashIndicatorPreferences.self, from: older)
+        try UIVerification.require(preferences.isValid && preferences.thresholds == [4_000_000, 40_000_000, 400_000_000],
+            "An existing Trash indicator profile did not keep its size settings.")
+        preferences.metric = .files
+        try UIVerification.require(preferences.thresholds == [1, 10, 50] && preferences.items == [2, 20, 200],
+            "The new file-count thresholds were not independent of item count.")
+        preferences.files = [3, 30, 300]
+        let roundTrip = try JSONDecoder().decode(TrashIndicatorPreferences.self, from: JSONEncoder().encode(preferences))
+        try UIVerification.require(roundTrip == preferences && roundTrip.thresholds == [3, 30, 300],
+            "File-count thresholds were lost when saving Trash settings.")
+        // The preference is turned off before the first refresh. This exercises
+        // the App's event queue without opening the user's Trash.
+        let indicator = TrashIndicator()
+        var disabled = TrashIndicatorPreferences()
+        disabled.metric = .off
+        indicator.refresh(disabled)
+        var notifications = 0
+        let subscription = indicator.contentsChanges.sink { notifications += 1 }
+        defer { subscription.cancel() }
+        for _ in 0..<12 { indicator.noteContentsChanged(disabled) }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while notifications == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        indicator.noteContentsChanged(disabled)
+        await indicator.closeAndDrain()
+        try UIVerification.require(notifications == 1 && indicator.status == .off,
+            "A burst of Home Trash changes was duplicated or delivered after shutdown")
+    }
+
+    static func verifyOpenHomeWatch(fixture root: URL) async throws {
+        let fixture = root.appendingPathComponent("home-trash-watch-test", isDirectory: true)
+        try await Task.detached { try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false) }.value
+        let indicator = TrashIndicator()
+        indicator.homeMonitorDirectoryForVerification = fixture
+        var preferences = TrashIndicatorPreferences()
+        preferences.metric = .off
+        indicator.refresh(preferences)
+        try UIVerification.require(indicator.homeObservationForVerification == nil, "A disabled indicator began watching a closed list.")
+        let first = UUID(), second = UUID()
+        indicator.setHomeListingVisible(true, owner: first)
+        guard let watcher = indicator.homeObservationForVerification, await watcher.waitUntilStarted() else {
+            await indicator.closeAndDrain()
+            throw UIVerification.Failure(message: "An open list did not start the generated directory observation.")
+        }
+        indicator.setHomeListingVisible(true, owner: second)
+        indicator.setHomeListingVisible(false, owner: first)
+        var events = 0
+        let subscription = indicator.contentsChanges.sink { events += 1 }
+        defer { subscription.cancel() }
+        do {
+            try UIVerification.require(indicator.homeObservationForVerification === watcher, "Closing one list stopped the shared watch.")
+            try await Task.detached {
+                try Data().write(to: fixture.appendingPathComponent("External Change.txt"), options: .withoutOverwriting)
+            }.value
+            try await UIVerification.waitUntil("Deliver a generated trash directory change") { events > 0 }
+
+            let displaced = fixture.deletingLastPathComponent().appendingPathComponent("prior-home-trash-watch", isDirectory: true)
+            try await Task.detached {
+                try FileManager.default.moveItem(at: fixture, to: displaced)
+                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+            }.value
+            try await UIVerification.waitUntil("Replace an invalidated observation with a watch on the new directory") {
+                guard let current = indicator.homeObservationForVerification else { return false }
+                return current !== watcher
+            }
+            guard let replacement = indicator.homeObservationForVerification, await replacement.waitUntilStarted() else {
+                throw UIVerification.Failure(message: "The new generated Trash directory did not begin observation.")
+            }
+            let previousEvents = events
+            try await Task.detached {
+                try Data().write(to: fixture.appendingPathComponent("After Replacement.txt"), options: .withoutOverwriting)
+            }.value
+            try await UIVerification.waitUntil("Deliver a change from the new directory") { events > previousEvents }
+            indicator.setHomeListingVisible(false, owner: second)
+            await replacement.waitUntilStopped()
+            try UIVerification.require(indicator.homeObservationForVerification == nil && indicator.status == .off,
+                "The final close retained an observation or enabled the disabled fill indicator.")
+            await indicator.closeAndDrain()
+        } catch {
+            await indicator.closeAndDrain()
+            throw error
+        }
+    }
+
+    static func verifyHomeAccessReview() async throws {
+        guard TrashIndicator.isAvailable else { return }
+        let tool = OwnedTrashWindow(settings: BrowserSettings(persist: false), startsAtHome: true)
+        defer { tool.close() }
+        guard let window = tool.window, let content = window.contentView else {
+            throw UIVerification.Failure(message: "Home Trash did not create its native window.")
+        }
+        var settingsOpens = 0
+        tool.onReviewHomeAccess = { settingsOpens += 1; return true }
+        func showsAccessAction() -> Bool {
+            content.layoutSubtreeIfNeeded()
+            return UIVerification.ownedAccessibilityButtons(in: content).contains { $0.name == "Full Disk Access…" }
+        }
+        tool.showHomeContents(nil, message: "Access denied.", reviewAccess: true)
+        try await Task.sleep(for: .milliseconds(80))
+        try UIVerification.require(showsAccessAction() && settingsOpens == 0, "The denied listing did not offer an explicit permission action.")
+        tool.beginHomeRefresh()
+        try await Task.sleep(for: .milliseconds(80))
+        try UIVerification.require(!showsAccessAction(), "A fresh check retained the old permission action.")
+        tool.showHomeContents(.init(items: [], isComplete: true), message: "Home Trash is empty.")
+        try await Task.sleep(for: .milliseconds(80))
+        try UIVerification.require(!showsAccessAction(), "An accessible empty Trash showed a permission action.")
+        tool.windowWillClose(.init(name: NSWindow.willCloseNotification, object: window))
+        try UIVerification.require(tool.isShowingHome && !tool.isOpen && settingsOpens == 0,
+            "Closing discarded the chosen location or opened Settings.")
+    }
+
+    static func verifyRecordedGroupFilter(fixture: URL) throws {
+        let tool = OwnedTrashWindow(settings: BrowserSettings(persist: false))
+        defer { tool.close() }
+        func group(_ folder: String, _ name: String) -> OwnedTrashGroupPresentation {
+            let url = fixture.appendingPathComponent(folder).appendingPathComponent(name)
+            let item = OwnedTrashItemPresentation(id: 0, originalURL: url, isDirectory: false,
+                recordedByteCount: 10, stateTitle: "Moved to Trash", isRetained: true)
+            return .init(id: UUID(), createdAt: .now, entries: [item], canRestore: true, canRestoreSelected: true,
+                canCheckRestore: false, canDelete: true, needsReview: false, explanation: "Generated recorded item.",
+                canOpenOriginalFolder: true)
+        }
+        let first = group("Former Archive", "Budget.txt"), second = group("Former Library", "Guide.txt")
+        let added = group("Older Reports", "History.txt")
+        var actions: [UUID] = []
+        var alternateRestores: [UUID] = []
+        var originalFolders: [UUID] = []
+        var revealed: [UUID] = []
+        tool.onRestore = { id, _ in actions.append(id) }
+        tool.onRestoreAs = { id, entry in if entry == 0 { alternateRestores.append(id) } }
+        tool.onOpenOriginalFolder = { id, item in if item == 0 { originalFolders.append(id) } }
+        tool.onRevealTrashedItem = { id, item in if item == 0 { revealed.append(id) } }
+        tool.update([first, second], message: "", hasMore: true, busy: false)
+        guard let content = tool.window?.contentView,
+              let filter = descendants(content).compactMap({ $0 as? NSSearchField }).first(where: {
+                  $0.accessibilityIdentifier() == "recorded-trash-filter"
+              }), let action = filter.action,
+              let table = descendants(content).compactMap({ $0 as? NSTableView }).first(where: {
+                  $0.accessibilityLabel() == "Groups moved to Trash using Traverse"
+              }), let items = descendants(content).compactMap({ $0 as? NSTableView }).first(where: {
+                  $0.accessibilityLabel() == "Items in the selected Trash group"
+              }), let restore = button("owned-trash-restore-group", in: content),
+              let restoreAs = button("owned-trash-restore-as", in: content),
+              let originalFolder = button("owned-trash-original-folder", in: content),
+              let reveal = button("owned-trash-reveal-item", in: content)
+        else { throw UIVerification.Failure(message: "The recorded Trash filter or group table is missing.") }
+        func query(_ value: String) {
+            filter.stringValue = value
+            NSApp.sendAction(action, to: filter.target, from: filter)
+        }
+        query("FORMER LIBRARY")
+        restore.performClick(nil)
+        restoreAs.performClick(nil)
+        originalFolder.performClick(nil)
+        reveal.performClick(nil)
+        try UIVerification.require(table.numberOfRows == 1 && tool.selectedGroupID == nil && actions.isEmpty
+            && alternateRestores.isEmpty && !restoreAs.isEnabled
+            && originalFolders.isEmpty && !originalFolder.isEnabled && !restore.isEnabled && revealed.isEmpty && !reveal.isEnabled,
+            "A filtered Trash action substituted the only matching group.")
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        restore.performClick(nil)
+        restoreAs.performClick(nil)
+        originalFolder.performClick(nil)
+        reveal.performClick(nil)
+        try UIVerification.require(actions == [second.id] && originalFolders == [second.id]
+            && alternateRestores == [second.id] && revealed == [second.id],
+            "The visible Trash group sent a different recorded ID.")
+        tool.showRecordedLocationCheck(true, location: .trashedItem)
+        try UIVerification.require(!originalFolder.isEnabled && !reveal.isEnabled && restore.isEnabled, "A location check blocked unrelated Trash actions.")
+        tool.showRecordedLocationCheck(false)
+        tool.update([added, second, first], message: "", hasMore: true, busy: false)
+        try UIVerification.require(table.numberOfRows == 1 && tool.selectedGroupID == second.id,
+            "A refresh or pagination replaced the filter selection.")
+        query("no matching item")
+        try UIVerification.require(table.numberOfRows == 0 && tool.selectedGroupID == nil && !restore.isEnabled,
+            "A filter with no match retained a hidden Restore target.")
+        query("")
+        try UIVerification.require(table.numberOfRows == 3 && tool.selectedGroupID == nil,
+            "Clearing the Trash filter changed which group could be restored.")
+        query("Budget.txt")
+        try UIVerification.require(table.numberOfRows == 1, "The group filter ignored the recorded item name.")
+        tool.showRecordedItem(groupID: added.id, entryID: 0)
+        try UIVerification.require(filter.stringValue.isEmpty && table.numberOfRows == 3 && tool.selectedGroupID == added.id
+            && items.selectedRow == 0 && actions == [second.id] && alternateRestores == [second.id],
+            "Opening a matched Trash record did not select the exact item or changed files on arrival.")
+        tool.setBusy(true, locksSelection: true)
+        try UIVerification.require(!filter.isEnabled && !restore.isEnabled && !restoreAs.isEnabled,
+            "An active Trash action allowed a selection change.")
+    }
+
     static func run(root: URL, settings: BrowserSettings, parent: NSWindow?, recording: Bool) async throws -> [[String: Any]] {
         let previousSize = settings.interfaceSize, previousAppearance = settings.appearance
         let previousMotion = settings.motion, previousStyle = settings.navigationStyle
@@ -18,20 +213,24 @@ enum OwnedTrashWindowVerification {
         let first = UUID(), second = UUID(), folder = root.appendingPathComponent("source/Generated Trash Display", isDirectory: true)
         let entries: [OwnedTrashItemPresentation] = [
             .init(id: 0, originalURL: folder.appendingPathComponent("Generated.txt"), isDirectory: false,
-                recordedByteCount: 46, stateTitle: "Moved to Trash"),
+                recordedByteCount: 46, stateTitle: "Moved to Trash", isRetained: true),
             .init(id: 1, originalURL: folder.appendingPathComponent("Generated Folder"), isDirectory: true,
-                recordedByteCount: nil, stateTitle: "Moved to Trash")
+                recordedByteCount: nil, stateTitle: "Moved to Trash", isRetained: true)
         ]
         let ready = OwnedTrashGroupPresentation(id: first, createdAt: Date(timeIntervalSince1970: 1_793_800_000),
-            entries: entries, canRestore: true, canDelete: true, needsReview: false,
-            explanation: "Restore returns both generated items together. No filesystem action is installed in this review.")
+            entries: entries, canRestore: true, canRestoreSelected: true, canCheckRestore: false,
+            canDelete: true, needsReview: false, explanation: "Restore returns items to their original folders.")
         let review = OwnedTrashGroupPresentation(id: second, createdAt: Date(timeIntervalSince1970: 1_793_799_000),
             entries: entries.map { .init(id: $0.id, originalURL: $0.originalURL, isDirectory: $0.isDirectory,
-                recordedByteCount: $0.recordedByteCount, stateTitle: "Needs review") },
-            canRestore: false, canDelete: false, needsReview: true,
-            explanation: "An earlier generated deletion needs review. No Restore or additional Delete is offered.")
-        var restored: [UUID] = [], removed: [UUID] = [], clips: [[String: Any]] = []
-        tool.onRestore = { restored.append($0) }; tool.onDelete = { removed.append($0) }
+                recordedByteCount: $0.recordedByteCount, stateTitle: "Needs review", isRetained: false) },
+            canRestore: false, canRestoreSelected: false, canCheckRestore: true, canDelete: false,
+            needsReview: true, explanation: "Check the location of one previously selected item.")
+        var restored: [UUID] = [], removed: [UUID] = [], checked: [UUID] = [], clips: [[String: Any]] = []
+        var individual: [(UUID, Int)] = []
+        tool.onRestore = { group, item in
+            if let item { individual.append((group, item)) } else { restored.append(group) }
+        }
+        tool.onDelete = { removed.append($0) }; tool.onCheckRestore = { checked.append($0) }
         tool.update([ready, review], message: "Generated recorded metadata only.", hasMore: true, busy: false)
         tool.present(relativeTo: parent)
         guard let window = tool.window, let content = window.contentView else { throw UIVerification.Failure(message: "Missing generated Trash window") }
@@ -40,14 +239,94 @@ enum OwnedTrashWindowVerification {
         try await Task.sleep(for: .milliseconds(180))
         let views = descendants(content)
         guard let groups = views.compactMap({ $0 as? NSTableView }).first(where: { $0.headerView == nil }),
-              let restore = views.compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "owned-trash-restore-group" }),
-              let remove = views.compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "owned-trash-delete-group" }) else {
+              let items = views.compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityLabel() == "Items in the selected Trash group" }),
+              let restore = button("owned-trash-restore-group", in: content),
+              let remove = button("owned-trash-delete-group", in: content),
+              let restoreOne = button("owned-trash-restore-item", in: content) else {
             throw UIVerification.Failure(message: "Missing generated Trash controls")
         }
         try UIVerification.require(tool.selectedGroupID == first && restore.isEnabled && remove.isEnabled,
             "Initial Trash group did not expose its actual actions")
+        try UIVerification.require(TrashIndicatorPreferences().metric == .items
+            && Set(TrashIndicator.images.compactMap(\.tiffRepresentation)).count == 4,
+            "Trash lost its default count or distinct fullness levels")
+        if TrashIndicator.isAvailable {
+            let homeFirst = OwnedTrashWindow(settings: settings, startsAtHome: true)
+            try UIVerification.require(homeFirst.isShowingHome, "Opening the Home Trash first selected recorded results")
+            homeFirst.close()
+            guard let sections = views.compactMap({ $0 as? NSSegmentedControl }).first(where: {
+                $0.accessibilityIdentifier() == "trash-content-source"
+            }), let action = sections.action else { throw UIVerification.Failure(message: "Missing Trash content switch") }
+            var homeSelections: [Bool] = []
+            tool.onHomeSectionChanged = { showing in
+                homeSelections.append(showing)
+                if showing {
+                    let old = Date(timeIntervalSince1970: 1_793_800_000)
+                    let older = NativeTrashContents.Item(name: "Generated older item", kind: .file, byteCount: 32,
+                        modifiedAt: old, addedAt: old)
+                    let recent = NativeTrashContents.Item(name: "Generated recently moved item", kind: .directory, byteCount: nil,
+                        modifiedAt: old, addedAt: old.addingTimeInterval(86_400))
+                    tool.showHomeContents(.init(items: [older, recent], isComplete: true), message: "2 items")
+                } else { tool.showHomeContents(nil, message: "") }
+            }
+            sections.selectedSegment = 1
+            NSApp.sendAction(action, to: sections.target, from: sections)
+            try UIVerification.require(tool.isShowingHome && restore.isHiddenOrHasHiddenAncestor && remove.isHiddenOrHasHiddenAncestor,
+                "Home Trash exposed a recorded mutation control")
+            var explicitRefreshes = 0
+            tool.onRefresh = { explicitRefreshes += 1 }
+            guard let filter = descendants(content).compactMap({ $0 as? NSSearchField }).first(where: {
+                $0.accessibilityIdentifier() == "home-trash-filter"
+            }), let filterAction = filter.action, !filter.isHiddenOrHasHiddenAncestor else {
+                throw UIVerification.Failure(message: "Missing Home Trash filter")
+            }
+            func filteredRows() -> Int? {
+                descendants(content).compactMap { $0 as? NSTableView }.first {
+                    !$0.isHiddenOrHasHiddenAncestor && $0.tableColumns.count == 5
+                }?.numberOfRows
+            }
+            for (text, count) in [("RECENTLY", 1), ("no matching name", 0), ("", 2)] {
+                filter.stringValue = text
+                NSApp.sendAction(filterAction, to: filter.target, from: filter)
+                try await Task.sleep(for: .milliseconds(120))
+                try UIVerification.require(filteredRows() == count && explicitRefreshes == 0,
+                    "Home Trash name filtering did not narrow and restore the existing rows locally")
+            }
+            let refresh = views.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Refresh Home Trash" }
+            refresh?.performClick(nil)
+            try UIVerification.require(explicitRefreshes == 1, "Home Trash's Refresh did not ask the owner for new observations")
+            var homeActivations = 0
+            tool.onHomeActivated = { homeActivations += 1 }
+            let activation = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+            tool.windowDidBecomeKey(activation)
+            tool.beginHomeRefresh()
+            refresh?.performClick(nil)
+            try UIVerification.require(homeActivations == 1 && refresh?.isEnabled == false && explicitRefreshes == 1,
+                "The Home Trash activation lost its refresh owner or dispatched duplicate work")
+            tool.deferHomeRefresh()
+            try UIVerification.require(refresh?.isEnabled == true, "A deferred observation blocked explicit Home Trash Refresh")
+            restore.performClick(nil); restoreOne.performClick(nil); remove.performClick(nil)
+            try UIVerification.require(restored.isEmpty && removed.isEmpty && individual.isEmpty,
+                "A Home Trash row borrowed recorded mutation authority")
+            if CGPreflightScreenCaptureAccess() {
+                try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/home-trash.png"))
+            }
+            sections.selectedSegment = 0
+            NSApp.sendAction(action, to: sections.target, from: sections)
+            tool.windowDidBecomeKey(activation)
+            tool.onHomeSectionChanged = nil
+            try UIVerification.require(homeSelections == [true, false] && homeActivations == 1
+                && tool.selectedGroupID == first && !tool.isShowingHome && filter.isHiddenOrHasHiddenAncestor,
+                "Returning from Home Trash lost the recorded group")
+        }
         restore.performClick(nil); remove.performClick(nil)
         try UIVerification.require(restored == [first] && removed == [first], "Whole-group actions lost their exact IDs")
+        try UIVerification.require(!restoreOne.isEnabled, "No selection enabled individual Trash Restore")
+        items.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        try UIVerification.require(restoreOne.isEnabled, "An eligible selection omitted individual Trash Restore")
+        restoreOne.performClick(nil)
+        try UIVerification.require(individual.count == 1 && individual.first?.0 == first && individual.first?.1 == entries[1].id,
+            "Individual Trash Restore substituted the selected item or group")
         let consent = OwnedTrashDeletionReview.make(originalURLs: entries.map(\.originalURL))
         var consentResponse: NSApplication.ModalResponse?
         consent.beginSheetModal(for: window) { consentResponse = $0 }
@@ -72,11 +351,16 @@ enum OwnedTrashWindowVerification {
         } else { groups.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false) }
         try UIVerification.require(tool.selectedGroupID == second && !restore.isEnabled && !remove.isEnabled,
             "Review-only Trash group enabled a mutation")
+        guard let check = button("owned-trash-check-restore", in: content), check.isEnabled else {
+            throw UIVerification.Failure(message: "Unconfirmed Trash restore omitted its location check")
+        }
+        check.performClick(nil)
+        try UIVerification.require(checked == [second], "Restore outcome check substituted the recorded group")
         restore.performClick(nil); remove.performClick(nil)
         try UIVerification.require(restored == [first] && removed == [first], "Disabled Trash action dispatched")
         groups.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         tool.setBusy(true, message: "Generated worker is still finishing.", locksSelection: true)
-        try UIVerification.require(!restore.isEnabled && !remove.isEnabled && !groups.isEnabled
+        try UIVerification.require(!restore.isEnabled && !restoreOne.isEnabled && !remove.isEnabled && !groups.isEnabled && !items.isEnabled
             && groups.delegate?.tableView?(groups, shouldSelectRow: 1) == false,
             "Busy Trash group exposed a second mutation or different visible group")
         tool.update([review, ready], message: "Generated refresh preserves selection.", hasMore: false, busy: false)
@@ -128,6 +412,9 @@ enum OwnedTrashWindowVerification {
     }
     private static func descendants(_ view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap(descendants)
+    }
+    private static func button(_ id: String, in content: NSView) -> NSButton? {
+        descendants(content).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == id }
     }
 }
 #endif

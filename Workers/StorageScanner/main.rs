@@ -390,7 +390,19 @@ impl Scanner {
             #[cfg(b06_application_layouts)] if self.result.is_some(){header.push(("application_layout_revision","1".into()));}
             #[cfg(b06_stored_locations)] if self.result.is_some(){header.push(("stored_location_revision","1".into()));}
             #[cfg(b06_sorted_pages)] if self.result.is_some(){header.push(("sorted_page_revision","1".into()));}
-            #[cfg(all(b06_sorted_pages,b06_largest_files))] if self.result.is_some(){header.push(("largest_files_revision","1".into()));}
+            #[cfg(all(b06_sorted_pages,b06_largest_files))] if self.result.is_some(){
+                header.push(("largest_files_revision","1".into()));
+                header.push(("largest_folder_files_revision","1".into()));
+                #[cfg(b06_classification_v4)]
+                {
+                    header.push(("largest_file_extension_revision","1".into()));
+                    header.push(("largest_combined_filters_revision","1".into()));
+                    header.push(("extension_breakdown_revision","1".into()));
+                    header.push(("largest_direct_folders_revision","3".into()));
+                    header.push(("top_level_folder_extension_revision", "1".into()));
+                    header.push(("expanded_largest_files_revision","1".into()));
+                }
+            }
             #[cfg(b06_chart_overview)] if self.result.is_some(){header.push(("chart_overview_revision","1".into()));}
             #[cfg(b06_purpose_journey)] if self.result.is_some(){header.push(("purpose_journey_revision","1".into()));}
             header.push(("incremental_refresh",self.refresh.is_some().to_string()));

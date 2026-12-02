@@ -179,7 +179,6 @@ import SwiftUI
 private struct SMBConnectionStorageView: View {
     @ObservedObject var model: SMBConnectionStorageModel
     @ObservedObject var settings: BrowserSettings
-    @Environment(\.colorScheme) private var inheritedColorScheme
     @State private var discarded: UUID?
     @State private var discardedDownload: UUID?
     @State private var forgotten: UUID?
@@ -279,7 +278,7 @@ private struct SMBConnectionStorageView: View {
             Text(model.includesUploads ? "Browsing shows names and details · Transfers start when you choose"
                 : model.includesDownloads ? "File contents are read only when you request a view or transfer" : "Metadata only · No file bodies are cached").interfaceFont(.caption).foregroundStyle(.secondary)
         }.padding(20)
-        .environment(\.colorScheme, settings.appearance == .system ? inheritedColorScheme : settings.appearance == .dark ? .dark : .light)
+        .interfaceAppearance(settings.appearance)
         .confirmationDialog("Discard this incomplete browsing session?", isPresented: Binding(get: { discarded != nil }, set: { if !$0 { discarded = nil } })) {
             Button("Discard Temporary Data", role: .destructive) { if let id = discarded { model.discard(id) }; discarded = nil }
         } message: { Text("Only this app’s inactive session data will be removed. Remote files and saved connections stay unchanged.") }

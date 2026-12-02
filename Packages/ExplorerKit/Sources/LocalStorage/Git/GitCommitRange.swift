@@ -66,12 +66,28 @@ extension GitReadView {
 
     func commitChanges(_ entry: GitRangeCommit, against parent: GitObjectID?, relativeFolder: String,
                        check: () throws -> Void) throws -> GitCommitChanges {
-        let commit = entry.id
+        let current = try reviewableCommit(entry.id, check: check)
+        guard current.parents == entry.parents else { throw GitInspectionFailure.revisionUnavailable }
+        return try changes(in: current, against: parent, relativeFolder: relativeFolder, check: check)
+    }
+
+    func firstParentChanges(in commit: GitObjectID, check: () throws -> Void) throws -> GitCommitChanges {
+        let current = try reviewableCommit(commit, check: check)
+        return try changes(in: current, against: current.parents.first, relativeFolder: "", check: check)
+    }
+
+    private func reviewableCommit(_ commit: GitObjectID, check: () throws -> Void) throws -> GitRangeCommit {
         guard try resolve(.object(commit)) == commit,
               let current = try commitRows(operands: [commit.hex], options: ["--no-walk"], maximum: 1, check: check).first,
-              current.id == commit, current.parents == entry.parents, current.canReviewChanges else {
+              current.id == commit, current.canReviewChanges else {
             throw GitInspectionFailure.revisionUnavailable
         }
+        return current
+    }
+
+    private func changes(in current: GitRangeCommit, against parent: GitObjectID?, relativeFolder: String,
+                         check: () throws -> Void) throws -> GitCommitChanges {
+        let commit = current.id
         let base: [String]
         if let parent {
             guard current.parents.contains(parent), try resolve(.object(parent)) == parent else {

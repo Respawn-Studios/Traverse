@@ -1,5 +1,23 @@
 import Foundation
 
+@_spi(ApplicationOwnership)
+public enum MacSyncedCloudDrive: String, CaseIterable, Codable, Sendable {
+    case iCloud, googleDrive, googleDriveMirror, oneDrive, dropboxDrive, boxDrive
+}
+
+/// A workspace can ask to reopen an existing remembered drive. This value
+/// contains neither its URL nor access data.
+@_spi(ApplicationOwnership)
+public struct WorkspaceSyncedDriveReference: Codable, Equatable, Sendable {
+    public let bookmarkID: UUID
+    public let rootDigest: Data
+
+    public init(bookmarkID: UUID, rootDigest: Data) {
+        self.bookmarkID = bookmarkID
+        self.rootDigest = rootDigest
+    }
+}
+
 /// An optional local UI snapshot, never an access grant or object annotation.
 /// Current visits only: Back/Forward history deliberately does not persist.
 public struct WorkspaceSession: Codable, Equatable, Sendable {
@@ -33,6 +51,7 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
         public var selection: [URL]
         public var scrollOffset: Double
         public var archiveState: ArchiveBrowseState?
+        @_spi(ApplicationOwnership) public var savedSyncedDrive: WorkspaceSyncedDriveReference?
 
         public init(location: Location, filter: String = "", sortField: String = "name", ascending: Bool = true,
                     foldersFirst: Bool = true, selection: [URL] = [], scrollOffset: Double = 0, archiveState: ArchiveBrowseState? = nil) {
@@ -58,6 +77,10 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
             throw ValidationFailure.invalidTabs
         }
         for tab in tabs {
+            if let reference = tab.savedSyncedDrive {
+                guard tab.location.kind == .computer, reference.rootDigest.count == 32,
+                      tab.filter.isEmpty, tab.selection.isEmpty, tab.scrollOffset == 0 else { throw ValidationFailure.invalidLocation }
+            }
             if tab.location.kind != .archive {
                 guard tab.location.archive == nil, tab.archiveState == nil else { throw ValidationFailure.invalidLocation }
             }
@@ -113,6 +136,7 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
         if !indices.contains(active) { indices[indices.count - 1] = active }
         let tabs = try indices.map { index -> Tab in
             let source = source[index]
+            if let tab = syncedDriveSnapshot(of: source) { return tab }
             let location: Location
             switch source.location {
             case .computer: location = Location(kind: .computer)
@@ -125,6 +149,7 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
                 guard let saved = source.connectionBookmark, saved.matches(source.location) else { throw ValidationFailure.invalidLocation }
                 try saved.validate()
                 return Tab(location: Location(kind: .connection, connection: saved))
+            case .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket: throw ValidationFailure.invalidLocation
             }
             // Selection may include items removed during a listing. Keep only
             // meaningful direct children; restoration never probes them here.
@@ -155,6 +180,7 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
             tab.filter = item.filter
             tab.sort = DirectorySort(field: SortField(rawValue: item.sortField)!, ascending: item.ascending, foldersFirst: item.foldersFirst)
             tab.state = NavigationState(selection: Set(item.selection), scrollOffset: item.scrollOffset)
+            if let reference = item.savedSyncedDrive { tab.syncedDriveState = .restoring(reference) }
             return tab
         }
         return (restored, restored[activeTab].id)
@@ -170,6 +196,7 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
             throw ValidationFailure.invalidTabs
         }
         let tabs = try source.map { tab in
+            if let saved = syncedDriveSnapshot(of: tab) { return saved }
             if case .archive(let archive) = tab.location {
                 var state = ArchiveBrowseState()
                 if let current = tab.archiveState {
@@ -188,6 +215,17 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
                 ascending: tab.sort.ascending, foldersFirst: tab.sort.foldersFirst)
         }
         let result = Self(tabs: tabs, activeTab: active); try result.validate(); return result
+    }
+
+    private static func syncedDriveSnapshot(of source: BrowserTab) -> Tab? {
+        guard let state = source.syncedDriveState else { return nil }
+        var tab = Tab(location: .init(kind: .computer), sortField: source.sort.field.rawValue,
+                      ascending: source.sort.ascending, foldersFirst: source.sort.foldersFirst)
+        switch state {
+        case .browsing(let reference, _): tab.savedSyncedDrive = reference
+        case .restoring(let reference): tab.savedSyncedDrive = reference
+        }
+        return tab
     }
 
     private static func isLocalURL(_ url: URL) -> Bool {

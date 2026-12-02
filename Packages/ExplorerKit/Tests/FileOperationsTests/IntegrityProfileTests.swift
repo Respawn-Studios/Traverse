@@ -159,9 +159,13 @@ private struct ProfileReceipt: Encodable {
         let environment = ProcessInfo.processInfo.environment
         let workload = environment["MAC_EXPLORER_INTEGRITY_PROFILE_CASE"] ?? "large"
         let enabled = environment["MAC_EXPLORER_INTEGRITY_PROFILE_OBSERVER"] != "0"
+        let grouped = workload == "grouped-batch"
+        let privateStage = workload == "private-batch"
+        let batch = grouped || privateStage || workload == "batch"
         guard let batchInputs = Int(environment["MAC_EXPLORER_INTEGRITY_PROFILE_BATCH_INPUTS"] ?? "1024"),
               [64, 128, 256, 512, 1024].contains(batchInputs) else { throw FileOperationFailure.invalidRequest }
-        guard ["large", "fanout", "deep", "batch", "cycles"].contains(workload) else { throw FileOperationFailure.invalidRequest }
+        guard ["large", "fanout", "deep", "batch", "private-batch", "grouped-batch", "cycles"].contains(workload)
+        else { throw FileOperationFailure.invalidRequest }
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let base = package.appendingPathComponent(".build/test-fixtures")
         guard base.resolvingSymlinksInPath().path == base.path else { throw FileOperationFailure.invalidRequest }
@@ -176,6 +180,7 @@ private struct ProfileReceipt: Encodable {
         var bytes: Int64 = 0
         var count = 0
         var depth = 1
+        let smallFile = Data(repeating: 0x4d, count: 256)
         switch workload {
         case "large":
             let url = source.appendingPathComponent("generated.bin")
@@ -188,12 +193,11 @@ private struct ProfileReceipt: Encodable {
                 guard fsync(fd) == 0 else { throw posixFailure() }
             }
             bytes = 64 * 1_048_576; count = 1
-        case "fanout", "batch", "cycles":
-            let data = Data(repeating: 0x4d, count: 256)
+        case "fanout", "batch", "private-batch", "grouped-batch", "cycles":
             count = workload == "fanout" ? 10_001 : workload == "cycles" ? 32 : batchInputs
-            for index in 0..<count { try data.write(to: source.appendingPathComponent("item-\(index)"), options: .withoutOverwriting) }
-            bytes = Int64(count * 256)
-            if workload == "batch" { sources = (0..<batchInputs).map { source.appendingPathComponent("item-\($0)") } }
+            for index in 0..<count { try smallFile.write(to: source.appendingPathComponent("item-\(index)"), options: .withoutOverwriting) }
+            bytes = Int64(count * smallFile.count)
+            if batch { sources = (0..<batchInputs).map { source.appendingPathComponent("item-\($0)") } }
         default:
             var leaf = source
             for _ in 0..<32 { leaf.appendPathComponent("child"); try FileManager().createDirectory(at: leaf, withIntermediateDirectories: false) }
@@ -203,12 +207,26 @@ private struct ProfileReceipt: Encodable {
         let receipt = ProfileProgress()
         let heldProbes = workload == "deep" && enabled && environment["MAC_EXPLORER_INTEGRITY_PROFILE_HELD_PROBES"] == "1"
         let journalMetrics = environment["MAC_EXPLORER_INTEGRITY_PROFILE_JOURNAL"] == "1" ? JournalMetrics() : nil
-        let service = RecoverableFileOperations(journalDirectory: root.appendingPathComponent("journal"),
-            hooks: RecoveryHooks(journalHooks: JournalStorageHooks(metrics: journalMetrics), copyFaults: heldProbes ? CopyFaultHooks(beforeNativeCopy: { _, _ in try receipt.observeHeldDescriptors() }) : CopyFaultHooks()))
+        var hooks = RecoveryHooks(journalHooks: JournalStorageHooks(metrics: journalMetrics),
+            copyFaults: heldProbes ? CopyFaultHooks(beforeNativeCopy: { _, _ in try receipt.observeHeldDescriptors() }) : CopyFaultHooks())
+        if grouped {
+            try OperationJournal.writeExclusive(GroupedCopyQualification.marker, name: GroupedCopyQualification.markerName,
+                anchor: DirectoryAnchor(root, resolve: false))
+            hooks.groupedCopy.qualification = try GroupedCopyQualification(root: root)
+        }
+        let state = root.appendingPathComponent("state", isDirectory: true)
+        if privateStage {
+            try FileManager().createDirectory(at: state, withIntermediateDirectories: false,
+                                              attributes: [.posixPermissions: 0o700])
+        }
+        let journalDirectory = (privateStage ? state : root).appendingPathComponent("journal")
+        let service = RecoverableFileOperations(journalDirectory: journalDirectory, hooks: hooks,
+            protecting: privateStage ? [state] : [], prefersPrivateTransferStorage: privateStage)
         let callback: (@Sendable (OperationProgress) -> Void)? = enabled ? receipt.observe : nil
         let before = try ProfileUsage(), descriptorsBefore = profileOpenDescriptorCount()
         let start = ProcessInfo.processInfo.systemUptime
         let plan = try await service.prepareTransfer(sources: sources, destinationDirectory: destination, move: false, progress: callback)
+        try #require((plan.groupedCopy != nil) == grouped)
         let result = await service.perform(plan, progress: callback)
         var cycleFDs: [Int] = [], cycleRSS: [UInt64] = []
         if workload == "cycles" {
@@ -230,8 +248,30 @@ private struct ProfileReceipt: Encodable {
         }
         let elapsed = ProcessInfo.processInfo.systemUptime - start
         let after = try ProfileUsage(), descriptorsAfter = profileOpenDescriptorCount()
-        #expect(result.result.disposition == .succeeded)
-        #expect(result.recordID != nil)
+        try #require(result.result.disposition == .succeeded)
+        let recordID = try #require(result.recordID)
+        if grouped {
+            let journal = try OperationJournal(journalDirectory)
+            guard case .groupedCopyV1(let record)? = try journal.inspectCatalogRecord(recordID),
+                  record.head.state == .completed, record.members.count == count
+            else { throw FileOperationFailure.recoveryUncertain }
+        } else if privateStage {
+            let journal = try OperationJournal(journalDirectory)
+            let observed = try journal.inspectRecord(recordID)
+            let record = try #require(observed)
+            let custody = PrivateTransferStorage.url(for: journalDirectory)
+            try #require(record.state == "committed" && record.areas.count == count)
+            try #require(record.areas.allSatisfy { $0.url.deletingLastPathComponent() == custody })
+            let outputCount = try FileManager().contentsOfDirectory(atPath: destination.path).count
+            try #require(outputCount == count)
+        }
+        if batch {
+            for original in sources {
+                let copy = destination.appendingPathComponent(original.lastPathComponent)
+                try #require(Data(contentsOf: original) == smallFile)
+                try #require(Data(contentsOf: copy) == smallFile)
+            }
+        }
         if enabled { #expect(receipt.summary.terminalObserved) }
         let report = ProfileReceipt(workload: workload, profiling: enabled, regularFileCount: count, topLevelInputCount: sources.count,
             logicalSourceBytes: bytes, maximumFixtureDepth: depth, operationSeconds: elapsed, before: before, after: after,

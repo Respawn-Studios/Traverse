@@ -41,11 +41,11 @@ enum SettingsSearchCatalog {
                  aliases: ["Default Folder App": "Finder system integration choose default application"]),
         controls(.general, "Crash Reports", ["Capture crashes locally on next launch", "Crash Reports & Feedback…"],
                  aliases: ["Crash Reports & Feedback…": "diagnostics logs support report GitHub"]),
-        controls(.general, "Community", ["Show support message after updates"],
-                 aliases: ["Show support message after updates": "donation tip developers update reminder"]),
+        controls(.general, "Updates", ["Show What’s New after updates"],
+                 aliases: ["Show What’s New after updates": "new version changes update popup release notes"]),
         controls(.general, "Window", ["Open supported archives in Traverse", "New tabs open", "Click a selected filename to rename",
             "Show menus in the window title bar", "Finder-style bottom address", "Show Open Terminal in the navigation bar",
-            "Show Git tools in local repositories", "Show Git badges in file lists and icons", "Compare selected files with",
+            "Show Git tools in local repositories", "Show Git index counts in the footer", "Show Git badges in file lists and icons", "Compare selected files with",
             "Show Eject buttons beside external drives", "Show Eject Buttons on All Drives", "Show quick drive controls in the status bar",
             "Start with", "Launch Profiles…"],
                  aliases: ["Open supported archives in Traverse": "zip tar gz bzip2 browse archive",
@@ -71,7 +71,8 @@ enum SettingsSearchCatalog {
             "Show filename extensions", "Show thumbnails in Icons view", "Folders first by default"],
             aliases: ["Show hidden files and folders": "dotfiles invisible", "Show thumbnails in Icons view": "image pdf previews tiles"]),
         controls(.appearance, "Appearance", ["Theme", "Surface style", "Glass navigation", "Glass sidebar", "Glass status bar",
-            "Translucent file content (Experimental)", "Interface size"], aliases: ["Theme": "light dark system appearance", "Surface style": "glass solid transparency",
+            "Glass file background", "Interface size"], aliases: ["Theme": "light dark system appearance", "Surface style": "glass solid transparency",
+                "Glass file background": "translucent file content transparent list icons",
                 "Interface size": "scale interface zoom font size 100 150"]),
         controls(.appearance, "File List", ["Default view", "Details/List row spacing"],
                  aliases: ["Default view": "details list icons columns", "Details/List row spacing": "compact density height rows"]),
@@ -82,15 +83,17 @@ enum SettingsSearchCatalog {
         controls(.tools, "Drives", ["Live SMART readings while Drives is visible", "Update readings every"],
                  aliases: ["Live SMART readings while Drives is visible": "health monitor temperature benchmark", "Update readings every": "smart refresh interval seconds"]),
         controls(.tools, "Editor Defaults", ["Open documents in", "Show the Files sidebar in new local editors", "Include generated folders in project searches",
-            "Highlight on-disk changes in Git projects", "Wrap lines", "Show line numbers", "Show indent guides", "Highlight matching brackets",
-            "Show whitespace marks", "Mark unsaved lines", "Show scope while scrolling", "Show JSON issues while editing",
+            "Highlight on-disk changes in Git projects", "Wrap lines", "Show line numbers", "Highlight current line", "Show indent guides", "Highlight matching brackets",
+            "Show whitespace marks", "Mark unsaved lines", "Show scope while scrolling", "Show issues while editing", "JSON schema validation",
             "Link scrolling in new text comparisons",
-            "Text size", "Indent width", "Indent using", "Continue line indentation", "Backspace removes one indent level",
-            "Indent code blocks on Return", "Indent JSON blocks on Return", "Complete JSON brackets", "Complete code brackets",
+            "Editor font", "Text size", "Indent width", "Indent using", "Continue line indentation", "Backspace removes one indent level",
+            "Continue blocks and lists on Return", "Indent JSON blocks on Return", "Complete JSON brackets", "Complete code brackets",
             "Suggest local names inline"],
                  aliases: ["Open documents in": "editor tabs separate windows", "Show line numbers": "editor gutter",
+                    "Highlight current line": "caret cursor active row",
+                    "Editor font": "monospace typeface menlo monaco",
                     "Wrap lines": "word wrap text", "Indent width": "tab width columns spaces", "Indent using": "spaces tabs insertion",
-                    "Indent code blocks on Return": "smart indentation newline braces python swift rust",
+                    "Continue blocks and lists on Return": "smart indentation newline braces python swift rust yaml markdown bullet task",
                     "Indent JSON blocks on Return": "newline smart brace jsonc indentation", "Complete JSON brackets": "bracket completion brace pair jsonc",
                     "Complete code brackets": "bracket completion parentheses braces",
                     "Suggest local names inline": "code autocomplete local name suggestion tab"]),
@@ -105,8 +108,10 @@ enum SettingsSearchCatalog {
                  aliases: ["Preset": "keyboard shortcuts mac explorer windows custom mode",
                     "Explorer function keys and Delete": "F2 F4 F5 F6 rename address refresh focus trash"]),
         controls(.keyboard, "Custom Shortcuts", [shortcutEditorKey], aliases: [shortcutEditorKey: "key bindings remap commands conflict find action hotkey"]),
-        controls(.operations, "Trash", ["Ask before moving items to Trash"], aliases: ["Ask before moving items to Trash": "trash confirmation delete prompt"]),
-        controls(.operations, "Copy and Cross-volume Move", ["Preview faster Copy", "Metadata"], aliases: ["Metadata": "file properties preserve strict usb copy transfer"]),
+        controls(.operations, "Trash", ["Ask before moving items to Trash", "Sidebar Trash indicator"],
+                 aliases: ["Ask before moving items to Trash": "trash confirmation delete prompt",
+                           "Sidebar Trash indicator": "fullness file size file count item count trash volume icon"]),
+        controls(.operations, "Copy and Cross-volume Move", ["Metadata"], aliases: ["Metadata": "file properties preserve strict usb copy transfer"]),
         controls(.operations, "Archives", ["Quick Compress format", "Always review archive copies"],
                  aliases: ["Quick Compress format": "zip tar gzip bzip2 compression", "Always review archive copies": "archive export extract confirmation"]),
         controls(.operations, "Existing Names", ["Files", "Folders"], aliases: ["Files": "conflict overwrite replace skip copy names", "Folders": "conflict merge replace skip copy names"]),
@@ -212,8 +217,8 @@ private struct SettingsSearchMark: ViewModifier {
         let selected = search.revealed?.id == anchor
         content.id(anchor).background {
             if search.matches.contains(anchor) {
-                RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(selected ? 0.23 : 0.10))
-                    .overlay { if selected { RoundedRectangle(cornerRadius: 5).strokeBorder(Color.accentColor.opacity(0.7)) } }
+                RoundedRectangle(cornerRadius: 5).fill(InterfaceAccent.color.opacity(selected ? 0.23 : 0.10))
+                    .overlay { if selected { RoundedRectangle(cornerRadius: 5).strokeBorder(InterfaceAccent.color.opacity(0.7)) } }
                     .padding(-4).accessibilityHidden(true).allowsHitTesting(false)
             }
         }

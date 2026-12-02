@@ -22,6 +22,8 @@ extension BrowserViewController {
         navigationSurface?.isGlassEnabled = navigation
         tabStrip.isGlassEnabled = navigation
         (pathField.superview as? AddressSurfaceView)?.isGlassEnabled = navigation
+        filterField.isGlassEnabled = navigation
+        metadataSearch.queryField.isGlassEnabled = navigation
         tabStrip.drawsSolidBackground = false
         pathContainer.drawsSolidBackground = false
         sidebarSurface?.isGlassEnabled = enabled(settings.glassSidebar)
@@ -32,6 +34,7 @@ extension BrowserViewController {
         (detailsHeader as? FileTableHeaderView)?.motionEnabled = settings.motion.allows(.sortIndicators)
         (table.headerView as? FileTableHeaderView)?.motionEnabled = settings.motion.allows(.sortIndicators)
         contentSurface?.isGlassEnabled = content
+        updateCloudListingMaterial()
         for owner in smbTabs.values { owner.rows.configure(glass: content, motion: settings.motion.allows(.sortIndicators), mode: settings.motion.mode) }
         for owner in sftpTabs.values { owner.rows.configure(glass: content, motion: settings.motion.allows(.sortIndicators), mode: settings.motion.mode) }
         folderScroll.backgroundColor = .controlBackgroundColor
@@ -41,5 +44,21 @@ extension BrowserViewController {
         iconBrowser.contentBackgroundIsTransparent = content
         volumeBrowser.contentBackgroundIsTransparent = content
         view.needsDisplay = true
+    }
+
+    func updateCloudListingMaterial() {
+        let drive = currentGoogleDriveTab
+        guard let table = drive?.table ?? currentCloudListing?.table, let scroll = table.enclosingScrollView else { return }
+        let glass = contentSurface?.isGlassEnabled == true
+        if let header = table.headerView as? FileTableHeaderView {
+            header.usesGlass = glass
+            header.motionEnabled = settings.motion.allows(.sortIndicators)
+            header.motionMode = settings.motion.mode
+        }
+        table.usesAlternatingRowBackgroundColors = !glass && drive != nil
+        table.backgroundColor = glass ? .clear : .controlBackgroundColor
+        scroll.backgroundColor = .controlBackgroundColor
+        scroll.drawsBackground = !glass
+        scroll.contentView.drawsBackground = !glass
     }
 }

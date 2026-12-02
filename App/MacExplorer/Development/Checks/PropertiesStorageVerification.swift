@@ -46,7 +46,7 @@ import ExplorerCore
         metrics["accessLeases"] = counter.values
         try? JSONSerialization.data(withJSONObject:["passed":failures.isEmpty,"checks":checks,"failures":failures,"metrics":metrics,
             "peakRSSBytes":usage.ru_maxrss,"maximumMainActorGapSeconds":pulse.gap,"activityCount":ApplicationFileActivity.gate.activeCount,
-            "generatedOnly":true,"privateSizeAPI":false,"bodyReads":false,"clipboard":false,"network":false,"physicalPointer":false,"spokenVoiceOver":false],options:[.prettyPrinted,.sortedKeys])
+            "generatedOnly":true,"bodyReads":false,"clipboard":false,"network":false,"physicalPointer":false,"spokenVoiceOver":false],options:[.prettyPrinted,.sortedKeys])
             .write(to:root.appendingPathComponent("result.json"),options:.withoutOverwriting)
         NSApp.terminate(nil)
     }

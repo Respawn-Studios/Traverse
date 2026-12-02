@@ -41,13 +41,22 @@ enum DriveHealthFeature {
     @Published private(set) var target: ManagedVolume?
     @Published private(set) var inspection: VolumeInspection?
     @Published private(set) var isReading = false
+    @Published private(set) var showsInspectionFeedback = false
     @Published private(set) var observationIsStale = false
     @Published private(set) var notice = ""
+    @Published private(set) var snapshotInventory: APFSSnapshotInventory?
+    @Published private(set) var snapshotInventoryNotice = ""
+    @Published private(set) var apfsSpace: APFSSpaceReport?
+    @Published private(set) var apfsSpaceNotice = ""
+    @Published private(set) var apfsResizeLimits: APFSResizeLimitsReport?
+    @Published private(set) var apfsResizeLimitsNotice = ""
+    @Published private var apfsInquiry: APFSInquiry?
     @Published private(set) var health: DriveHealthOutcome?
     @Published private(set) var healthMeasurements: NVMeHealthMeasurements?
     private(set) var healthDiagnostic: DriveHealthDiagnostic?
     private(set) var lastHealthCompletion: DriveHealthDrain?
     @Published private(set) var isCheckingHealth = false
+    @Published private var showsHealthFeedback = false
     private(set) var isAutomaticHealthCheck = false
     private(set) var healthRequestsStarted = 0
     #if TRAVERSE_SFTP_EDITOR_QA
@@ -68,8 +77,12 @@ enum DriveHealthFeature {
     /// on a dead process or holding an I/O lease after its actual lifetime.
     private(set) var hasUncertainHealthState = false
     private let reader: any VolumeInspecting
+    private let readSnapshots: @Sendable (ManagedVolume) async throws -> APFSSnapshotInventory
+    private let readAPFSSpace: @Sendable (ManagedVolume) async throws -> APFSSpaceReport
+    private let readAPFSResizeLimits: @Sendable (ManagedVolume) async throws -> APFSResizeLimitsReport
     private let healthSession = DriveHealthSession()
     private var healthWork: Task<Void, Never>?
+    private var healthFeedback: Task<Void, Never>?
     private var healthInvalidation: Task<Void, Never>?
     private var healthStopRequested = false
     private var undrainedHealthActivity: (any Sendable)?
@@ -78,9 +91,41 @@ enum DriveHealthFeature {
     private var controller: NSWindowController?
     private weak var embeddedWindow: NSWindow?
     private var pending: ManagedVolume?
+    private weak var pendingFinderWindow: NSWindow?
     private var generation = UUID()
     private var work: Task<Void, Never>?
+    private var inspectionFeedback: Task<Void, Never>?
+    private enum APFSInquiry { case snapshots, space, resizeLimits }
     var window: NSWindow? { controller?.window ?? embeddedWindow }
+    var canShowFATInFinder: Bool {
+        !isReading && !observationIsStale && inspection?.volume == target
+            && inspection?.fatMount != nil && target?.url != nil
+    }
+    var offersSnapshotInventory: Bool {
+        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
+            && inspectedMountedAPFS
+    }
+    var offersAPFSSpace: Bool {
+        (AppFeatureAvailability.policy.edition == .development || AppFeatureAvailability.hasReleasePreviewProfile)
+            && !GeneratedArchiveDriveReview.requested && inspectedMountedAPFS
+    }
+    var offersAPFSResizeLimits: Bool {
+        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
+            && inspectedMountedAPFS
+    }
+    private var inspectedMountedAPFS: Bool {
+        inspection?.volume == target && inspection?.fields.fileSystem?.lowercased() == "apfs"
+            && target?.volumeUUID != nil && target?.mediaID != nil && target?.fileSystemID != nil && target?.url != nil
+    }
+    var isReadingSnapshotInventory: Bool { apfsInquiry == .snapshots }
+    var isReadingAPFSSpace: Bool { apfsInquiry == .space }
+    var isReadingAPFSResizeLimits: Bool { apfsInquiry == .resizeLimits }
+    var canReadAPFSSpace: Bool { offersAPFSSpace && canStartAPFSInquiry }
+    var canReadAPFSResizeLimits: Bool { offersAPFSResizeLimits && canStartAPFSInquiry }
+    var canReadSnapshotInventory: Bool { offersSnapshotInventory && canStartAPFSInquiry }
+    private var canStartAPFSInquiry: Bool {
+        !observationIsStale && work == nil && window != nil && !ApplicationFileActivity.gate.isClosed
+    }
     var hasPendingHealthCheck: Bool { healthWork != nil || healthInvalidation != nil || undrainedHealthActivity != nil }
     /// Presentation eligibility for the reader actually composed in this build.
     /// The signed helper still performs all signature, entitlement and device
@@ -104,7 +149,7 @@ enum DriveHealthFeature {
         if !healthReaderAvailable && !hasUncertainHealthState { return "SMART unavailable in this version" }
         guard let health else {
             return target?.deviceKind == .internalDisk || target?.deviceKind == .externalDisk
-                ? "Waiting for reading" : "SMART not available on this connection"
+                ? "Not measured" : "SMART not available on this connection"
         }
         switch health {
         case .warning(let kind, let raw, _):
@@ -121,6 +166,18 @@ enum DriveHealthFeature {
             case .uncertain: return "Hardware check needs review"
             }
         }
+    }
+    var healthFeedbackTitle: String? {
+        guard showsHealthFeedback else { return nil }
+        return healthIsStopping ? "Finishing hardware check…" : "Checking hardware…"
+    }
+    var healthDisplayTitle: String {
+        if healthIsStale { return "Previous reading" }
+        if lastHealthDate != nil { return healthTitle }
+        return healthFeedbackTitle ?? healthTitle
+    }
+    var healthNeedsAttention: Bool {
+        hasUncertainHealthState || healthIsStale || healthWarning.map { $0 != 0 } == true
     }
     var lastHealthDate: Date? {
         if case .warning(_, _, let date) = health { return date }
@@ -171,8 +228,18 @@ enum DriveHealthFeature {
         didSet { objectWillChange.send(); restartHealthMonitoring() }
     }
     #endif
-    init(reader: any VolumeInspecting, utilityHandoff: @escaping @MainActor () -> Bool = { DriveDiskUtilityHandoff.open() }) {
-        self.reader = reader; self.utilityHandoff = utilityHandoff; super.init()
+    init(reader: any VolumeInspecting, readSnapshots: (@Sendable (ManagedVolume) async throws -> APFSSnapshotInventory)? = nil,
+         readAPFSSpace: (@Sendable (ManagedVolume) async throws -> APFSSpaceReport)? = nil,
+         readAPFSResizeLimits: (@Sendable (ManagedVolume) async throws -> APFSResizeLimitsReport)? = nil,
+         utilityHandoff: @escaping @MainActor () -> Bool = { DriveDiskUtilityHandoff.open() }) {
+        let native = APFSSnapshotInventoryReader(inspector: reader)
+        let space = APFSSpaceReportReader(inspector: reader)
+        self.reader = reader
+        self.readSnapshots = readSnapshots ?? { try await native.read($0) }
+        self.readAPFSSpace = readAPFSSpace ?? { try await space.read($0) }
+        self.readAPFSResizeLimits = readAPFSResizeLimits ?? { try await space.readResizeLimits($0) }
+        self.utilityHandoff = utilityHandoff
+        super.init()
     }
 
     func show(_ volume: ManagedVolume, settings: BrowserSettings, offscreen: Bool = false) {
@@ -185,7 +252,7 @@ enum DriveHealthFeature {
             if offscreen { window.setFrameOrigin(NSPoint(x: -12000, y: -12000)) }
             else { ToolWindowChrome.position(window, relativeTo: NSApp.mainWindow) }
             window.delegate = self; controller = NSWindowController(window: window)
-            window.makeKeyAndOrderFront(nil); ToolContentMotion.reveal(window.contentView!, effect: .windows)
+            window.makeKeyAndOrderFront(nil)
         } else { controller?.window?.makeKeyAndOrderFront(nil) }
         if target != volume { stopHealthCheck(); health = nil; healthMeasurements = nil; healthDiagnostic = nil; healthNotice = ""; healthHistory = []; healthIsStale = false; automaticHealthBlocked = false }
         target = volume; window?.title = "Drive Details · " + volume.name
@@ -207,30 +274,145 @@ enum DriveHealthFeature {
         windowWillClose(Notification(name: NSWindow.willCloseNotification, object: parent))
     }
     func refresh() { automaticHealthBlocked = false; if let target { request(target) } }
-    private func request(_ volume: ManagedVolume) {
-        generation = UUID(); pending = volume
-        if inspection?.volume != volume { inspection = nil }
-        observationIsStale = inspection != nil
-        notice = ""; startNext()
+    private func request(_ volume: ManagedVolume, revealingIn finderWindow: NSWindow? = nil) {
+        generation = UUID(); pending = volume; pendingFinderWindow = finderWindow
+        if apfsInquiry != nil { work?.cancel() }
+        if inspection?.volume != volume {
+            inspection = nil; observationIsStale = false; notice = ""
+            snapshotInventory = nil; snapshotInventoryNotice = ""
+            apfsSpace = nil; apfsSpaceNotice = ""
+            apfsResizeLimits = nil; apfsResizeLimitsNotice = ""
+        }
+        startNext()
     }
     private func startNext() {
         guard work == nil, let next = pending, window != nil else { return }
-        pending = nil; isReading = true; let ticket = generation
-        work = Task { [self] in
-            defer { isReading = false; work = nil; startNext() }
+        pending = nil
+        let revealFrom = pendingFinderWindow
+        pendingFinderWindow = nil
+        if !isReading { isReading = true }
+        let ticket = generation
+        if inspectionFeedback == nil, !showsInspectionFeedback {
+            inspectionFeedback = InterfaceFeedback.schedule(at: ContinuousClock.now + InterfaceFeedback.briefDelay) { [weak self] in
+                guard let self, work != nil, window != nil else { return }
+                inspectionFeedback = nil
+                showsInspectionFeedback = true
+            }
+        }
+        work = Task { [self, weak revealFrom] in
+            defer {
+                work = nil; startNext()
+                if work == nil { endInspectionFeedback(); isReading = false }
+            }
             do {
                 let result = try await reader.inspect(next)
                 guard !Task.isCancelled, generation == ticket, window != nil else { return }
                 guard result.volume == next else { throw VolumeLifecycleFailure.changed }
-                inspection = result; observationIsStale = false
+                inspection = result; observationIsStale = false; notice = ""
+                if let revealFrom, window === revealFrom, revealFrom.isKeyWindow, revealFrom.isVisible,
+                   revealFrom.attachedSheet == nil {
+                    if result.fatMount != nil, let url = result.volume.url {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    } else {
+                        notice = "The selected FAT mount could not be verified. Refresh this volume and try again."
+                    }
+                }
             } catch {
                 guard !Task.isCancelled, generation == ticket, window != nil else { return }
+                observationIsStale = inspection?.volume == next
                 notice = (error as? VolumeLifecycleFailure)?.userMessage ?? "Drive details could not be verified. Refresh the drive observation and reopen Details."
             }
         }
     }
+    private func endInspectionFeedback() {
+        inspectionFeedback?.cancel(); inspectionFeedback = nil
+        if showsInspectionFeedback { showsInspectionFeedback = false }
+    }
+    func checkSnapshotInventory() {
+        guard canReadSnapshotInventory else { return }
+        checkAPFS(.snapshots, using: readSnapshots, for: \.volume,
+            display: { self.snapshotInventory = $0 },
+            notice: { self.snapshotInventoryNotice = $0 }, cancelled: "Snapshot check stopped.",
+            changed: APFSSnapshotInventoryReader.Failure.changed,
+            failure: { ($0 as? APFSSnapshotInventoryReader.Failure)?.userMessage
+                ?? ($0 as? VolumeLifecycleFailure)?.userMessage ?? APFSSnapshotInventoryReader.Failure.unavailable.userMessage })
+    }
+
+    func checkAPFSSpace() {
+        guard canReadAPFSSpace else { return }
+        checkAPFS(.space, using: readAPFSSpace, for: \.volume,
+            display: { self.apfsSpace = $0 },
+            notice: { self.apfsSpaceNotice = $0 }, cancelled: "Space check stopped.",
+            changed: APFSSpaceReportReader.Failure.changed,
+            failure: { ($0 as? APFSSpaceReportReader.Failure)?.userMessage
+                ?? ($0 as? VolumeLifecycleFailure)?.userMessage ?? APFSSpaceReportReader.Failure.unavailable.userMessage })
+    }
+
+    func checkAPFSResizeLimits() {
+        guard canReadAPFSResizeLimits else { return }
+        checkAPFS(.resizeLimits, using: readAPFSResizeLimits, for: \.volume,
+            display: { self.apfsResizeLimits = $0 },
+            notice: { self.apfsResizeLimitsNotice = $0 }, cancelled: "Resize limits check stopped.",
+            changed: APFSSpaceReportReader.Failure.changed,
+            failure: { error in
+                switch error as? APFSSpaceReportReader.Failure {
+                case .changed: APFSSpaceReportReader.Failure.changed.userMessage
+                case .unsupported: "Resize limits are available for checked single-store APFS containers."
+                default: (error as? VolumeLifecycleFailure)?.userMessage ?? "macOS did not return readable resize limits."
+                }
+            })
+    }
+
+    private func checkAPFS<Report: Sendable>(_ inquiry: APFSInquiry, using read: @escaping @Sendable (ManagedVolume) async throws -> Report,
+        for reportVolume: KeyPath<Report, ManagedVolume>, display: @escaping (Report) -> Void, notice: @escaping (String) -> Void,
+        cancelled: String, changed: any Error, failure: @escaping (any Error) -> String) {
+        guard let volume = target else { return }
+        let activity: any Sendable
+        do { activity = try ApplicationFileActivity.beginOperation() }
+        catch { notice("A drive task is finishing. Try again when it completes."); return }
+        let expected = generation
+        apfsInquiry = inquiry
+        notice("")
+        work = Task { [self] in
+            defer {
+                withExtendedLifetime(activity) {}
+                apfsInquiry = nil; work = nil; startNext()
+            }
+            do {
+                let result = try await read(volume)
+                try Task.checkCancellation()
+                guard generation == expected, window != nil, target == volume else { return }
+                guard result[keyPath: reportVolume] == volume else { throw changed }
+                display(result)
+            } catch {
+                guard generation == expected, window != nil, target == volume else { return }
+                notice(Task.isCancelled ? cancelled : failure(error))
+            }
+        }
+    }
+
+    func stopSnapshotInventory() {
+        if isReadingSnapshotInventory { work?.cancel() }
+    }
+
+    func stopAPFSSpace() {
+        if isReadingAPFSSpace { work?.cancel() }
+    }
+
+    func stopAPFSResizeLimits() {
+        if isReadingAPFSResizeLimits { work?.cancel() }
+    }
+
+    func drainAPFSInquiry() async {
+        if apfsInquiry != nil { await work?.value }
+    }
+
     func openDiskUtility() {
         notice = utilityHandoff() ? "Disk Utility opens separately. No device action was requested." : "Disk Utility could not be opened."
+    }
+    func showFATInFinder() {
+        guard canShowFATInFinder, let target, let window, window.isKeyWindow, window.attachedSheet == nil else { return }
+        request(target, revealingIn: window)
     }
     func checkHardwareHealth() { startHealthCheck(automatic: false) }
     private func startHealthCheck(automatic: Bool) {
@@ -249,12 +431,16 @@ enum DriveHealthFeature {
         #endif
         let diagnostic = ApplicationDiagnostics.shared.workflow(.driveHealth, trace: token, context: .init(.driveHealth))
         if !automatic { diagnostic.event(.requested, context: .init(.driveHealth)) }
-        // Keep the dated snapshot visible while a same-device check runs.
-        // Selection changes and terminal failures still clear stale readings.
-        isCheckingHealth = true; isAutomaticHealthCheck = automatic; healthIsStopping = false; healthNotice = ""; healthDiagnostic = nil
+        // Keep the last result and its explanation visible until the check settles.
+        isCheckingHealth = true; isAutomaticHealthCheck = automatic; healthIsStopping = false; healthDiagnostic = nil
         lastHealthCompletion = nil
         healthWork = Task { [self] in
-            defer { withExtendedLifetime(activity) {}; healthWork = nil; isCheckingHealth = false; isAutomaticHealthCheck = false; healthIsStopping = false }
+            defer {
+                withExtendedLifetime(activity) {}
+                healthFeedback?.cancel(); healthFeedback = nil
+                if showsHealthFeedback { showsHealthFeedback = false }
+                healthWork = nil; isCheckingHealth = false; isAutomaticHealthCheck = false; healthIsStopping = false
+            }
             if !automatic { diagnostic.event(.reading, context: .init(.driveHealth)) }
             let report: DriveHealthReport
             #if DEBUG
@@ -297,11 +483,11 @@ enum DriveHealthFeature {
                 healthHistoryInterrupted = true
                 hasUncertainHealthState = true
                 automaticHealthBlocked = true
-                healthIsStale = true
                 if window != nil {
                     if healthGeneration == token, target == selected { healthDiagnostic = report.diagnostic }
                     health = .unavailable(.uncertain)
                     healthMeasurements = nil
+                    healthIsStale = false
                     healthNotice = "The hardware check could not finish cleanly. Further health checks and drive removal in Traverse are unavailable for this session."
                 }
                 return
@@ -313,6 +499,7 @@ enum DriveHealthFeature {
             healthDiagnostic = report.diagnostic
             if case .warning = report.outcome {
                 health = report.outcome; healthMeasurements = report.nvmeMeasurements; healthIsStale = false
+                healthNotice = ""; automaticHealthBlocked = false
                 if let sample = DriveHealthTrendPoint(report: report, requestedIntervalSeconds: requestedInterval,
                     previous: healthHistory.last, interrupted: healthHistoryInterrupted) {
                     healthHistory.append(sample); healthHistoryInterrupted = false
@@ -320,8 +507,8 @@ enum DriveHealthFeature {
                 if healthHistory.count > 300 { healthHistory.removeFirst(healthHistory.count - 300) }
             } else {
                 healthHistoryInterrupted = true
-                healthIsStale = health != nil
-                if health == nil { health = report.outcome }
+                healthIsStale = lastHealthDate != nil
+                if !healthIsStale { health = report.outcome; healthMeasurements = nil }
                 automaticHealthBlocked = true
                 let reason: String
                 switch report.outcome {
@@ -340,13 +527,25 @@ enum DriveHealthFeature {
                 case .unavailable(.uncertain): reason = "The hardware check needs review."
                 case .warning: reason = "The reading could not be verified."
                 }
-                healthNotice = reason + " Live readings are paused. Use Read SMART now to retry."
+                let pausesLive = automatic || (healthSettings?.driveHealthLiveUpdatesSelected == true
+                    && DriveHealthFeature.liveUpdatesAvailable(for: selected))
+                healthNotice = pausesLive ? reason + " Live readings are paused. Use Read SMART now to retry." : reason
+            }
+        }
+        if !automatic {
+            let deadline = ContinuousClock.now + .milliseconds(600)
+            healthFeedback = InterfaceFeedback.schedule(at: deadline) { [weak self] in
+                guard let self, self.healthGeneration == token, self.window != nil,
+                      self.healthWork != nil, !self.healthIsStopping else { return }
+                self.showsHealthFeedback = true
             }
         }
     }
     func stopHealthCheck(interrupt: Bool = false) {
         if !healthHistory.isEmpty { healthHistoryInterrupted = true }
         healthGeneration = UUID()
+        healthFeedback?.cancel(); healthFeedback = nil
+        if !interrupt && showsHealthFeedback { showsHealthFeedback = false }
         guard healthWork != nil else { return }
         healthIsStopping = true
         healthStopRequested = healthStopRequested || interrupt
@@ -371,10 +570,19 @@ enum DriveHealthFeature {
         if drained.transportSettled { undrainedHealthActivity = nil }
         if !drained.nativeCleanupConfirmed || !drained.transportSettled { hasUncertainHealthState = true }
     }
-    func prepareForVolumeQuiescence() { pauseHealthMonitoring(); stopHealthCheck() }
+    func prepareForVolumeQuiescence() {
+        pauseHealthMonitoring()
+        stopHealthCheck()
+        if apfsInquiry != nil { work?.cancel() }
+    }
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow, closing === window else { return }
-        generation = UUID(); pending = nil; inspection = nil; observationIsStale = false; target = nil; work?.cancel(); controller = nil; embeddedWindow = nil
+        generation = UUID(); pending = nil; pendingFinderWindow = nil
+        inspection = nil; observationIsStale = false; target = nil; work?.cancel(); controller = nil; embeddedWindow = nil
+        snapshotInventory = nil; snapshotInventoryNotice = ""
+        apfsSpace = nil; apfsSpaceNotice = ""
+        apfsResizeLimits = nil; apfsResizeLimitsNotice = ""
+        endInspectionFeedback()
         stopHealthCheck(); health = nil; healthMeasurements = nil; healthDiagnostic = nil
         pauseHealthMonitoring(); monitorPreferences = nil; healthSettings = nil; sleepObservations = []
     }
@@ -444,9 +652,9 @@ struct DriveDetailsView: View {
     @ObservedObject var model: ApplicationDriveDetails
     @ObservedObject var settings: BrowserSettings
     var embedded = false
-    @Environment(\.colorScheme) private var inheritedColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
+        let animation = ToolPageMotionPolicy.detailAnimation(.valueChange, motion: settings.motion, reduceMotion: reduceMotion)
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 if !embedded {
@@ -462,7 +670,7 @@ struct DriveDetailsView: View {
                 Button(embedded ? "Refresh Details" : "Refresh", action: model.refresh).disabled(model.isReading)
             }
             HStack {
-                if model.isReading {
+                if model.showsInspectionFeedback {
                     ProgressView().controlSize(.small)
                     Text(model.inspection == nil ? "Reading drive details…" : "Refreshing drive details…")
                 } else { Text(model.notice.isEmpty ? " " : model.notice) }
@@ -491,37 +699,49 @@ struct DriveDetailsView: View {
                             Text(value.capturedAt.formatted(date: .abbreviated, time: .standard))
                         }.interfaceFont(.caption).foregroundStyle(.secondary)
                             .help(model.observationIsStale ? "These facts are from the previous successful check. Refresh to try again." : "Time of the latest successful check.")
+                        if let space = value.space {
+                            StorageVolumeAccountingView(value: space, compact: true,
+                                sharesCapacity: value.fields.fileSystem?.lowercased() == "apfs")
+                                .accessibilityIdentifier("drive-volume-space")
+                        }
+                        if model.offersSnapshotInventory {
+                            DriveSnapshotInventoryView(model: model)
+                        }
+                        if model.offersAPFSSpace {
+                            DriveAPFSSpaceView(model: model)
+                        }
+                        if model.offersAPFSResizeLimits {
+                            DriveAPFSResizeLimitsView(model: model)
+                        }
                         if DriveHealthFeature.available {
                             GroupBox(embedded ? "SMART details" : "Hardware health") {
                                 VStack(alignment: .leading, spacing: 10) {
                                     if !embedded {
                                         HStack(spacing: 8) {
-                                            if model.isCheckingHealth { ProgressView().controlSize(.small) }
-                                            Text(model.isCheckingHealth && !model.isAutomaticHealthCheck ? (model.healthIsStopping ? "Finishing hardware check…" : "Checking hardware…") : model.healthIsStale ? "Previous reading" : healthTitle)
-                                                .interfaceFont(.headline).foregroundStyle(model.healthIsStale ? Color.orange : Color.primary)
+                                            Text(model.healthDisplayTitle)
+                                                .interfaceFont(.headline).foregroundStyle(model.healthNeedsAttention ? InterfaceStatusTone.warning.textColor : Color.primary)
                                             Spacer()
-                                            if model.isCheckingHealth && !model.isAutomaticHealthCheck {
-                                                Button("Stop") { model.stopHealthCheck(interrupt: true) }.disabled(model.healthIsStopping)
-                                            } else {
-                                                Button("Check Hardware Health", action: model.checkHardwareHealth).disabled(!model.canCheckHealth)
-                                            }
+                                            DriveHealthSummary.readButton(model, showsTitle: true)
                                         }
                                     }
                                     if case .warning(let kind, let raw, let date) = model.health {
-                                        Text("\(model.healthIsStale || model.isCheckingHealth ? "Previous reading · " : "")\(kind == .ata ? "ATA threshold status" : "NVMe critical warnings") · \(date.formatted(date: .abbreviated, time: .standard))")
+                                        Text("\(model.healthIsStale ? "Previous reading · " : "")\(kind == .ata ? "ATA threshold status" : "NVMe critical warnings") · \(date.formatted(date: .abbreviated, time: .standard))")
                                             .interfaceFont(.caption).foregroundStyle(.secondary)
-                                        if raw != 0 { Text("Reported warning: \(String(format: "0x%02X", raw))").interfaceFont(.caption).foregroundStyle(.orange) }
-                                        if let readings = model.healthMeasurements {
-                                            NVMeHealthReadings(value: readings, showsOverview: !embedded).transition(.opacity)
+                                        if raw != 0 {
+                                            Text("Reported warning: \(String(format: "0x%02X", raw))")
+                                                .interfaceFont(.caption).foregroundStyle(InterfaceStatusTone.warning.textColor)
                                         }
                                     }
-                                    if !model.healthNotice.isEmpty {
+                                    DriveHealthTrend(model: model)
+                                    if let readings = model.healthMeasurements {
+                                        NVMeHealthReadings(value: readings, showsOverview: !embedded)
+                                    }
+                                    if !embedded && !model.healthNotice.isEmpty {
                                         Text(model.healthNotice).interfaceFont(.callout).foregroundStyle(.secondary)
                                     }
                                     if !embedded, let reason = model.healthReaderUnavailableReason {
                                         Text(reason).interfaceFont(.callout).foregroundStyle(.secondary)
                                     }
-                                    DriveHealthTrend(model: model)
                                     Text("A read-only snapshot reported by the drive. Support depends on the drive and its connection; a warning-free reading does not predict reliability.")
                                         .interfaceFont(.caption).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
@@ -534,6 +754,10 @@ struct DriveDetailsView: View {
                                 row("Device identifier", value.deviceName)
                                 row("Reported media size", bytes(value.fields.mediaBytes))
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                        }
+                        if let mount = value.fatMount {
+                            FATMountDetailsView(mount: mount, canShowInFinder: model.canShowFATInFinder,
+                                showInFinder: model.showFATInFinder)
                         }
                         GroupBox("Device") {
                             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
@@ -550,19 +774,18 @@ struct DriveDetailsView: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text("Volumes can share space. See Properties for used and available capacity.")
-                .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                .help("APFS volumes can share a container. Media and device sizes describe different levels of that storage. No partition or format action occurs here.")
+            if model.inspection?.space == nil {
+                Text("Mounted volumes can report how much space is available. APFS volumes share space with their container.")
+                    .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Open Disk Utility…", action: model.openDiskUtility)
                     .help("Opens Apple's Disk Utility without selecting a device or requesting an action.")
                 Spacer(); Text("No file contents read").interfaceFont(.caption).foregroundStyle(.secondary)
             }
         }.padding(20).frame(minWidth: embedded ? 0 : 480, minHeight: embedded ? 0 : 400)
-            .animation(reduceMotion || !settings.motion.allows(.pages) ? nil : .easeOut(duration: 0.16 * settings.motion.mode.durationScale), value: model.observationIsStale)
-            .animation(reduceMotion || !settings.motion.allows(.pages) ? nil : .easeOut(duration: 0.16 * settings.motion.mode.durationScale), value: model.health)
-            .animation(reduceMotion || !settings.motion.allows(.pages) ? nil : .easeOut(duration: 0.16 * settings.motion.mode.durationScale), value: model.isCheckingHealth)
-            .environment(\.colorScheme, settings.appearance == .system ? inheritedColorScheme : settings.appearance == .dark ? .dark : .light)
+            .animation(animation, value: model.observationIsStale)
+            .interfaceAppearance(settings.appearance)
     }
     private func bytes(_ value: UInt64?) -> String? {
         value.map { $0 <= UInt64(Int64.max) ? FileSizeText.string(Int64($0)) : "\($0) bytes" }

@@ -1,6 +1,7 @@
 import Darwin
+import ExplorerCore
 import Foundation
-@testable import FileOperations
+@_spi(ApplicationOwnership) @testable import FileOperations
 import Testing
 
 private struct RetentionFixture: Sendable {
@@ -94,6 +95,39 @@ private struct RetentionFixture: Sendable {
     func remove() { try? FileManager().removeItem(at: root) }
 }
 
+@Test func recoveryFolderLookupRequiresTheListedRecordedFolder() async throws {
+    let fixture = try RetentionFixture()
+    defer { fixture.remove() }
+    let id = try await fixture.replacedRecord()
+    let service = fixture.service()
+    let retained = try await service.retentionRecord(recordID: id)
+    let folder = try #require(retained.areas.first?.url)
+    func list(_ url: URL) throws -> FileEntry {
+        var stat = stat()
+        guard lstat(url.path, &stat) == 0 else { throw posixFailure() }
+        var row = FileEntry(url: url, name: url.lastPathComponent, kind: .directory)
+        row.recordListedIdentity(stat)
+        return row
+    }
+    let listed = try list(folder)
+    #expect(try await service.recoveryRecordID(for: listed, excluding: []) == id)
+    await #expect(throws: FileOperationFailure.cloudOperationUnsupported) {
+        try await service.recoveryRecordID(for: listed, excluding: [fixture.destination])
+    }
+    let kept = fixture.root.appendingPathComponent("Retained Original")
+    try FileManager.default.moveItem(at: folder, to: kept)
+    try FileManager.default.copyItem(at: kept, to: folder)
+    await #expect(throws: FileOperationFailure.sourceChanged) {
+        try await service.recoveryRecordID(for: listed, excluding: [])
+    }
+    #expect(try await service.recoveryRecordID(for: list(folder), excluding: []) == nil)
+    let displaced = kept.appendingPathComponent("displaced")
+    #expect(try String(contentsOf: displaced, encoding: .utf8) == "displaced")
+    #expect(try String(contentsOf: fixture.destination.appendingPathComponent("one"), encoding: .utf8) == "incoming")
+    let observed = try await service.inspectExistingHistory()
+    #expect(observed.records.count == 1 && observed.records.first?.id == id && observed.unfinishedCount == 0)
+}
+
 @Test func retentionConfirmedCleanupPreservesPublishedFilesAndReopensCleaned() async throws {
     let fixture = try RetentionFixture(); defer { fixture.remove() }
     let id = try await fixture.replacedRecord()
@@ -101,6 +135,7 @@ private struct RetentionFixture: Sendable {
     let record = try #require(before.records.first)
     #expect(record.canCleanup)
     #expect(record.areas.allSatisfy { $0.verified })
+    #expect(!record.holdsOnlyEmptyStaging && record.areas.contains { $0.containsRetainedItems == true })
     #expect(record.logicalBytes != nil)
     #expect(!before.automaticExpiryEnabled)
     let result = await fixture.service().cleanupRecovery(recordID: id)
@@ -116,6 +151,30 @@ private struct RetentionFixture: Sendable {
     let compacted = try await fixture.service().compactJournal()
     #expect(compacted.databaseBytes > 0)
     #expect(try await fixture.service().retentionInspection().records.first?.state == "cleaned")
+}
+
+@Test func reviewedCleanupRequiresTheSameEngineAndJournalRevision() async throws {
+    let fixture = try RetentionFixture(); defer { fixture.remove() }
+    let id = try await fixture.replacedRecord()
+    let engine = fixture.service()
+    let reviewed = try await engine.retentionRecord(recordID: id)
+    try #require(reviewed.canCleanup)
+    let differentEngine = await fixture.service().cleanupRecovery(reviewed)
+    #expect(differentEngine.result.items.first?.status == .failed(.sourceChanged))
+    func changeRevision() throws {
+        let journal = try OperationJournal(fixture.journal)
+        var current = try #require(try journal.inspectCatalogRecord(id)?.legacy)
+        try journal.saveSnapshot(&current)
+    }
+    try changeRevision()
+    let stale = await engine.cleanupRecovery(reviewed)
+    #expect(stale.result.items.first?.status == .failed(.sourceChanged))
+    #expect(try await engine.inspectExistingHistory().records.first?.canUndo == true)
+    #expect(reviewed.areas.allSatisfy { FileManager().fileExists(atPath: $0.url.path) })
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.trash.path).isEmpty)
+    let refreshed = try await engine.retentionRecord(recordID: id)
+    #expect(await engine.cleanupRecovery(refreshed).result.disposition == .succeeded)
+    #expect(try await engine.inspectExistingHistory().records.first?.canUndo == false)
 }
 
 @Test func retentionRefusesEditedBackupAndUnrecordedAreaChildren() async throws {
@@ -250,6 +309,8 @@ private final class RetentionGate: @unchecked Sendable {
     let source = try fixture.file("one", in: fixture.source)
     let result = await fixture.service().perform(.copy(sources: [source], destinationDirectory: fixture.destination))
     let id = try #require(result.recordID)
+    let checked = try await fixture.service().retentionRecord(recordID: id)
+    #expect(checked.holdsOnlyEmptyStaging && checked.canCleanup)
     let gate = RetentionGate()
     let service = fixture.service(afterTrash: { gate.entered.signal(); gate.release.wait() })
     let task = Task { await service.cleanupRecovery(recordID: id) }
@@ -259,6 +320,18 @@ private final class RetentionGate: @unchecked Sendable {
     #expect(cleaned.result.disposition == .succeeded)
     #expect(cleaned.result.cancellationRequested)
     #expect(try await fixture.service().retentionInspection().records.first?.state == "cleaned")
+}
+
+@Test func retentionDistinguishesAZeroByteCopyFromEmptyStaging() async throws {
+    let fixture = try RetentionFixture(); defer { fixture.remove() }
+    let source = try fixture.file("empty.txt", in: fixture.source, text: "")
+    let engine = fixture.service()
+    let output = await engine.perform(.copy(sources: [source], destinationDirectory: fixture.destination))
+    let id = try #require(output.recordID)
+    #expect(try await engine.retentionRecord(recordID: id).holdsOnlyEmptyStaging)
+    #expect(await engine.undo(recordID: id).result.disposition == .succeeded)
+    let retained = try await engine.retentionRecord(recordID: id)
+    #expect(!retained.holdsOnlyEmptyStaging && retained.areas.contains { $0.containsRetainedItems == true })
 }
 
 @Test func retentionVerifiedUndoneJobCanBeCleaned() async throws {

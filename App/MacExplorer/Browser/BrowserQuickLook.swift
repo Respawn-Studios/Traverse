@@ -1,33 +1,7 @@
 import AppKit
-import Darwin
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
+import LocalStorage
 import QuickLookUI
-
-/// A single off-main executor bounds selected-item metadata checks. No preview
-/// object or content read is created before an explicit Quick Look request.
-actor QuickLookSelectionReader {
-    static let maximumItems = 256
-
-    func eligibleURLs(_ urls: [URL]) throws -> [URL] {
-        let activity = try ApplicationFileActivity.gate.begin()
-        defer { withExtendedLifetime(activity) {} }
-        return try urls.prefix(Self.maximumItems).filter { url in
-            try Task.checkCancellation()
-            // Reject symbolic links in the lexical path, including ancestors.
-            // QL receives URLs, so a later external replacement remains a race.
-            var current = URL(fileURLWithPath: "/", isDirectory: true)
-            for component in url.pathComponents.dropFirst() {
-                current.appendPathComponent(component)
-                var info = stat()
-                let result = current.withUnsafeFileSystemRepresentation { path in
-                    path.map { lstat($0, &info) } ?? -1
-                }
-                guard result == 0, info.st_mode & S_IFMT != S_IFLNK else { return false }
-            }
-            return true
-        }
-    }
-}
 
 @MainActor
 // QuickLookUI's Objective-C protocols lack actor annotations. AppKit invokes
@@ -35,13 +9,12 @@ actor QuickLookSelectionReader {
 // and runtime checking instead of exposing mutable preview state off-thread.
 final class BrowserQuickLookController: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     weak var browser: BrowserViewController?
-    let reader = QuickLookSelectionReader()
     private var preparation: Task<Void, Never>?
     private var revision = UUID()
     private var requested = false
     private weak var controlledPanel: QLPreviewPanel?
     private var access: FileAccessLifetimes?
-    private var lastSelection: [URL] = []
+    private var lastSelection: [FileEntry] = []
     private(set) var previewURLs: [URL] = []
 
     init(browser: BrowserViewController) { self.browser = browser }
@@ -56,12 +29,13 @@ final class BrowserQuickLookController: NSObject, @preconcurrency QLPreviewPanel
     func toggle() {
         if requested { endSession(); return }
         guard let browser, browser.canQuickLook else { return }
+        if browser.workspace?.dismissPreviewOpenedForQuickLook() == true { return }
         requested = true
         prepareSelection()
     }
 
     func selectionDidChange() {
-        guard requested, browser?.quickLookSelection != lastSelection else { return }
+        guard requested, browser?.quickLookEntries != lastSelection else { return }
         prepareSelection()
     }
 
@@ -70,29 +44,53 @@ final class BrowserQuickLookController: NSObject, @preconcurrency QLPreviewPanel
         revision = UUID()
         let token = revision
         guard let browser, !browser.isMetadataAccessQualification, !browser.isBrowserSuspended else { endSession(); return }
-        let urls = browser.quickLookSelection
-        lastSelection = urls
+        let entries = browser.quickLookEntries
+        lastSelection = entries
         let visit = browser.sessionID
-        guard !urls.isEmpty else { endSession(); return }
-        preparation = Task { [weak self, weak browser, reader] in
+        guard !entries.isEmpty else { endSession(); return }
+        let observed = entries.filter { $0.kind != .file || $0.hasListedFileIdentity }
+        preparation = Task { [weak self, weak browser] in
             guard let self, let browser else { return }
-            let lifetime = await browser.accessLifetime(for: urls)
+            let lifetime = await browser.accessLifetime(for: observed.map(\.url))
             guard !Task.isCancelled else { return }
-            let eligible: [URL]
-            do { eligible = try await reader.eligibleURLs(urls) } catch { return }
-            guard !Task.isCancelled, self.requested, self.revision == token,
-                  browser.sessionID == visit, !browser.isMetadataAccessQualification,
-                  !browser.isBrowserSuspended, browser.quickLookSelection == urls else { return }
-            self.preparation = nil
-            guard !eligible.isEmpty else {
-                browser.status.stringValue = "Quick Look is unavailable for symbolic links or inaccessible items."
+            let readable = TraverseAccessPolicy.requiresFolderSelection ? observed.filter { lifetime.covers($0.url) } : observed
+            let eligible = try? await browser.fileSystem.prepareQuickLookSelection(readable, retaining: lifetime)
+            guard !Task.isCancelled, self.requested, self.revision == token else { return }
+            guard browser.sessionID == visit, !browser.isMetadataAccessQualification,
+                  !browser.isBrowserSuspended, browser.quickLookEntries == entries else {
                 self.endSession()
                 return
             }
+            self.preparation = nil
+            guard let eligible else {
+                browser.status.stringValue = "Quick Look could not check this selection. Try again."
+                self.endSession()
+                return
+            }
+            guard !eligible.panelURLs.isEmpty else {
+                self.endSession()
+                if let entry = entries.first, browser.selectedItemCount == 1, entry.kind == .file,
+                   eligible.inlineURLs == [entry.url], browser.isActiveCommandPane, let workspace = browser.workspace {
+                    workspace.showPreviewForQuickLook(from: browser)
+                    return
+                }
+                if !eligible.inlineURLs.isEmpty {
+                    browser.status.stringValue = "Select one cloud file to open Preview and check availability."
+                    return
+                }
+                browser.status.stringValue = eligible.changedItemCount > 0 || observed.count < entries.count
+                    ? "The selection changed. Refresh the folder before opening Quick Look."
+                    : "Quick Look is unavailable for links, aliases or inaccessible items."
+                return
+            }
             self.access = lifetime
-            self.previewURLs = eligible
-            if eligible.count != browser.selectedItemCount {
-                browser.status.stringValue = "Quick Look includes up to 256 selected items; symbolic links and inaccessible items are excluded."
+            self.previewURLs = eligible.panelURLs
+            if !eligible.inlineURLs.isEmpty {
+                browser.status.stringValue = "Quick Look skipped cloud items. Select one to check availability in Preview."
+            } else if eligible.changedItemCount > 0 {
+                browser.status.stringValue = "Quick Look skipped changed items. Refresh the folder to see them."
+            } else if eligible.panelURLs.count != browser.selectedItemCount {
+                browser.status.stringValue = "Quick Look shows up to 256 items. Links, aliases and inaccessible items are excluded."
             }
             // The active file surface owns QL control. Changing its
             // data source outside begin/end control violates the native API.
@@ -185,18 +183,20 @@ final class BrowserQuickLookController: NSObject, @preconcurrency QLPreviewPanel
 
 @MainActor
 extension BrowserViewController {
-    var quickLookSelection: [URL] {
-        guard !showsComputerVolumes else { return [] }
-        return orderedSelectedURLs(upTo: QuickLookSelectionReader.maximumItems).filter { url in
-            guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return false }
-            return displayedEntries[row].kind != .symbolicLink
+    fileprivate var quickLookEntries: [FileEntry] {
+        guard !showsComputerVolumes, !metadataSearch.showsChosenCloudResults else { return [] }
+        return orderedSelectedURLs(upTo: LocalQuickLookSelection.maximumItems).compactMap { url in
+            guard let row = rowsByURL[url], displayedEntries.indices.contains(row),
+                  displayedEntries[row].kind != .symbolicLink else { return nil }
+            return displayedEntries[row]
         }
     }
+    var quickLookSelection: [URL] { quickLookEntries.map(\.url) }
 
     var canQuickLook: Bool {
         !isMetadataAccessQualification && !isBrowserSuspended && !isLoading
             && view.window?.attachedSheet == nil && !(view.window?.firstResponder is NSTextView)
-            && !quickLookSelection.isEmpty && (hasFileCommandFocus || quickLook.isActive)
+            && !quickLookEntries.isEmpty && (hasFileCommandFocus || quickLook.isActive)
     }
 
     @objc func showQuickLook(_ sender: Any?) {

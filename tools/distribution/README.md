@@ -41,6 +41,13 @@ The phase-admission regressions run offline:
 python3 -B tools/distribution/test_archive_drive_qa.py
 ```
 
+Run the source kit and capsule tests from the repository root. They use
+generated files under the ignored build directory.
+
+```sh
+PYTHONPATH=tools python3 -B -m unittest distribution.test_source_capsule
+```
+
 After changing dependency provenance or license inputs, review and regenerate the
 bundled manifest and notices before building:
 

@@ -7,6 +7,8 @@ import SwiftUI
 /// can monitor the selected drive when Live is enabled; it never starts a
 /// benchmark, file scan or device action.
 struct DriveWorkspaceView: View {
+    static let minimumContentSize = NSSize(width: 840, height: 580)
+
     private struct ContentID: Hashable {
         let page: DriveWorkspacePage
         let device: UInt64?
@@ -56,37 +58,77 @@ struct DriveWorkspaceView: View {
                 }
             }
             Divider()
-            NativeToolPageHost(page: ContentID(page: model.page, device: model.selectedRootID),
-                content: AnyView(devicePage), motion: settings.motion)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            deviceWorkspace
         }
-        .frame(minWidth: 840, minHeight: 580)
+        .frame(minWidth: Self.minimumContentSize.width, minHeight: Self.minimumContentSize.height)
         .sheet(isPresented: $model.showsVolumeCreation) {
             APFSVolumeCreationView(model: volumeCreation, settings: settings)
         }
         .sheet(isPresented: $model.showsVolumeFormat) {
             APFSVolumeFormatView(model: volumeFormat, settings: settings)
         }
+        .sheet(item: $model.formatReview) { review in
+            DriveFormattingReviewView(review: review, model: model, settings: settings)
+        }
     }
-    private var devicePage: some View {
+    private var showsVolumeActions: Bool { model.page == .overview || model.page == .volumes }
+    private var deviceWorkspace: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            AdaptiveToolColumns(minimumWidth: 560) {
                 Label(model.page.title, systemImage: model.page.symbol).interfaceFont(.title2.bold())
-                Spacer()
-                if (model.page == .overview || model.page == .volumes), model.volumeCreationTarget != nil {
-                    Button("Add Volume…", action: model.showVolumeCreation).disabled(benchmark.hasPendingWork || model.isReading)
+                    .fixedSize(horizontal: true, vertical: false)
+            } trailing: {
+                AdaptiveToolActionRows {
+                    if showsVolumeActions, model.privateCopyStorageTarget != nil {
+                        Button("Private Copy Storage…", action: model.showPrivateCopyStorageSetup)
+                            .disabled(!model.canReviewPrivateCopyStorage)
+                    }
+                    if showsVolumeActions, model.volumeCreationTarget != nil {
+                        Button("Add Volume…", action: model.showVolumeCreation).disabled(!model.canReviewVolumeChanges)
+                    }
+                    if showsVolumeActions, model.volumeLabelTarget != nil {
+                        Button("Rename Volume…", action: model.showVolumeRename).disabled(!model.canRenameVolume)
+                    }
+                    if showsVolumeActions {
+                        if NativeAPFSFormatFeature.ordinaryEnabled, model.volumeFormatTarget != nil {
+                            Button("Format Volume…", action: model.showVolumeFormat)
+                                .disabled(!model.canReviewVolumeChanges)
+                                .help("Review formatting the selected APFS volume.")
+                        } else if model.selectedNode != nil {
+                            Button("Review Format…", action: model.showFormatReview)
+                                .disabled(!model.canReviewFormat)
+                                .help("Review the selected storage before opening Disk Utility.")
+                        } else {
+                            Button("Open Disk Utility…") { model.openDiskUtility() }
+                                .disabled(!model.canReviewVolumeChanges)
+                                .help("Review format and partition changes in Disk Utility.")
+                        }
+                    }
+                    Button(action: model.refreshDevices) {
+                        Label {
+                            Text("Refresh Devices")
+                        } icon: {
+                            Group {
+                                if model.showsReadingFeedback { ProgressView().controlSize(.mini) }
+                                else { Image(systemName: "arrow.clockwise") }
+                            }
+                            .frame(width: 16, height: 16)
+                            .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityValue(model.showsReadingFeedback ? "Updating drives" : "")
+                    .disabled(model.isReading)
                 }
-                if (model.page == .overview || model.page == .volumes), model.volumeFormatTarget != nil {
-                    Button("Format Volume…", action: model.showVolumeFormat)
-                        .disabled(!NativeAPFSFormatFeature.ordinaryEnabled || benchmark.hasPendingWork || model.isReading)
-                        .help(NativeAPFSFormatFeature.ordinaryEnabled
-                            ? "Review formatting the selected APFS volume."
-                            : "Open Disk Utility to format this volume.")
-                }
-                if model.isReading { ProgressView().controlSize(.small).accessibilityLabel("Updating drives") }
-                Button("Refresh Devices", action: model.refresh).disabled(model.isReading)
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }.padding(20)
-            selectedDeviceContent
+            if showsVolumeActions, !model.diskUtilityNotice.isEmpty {
+                Text(model.diskUtilityNotice).interfaceFont(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.bottom, 12)
+            }
+            // Keep the toolbar stable while the selected device and page change.
+            NativeToolPageHost(page: ContentID(page: model.page, device: model.selectedRootID),
+                content: AnyView(selectedDeviceContent), motion: settings.motion)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -98,7 +140,7 @@ struct DriveWorkspaceView: View {
                     .padding(.horizontal, 20).padding(.bottom, 14)
             }
             Divider()
-            pageContent
+            pageContent.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
     @ViewBuilder private var pageContent: some View {
@@ -108,9 +150,7 @@ struct DriveWorkspaceView: View {
         case .volumes:
             if let drives = model.volumeCoordinator {
                 DriveControlsView(drives: drives, settings: settings, inspectQueue: model.inspectQueue, embedded: true,
-                    inspectVolume: { model.selectVolume($0); model.selectPage(.health) }, mediaIDs: model.selectedMediaIDs,
-                    manualUtilityAllowed: !benchmark.hasPendingWork && !volumeCreation.isWorking
-                        && !volumeFormat.isWorking && !model.isReading)
+                    inspectVolume: { model.selectVolume($0); model.selectPage(.health) }, mediaIDs: model.selectedMediaIDs)
             } else {
                 unavailable("Volume controls are unavailable", "Open Drives from an Explorer window to manage its connected volumes.")
             }
@@ -150,7 +190,7 @@ struct DriveWorkspaceView: View {
                     .interfaceFont(.caption).foregroundStyle(.secondary)
                 Divider()
                 RecentAnalysesSection(inventory: model.recentAnalyses, enabled: model.hasBrowser,
-                    onRefresh: model.refreshRecentAnalyses, onOpen: model.openRecentAnalysis)
+                    showsFeedback: model.showsRecentFeedback, onRefresh: model.refreshRecentAnalyses, onOpen: model.openRecentAnalysis)
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -169,6 +209,7 @@ struct DriveWorkspaceView: View {
 struct RecentAnalysesSection: View {
     let inventory: RecentAnalysisInventory
     let enabled: Bool
+    var showsFeedback = false
     let onRefresh: () -> Void
     let onOpen: (UUID) -> Void
 
@@ -177,6 +218,7 @@ struct RecentAnalysesSection: View {
             HStack {
                 Text("Recent Analyses").interfaceFont(.headline)
                 Spacer()
+                ActivityIndicatorSlot(visible: showsFeedback, label: "Checking saved analyses")
                 Button("Refresh", action: onRefresh)
                     .accessibilityLabel("Refresh recent analyses")
             }
@@ -186,7 +228,7 @@ struct RecentAnalysesSection: View {
     @ViewBuilder private var content: some View {
         switch inventory {
         case .loading:
-            ProgressView("Checking saved analyses…")
+            EmptyView()
         case .ready(let rows) where rows.isEmpty:
             Text("No recent analyses are saved on this Mac.")
                 .foregroundStyle(.secondary)

@@ -256,7 +256,7 @@ import AppKit
         capabilityItem = menu.addItem(withTitle: "Existing names are preserved · no remote Trash", action: nil, keyEquivalent: "")
         table.menu = menu
         table.contextMenuProvider = { [weak self] in self?.contextMenu() }
-        scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
+        scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
         outcome.font = .systemFont(ofSize: 11); outcome.textColor = .secondaryLabelColor; outcome.maximumNumberOfLines = 3
         outcomeButton.target = self; outcomeButton.action = #selector(uploadHistory(_:)); outcomeButton.bezelStyle = .rounded
         outcomeRow.orientation = .horizontal; outcomeRow.spacing = 10; outcomeRow.addArrangedSubview(outcome); outcomeRow.addArrangedSubview(outcomeButton); outcomeRow.isHidden = true

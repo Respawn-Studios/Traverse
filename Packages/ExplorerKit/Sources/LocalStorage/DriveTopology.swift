@@ -12,13 +12,33 @@ public struct DriveTopologyNode: Identifiable, Equatable, Sendable, CustomString
     public let fields: VolumeInspection.Fields
     public let volume: ManagedVolume
     public let relationshipVerified: Bool
+    public let partitionStartByte: UInt64?
     public var description: String { "Drive topology observation" }
     public init(id: UInt64, parentID: UInt64?, kind: Kind, name: String, deviceName: String,
-                capacity: UInt64?, fields: VolumeInspection.Fields, volume: ManagedVolume, relationshipVerified: Bool) {
+                capacity: UInt64?, fields: VolumeInspection.Fields, volume: ManagedVolume, relationshipVerified: Bool,
+                partitionStartByte: UInt64? = nil) {
         self.id = id; self.parentID = parentID; self.kind = kind; self.name = name; self.deviceName = deviceName
         self.capacity = capacity; self.fields = fields; self.volume = volume; self.relationshipVerified = relationshipVerified
+        self.partitionStartByte = partitionStartByte
     }
     public var sharesContainerSpace: Bool { kind == .volume && fields.fileSystem?.lowercased() == "apfs" }
+}
+
+public struct DrivePartitionMap: Equatable, Sendable {
+    public struct Partition: Identifiable, Equatable, Sendable {
+        public let id: UInt64
+        public let range: Range<UInt64>
+    }
+    public let capacity: UInt64
+    public let partitions: [Partition]
+
+    /// These bytes are outside the reported partition ranges. They can
+    /// contain partition tables or other data that is not shown in the map.
+    public var bytesOutsideReportedRanges: UInt64 {
+        partitions.reduce(capacity) { remaining, partition in
+            remaining - (partition.range.upperBound - partition.range.lowerBound)
+        }
+    }
 }
 
 public struct DriveTopologySnapshot: Sendable, CustomStringConvertible {
@@ -34,7 +54,8 @@ public struct DriveTopologySnapshot: Sendable, CustomStringConvertible {
                   && !$0.deviceName.isEmpty && $0.deviceName.utf8.count <= 128
                   && !$0.name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
                   && !$0.deviceName.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-                  && ($0.capacity ?? 0) <= UInt64(Int64.max) })
+                  && ($0.capacity ?? 0) <= UInt64(Int64.max)
+                  && ($0.partitionStartByte ?? 0) <= UInt64(Int64.max) })
         else { throw VolumeLifecycleFailure.unsupported }
         let index = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
         for node in nodes {
@@ -69,10 +90,39 @@ public struct DriveTopologySnapshot: Sendable, CustomStringConvertible {
         }
         return path.reversed()
     }
+
+    public func subtree(at id: UInt64) -> [DriveTopologyNode] {
+        guard let root = byID[id] else { return [] }
+        var nodes = [root]
+        var index = 0
+        while index < nodes.count {
+            let parent = nodes[index].id
+            nodes.append(contentsOf: childrenByID[parent] ?? [])
+            index += 1
+        }
+        return nodes
+    }
+
+    /// Draw only the reported, nonoverlapping ranges on their whole media.
+    /// The remaining spans can contain partition-table data or unknown media.
+    public func partitionMap(for id: UInt64) -> DrivePartitionMap? {
+        guard !discoveryTruncated, let device = byID[id], device.kind == .device, device.relationshipVerified,
+              let capacity = device.capacity, capacity > 0, let children = childrenByID[id], !children.isEmpty else { return nil }
+        var partitions: [DrivePartitionMap.Partition] = []
+        for child in children {
+            guard child.relationshipVerified, child.kind == .partition || child.kind == .volume, !child.sharesContainerSpace,
+                  let start = child.partitionStartByte, let length = child.capacity, length > 0,
+                  start < capacity, length <= capacity - start else { return nil }
+            partitions.append(.init(id: child.id, range: start..<(start + length)))
+        }
+        partitions.sort { $0.range.lowerBound < $1.range.lowerBound }
+        guard zip(partitions, partitions.dropFirst()).allSatisfy({ $0.range.upperBound <= $1.range.lowerBound }) else { return nil }
+        return .init(capacity: capacity, partitions: partitions)
+    }
+
     public func containsSystemStorage(_ id: UInt64) -> Bool {
-        nodes.contains { node in
-            guard let path = node.volume.url?.path, path == "/" || path == "/System/Volumes/Data" else { return false }
-            return self.path(to: node.id).contains { $0.id == id }
+        subtree(at: id).contains { node in
+            node.volume.url?.path == "/" || node.volume.url?.path == "/System/Volumes/Data"
         }
     }
 }

@@ -7,10 +7,10 @@ import Foundation
 /// authority; encoded chunks go through the existing guarded stage writer.
 internal final class CompressedArchiveEncoder {
     private final class Context {
-        let check: @Sendable () throws -> Void
+        let check: () throws -> Void
         let output: (UnsafeRawBufferPointer) throws -> Void
         var failure: Error?
-        init(check: @escaping @Sendable () throws -> Void, output: @escaping (UnsafeRawBufferPointer) throws -> Void) {
+        init(check: @escaping () throws -> Void, output: @escaping (UnsafeRawBufferPointer) throws -> Void) {
             self.check = check; self.output = output
         }
         func poll() -> Int32 {
@@ -24,6 +24,7 @@ internal final class CompressedArchiveEncoder {
     }
     private let context: Context
     private let codec: TARCompressedCodec
+    private let xz: CheckedXZEncoder?
     private var handle: OpaquePointer?
     private var finished = false
     private(set) var peakCodecHeap: UInt64 = 0
@@ -32,6 +33,12 @@ internal final class CompressedArchiveEncoder {
         check: @escaping @Sendable () throws -> Void,
         output: @escaping (UnsafeRawBufferPointer) throws -> Void) throws {
         let context = Context(check: check, output: output); self.context = context; self.codec = codec
+        guard codec == .gzip || header == nil else { throw TAROutputStream.Failure.mismatch }
+        if codec == .xz {
+            xz = try CheckedXZEncoder(maximumRaw: maximumRaw, maximumEncoded: maximumEncoded, check: check, output: output)
+            return
+        }
+        xz = nil
         var result = tr_codec_result()
         func create(_ header: UnsafePointer<tr_gzip_header>?) -> OpaquePointer? {
             if codec == .bzip2 {
@@ -45,7 +52,6 @@ internal final class CompressedArchiveEncoder {
             { raw, bytes, count in raw.map { Unmanaged<Context>.fromOpaque($0).takeUnretainedValue().consume(bytes, count) } ?? 0 },
             Unmanaged.passUnretained(context).toOpaque(), &result)
         }
-        guard codec == .gzip || header == nil else { throw TAROutputStream.Failure.mismatch }
         if let header {
             let extra = header.extra ?? Data(), name = header.name ?? Data(), comment = header.comment ?? Data()
             guard extra.count <= 65_535, name.count <= GzipArchiveHeader.maximumBytes,
@@ -86,7 +92,9 @@ internal final class CompressedArchiveEncoder {
         }
     }
     func write(_ bytes: Data) throws {
-        guard let handle, !finished else { throw TAROutputStream.Failure.mismatch }
+        guard !finished else { throw TAROutputStream.Failure.mismatch }
+        if let xz { try xz.write(bytes); return }
+        guard let handle else { throw TAROutputStream.Failure.mismatch }
         try bytes.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
@@ -98,7 +106,13 @@ internal final class CompressedArchiveEncoder {
         }
     }
     func finish(rawBytes: UInt64, encodedBytes: () -> UInt64) throws {
-        guard let handle, !finished else { throw TAROutputStream.Failure.mismatch }
+        guard !finished else { throw TAROutputStream.Failure.mismatch }
+        if let xz {
+            try xz.finish(rawBytes: rawBytes, encodedBytes: encodedBytes)
+            finished = true
+            return
+        }
+        guard let handle else { throw TAROutputStream.Failure.mismatch }
         let result = codec == .gzip ? tr_gzip_encoder_finish(handle) : tr_bzip2_encoder_finish(handle)
         try require(result)
         guard result.members == 1, result.read_bytes == rawBytes, result.consumed_bytes == rawBytes,
@@ -107,29 +121,43 @@ internal final class CompressedArchiveEncoder {
         }
         finished = true
     }
-    static func verify(_ descriptor: Int32, codec: TARCompressedCodec = .gzip, rawBytes: UInt64, encodedBytes: UInt64, expected: Data,
-        check: @escaping @Sendable () throws -> Void) throws -> UInt64 {
+    static func verify(_ descriptor: Int32, codec: TARCompressedCodec = .gzip, rawBytes: UInt64, encodedBytes: UInt64,
+        expected: Data, maximumMembers: UInt32 = 1, check: @escaping @Sendable () throws -> Void) throws -> UInt64 {
         final class Digest {
             var hash = SHA256()
             var count: UInt64 = 0
         }
         let digest = Digest()
-        let context = Context(check: check, output: { bytes in
+        let result = try consume(descriptor, codec: codec, maximumEncoded: encodedBytes, maximumRaw: rawBytes,
+                                 maximumMembers: maximumMembers, check: check) { bytes in
             digest.hash.update(bufferPointer: bytes); digest.count += UInt64(bytes.count)
-        })
-        let decode = codec == .gzip ? tr_gzip_consume_fd : tr_bzip2_consume_fd
-        let result = decode(descriptor, encodedBytes, rawBytes, 1,
+        }
+        guard result.read_bytes == encodedBytes, result.written_bytes == rawBytes, digest.count == rawBytes,
+              Data(digest.hash.finalize()) == expected else { throw TAROutputStream.Failure.mismatch }
+        return result.heap_peak_bytes
+    }
+
+    static func consume(_ descriptor: Int32, codec: TARCompressedCodec, maximumEncoded: UInt64, maximumRaw: UInt64,
+                        maximumMembers: UInt32, check: @escaping () throws -> Void,
+                        output: @escaping (UnsafeRawBufferPointer) throws -> Void) throws -> tr_codec_result {
+        let context = Context(check: check, output: output)
+        let decode = switch codec {
+        case .gzip: tr_gzip_consume_fd
+        case .bzip2: tr_bzip2_consume_fd
+        case .xz: tr_xz_consume_fd
+        }
+        let result = decode(descriptor, maximumEncoded, maximumRaw, maximumMembers,
             { raw in raw.map { Unmanaged<Context>.fromOpaque($0).takeUnretainedValue().poll() } ?? 1 },
             { raw, bytes, count in raw.map { Unmanaged<Context>.fromOpaque($0).takeUnretainedValue().consume(bytes, count) } ?? 0 },
             Unmanaged.passUnretained(context).toOpaque())
         withExtendedLifetime(context) {}
         if let failure = context.failure { throw failure }
         guard result.status == 0 else { throw failure(result.status) }
-        guard result.members == 1, result.read_bytes == encodedBytes, result.consumed_bytes == encodedBytes,
-              result.written_bytes == rawBytes, digest.count == rawBytes,
-              Data(digest.hash.finalize()) == expected, result.heap_remaining_bytes == 0 else {
+        guard result.members > 0, result.members <= UInt64(maximumMembers),
+              result.read_bytes == result.consumed_bytes, result.read_bytes <= maximumEncoded,
+              result.written_bytes <= maximumRaw, result.heap_remaining_bytes == 0 else {
             throw TAROutputStream.Failure.mismatch
         }
-        return result.heap_peak_bytes
+        return result
     }
 }

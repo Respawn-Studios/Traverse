@@ -74,7 +74,7 @@ extension UIVerification {
 
         try await verifyProperties(browser, fixture: fixture, output: output)
         try requireControlledWindowsHidden("verifyProperties")
-        checks.append("Bounded shallow Properties, unavailable coverage, links, cancellation, stale results, Light/Dark and injected Copy Path")
+        checks.append("Bounded shallow Properties, unavailable coverage, links, cancellation, stale results, Light/Dark and injected Copy Path and Cloud Reveal")
         checks += try await verifyPreferences(browser, fixture: fixture, output: output, interactive: false)
         try requireControlledWindowsHidden("verifyPreferences")
         guard let declared = ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"] else {

@@ -234,7 +234,7 @@ struct TARGzipMutationTests {
             }
             let engine = RecoverableFileOperations(journalDirectory: history, hooks: hooks,
                 nativeAuthoredCreatePublicMarkPolicy: .sourceQualification,
-                nativeAuthoredUpdatePublicMarkPolicy: admitted ? .sourceQualification : .held,
+                nativeAuthoredUpdatePublicMarkPolicy: admitted ? .tarSourceQualification : .held,
                 authoredTAROriginalUpdatePolicy: .developmentNativeStage,
                 authoredTARGzipOriginalUpdatePolicy: .developmentNativeStage)
             let observed = try await engine.observeSelection([source])

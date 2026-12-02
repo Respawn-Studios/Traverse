@@ -5,8 +5,13 @@ import FileOperations
 import LocalStorage
 
 @MainActor enum GitBrowserVerification {
-    static func run(in workspace: BrowserWorkspaceController, window: NSWindow, owned: URL, indexOnly: Bool = false) async throws -> [String] {
+    static func run(in workspace: BrowserWorkspaceController, window: NSWindow, owned: URL, indexOnly: Bool = false,
+                    commitOnly: Bool = false) async throws -> [String] {
         let browser = workspace.activeBrowser
+        if commitOnly {
+            try await verifyWholeCommit(in: workspace, window: window, owned: owned)
+            return ["File History opens the pinned whole commit, preserves the selected file, compares an outside-folder change and refuses multiple commits."]
+        }
         let indexChecks = try await verifyGuardedIndex(in: workspace, browser: browser, parent: window, owned: owned)
         if indexOnly { return indexChecks }
         let tree = owned.appendingPathComponent("Generated Git Project", isDirectory: true)
@@ -62,15 +67,125 @@ import LocalStorage
         try UIVerification.require(button?.isHidden == false && button?.toolTip == "Git Tools · main"
             && mainHeading?.isSectionHeader == true && mainHeading?.title == "main",
             "A known local repository did not show its Git tool and checked-out branch")
+        try UIVerification.require(browser.gitFooterButton.isDescendant(of: workspace.activeFooterHost)
+            && !browser.gitFooterButton.isHiddenOrHasHiddenAncestor && browser.gitFooterButton.title == "main"
+            && browser.gitFooterButton.action == #selector(BrowserViewController.showGitMenu(_:)),
+            "The active checkout did not expose its branch and common Git actions in the shared footer")
+        let f6 = String(UnicodeScalar(NSF6FunctionKey)!)
+        let nextControl = UIVerification.key(f6, code: 97, flags: [], window: window)
+        let previousControl = UIVerification.key(f6, code: 97, flags: [.shift], window: window)
+        window.makeKeyAndOrderFront(nil)
+        try await UIVerification.waitUntil("Generated Git browser owns keyboard input") { window.isKeyWindow }
+        browser.focusBrowserContent()
+        try UIVerification.require(window.performKeyEquivalent(with: nextControl), "The browser window did not route F6")
+        try UIVerification.require(window.firstResponder === browser.gitFooterButton, "F6 did not focus the Git footer")
+        try UIVerification.require(window.performKeyEquivalent(with: previousControl)
+            && window.firstResponder === browser.activeFileView, "Shift-F6 did not return from Git to the file list")
+        browser.settings.showsGitIndexCounts = true
+        try await UIVerification.waitUntil("Git index counts appear without opening a menu when enabled") {
+            browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
+        }
+        browser.settings.showsGitIndexCounts = false
+        try await UIVerification.waitUntil("Disabling automatic counts leaves the verified branch and its actions") {
+            browser.gitFooterButton.title == "main" && browser.gitControls.indexSummaryTitle == nil
+                && browser.gitFooterButton.isEnabled
+        }
+        let footerMenu = browser.gitToolsMenu(refreshingIndex: true, showsCheckoutHeader: false)
+        try UIVerification.require(footerMenu.items.contains { $0.isSectionHeader && $0.title == "Checking Git index…" },
+            "The first footer opening must indicate the index observation in progress")
+        browser.gitControls.refreshIndexSummary()
+        try await UIVerification.waitUntil("The branch footer shows the requested index summary") {
+            browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
+                && footerMenu.items.contains { $0.isSectionHeader && $0.title == "1 staged in Git index" }
+                && browser.statusContext.stringValue == "Git · " + tree.lastPathComponent
+        }
+        window.contentView?.layoutSubtreeIfNeeded()
+        let dockedGitMenu = browser.gitToolsMenu(refreshingIndex: true, showsCheckoutHeader: false)
+        try UIVerification.require(browser.gitFooterButton.superview === browser.statusContext.superview
+            && browser.gitIndexStatus.superview === browser.statusContext.superview
+            && !browser.gitIndexStatus.isHidden
+            && !dockedGitMenu.items.contains { $0.isSectionHeader },
+            "The repository, branch and current staged count must share one footer row without repeating in its menu")
+        try await UIVerification.snapshot(window, to: owned.appendingPathComponent("git-browser-footer.png"))
+        browser.refresh(nil)
+        try UIVerification.require(browser.gitFooterButton.title == "main" && browser.gitControls.indexSummaryTitle == nil
+            && !browser.gitFooterButton.isHidden && !browser.gitFooterButton.isEnabled,
+            "Refresh lost the branch heading or exposed a stale index result or action")
+        try await UIVerification.waitUntil("Refresh keeps the checked-out branch and listing") {
+            browser.gitControls.isAvailable && !browser.isLoading && browser.rowsByURL[draft] != nil
+        }
+        try await UIVerification.waitUntil("A wanted index summary refreshes with the same checkout") {
+            browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
+        }
+        browser.navigate(to: .directory(subfolder))
+        try UIVerification.require(browser.gitFooterButton.title == "main" && !browser.gitFooterButton.isHidden
+            && !browser.gitFooterButton.isEnabled && browser.gitControls.repository == nil
+            && browser.statusContext.stringValue.hasSuffix("Checking checkout…")
+            && browser.gitFooterButton.toolTip == "Rechecking Git checkout…",
+            "Navigating within the checkout should keep its pending label without admitting Git actions.")
+        try await UIVerification.waitUntil("The requested count follows the verified checkout into a child folder") {
+            browser.location.directoryURL == subfolder && browser.gitControls.isAvailable
+                && browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
+        }
+        browser.goBack(nil)
+        try UIVerification.require(browser.gitFooterButton.title == "main" && !browser.gitFooterButton.isEnabled,
+            "Back should keep the branch label while rechecking the previous folder.")
+        try await UIVerification.waitUntil("Back restores the original Git scope without another index request from the user") {
+            browser.location.directoryURL == folder && browser.gitControls.isAvailable
+                && browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
+        }
+        func openBranchChooser() async throws -> NSWindow {
+            guard let branchAction = browser.gitToolsMenu().item(withTitle: "Compare With Local Branch…"),
+                  branchAction.isEnabled, let selector = branchAction.action,
+                  NSApp.sendAction(selector, to: browser, from: branchAction) else {
+                throw UIVerification.Failure(message: "The footer did not offer a direct local branch comparison")
+            }
+            try await UIVerification.waitUntil("The local branch chooser is visible at its intended size") {
+                guard let sheet = window.attachedSheet, sheet.isVisible, sheet.isKeyWindow,
+                      let size = sheet.contentView?.bounds.size else { return false }
+                return size.width >= 394 && size.height >= 400
+            }
+            try UIVerification.require(browser.status.stringValue != "Reading local branches…",
+                "The branch chooser left the Git read status active after loading")
+            guard let sheet = window.attachedSheet else {
+                throw UIVerification.Failure(message: "The local branch chooser disappeared before receiving input")
+            }
+            return sheet
+        }
+        let firstPicker = try await openBranchChooser()
+        let cancelledPicker = try await typeRevisionSearch("earlier", limitedTo: firstPicker)
+        cancelledPicker.sendEvent(UIVerification.key("\u{1b}", code: 53, flags: [], window: cancelledPicker))
+        try await UIVerification.waitUntil("Escape closes the chooser and restores the browser") {
+            window.attachedSheet == nil && window.isKeyWindow && !browser.gitControls.isChoosing
+                && workspace.gitComparisonWindow == nil
+        }
+        let secondPicker = try await openBranchChooser()
+        let picker = try await typeRevisionSearch("review-branch", limitedTo: secondPicker)
+        picker.sendEvent(UIVerification.key("\r", code: 36, flags: [], window: picker))
+        try await UIVerification.waitUntil("The requested local branch opens against HEAD") {
+            guard let comparison = workspace.gitComparisonWindow, !comparison.model.busy,
+                  let report = comparison.model.report else { return false }
+            return comparison.model.right?.title == "review-branch"
+                && comparison.model.left?.title == "HEAD · main"
+                && report.right != report.left && comparison.window?.isKeyWindow == true
+        }
+        workspace.gitComparisonWindow?.window?.close()
+        window.makeKeyAndOrderFront(nil)
         let fileMenu = BrowserMenus.menu(.file, target: browser)
         let gitGroup = fileMenu.items.first { $0.identifier == BrowserMenus.gitSectionIdentifier }
         try UIVerification.require(gitGroup?.isHidden == false, "The detected repository did not expose the Git section")
+        try UIVerification.require(window.makeFirstResponder(browser.gitFooterButton), "The Git footer did not take keyboard focus")
         browser.settings.showsGitControls = false
-        try await UIVerification.waitUntil("Git toolbar preference off") { button?.isHidden == true && !browser.gitControls.isAvailable }
+        try await UIVerification.waitUntil("Git controls preference off") {
+            button?.isHidden == true && browser.gitFooterButton.isHidden && !browser.gitControls.isAvailable
+                && window.firstResponder === browser.activeFileView
+        }
         BrowserShortcutMenus.shared.menuNeedsUpdate(fileMenu)
         try UIVerification.require(gitGroup?.isHidden == true, "The open File menu retained a disabled Git section")
         browser.settings.showsGitControls = true
-        try await UIVerification.waitUntil("Git toolbar preference restored") { button?.isHidden == false && browser.gitControls.isAvailable }
+        try await UIVerification.waitUntil("Git controls preference restored") {
+            button?.isHidden == false && !browser.gitFooterButton.isHidden && browser.gitControls.isAvailable
+        }
         BrowserShortcutMenus.shared.menuNeedsUpdate(fileMenu)
         try UIVerification.require(gitGroup?.isHidden == false, "Re-enabling Git did not restore the same File menu section")
         try await verifyBrowserBadges(browser, window: window, staged: draft, clean: reference, untracked: untracked, owned: owned)
@@ -201,6 +316,7 @@ import LocalStorage
         try UIVerification.require(history.model.history?.entries.map(\.commit.object) == [scoped.right, scoped.left]
             && history.model.selection == scoped.right, "The timeline selected the wrong commit or lost the selected file")
         try await UIVerification.snapshot(historyWindow, to: owned.appendingPathComponent("git-file-history.png"))
+        try await verifyWholeCommit(from: history, window: historyWindow, commit: scoped.right, parent: scoped.left)
         let historyMenu = NSApp.mainMenu?.item(withTitle: "File")?.submenu
         guard let open = historyMenu?.item(withTitle: "Open Version"), history.validateMenuItem(open),
               let action = open.action, NSApp.sendAction(action, to: history, from: open) else {
@@ -252,7 +368,8 @@ import LocalStorage
         try await verifyLinkedWorktree(workspace, browser: browser, parent: window, repo: tree, base: scoped.left, owned: owned)
 
         browser.goComputer(nil)
-        try UIVerification.require(button?.isHidden == true, "Git remained available after leaving the repository")
+        try UIVerification.require(button?.isHidden == true && browser.gitFooterButton.isHidden,
+            "Git remained available after leaving the repository")
         let after = try await Task.detached { try observed.map { try Data(contentsOf: $0) } }.value
         try UIVerification.require(original == after, "A comparison changed the original Git files, HEAD or index")
         try await verifyConflictReview(workspace, browser: browser, parent: window, owned: owned)
@@ -271,6 +388,7 @@ import LocalStorage
             "The divider compares matching folders at the two checked-out commits in pane order, preserves file selection, and opens the committed diff. The enlarged Changes row stays under its four native headers after resizing.",
             "The native Conflicts view compares Git’s recorded stages, including a deleted side. The editor resolves a generated diff3 block in memory with ordinary Undo and Redo, leaving the working files and index unchanged.",
             "Git File History uses the browser selection. Its revision picker compares exact branch text with an unsaved buffer, and two selected rows compare the recorded names and bytes across a rename",
+            "File History opens the exact selected first-parent commit across the whole repository. The review keeps the file selected, opens an outside-folder text diff and refuses a two-row selection",
             "Git Changes and paired Folders open file history at the chosen side's immutable commit. Reload keeps that commit, and an absent side offers no history.",
             "Git Folder History starts at the current checkout, scopes commit details to the open folder and moves through the selected branch's pinned pages without checking it out.",
             "Native browser commands compare two pinned revisions or a revision with the selected on-disk file or open draft. The picker preserves selection and the draft keeps its edit destination and Undo",
@@ -284,6 +402,78 @@ import LocalStorage
         ]
     }
 
+    private static func verifyWholeCommit(in workspace: BrowserWorkspaceController, window: NSWindow, owned: URL) async throws {
+        let root = owned.appendingPathComponent("Commit Review", isDirectory: true)
+        let folder = root.appendingPathComponent("Project Scope", isDirectory: true)
+        let draft = folder.appendingPathComponent("Draft.txt")
+        let outside = root.appendingPathComponent("Outside.txt")
+        try await Task.detached {
+            try FileManager().createDirectory(at: folder, withIntermediateDirectories: true)
+            try UIVerification.generateGit(in: root, ["init", "--template=", "--initial-branch=main"])
+            try Data("first draft\n".utf8).write(to: draft, options: .withoutOverwriting)
+            try UIVerification.generateGit(in: root, ["add", "-A"])
+            try UIVerification.generateGit(in: root, ["commit", "-m", "Create the draft"])
+            try Data("second draft\n".utf8).write(to: draft)
+            try Data("outside scope\n".utf8).write(to: outside, options: .withoutOverwriting)
+            try UIVerification.generateGit(in: root, ["add", "-A"])
+            try UIVerification.generateGit(in: root, ["commit", "-m", "Update the draft and related file"])
+        }.value
+        let observed = [root.appendingPathComponent(".git/HEAD"), root.appendingPathComponent(".git/index"), draft, outside]
+        let original = try await Task.detached { try observed.map { try Data(contentsOf: $0) } }.value
+        let browser = workspace.activeBrowser
+        browser.navigate(to: .directory(folder))
+        try await UIVerification.waitUntil("Generated commit review folder") {
+            window.isKeyWindow && browser.gitControls.isAvailable && browser.rowsByURL[draft] != nil
+        }
+        browser.focusBrowserContent()
+        browser.setFileSelection([draft])
+        browser.fileSelectionDidChange()
+        try send(.gitFileHistory, from: BrowserMenus.fileContextMenu(target: browser), to: browser)
+        guard let history = workspace.gitFileHistoryWindow, let historyWindow = history.window else {
+            throw UIVerification.Failure(message: "The browser did not open Git File History")
+        }
+        defer { historyWindow.close() }
+        try await UIVerification.waitUntil("The generated file timeline settles") {
+            historyWindow.isKeyWindow && !history.model.busy && history.model.visibleEntries.count == 2
+        }
+        let rows = history.model.visibleEntries
+        try await verifyWholeCommit(from: history, window: historyWindow, commit: rows[0].id, parent: rows[1].id)
+        let after = try await Task.detached { try observed.map { try Data(contentsOf: $0) } }.value
+        try UIVerification.require(after == original, "The whole-commit review wrote to its repository or working files")
+    }
+
+    private static func verifyWholeCommit(from history: GitFileHistoryWindow, window: NSWindow,
+                                          commit: GitObjectID, parent: GitObjectID) async throws {
+        guard let menu = UIVerification.menuItem("File", "Review Whole Commit…"), let action = menu.action else {
+            throw UIVerification.Failure(message: "File History did not offer to review the whole commit")
+        }
+        history.model.selectedCommits = [commit, parent]
+        try UIVerification.require(!history.validateMenuItem(menu), "A two-row selection offered a single commit review")
+        history.model.selectedCommits = [commit]
+        try UIVerification.require(history.validateMenuItem(menu) && NSApp.sendAction(action, to: history, from: menu),
+            "The selected File History commit did not open")
+        try await UIVerification.waitUntil("Whole commit review opens the pinned commit") {
+            guard let review = history.commitReviewForVerification else { return false }
+            return review.window?.isKeyWindow == true && !review.model.busy && review.model.commitChanges != nil
+        }
+        guard let review = history.commitReviewForVerification, let changes = review.model.commitChanges,
+              let outside = changes.summary.changes.first(where: { $0.right?.path.display == "Outside.txt" }) else {
+            throw UIVerification.Failure(message: "The whole-commit review did not include the outside-folder change")
+        }
+        try UIVerification.require(changes.entry.id == commit && changes.parent == parent
+            && review.model.selected?.right?.path.display == "Project Scope/Draft.txt" && review.model.wholeRepository,
+            "Whole-commit review lost the chosen file or its first-parent comparison")
+        review.model.selectedChange = outside.id
+        review.openDiff(nil)
+        let diff = try await capturedDiff(history.diffForVerification, left: "", right: "outside scope\n", added: 1, removed: 0)
+        await diff.closeAndDrain()
+        review.window?.close()
+        window.makeKeyAndOrderFront(nil)
+        try await UIVerification.waitUntil("Return to the unchanged file timeline") {
+            window.isKeyWindow && history.commitReviewForVerification == nil && history.model.selection == commit
+        }
+    }
+
     private static func verifyGuardedIndex(in workspace: BrowserWorkspaceController, browser: BrowserViewController,
                                            parent: NSWindow, owned: URL) async throws -> [String] {
         let tree = owned.appendingPathComponent("Generated Index Review", isDirectory: true)
@@ -292,30 +482,67 @@ import LocalStorage
         let removed = tree.appendingPathComponent("Removed.txt")
         let kept = tree.appendingPathComponent("Keep.txt")
         let index = tree.appendingPathComponent(".git/index")
+        let unchanged = tree.appendingPathComponent("Unchanged", isDirectory: true)
         try await Task.detached {
             try FileManager().createDirectory(at: tree, withIntermediateDirectories: false)
             try UIVerification.generateGit(in: tree, ["init", "--template=", "--initial-branch=main"])
+            try FileManager().createDirectory(at: unchanged, withIntermediateDirectories: false)
+            try Data("unchanged in the index\n".utf8).write(to: unchanged.appendingPathComponent("Steady.txt"), options: .withoutOverwriting)
             try Data("first old\nbetween\nlast old\n".utf8).write(to: draft, options: .withoutOverwriting)
             try Data("tracked removal\n".utf8).write(to: removed, options: .withoutOverwriting)
             try Data("unrelated baseline\n".utf8).write(to: kept, options: .withoutOverwriting)
-            try UIVerification.generateGit(in: tree, ["add", "--", "Draft.txt", "Removed.txt", "Keep.txt"])
+            try UIVerification.generateGit(in: tree, ["add", "--", "Draft.txt", "Removed.txt", "Keep.txt", "Unchanged"])
             try UIVerification.generateGit(in: tree, ["commit", "-m", "Generated base"])
             try Data("unrelated staged change\n".utf8).write(to: kept)
             try UIVerification.generateGit(in: tree, ["add", "--", "Keep.txt"])
             try Data("first new\nbetween\nlast new\n".utf8).write(to: draft)
             try Data("untracked\n".utf8).write(to: file, options: .withoutOverwriting)
         }.value
+        try await verifyEmptyStagedLayout(workspace, browser: browser, parent: parent, folder: unchanged, owned: owned)
         try await verifyIndexActions(workspace, browser: browser, parent: parent, file: file, index: index)
         try await verifyWorkingIndexActions(workspace, browser: browser, parent: parent,
             missing: removed, saved: file, draft: draft, index: index)
         fputs("Native generated Stage and Unstage checks passed.\n", stderr)
         return [
+            "A staged review with no changes fills the window with the reload control at the top and the summary at the bottom at normal and enlarged sizes",
             "Native Stage Saved File cancels without a write, rejects a replacement after review and stages only the confirmed bytes. Unstage restores the selected path and reloads the index",
             "An independent viewport in the same checkout shows staged and untracked status after the successful actions",
+            "The Git footer keeps discovery quiet and refreshes requested counts after Stage, Unstage and returning to a checkout changed outside Traverse",
             "Working Folder against Git Index stages reviewed saved bytes or a reviewed absence. A reappeared file is refused, and Unstage restores only the index entry",
             "A selected Git diff change can be cancelled, staged and unstaged. The other changes stay in the working folder and index. The review opens the remaining text diff",
             "The editor stages the exact saved file while keeping unsaved edits and Undo. A same-byte replacement cannot use the old editor's source observation"
         ]
+    }
+
+    private static func verifyEmptyStagedLayout(_ workspace: BrowserWorkspaceController, browser: BrowserViewController,
+                                                parent: NSWindow, folder: URL, owned: URL) async throws {
+        parent.makeKeyAndOrderFront(nil)
+        browser.navigate(to: .directory(folder))
+        try await UIVerification.waitUntil("The unchanged generated Git folder is ready") {
+            parent.isKeyWindow && browser.gitControls.isAvailable && !browser.isLoading && browser.orderingTask == nil
+        }
+        browser.focusBrowserContent()
+        try send(.reviewStagedChanges, from: BrowserMenus.menu(.file, target: browser), to: browser)
+        guard let review = workspace.gitComparisonWindow, let window = review.window else {
+            throw UIVerification.Failure(message: "The empty staged review did not open")
+        }
+        defer { window.close() }
+        try await UIVerification.waitUntil("The unchanged Git folder has an empty staged summary") {
+            window.isKeyWindow && !review.model.busy && review.model.staged != nil && review.model.summary?.changes.isEmpty == true
+        }
+        func verify(_ name: String) async throws {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await UIVerification.snapshot(window, to: owned.appendingPathComponent("git-staged-clean-\(name).png"))
+            let reload = FolderCompositionOwnedControls.frame("Reload Staged Changes", in: window)
+            let footer = FolderCompositionOwnedControls.frame("Open Text Diff", in: window)
+            let topGap = window.frame.maxY - reload.maxY
+            let bottomGap = footer.minY - window.frame.minY
+            try UIVerification.require(!reload.isEmpty && !footer.isEmpty
+                && (0...95).contains(topGap) && (0...80).contains(bottomGap),
+                "Empty staged review has displaced controls: top gap \(topGap), bottom gap \(bottomGap)")
+        }
+        try await verify("normal")
+        try await withEnlargedLayout(window, settings: browser.settings) { try await verify("150") }
     }
 
     private static func verifyIndexActions(_ workspace: BrowserWorkspaceController, browser: BrowserViewController,
@@ -328,6 +555,30 @@ import LocalStorage
         }
         browser.focusBrowserContent()
         browser.setFileSelection([file]); browser.fileSelectionDidChange()
+        try UIVerification.require(browser.gitFooterButton.title == "main" && browser.gitControls.indexSummaryTitle == nil,
+            "Checkout discovery read the index before the footer was requested")
+        browser.gitControls.refreshIndexSummary()
+        try await UIVerification.waitUntil("The requested footer counts the unrelated staged file") {
+            browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
+        }
+        let alternate = NSWindow(contentRect: .init(x: parent.frame.minX, y: parent.frame.minY, width: 260, height: 120),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        alternate.title = "Generated external Git check"
+        alternate.isReleasedWhenClosed = false
+        defer { alternate.close() }
+        let visit = browser.sessionID, checkout = file.deletingLastPathComponent(), name = file.lastPathComponent
+        for (arguments, count) in [(["add", "--", name], 2), (["restore", "--staged", "--", name], 1)] {
+            alternate.makeKeyAndOrderFront(nil)
+            try await UIVerification.waitUntil("The generated browser lost focus") { alternate.isKeyWindow && !parent.isKeyWindow }
+            try await Task.detached { try UIVerification.generateGit(in: checkout, arguments) }.value
+            parent.makeKeyAndOrderFront(nil)
+            try await UIVerification.waitUntil("Returning to the same checkout observes the external Git index change") {
+                parent.isKeyWindow && browser.sessionID == visit && browser.gitFooterButton.title == "main"
+                    && browser.gitIndexStatus.stringValue == "\(count) staged"
+            }
+        }
+        try UIVerification.require(try Data(contentsOf: file) == Data("untracked\n".utf8),
+            "External stage and restore altered the preserved working file")
         guard let repository = browser.gitControls.repository,
               let badgeAccess = GitReviewAccess(location: repository, fileSystem: browser.fileSystem, access: browser.folderAccess) else {
             throw UIVerification.Failure(message: "The independent Git badge reader has no checkout")
@@ -363,8 +614,9 @@ import LocalStorage
         try await UIVerification.waitUntil("Successful stage drain") { !browser.gitControls.isChoosing && parent.isKeyWindow }
         try UIVerification.require(try Data(contentsOf: index) != before && browser.status.stringValue == "Saved file staged.",
             "The confirmed native action failed to stage the generated file: \(browser.status.stringValue)")
-        try await UIVerification.waitUntil("The other viewport updates after confirmed Stage") {
+        try await UIVerification.waitUntil("The other viewport and requested footer update after confirmed Stage") {
             viewport.badge(for: file)?.text == "S" && !viewport.isReading
+                && browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "2 staged"
         }
 
         try send(.reviewStagedChanges, from: BrowserMenus.menu(.file, target: browser), to: browser)
@@ -387,8 +639,9 @@ import LocalStorage
         try UIVerification.require(try Data(contentsOf: file) == changedBytes
             && review.model.visibleChanges.contains { $0.right?.path.name == "Keep.txt" },
             "Unstage changed working bytes or the unrelated staged file")
-        try await UIVerification.waitUntil("The other viewport updates after confirmed Unstage") {
+        try await UIVerification.waitUntil("The other viewport and requested footer update after confirmed Unstage") {
             viewport.badge(for: file)?.text == "?" && !viewport.isReading
+                && browser.gitFooterButton.title == "main" && browser.gitIndexStatus.stringValue == "1 staged"
         }
         let access = review.model.access
         review.window?.close()
@@ -1296,14 +1549,39 @@ import LocalStorage
         let location = browser.location
         let tabs = browser.tabs.map(\.id)
         let paneCount = workspace.browsers.count
+        try await UIVerification.waitUntil("The nested Git checkout is ready") {
+            parent.isKeyWindow && browser.gitToolsMenu().item(withTitle: "Go to Repository Root")?.isEnabled == true
+        }
+        guard let root = browser.gitControls.repository?.root,
+              let item = browser.gitToolsMenu().item(withTitle: "Go to Repository Root"),
+              let action = item.action, NSApp.sendAction(action, to: browser, from: item) else {
+            throw UIVerification.Failure(message: "The Git footer did not open the existing repository root")
+        }
+        try await UIVerification.waitUntil("The same tab shows its own repository root") {
+            browser.activeID == original && browser.location.directoryURL == root
+                && browser.gitControls.isAvailable
+                && browser.gitToolsMenu().item(withTitle: "Go to Repository Root") == nil
+        }
+        browser.goBack(nil)
+        try await UIVerification.waitUntil("Back returns to the nested Git checkout") {
+            browser.activeID == original && browser.location == location && browser.gitControls.isAvailable
+        }
         defer {
-            if let sheet = parent.attachedSheet, sheet.title == "Browse Git Worktrees" {
+            if let sheet = parent.attachedSheet,
+               ["Browse Git Worktrees", "Switch Git Checkout"].contains(sheet.title) {
                 parent.endSheet(sheet, returnCode: .cancel)
             }
         }
-        func picker() async throws -> NSWindow {
+        func picker(openingHere: Bool = false) async throws -> NSWindow {
             try await UIVerification.waitUntil("Current checkout can browse worktrees") { browser.canBrowseGitWorktrees && parent.isKeyWindow }
-            try send(.browseGitWorktrees, from: BrowserMenus.menu(.file, target: browser), to: browser)
+            if openingHere {
+                guard let item = browser.gitToolsMenu().item(withTitle: "Switch Checkout…"), item.isEnabled,
+                      let action = item.action, NSApp.sendAction(action, to: browser, from: item) else {
+                    throw UIVerification.Failure(message: "The Git footer did not offer an existing checkout")
+                }
+            } else {
+                try send(.browseGitWorktrees, from: BrowserMenus.menu(.file, target: browser), to: browser)
+            }
             try await UIVerification.waitUntil("Linked and primary worktree rows") {
                 guard let sheet = parent.attachedSheet, sheet.isKeyWindow else { return false }
                 return UIVerification.nativeTables(in: sheet.contentView).contains { $0.numberOfRows == 2 }
@@ -1378,6 +1656,21 @@ import LocalStorage
         browser.closeTab(id: opened)
         try UIVerification.require(browser.tabs.map(\.id) == tabs && browser.location == location,
             "The linked checkout's original tabs did not survive the journey")
+
+        let here = try await picker(openingHere: true)
+        try UIVerification.require(here.title == "Switch Git Checkout",
+            "The footer did not distinguish switching checkouts from browsing worktrees")
+        try worktreeButton("Open Here", in: here).performClick(nil)
+        try await UIVerification.waitUntil("The existing tab opens the main checkout's matching folder") {
+            browser.activeID == original && browser.location.directoryURL == matchingFolder
+                && browser.gitFooterButton.title == "main"
+        }
+        try UIVerification.require(browser.tabs.map(\.id) == tabs && workspace.browsers.count == paneCount,
+            "Switching to an existing checkout created another tab or pane")
+        browser.goBack(nil)
+        try await UIVerification.waitUntil("Back returns to the linked checkout") {
+            browser.location == location && browser.gitFooterButton.title == "linked-review"
+        }
     }
 
     private static func verifyPairedCheckouts(_ workspace: BrowserWorkspaceController, original: BrowserViewController,

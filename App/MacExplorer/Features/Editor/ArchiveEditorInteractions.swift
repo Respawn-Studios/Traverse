@@ -12,24 +12,59 @@ import FileOperations
     var chooseTextCopy: (NSWindow, String) async -> EditorSaveDestination?
     var publishTextCopy: (TextDocumentValue, UUID, EditorSaveDestination, NSWindow) async throws -> LocalTextSaveAsResult
     var showResult: (UUID) -> Void
-    var chooseClose: (NSWindow, TextDocumentState.CloseDisposition) async -> EditorCloseChoice
-    var publish: (RecoverableOperationResult, URL?, URL) -> Void
+    var chooseClose: (NSWindow, TextDocumentState.CloseDisposition, Bool) async -> EditorCloseChoice
+    var publish: (RecoverableOperationResult, URL?) -> Void
+    var archiveWriteCloudRoots: () -> [URL] = { [] }
 
     static func chooseArchiveCopyName(in window: NSWindow, source: URL) async -> String? {
-        guard window.attachedSheet == nil else { return nil }
-        let alert = NSAlert()
         let format = ArchiveActionNames.formatName(for: source)
-        alert.messageText = "Save an edited " + format + " copy"
-        alert.informativeText = "The copy will be saved beside the original archive. Existing files are kept. This editor will follow the new copy."
-        let field = NSTextField(string: ArchiveActionNames.editedCopyName(source))
+        return await EditorCopyNameChooser.choose(in: window, title: "Save an edited " + format + " copy",
+            detail: "The copy will be saved beside the original archive. Existing files are kept. This editor will follow the new copy.",
+            name: ArchiveActionNames.editedCopyName(source), label: "Archive copy name", action: "Save Copy")
+    }
+}
+
+@MainActor enum EditorCopyNameChooser {
+    enum Decision {
+        case named(String)
+        case otherFolder
+    }
+
+    static func choose(in window: NSWindow, title: String, detail: String, name: String,
+                       label: String, action: String) async -> String? {
+        guard case .named(let chosen) = await choose(in: window, title: title, detail: detail,
+            name: name, label: label, action: action, offersOtherFolder: false) else { return nil }
+        return chosen
+    }
+
+    static func choose(in window: NSWindow, title: String, detail: String, name: String,
+                       label: String, action: String, offersOtherFolder: Bool) async -> Decision? {
+        guard !Task.isCancelled, window.attachedSheet == nil else { return nil }
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        let field = NSTextField(string: name)
         field.frame = .init(x: 0, y: 0, width: 320, height: 24)
-        field.setAccessibilityLabel("Archive copy name")
+        field.setAccessibilityLabel(label)
         alert.accessoryView = field
-        alert.addButton(withTitle: "Save Copy"); alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: action)
+        alert.addButton(withTitle: "Cancel")
+        if offersOtherFolder { alert.addButton(withTitle: "Choose Another Folder…") }
         alert.window.initialFirstResponder = field
-        let response = await withCheckedContinuation { continuation in
-            alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+        let response = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if window.attachedSheet === alert.window { window.endSheet(alert.window, returnCode: .cancel) }
+            }
         }
-        return response == .alertFirstButtonReturn ? field.stringValue : nil
+        guard !Task.isCancelled else { return nil }
+        if response == .alertFirstButtonReturn {
+            field.validateEditing()
+            return .named(field.stringValue)
+        }
+        return offersOtherFolder && response == .alertThirdButtonReturn ? .otherFolder : nil
     }
 }

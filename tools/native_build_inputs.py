@@ -38,7 +38,6 @@ def source_inputs() -> dict[str, str]:
     for directory, names in (
         ("App/Config", ("DevelopmentSigning.xcconfig", "BundleOutputs-network.xcfilelist", "BundleOutputs-local-only.xcfilelist")),
         ("tools", ("dev.py", "native_build_inputs.py", "generate_project.py", "native_swift_frontend.py",
-                   "completion_helper_gate.py",
                    "folder_services.py",
                    "build_storage_worker.py", "build_network_helpers.py", "build_drive_health_worker.py",
                    "bundle_helper.py", "build_crash_reporter.py", "build_architecture.py")),

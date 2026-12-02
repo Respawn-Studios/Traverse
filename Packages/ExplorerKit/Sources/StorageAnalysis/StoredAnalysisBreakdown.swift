@@ -4,11 +4,17 @@ public enum StoredAnalysisDrillTarget: Hashable, Sendable {
     case folder(UInt64)
     case steamLibraries
     case filtered(folder: UInt64, facet: StoredAnalysisFacet, key: UInt64)
+    case matchingExtension(folder: UInt64, AnalysisFileExtension)
+
+    fileprivate var fileExtension: AnalysisFileExtension? {
+        if case .matchingExtension(_, let suffix) = self { return suffix }
+        return nil
+    }
 
     fileprivate func request(classificationRevision: AnalysisClassificationRevision = .v3) throws -> (parent: UInt64, facet: Int, filterKey: UInt64?) {
         let parent: UInt64, facet: Int, filterKey: UInt64?
         switch self {
-        case .folder(let id): parent = id; facet = 0; filterKey = nil
+        case .folder(let id), .matchingExtension(let id, _): parent = id; facet = 0; filterKey = nil
         case .steamLibraries: parent = 9; facet = 1; filterKey = nil
         case .filtered(let id, let filter, let key):
             parent = id; facet = filter.rawValue + 3; filterKey = key
@@ -48,8 +54,10 @@ public struct StoredAnalysisBreakdown: Sendable {
     public let rows: [StoredAnalysisBreakdownRow]
     public let remainder: StoredAnalysisValue
     public let filter: StoredAnalysisDrillTarget?
+    public var fileExtension: AnalysisFileExtension? { filter?.fileExtension }
     public func target(for folder: UInt64) -> StoredAnalysisDrillTarget {
         if case .filtered(_, let facet, let key) = filter { return .filtered(folder: folder, facet: facet, key: key) }
+        if let fileExtension { return .matchingExtension(folder: folder, fileExtension) }
         return .folder(folder)
     }
 }
@@ -60,7 +68,10 @@ extension StorageAnalysisResult {
     public func breakdown(_ target: StoredAnalysisDrillTarget, metric: AnalysisByteMetric = .dataLogical) async throws -> StoredAnalysisBreakdown {
         if case .filtered(_, .applicationLayouts, _) = target, !supportsApplicationLayouts { throw StorageScanFailure.invalidOutput }
         let request = try target.request(classificationRevision: classificationRevision)
-        let frames = try await query("breakdown", parent: request.parent, cursor: UInt64(metric.rawValue), facet: request.facet, filterKey: request.filterKey)
+        let suffix = target.fileExtension
+        let mode = suffix == nil ? "breakdown" : ScannerWorkerProcess.folderExtensionBreakdownMode
+        let frames = try await query(mode, parent: request.parent, cursor: UInt64(metric.rawValue),
+            facet: request.facet, filterKey: request.filterKey, fileExtension: suffix)
         return try StoredAnalysisBreakdown.decode(frames, target: target, metric: metric, classificationRevision: classificationRevision)
     }
 }
@@ -72,7 +83,12 @@ extension StoredAnalysisBreakdown {
         guard frames.count == 1, let frame = frames.first, frame["kind"] as? String == "breakdown",
               strictInteger(frame["metric"]) == metric.rawValue,
               let children = frame["rows"] as? [[String: Any]], children.count <= 13 else { throw StorageScanFailure.invalidOutput }
-        if let filterKey {
+        if let suffix = target.fileExtension {
+            guard frame["file_extension"] as? String == suffix.value, try storedNumber(frame["parent"]) == parent,
+                  frame["filter_facet"] == nil, frame["filter_key"] == nil else { throw StorageScanFailure.invalidOutput }
+        } else if frame["file_extension"] != nil {
+            throw StorageScanFailure.invalidOutput
+        } else if let filterKey {
             guard strictInteger(frame["filter_facet"]) == facet, try storedNumber(frame["filter_key"]) == filterKey,
                   try storedNumber(frame["parent"]) == parent else { throw StorageScanFailure.invalidOutput }
         } else if frame["filter_key"] != nil || frame["filter_facet"] != nil { throw StorageScanFailure.invalidOutput }
@@ -94,6 +110,7 @@ extension StoredAnalysisBreakdown {
             bytes.merge(value.bytes); rows.append(row)
         }
         guard files == total.counts.regularFiles, bytes == total.bytes else { throw StorageScanFailure.invalidOutput }
-        return .init(rankingMetric: metric, value: total, rows: rows, remainder: remainder, filter: filterKey == nil ? nil : target)
+        return .init(rankingMetric: metric, value: total, rows: rows, remainder: remainder,
+            filter: filterKey != nil || target.fileExtension != nil ? target : nil)
     }
 }

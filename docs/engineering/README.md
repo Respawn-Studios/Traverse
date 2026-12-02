@@ -71,6 +71,7 @@ package tests and generated native workflows.
 ```sh
 python3 -B tools/dev.py check unit --filter GitRevisionTests
 python3 -B tools/dev.py check section git-index editor-comparison
+python3 -B tools/dev.py check section preview
 python3 -B tools/dev.py check candidate
 ```
 

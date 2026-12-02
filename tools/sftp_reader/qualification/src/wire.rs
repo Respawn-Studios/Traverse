@@ -5,6 +5,9 @@ const MAX_STRING: usize = 8192;
 const MAX_HANDLE: usize = 1024;
 const MAX_NAMES: u32 = 1024;
 const MAX_EXTENSIONS: u32 = 64;
+const PATH_SPACE_EXTENSION: &[u8] = b"statvfs@openssh.com";
+const EXTENDED: u8 = 200;
+const EXTENDED_REPLY: u8 = 201;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure { Length, Truncated, Count, Flags, Trailing, Kind, Version, Busy, Order, Correlation, Encoding, Name, NameLimit }
@@ -21,6 +24,13 @@ struct Cursor<'a> { bytes: &'a [u8], index: usize }
 pub struct Metadata { pub size: Option<u64>, pub modified: Option<u32>, pub permissions: Option<u32> }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry { pub name: String, pub metadata: Metadata }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesystemSpace {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub read_only: bool,
+}
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, size: usize) -> Result<&'a [u8]> {
@@ -57,7 +67,7 @@ impl<'a> Cursor<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request { pub kind: u8, pub id: Option<u32> }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplyKind { Version, Status(u32), Handle, Names(u32), Attrs }
+pub enum ReplyKind { Version, Status(u32), Handle, Names(u32), Attrs, FilesystemSpace }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply { pub kind: ReplyKind, pub id: Option<u32> }
 
@@ -124,6 +134,88 @@ pub fn incoming(bytes: &[u8]) -> Result<Reply> {
     };
     data.finish()?;
     Ok(Reply { kind, id })
+}
+
+pub fn path_space_supported(version: &[u8]) -> Result<bool> {
+    if incoming(version)?.kind != ReplyKind::Version {
+        return Err(Failure::Kind);
+    }
+    let mut fields = Cursor { bytes: version, index: 5 };
+    let mut supported = None;
+    while fields.remaining() != 0 {
+        let name = fields.string(MAX_STRING)?;
+        let value = fields.string(MAX_STRING)?;
+        if name == PATH_SPACE_EXTENSION && supported.replace(value == b"2").is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(supported == Some(true))
+}
+
+pub(crate) fn exact_directory_path(path: &[u8]) -> bool {
+    if path == b"/" {
+        return true;
+    }
+    let Some(name) = path.strip_prefix(b"/") else { return false };
+    if path.len() > MAX_STRING || path.contains(&0) || std::str::from_utf8(path).is_err() {
+        return false;
+    }
+    let mut parts = name.split(|&byte| byte == b'/');
+    !parts.by_ref().take(128).any(|part| part.is_empty() || part == b"." || part == b"..")
+        && parts.next().is_none()
+}
+
+pub fn encode_path_space(id: u32, path: &[u8]) -> Result<Vec<u8>> {
+    if !exact_directory_path(path) {
+        return Err(Failure::Name);
+    }
+    let mut bytes = vec![EXTENDED];
+    bytes.extend(id.to_be_bytes());
+    for field in [PATH_SPACE_EXTENSION, path] {
+        bytes.extend((field.len() as u32).to_be_bytes());
+        bytes.extend(field);
+    }
+    Ok(bytes)
+}
+
+fn outgoing_path_space(bytes: &[u8]) -> Result<Request> {
+    let mut fields = Cursor { bytes, index: 1 };
+    let id = fields.u32()?;
+    if fields.string(PATH_SPACE_EXTENSION.len())? != PATH_SPACE_EXTENSION {
+        return Err(Failure::Kind);
+    }
+    if !exact_directory_path(fields.string(MAX_STRING)?) {
+        return Err(Failure::Name);
+    }
+    fields.finish()?;
+    Ok(Request { kind: EXTENDED, id: Some(id) })
+}
+
+pub fn decode_path_space(bytes: &[u8]) -> Result<(u32, Option<FilesystemSpace>)> {
+    let mut fields = Cursor { bytes, index: 0 };
+    if fields.take(1)? != [EXTENDED_REPLY] {
+        return Err(Failure::Kind);
+    }
+    let id = fields.u32()?;
+    fields.u64()?; // preferred transfer block size
+    let fragment = fields.u64()?;
+    let count = fields.u64()?;
+    let free = fields.u64()?;
+    let available = fields.u64()?;
+    fields.take(4 * 8)?; // inode counts and filesystem ID
+    let flags = fields.u64()?;
+    fields.u64()?; // filename length limit
+    fields.finish()?;
+    if fragment == 0 || count == 0 || available > free || free > count {
+        return Ok((id, None));
+    }
+    let space = fragment.checked_mul(count).zip(fragment.checked_mul(available))
+        .map(|(total_bytes, available_bytes)| FilesystemSpace {
+            available_bytes,
+            total_bytes,
+            read_only: flags & 1 != 0,
+        });
+    Ok((id, space))
 }
 
 /// A capability is session evidence only when all required extension names
@@ -222,37 +314,56 @@ pub fn encode_request(kind: u8, id: u32, field: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[derive(Default)]
-pub struct Gate { initialized: bool, pending: Option<Request>, allow_actions: bool }
+pub struct Gate { initialized: bool, pending: Option<Request>, allow_actions: bool, allow_path_space: bool }
 impl Gate {
     #[cfg(feature="remote-action-qualification")]
     pub fn enable_actions(&mut self){self.allow_actions=true}
     pub fn sent(&mut self, bytes: &[u8]) -> Result<Request> {
         if self.pending.is_some() { return Err(Failure::Busy); }
-        #[cfg(feature="remote-action-qualification")]
-        let request = if self.allow_actions{outgoing_action(bytes)?}else{outgoing(bytes)?};
-        #[cfg(not(feature="remote-action-qualification"))]
-        let request = outgoing(bytes)?;
+        let request = self.parse_request(bytes)?;
         if (request.kind == 1) == self.initialized { return Err(Failure::Order); }
         self.pending = Some(request);
         Ok(request)
     }
     pub fn received(&mut self, bytes: &[u8]) -> Result<Reply> {
         let request = self.pending.ok_or(Failure::Order)?;
-        let reply = incoming(bytes)?;
+        let reply = if request.kind == EXTENDED && bytes.first() == Some(&EXTENDED_REPLY) {
+            let (id, _) = decode_path_space(bytes)?;
+            Reply { kind: ReplyKind::FilesystemSpace, id: Some(id) }
+        } else {
+            incoming(bytes)?
+        };
         if request.id != reply.id { return Err(Failure::Correlation); }
         let allowed = match (request.kind, reply.kind) {
             (1, ReplyKind::Version) | (7 | 8 | 17, ReplyKind::Attrs) | (11, ReplyKind::Handle)
                 | (12, ReplyKind::Names(_)) | (16, ReplyKind::Names(1)) => true,
             (4 | 7 | 8 | 11 | 12 | 16 | 17, ReplyKind::Status(_)) => true,
+            (EXTENDED, ReplyKind::FilesystemSpace | ReplyKind::Status(_)) if self.allow_path_space => true,
             #[cfg(feature="remote-action-qualification")]
             (13 | 14 | 15 | 18, ReplyKind::Status(_)) if self.allow_actions => true,
             _ => false,
         };
         if !allowed { return Err(Failure::Kind); }
-        if request.kind == 1 { self.initialized = true; }
+        if request.kind == 1 {
+            self.allow_path_space = path_space_supported(bytes)?;
+            self.initialized = true;
+        }
         self.pending = None;
         Ok(reply)
     }
+
+    fn parse_request(&self, bytes: &[u8]) -> Result<Request> {
+        if self.allow_path_space && bytes.first() == Some(&EXTENDED) {
+            return outgoing_path_space(bytes);
+        }
+        #[cfg(feature="remote-action-qualification")]
+        if self.allow_actions {
+            return outgoing_action(bytes);
+        }
+        outgoing(bytes)
+    }
+
+    pub fn supports_path_space(&self) -> bool { self.allow_path_space }
 }
 
 #[cfg(test)]
@@ -266,6 +377,48 @@ mod tests {
         for _ in 0..count { text(&mut b,b"name");text(&mut b,b"");word(&mut b,0); } b
     }
     fn initialized() -> Gate { let mut g=Gate::default();g.sent(&[1,0,0,0,3]).unwrap();g.received(&[2,0,0,0,3]).unwrap();g }
+
+    #[test]
+    fn path_space_requires_version_two_and_a_correlated_fixed_reply() {
+        let request = encode_path_space(9, b"/checked folder").unwrap();
+        assert_eq!(initialized().sent(&request), Err(Failure::Kind));
+        let mut version = vec![2, 0, 0, 0, 3];
+        text(&mut version, PATH_SPACE_EXTENSION);
+        text(&mut version, b"2");
+        assert_eq!(path_space_supported(&version), Ok(true));
+        let mut duplicate = version.clone();
+        text(&mut duplicate, PATH_SPACE_EXTENSION);
+        text(&mut duplicate, b"2");
+        assert_eq!(path_space_supported(&duplicate), Ok(false));
+        *duplicate.last_mut().unwrap() = b'1';
+        assert_eq!(path_space_supported(&duplicate), Ok(false));
+        let mut gate = Gate::default();
+        gate.sent(&[1, 0, 0, 0, 3]).unwrap();
+        gate.received(&version).unwrap();
+        let mut different_extension = request.clone();
+        different_extension[9] = b'x';
+        assert_eq!(gate.sent(&different_extension), Err(Failure::Kind));
+        assert_eq!(encode_path_space(9, b"/checked/../other"), Err(Failure::Name));
+        gate.sent(&request).unwrap();
+        let mut response = vec![201];
+        word(&mut response, 5);
+        for value in [512u64, 4096, 100, 60, 40, 0, 0, 0, 0, 1, 255] {
+            response.extend(value.to_be_bytes());
+        }
+        assert_eq!(gate.received(&response), Err(Failure::Correlation));
+        response[4] = 9;
+        assert!(gate.received(&response[..response.len()-1]).is_err());
+        assert_eq!(gate.received(&response).unwrap().kind, ReplyKind::FilesystemSpace);
+        assert_eq!(decode_path_space(&response), Ok((9, Some(FilesystemSpace {
+            available_bytes: 163_840,
+            total_bytes: 409_600,
+            read_only: true,
+        }))));
+        response[13..21].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(decode_path_space(&response), Ok((9, None)));
+        response.push(0);
+        assert_eq!(decode_path_space(&response), Err(Failure::Trailing));
+    }
 
     #[test] fn frame_bounds_precede_allocation() {
         assert_eq!(frame_length(0),Err(Failure::Length));

@@ -28,8 +28,12 @@ import FileMemory
     @MainActor private final class PendingReviewHold {
         var entered = false
         private var continuation: CheckedContinuation<Void, Never>?
-        func pause() async { entered = true; await withCheckedContinuation { continuation = $0 } }
-        func release() { continuation?.resume(); continuation = nil }
+        private var released = false
+        func pause() async {
+            entered = true
+            if !released { await withCheckedContinuation { continuation = $0 } }
+        }
+        func release() { released = true; continuation?.resume(); continuation = nil }
     }
     private static func need(_ value: Bool, _ stage: String) throws { if !value { throw Failure(stage: stage) } }
     private static func wait(_ stage: String, _ predicate: () -> Bool) async throws {
@@ -174,6 +178,7 @@ import FileMemory
                 try await verifyUnsavedChangeReview(second, native: native, settings: settings, fixture: scope)
                 checks.append("The native change marker and Option-F7 reach the same edited lines. The preview distinguishes inserted and removed lines and labels missing sides. Escape closes the preview, Return opens the exact change, and a draft edit invalidates a retained button.")
             }
+            let unformattedTwo = try await verifyDraftLineEndings(second, original: originalTwo)
             first.window.saveButton.performClick(nil)
             try need(first.window.window?.isKeyWindow == false && !first.hasPendingSave && !first.hasPendingFileWork,
                 "background-editor-button-does-not-dispatch-save")
@@ -187,7 +192,7 @@ import FileMemory
                 "editor-app-stopped-save-keeps-markers")
             try need((try Data(contentsOf: one)) == originalOne && (try Data(contentsOf: two)) == originalTwo,
                 "editor-app-queued-save-entered-before-barrier")
-            second.window.saveButton.performClick(nil)
+            let expectedTwo = try await queueFormattedJSONSave(second, unformatted: unformattedTwo, original: originalTwo)
             try await wait("editor-app-second-requeued") { editors.waitingMutationsForVerification == 2 }
             coordinator.finishVolumeBarrier(gate); barrier = nil
             try await prompt(first.window.window, action: "Enable Saving")
@@ -201,7 +206,7 @@ import FileMemory
                     && coordinator.activeOwner == nil && editors.waitingMutationsForVerification == 0
             }
             try need((try Data(contentsOf: one)) == Data(first.window.surface.textView.string.utf8)
-                && (try Data(contentsOf: two)) == Data(second.window.surface.textView.string.utf8), "editor-app-save-contents")
+                && (try Data(contentsOf: two)) == expectedTwo, "editor-app-save-contents")
             try await wait("editor-app-confirmed-saved-markers-retired") {
                 documents.allSatisfy { $0.window.surface.unsavedLineChanges?.marks.isEmpty == true }
             }
@@ -215,6 +220,7 @@ import FileMemory
             checks.append("Actual File command opens two local editors; passive Open leaves operation records unchanged")
             checks.append("Real coordinator volume barrier, two captured Save intents, queued Stop, automatic signal wakeup and one actual writer through native return")
             checks.append("Real history upgrade consent and two exact captured saves")
+            checks.append("Format JSON and Save drops a stale selection, refuses the strict JSON draft, then publishes exactly formatted CRLF bytes when the editor is set to JSONC through the native language control.")
             checks.append("Native editor gutters mark inserted lines against the saved buffer, follow the display preference, preserve marks after Stop, and clear them after a confirmed Save")
 
             owner.window?.makeKeyAndOrderFront(nil); host.focusBrowserContent(); host.inspectOperationRecovery()
@@ -238,7 +244,7 @@ import FileMemory
             let fileUndoReview = owner.window!.attachedSheet!
             try await wait("editor-app-file-undo-review-inspected") { button("Done", fileUndoReview)?.isEnabled == true }
             try need((try Data(contentsOf: one)) == Data(first.window.surface.textView.string.utf8)
-                && (try Data(contentsOf: two)) == Data(second.window.surface.textView.string.utf8),
+                && (try Data(contentsOf: two)) == expectedTwo,
                 "explorer-file-undo-bypassed-text-review")
             button("Done", fileUndoReview)!.performClick(nil)
             try await wait("editor-app-file-undo-review-closed") { owner.window?.attachedSheet == nil }
@@ -457,6 +463,66 @@ import FileMemory
                 && (try Data(contentsOf: one)) == originalOne, "new-text-file-undo-touched-earlier-document")
             checks.append("New Text File uses the existing guarded producer and native editor; occupied-name refusal, Cancel and exact file Undo pass")
 
+            boundary = "editor-reentry-file-observation"
+            let observed = items.appendingPathComponent("Observed.txt")
+            let priorText = "Generated saved text\n", replacement = "Generated external replacement\n"
+            try await Task.detached {
+                try Data(priorText.utf8).write(to: observed, options: .withoutOverwriting)
+            }.value
+            host.refresh(nil)
+            try await wait("changed-editor-file-listed") { host.rowsByURL[observed] != nil && !host.isLoading }
+            host.setFileSelection([observed]); host.fileSelectionDidChange(); host.focusBrowserContent()
+            host.openSelection(nil)
+            try await wait("changed-editor-file-opened") {
+                guard let document = editors.documentForVerification(at: observed) else { return false }
+                return document.window.window?.isKeyWindow == true && !document.hasPendingFileWork
+                    && document.window.surface.textView.string == priorText
+            }
+            guard let document = editors.documentForVerification(at: observed), let native = document.window.window else {
+                throw Failure(stage: "changed-editor-window")
+            }
+            documents.append(document)
+            type("Unsaved draft text\n", document)
+            let text = document.window.surface.textView
+            let draft = text.string, selection = text.selectedRange(), binding = document.files.binding
+            func showsChangedNotice() -> Bool {
+                views(native.contentView).compactMap { $0 as? NSTextField }.contains {
+                    !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.hasPrefix("File changed on disk.")
+                }
+            }
+            try need(!showsChangedNotice(), "unchanged-saved-file-has-no-notice")
+            owner.window?.makeKeyAndOrderFront(nil)
+            try await wait("changed-editor-focus-elsewhere") { !native.isKeyWindow }
+            try await Task.detached {
+                try Data(replacement.utf8).write(to: observed, options: .atomic)
+            }.value
+            native.makeKeyAndOrderFront(nil)
+            try await wait("changed-editor-advisory-on-return") { native.isKeyWindow && showsChangedNotice() }
+            try need(text.string == draft && text.selectedRange() == selection && document.files.binding == binding
+                && document.isDirty && document.window.saveButton.isEnabled && coordinator.inspectionCount == 0,
+                "changed-editor-advisory-preserves-text-selection-and-save-authority")
+            try await UIVerification.snapshot(native, to: scope.appendingPathComponent("evidence/editor-file-on-disk-changed.png"))
+            guard let compare = button("Compare with Disk", native), !compare.isHiddenOrHasHiddenAncestor, compare.isEnabled else {
+                throw Failure(stage: "changed-editor-review-button")
+            }
+            compare.performClick(nil)
+            try await wait("changed-editor-compare-from-notice") {
+                guard let comparison = document.window.diskComparisonForVerification else { return false }
+                return comparison.beforeSurface.textView.string == replacement
+                    && comparison.currentSurface.textView.string == draft && !comparison.hasWorkForVerification
+            }
+            await document.window.diskComparisonForVerification?.closeAndDrain()
+            native.makeKeyAndOrderFront(nil)
+            document.window.reloadButton.performClick(nil)
+            try await prompt(native, action: "Reload")
+            try await wait("changed-editor-explicit-reload") {
+                !document.hasPendingFileWork && !document.isDirty && text.string == replacement
+                    && document.files.binding != binding && !showsChangedNotice()
+            }
+            document.requestClose()
+            try await wait("changed-editor-close") { document.isClosed && coordinator.inspectionCount == 0 }
+            checks.append("Refocusing a local editor flags a changed saved file while keeping the draft and caret. Explicit Reload adopts the file after review.")
+
             first.window.window?.makeKeyAndOrderFront(nil); type("// Generated unsaved Quit text\n", first)
             boundary = "dirty-app-quit"
             let visible = first.window.surface.textView.string
@@ -466,7 +532,10 @@ import FileMemory
             try need(!first.isClosed && first.window.surface.textView.string == visible
                 && (try Data(contentsOf: one)) == originalOne, "editor-app-quit-cancel-lost-edits")
             checks.append("Actual AppDelegate Quit is deferred; Cancel preserves native text and recorded file outcome")
-        } catch let error as Failure { failure = error.stage }
+        } catch let error as Failure {
+            failure = error.stage
+            FileHandle.standardError.write(Data("Generated editor check stopped at \(boundary): \(error.stage)\n".utf8))
+        }
         catch {
             failure = String(describing: Swift.type(of: error))
             let value = error as NSError; errorCode = value.code
@@ -474,7 +543,10 @@ import FileMemory
         }
         hold.release()
         pendingReview.release(); editors.afterHistoricalAccessForVerification = nil
-        if let barrier { browser?.operationCoordinator.finishVolumeBarrier(barrier) }
+        if let barrier {
+            for document in documents where !document.isClosed { document.stop() }
+            browser?.operationCoordinator.finishVolumeBarrier(barrier)
+        }
         for document in documents where !document.isClosed {
             if let sheet = document.window.window?.attachedSheet {
                 if sheet.title == "Saved Versions" {
@@ -507,6 +579,81 @@ import FileMemory
         if let root { try? JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]).write(to: root.appendingPathComponent("evidence/native-editor-app.json"), options: .withoutOverwriting) }
         print("TRAVERSE_EDITOR_APP_RESULT " + (failure ?? "passed"))
         exit(result["passed"] as? Bool == true ? 0 : 1)
+    }
+
+    private static func queueFormattedJSONSave(_ document: LocalTextDocumentController, unformatted: Data,
+                                              original: Data) async throws -> Data {
+        let editor = document.window, text = editor.surface.textView
+        guard let window = editor.window, window.makeFirstResponder(text),
+              let item = UIVerification.menuItem("Edit", "JSON", "Format JSON and Save"),
+              let action = item.action else { throw Failure(stage: "format-save-menu") }
+        editor.selectLanguage(.json)
+        try need(editor.validateUserInterfaceItem(item) && NSApp.sendAction(action, to: editor, from: item),
+            "format-save-admits-strict-json")
+        try await wait("format-save-reports-the-syntax-issue") { editor.navigationStatus.hasPrefix("Line ") }
+        try need(!document.hasPendingSave && !document.hasPendingFileWork
+            && Data(text.string.replacingOccurrences(of: "\n", with: "\r\n").utf8) == unformatted
+            && (try Data(contentsOf: document.currentURL)) == original, "format-save-syntax-refusal-preserves-draft-and-file")
+        guard let language = views(window.contentView).compactMap({ $0 as? NSPopUpButton })
+                .first(where: { $0.accessibilityLabel() == "Syntax language" }),
+              let changeLanguage = language.action else { throw Failure(stage: "format-save-syntax-language-control") }
+        language.selectItem(withTitle: TextSyntaxLanguage.jsonc.title)
+        try need(NSApp.sendAction(changeLanguage, to: language.target, from: language), "format-save-selects-jsonc")
+        let hold = PendingReviewHold(), commands = editor.surface.lineCommands
+        commands.preparationHoldForVerification = { await hold.pause() }
+        defer { hold.release(); commands.preparationHoldForVerification = nil }
+        text.setSelectedRange(.init(location: 0, length: 0))
+        try need(editor.validateUserInterfaceItem(item) && NSApp.sendAction(action, to: editor, from: item),
+            "format-save-admits-edit-before-selection-changes")
+        try await wait("format-save-waits-in-preparation") { hold.entered }
+        text.setSelectedRange(.init(location: 1, length: 0))
+        hold.release()
+        try await wait("format-save-stale-preparation-drains") { !commands.stateForVerification.hasRetainedWork }
+        try need(!document.hasPendingSave && !document.hasPendingFileWork
+            && Data(text.string.replacingOccurrences(of: "\n", with: "\r\n").utf8) == unformatted
+            && (try Data(contentsOf: document.currentURL)) == original, "format-save-stale-preparation-preserves-draft-and-file")
+        commands.preparationHoldForVerification = nil
+        try need(editor.validateUserInterfaceItem(item) && NSApp.sendAction(action, to: editor, from: item),
+            "format-save-admits-jsonc")
+        let expected = "{\n    \"generated\": true\n}\n// Generated other edit\n"
+        try await wait("format-save-applies-the-checked-draft") {
+            text.string == expected && document.hasPendingSave
+        }
+        try need(editor.surface.documentFormat.lineEnding == .crlf && text.undoManager?.undoActionName == "Format JSON",
+            "format-save-keeps-crlf-and-native-format-undo")
+        return Data(expected.replacingOccurrences(of: "\n", with: "\r\n").utf8)
+    }
+
+    private static func verifyDraftLineEndings(_ document: LocalTextDocumentController, original: Data) async throws -> Data {
+        let editor = document.window, surface = editor.surface, text = surface.textView
+        guard let window = editor.window, let undo = text.undoManager else { throw Failure(stage: "line-endings-editor") }
+        window.makeKeyAndOrderFront(nil)
+        try await wait("line-endings-editor-key") { window.isKeyWindow && ToolWindowMenuOwnership.owns(editor) }
+        try need(window.makeFirstResponder(text), "line-endings-editor-focus")
+        let draft = text.string, selection = NSRange(location: 0, length: 3)
+        text.setSelectedRange(selection)
+        let origin = surface.scrollView.contentView.bounds.origin, generation = surface.generation
+        guard let item = UIVerification.menuItem("Edit", "Lines", "Line Endings", "CRLF (Windows)"),
+              let action = item.action else { throw Failure(stage: "line-endings-native-menu") }
+        try need(surface.documentFormat.lineEnding == .lf && editor.validateUserInterfaceItem(item)
+            && NSApp.sendAction(action, to: editor, from: item), "line-endings-menu-admission")
+        try need(surface.generation != generation && surface.documentFormat.lineEnding == .crlf
+            && undo.undoActionName == "Change Line Endings", "line-endings-independent-undo")
+        func textUnchanged() -> Bool {
+            text.string.utf16.elementsEqual(draft.utf16) && text.selectedRange() == selection
+                && surface.scrollView.contentView.bounds.origin == origin
+        }
+        try need(textUnchanged(), "line-endings-preserve-layout")
+        undo.undo()
+        try need(surface.documentFormat.lineEnding == .lf && textUnchanged() && undo.canRedo, "line-endings-native-undo")
+        undo.redo()
+        try need(surface.documentFormat.lineEnding == .crlf && textUnchanged(), "line-endings-native-redo")
+        try await wait("line-endings-validation") { surface.presentedGeneration == surface.generation }
+        try need(editor.captureComparison?()?.left.format.lineEnding == .lf
+            && editor.captureComparison?()?.right.format.lineEnding == .crlf
+            && (try Data(contentsOf: document.currentURL)) == original,
+            "line-endings-distinct-saved-baseline-and-untouched-source")
+        return Data(draft.replacingOccurrences(of: "\n", with: "\r\n").utf8)
     }
 
     private static func verifyUnsavedChangeReview(_ document: LocalTextDocumentController, native: NSWindow,

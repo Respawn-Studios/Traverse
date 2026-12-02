@@ -8,7 +8,7 @@ extension UIVerification {
         let browser = controller.browser
         let window = controller.window!
         browser.view.layoutSubtreeIfNeeded()
-        let top = browser.splitController.view.convert(browser.splitController.view.bounds, to: nil).maxY
+        let top = browser.paneContentView.convert(browser.paneContentView.bounds, to: nil).maxY
         let height = window.frame.height - top
         try require(height <= 130, "Window chrome consumes too much browsing space: \(height)")
         let menus = window.toolbar?.items.compactMap { $0 as? NSMenuToolbarItem } ?? []

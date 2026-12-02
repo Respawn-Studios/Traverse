@@ -30,7 +30,10 @@ struct BrowserShortcutEditor: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.primary.opacity(0.12)))
                     .transaction { $0.disablesAnimations = true }
             }
-            if !error.isEmpty { Text(error).interfaceFont(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+            if !error.isEmpty {
+                Text(error).interfaceFont(.caption).foregroundStyle(InterfaceStatusTone.error.textColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             let actions = visibleActions
             if actions.isEmpty {
                 Text("No matching shortcuts").interfaceFont(.caption).foregroundStyle(.secondary)
@@ -92,7 +95,7 @@ struct BrowserShortcutEditor: View {
         }.disabled(systemOverrides.contains(action))
             .background {
                 if revealed?.action == action && query == action.title {
-                    RoundedRectangle(cornerRadius: 5).fill(Color.accentColor.opacity(0.18)).padding(-3)
+                    RoundedRectangle(cornerRadius: 5).fill(InterfaceAccent.color.opacity(0.18)).padding(-3)
                         .accessibilityHidden(true).allowsHitTesting(false)
                 }
             }

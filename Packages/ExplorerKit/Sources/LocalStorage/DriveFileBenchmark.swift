@@ -7,6 +7,11 @@ public enum DriveBenchmarkSize: String, CaseIterable, Sendable {
     public var bytes: Int64 {
         switch self { case .compact: 16 << 20; case .quick: 64 << 20; case .standard: 256 << 20; case .extended: 1024 << 20 }
     }
+    public var minimumAvailableBytes: UInt64 { Self.minimumAvailableBytes(forTestBytes: bytes) }
+
+    fileprivate static func minimumAvailableBytes(forTestBytes bytes: Int64) -> UInt64 {
+        UInt64(bytes) + (16 << 20)
+    }
 }
 
 public struct DriveBenchmarkProgress: Sendable {
@@ -27,6 +32,7 @@ public enum DriveBenchmarkFailure: String, Error, Sendable {
 public struct DriveBenchmarkDirectory: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let url: URL
     public let fileSystemID: Int64
+    public let availableBytesAtSelection: UInt64?
     public var description: String { "DriveBenchmarkDirectory(selected)" }
     public var debugDescription: String { description }
     private let device: dev_t
@@ -36,9 +42,10 @@ public struct DriveBenchmarkDirectory: Sendable, CustomStringConvertible, Custom
     private let owner: uid_t
     private let group: gid_t
 
-    fileprivate init(url: URL, observed: stat) {
+    fileprivate init(url: URL, observed: stat, availableBytes: UInt64?) {
         self.url = url
         fileSystemID = Int64(observed.st_dev)
+        availableBytesAtSelection = availableBytes
         device = observed.st_dev; inode = observed.st_ino; generation = observed.st_gen
         mode = observed.st_mode; owner = observed.st_uid; group = observed.st_gid
     }
@@ -104,19 +111,23 @@ public final class DriveFileBenchmark: @unchecked Sendable {
         try Task.checkCancellation()
         let selected: DriveBenchmarkDirectory = try await withCheckedThrowingContinuation { continuation in
             preparationQueue.async {
-                do {
-                    guard url.isFileURL, url.path.hasPrefix("/"), !url.path.utf8.contains(0) else {
-                        throw DriveBenchmarkFailure.invalidDirectory
+                let result = Result {
+                    try DatalessFilePolicy.withoutMaterialization {
+                        guard url.isFileURL, url.path.hasPrefix("/"), !url.path.utf8.contains(0) else {
+                            throw DriveBenchmarkFailure.invalidDirectory
+                        }
+                        let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+                        guard descriptor >= 0 else { throw DriveBenchmarkFailure.invalidDirectory }
+                        defer { close(descriptor) }
+                        guard let witness = Witness(descriptor), witness.value.st_mode & S_IFMT == S_IFDIR,
+                              witness.value.st_flags & UInt32(SF_DATALESS) == 0 else {
+                            throw DriveBenchmarkFailure.invalidDirectory
+                        }
+                        let space = try localWritableSpace(descriptor)
+                        return DriveBenchmarkDirectory(url: url, observed: witness.value, availableBytes: availableBytes(space))
                     }
-                    let descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
-                    guard descriptor >= 0 else { throw DriveBenchmarkFailure.invalidDirectory }
-                    defer { close(descriptor) }
-                    guard let witness = Witness(descriptor), witness.value.st_mode & S_IFMT == S_IFDIR else {
-                        throw DriveBenchmarkFailure.invalidDirectory
-                    }
-                    _ = try localWritableSpace(descriptor)
-                    continuation.resume(returning: .init(url: url, observed: witness.value))
-                } catch { continuation.resume(throwing: error) }
+                }
+                continuation.resume(with: result)
             }
         }
         try Task.checkCancellation()
@@ -134,7 +145,7 @@ public final class DriveFileBenchmark: @unchecked Sendable {
     }
 
     // Internal qualification uses tiny generated fixtures; production callers
-    // can choose only the three bounded sizes above.
+    // use the bounded sizes above.
     func runForTesting(in directory: URL, bytes: Int64, expectedFileSystemID: Int64? = nil,
                         workload: DriveBenchmarkWorkload = .sequential,
                        sequentialBlockSize: DriveSequentialBlockSize = .mib1,
@@ -159,7 +170,7 @@ public final class DriveFileBenchmark: @unchecked Sendable {
                        sequentialBlockSize: DriveSequentialBlockSize = .mib1,
                        cacheMode: DriveBenchmarkCacheMode = .tryNoCache, elapsedCeiling: Double = 180,
                        progress: @escaping @Sendable (DriveBenchmarkProgress) -> Void = { _ in }) async -> DriveBenchmarkResult {
-        let blockBytes = workload == .random4K ? workload.blockBytes : sequentialBlockSize.bytes
+        let blockBytes = workload.isRandom ? workload.blockBytes : sequentialBlockSize.bytes
         guard bytes > 0, bytes <= 8 << 20, bytes % Int64(blockBytes) == 0,
               elapsedCeiling > 0, elapsedCeiling <= 180 else {
             return .init(failure: .preparation)
@@ -173,7 +184,7 @@ public final class DriveFileBenchmark: @unchecked Sendable {
                      sequentialBlockSize: DriveSequentialBlockSize, cacheMode: DriveBenchmarkCacheMode,
                      elapsedCeiling: Double,
                      progress: @escaping @Sendable (DriveBenchmarkProgress) -> Void) async -> DriveBenchmarkResult {
-        let blockBytes = workload == .random4K ? workload.blockBytes : sequentialBlockSize.bytes
+        let blockBytes = workload.isRandom ? workload.blockBytes : sequentialBlockSize.bytes
         guard bytes > 0, bytes <= DriveBenchmarkSize.extended.bytes, bytes % Int64(blockBytes) == 0 else {
             return .init(failure: .preparation)
         }
@@ -186,10 +197,12 @@ public final class DriveFileBenchmark: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 queue.async { [self] in
-                    let result = Self.measure(in: directory, bytes: bytes, workload: workload,
-                                              blockBytes: blockBytes, cacheMode: cacheMode,
-                                              cancellation: cancellation, started: started,
-                                              elapsedCeiling: elapsedCeiling, progress: progress)
+                    let result = (try? DatalessFilePolicy.withoutMaterialization {
+                        Self.measure(in: directory, bytes: bytes, workload: workload,
+                                     blockBytes: blockBytes, cacheMode: cacheMode,
+                                     cancellation: cancellation, started: started,
+                                     elapsedCeiling: elapsedCeiling, progress: progress)
+                    }) ?? .init(failure: .preparation)
                     lock.withLock { running = false }
                     continuation.resume(returning: result)
                 }
@@ -299,8 +312,8 @@ public final class DriveFileBenchmark: @unchecked Sendable {
             try check()
             guard selectedDirectoryUnchanged() else { throw DriveBenchmarkFailure.changed }
             let space = try localWritableSpace(parent)
-            let available = space.f_bavail.multipliedReportingOverflow(by: UInt64(space.f_bsize))
-            guard !available.overflow, available.partialValue >= UInt64(bytes) + (16 << 20) else {
+            guard let available = availableBytes(space),
+                  available >= DriveBenchmarkSize.minimumAvailableBytes(forTestBytes: bytes) else {
                 throw DriveBenchmarkFailure.insufficientSpace
             }
             try check()
@@ -328,7 +341,7 @@ public final class DriveFileBenchmark: @unchecked Sendable {
             let blocks = Int(bytes / Int64(chunk))
             var writeOrder = Array(0..<blocks)
             var readOrder = writeOrder
-            if workload == .random4K {
+            if workload.isRandom {
                 // Fully populate the private file before timing random access.
                 // This preparation write is reported separately and never
                 // hidden inside the nominal benchmark byte count.
@@ -483,6 +496,11 @@ public final class DriveFileBenchmark: @unchecked Sendable {
             throw DriveBenchmarkFailure.invalidDirectory
         }
         return space
+    }
+
+    private static func availableBytes(_ space: statfs) -> UInt64? {
+        let result = space.f_bavail.multipliedReportingOverflow(by: UInt64(space.f_bsize))
+        return result.overflow ? nil : result.partialValue
     }
 
     private static func hasOnlyOwnedFile(_ descriptor: Int32, fileName: String?) -> Bool {

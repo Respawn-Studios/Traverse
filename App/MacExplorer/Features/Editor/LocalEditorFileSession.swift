@@ -93,6 +93,26 @@ final class LocalEditorFileSession {
         return read.contents
     }
 
+    func savedMetadataDiffers() async throws -> Bool {
+        guard let source, let token = savedTextToken else { throw EditorFileSessionFailure.staleBinding }
+        let retainedAccess = lifetimes
+        defer { withExtendedLifetime(retainedAccess) {} }
+        let differs = try await engine.localTextMetadataDiffers(from: token)
+        try Task.checkCancellation()
+        guard savedTextToken != nil, binding == source.binding else { throw EditorFileSessionFailure.staleBinding }
+        return differs
+    }
+
+    func referencedSchema(in text: String, allowsComments: Bool) async throws -> LocalJSONCheck.ReferencedSchemaRead {
+        guard let binding, let token = savedTextToken else { throw EditorFileSessionFailure.staleBinding }
+        let retainedAccess = lifetimes
+        defer { withExtendedLifetime(retainedAccess) {} }
+        let result = try await engine.readReferencedLocalJSONSchema(in: text, allowsComments: allowsComments, document: token)
+        try Task.checkCancellation()
+        guard savedTextToken != nil, self.binding == binding else { throw EditorFileSessionFailure.staleBinding }
+        return result
+    }
+
     private func read(_ url: URL, isReload: Bool, matching selection: LocalTextOpenSelection? = nil) async throws -> EditorOpenedDocument {
         let ticket = try begin()
         defer { finish(ticket) }
@@ -149,12 +169,13 @@ final class LocalEditorFileSession {
         let ticket = try begin(); defer { finish(ticket) }
         return try await engine.inspectExistingHistory(limit: 64)
     }
-    func copyVersions(recordID: UUID, attemptID: UUID?, directory: URL,
+    func copyVersions(recordID: UUID, attemptID: UUID?, destination: EditorGrantedDirectory,
                       beforeName: String, submittedName: String) async throws -> LocalTextRecoveryResult {
         try requireSelectedRecord(recordID)
         let ticket = try begin(); defer { finish(ticket) }
         let plan = try await engine.prepareLocalTextRecoveryCopies(recordID: recordID,
-            destinationDirectory: directory, beforeName: beforeName, submittedName: submittedName, attemptID: attemptID)
+            destinationDirectory: destination.url, beforeName: beforeName, submittedName: submittedName, attemptID: attemptID,
+            chosenCloudRoots: destination.chosenCloudRoots)
         return await engine.performLocalTextRecoveryCopies(plan)
     }
     func writeCapacity() async throws -> LocalTextCapacityInspection {
@@ -274,7 +295,7 @@ final class LocalEditorFileSession {
         catch { return .refused(.failed(.ioFailure), recordID: nil) }
     }
 
-    func saveAs(_ snapshot: TextSaveSnapshot, directory: URL, name: String,
+    func saveAs(_ snapshot: TextSaveSnapshot, destination: EditorSaveDestination,
         progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> EditorFileSaveReply {
         guard case .freshCopy(let freshBinding) = snapshot.intent,
               selectedHistoricalRecordID == nil,
@@ -285,7 +306,8 @@ final class LocalEditorFileSession {
         defer { finish(ticket) }
         do {
             let plan = try await engine.prepareLocalTextSaveAs(contents: snapshot.value, generation: snapshot.id,
-                destinationDirectory: directory, name: name)
+                destinationDirectory: destination.directory, name: destination.name,
+                chosenCloudRoots: destination.chosenCloudRoots)
             switch await engine.performLocalTextSaveAs(plan, progress: progress) {
             case .saved(let receipt):
                 guard receipt.generation == snapshot.id, receipt.document.contents == snapshot.value else {
@@ -310,21 +332,22 @@ final class LocalEditorFileSession {
     /// acknowledge an original Save or follow the copy as this document. The
     /// captured binding is UI/session affinity; it is not source-read authority.
     func saveTextCopy(value: TextDocumentValue, generation: UUID, expectedBinding: TextDocumentBinding,
-                      directory: URL, name: String, access: any Sendable,
+                      destination: EditorSaveDestination,
                       progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> LocalTextSaveAsResult {
         // Retain only this chosen destination grant, including throwing/late
         // cancellation paths. It never consumes the persistent lifetime array.
-        defer { withExtendedLifetime(access) {} }
+        defer { withExtendedLifetime(destination.access) {} }
         guard selectedHistoricalRecordID == nil, let current = source else {
             throw EditorFileSessionFailure.noDocument
         }
         guard current.binding == expectedBinding else { throw EditorFileSessionFailure.staleBinding }
-        guard directory.appendingPathComponent(name) != current.url else { throw FileOperationFailure.invalidRequest }
+        guard destination.directory.appendingPathComponent(destination.name) != current.url else { throw FileOperationFailure.invalidRequest }
         let ticket = try begin()
         defer { finish(ticket) }
         try Task.checkCancellation()
         let plan = try await engine.prepareLocalTextSaveAs(contents: value, generation: generation,
-            destinationDirectory: directory, name: name)
+            destinationDirectory: destination.directory, name: destination.name,
+            chosenCloudRoots: destination.chosenCloudRoots)
         // The core consumes its own plan and reports actual publication/readback.
         // Do not replace it with a post-await cancellation acknowledgement.
         return await engine.performLocalTextSaveAs(plan, progress: progress)

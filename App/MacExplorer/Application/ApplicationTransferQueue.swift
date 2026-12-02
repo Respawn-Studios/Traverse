@@ -19,6 +19,16 @@ final class ApplicationTransferQueue: ObservableObject {
     private(set) var activePresentation: OperationProgressPresentation?
     private(set) var results: [QueuedTransferResult] = []
     private(set) var reviewResultID: UUID?
+    private func canClearFinishedResult(_ result: QueuedTransferResult) -> Bool {
+        guard result.id != reviewResultID, result.outcome.transferIsSettled, result.outcome.continuation == nil else { return false }
+        return result.outcome.result.disposition == .succeeded || result.resultDescription.isVerifiedStopWithoutChanges
+    }
+    var hasFinishedResultsToClear: Bool { results.contains(where: canClearFinishedResult) }
+    func clearFinishedResults() {
+        guard hasFinishedResultsToClear else { return }
+        results = results.filter { !canClearFinishedResult($0) }
+        changed()
+    }
     private let maximumRetainedSources = 4_096
     #if DEBUG
     var beforeAdmissionObservationReturnsForVerification: (@MainActor (UUID) async -> Void)?
@@ -57,9 +67,14 @@ final class ApplicationTransferQueue: ObservableObject {
     var canInspect: Bool { hasOutstandingWork || !results.isEmpty }
     var activeOrigin: BrowserViewController? { state.active.flatMap { jobs[$0.id]?.origin } }
     var reviewResult: QueuedTransferResult? { results.first { $0.id == reviewResultID } }
+    var activeQueueHold: String? {
+        let state = state
+        guard state.isPaused, state.active?.stopRequested == false else { return nil }
+        return reviewResult == nil ? "Pauses after current" : "Needs attention · waiting jobs held"
+    }
     var pausedSummary: String {
         if let id = reviewResultID, let result = results.first(where: { $0.id == id }) {
-            return "Review: \(result.title) · \(OperationResultDescription(result: result.outcome.result).summary)"
+            return "Review: \(result.title) · \(result.resultDescription.summary)"
         }
         return "The queue is paused. Resume when ready."
     }
@@ -67,7 +82,8 @@ final class ApplicationTransferQueue: ObservableObject {
         if var current = activePresentation {
             let waiting = state.waiting.count
             var notes: [String] = []
-            if reviewResult != nil { notes.append("Needs attention · queue paused") }
+            if let activeQueueHold { notes.append(activeQueueHold) }
+            else if reviewResult != nil { notes.append("Needs attention · queue paused") }
             if waiting > 0 { notes.append("\(waiting) waiting") }
             current.queueSummary = notes.isEmpty ? nil : notes.joined(separator: " · ")
             return current
@@ -98,6 +114,10 @@ final class ApplicationTransferQueue: ObservableObject {
               jobs.values.reduce(0, { $0 + $1.sources.count }) + sources.count <= maximumRetainedSources else { return nil }
         guard !duplicate || (!move && clipboard == nil && !chooseMetadata && metadataPolicy == .strict
             && copyExecution == .standard && sources.allSatisfy({ $0.deletingLastPathComponent() == destination })) else { return nil }
+        guard !origin.ordinaryOperationRequiresFinder(sources + [destination]) else {
+            origin.status.stringValue = FileOperationFailure.cloudOperationUnsupported.userMessage
+            return nil
+        }
         guard (sources + [destination]).allSatisfy({ coordinator.drives.offlineVolume(containing: $0) == nil }) else {
             origin.status.stringValue = "A captured drive is unmounted or disconnected. Mount it before adding this transfer."
             return nil
@@ -139,13 +159,13 @@ final class ApplicationTransferQueue: ObservableObject {
                 let missingSources = sources.filter { job.observation?.urls.contains($0) != true }
                 if !missingSources.isEmpty {
                     self.updatePreparation(job, stage: .sources)
-                    let sourceObservation = try await observer.observeSelection(missingSources)
+                    let sourceObservation = try await observer.observeSelection(missingSources, preventingMaterialization: true)
                     guard self.isWaiting(job), !Task.isCancelled else { return }
                     job.observation = job.observation.map { $0.combining(sourceObservation) } ?? sourceObservation
                 }
                 if job.observation?.urls.contains(destination) != true {
                     self.updatePreparation(job, stage: .destination)
-                    let destinationObservation = try await observer.observeDirectory(destination)
+                    let destinationObservation = try await observer.observeDirectory(destination, preventingMaterialization: true)
                     guard self.isWaiting(job), !Task.isCancelled else { return }
                     job.observation = job.observation.map { $0.combining(destinationObservation) } ?? destinationObservation
                 }
@@ -274,12 +294,12 @@ final class ApplicationTransferQueue: ObservableObject {
                     self.changed()
                     let policy: TransferMetadataPolicy?
                     if let prompt = job.metadataPrompt { policy = await prompt(job.metadataPolicy) }
-                    else if let window = job.window {
+                    else {
                         let (alert, values) = makeTransferOptionsAlert(metadata: job.metadataPolicy, conflicts: job.conflictPreferences)
-                        if try await job.prompt.present(alert, in: window) == .alertFirstButtonReturn {
+                        if try await confirm(alert, for: job) {
                             let selected = values(); policy = selected.0; job.conflictPreferences = selected.1
                         } else { policy = nil }
-                    } else { throw FileOperationFailure.unavailable }
+                    }
                     job.isAwaitingChoices = false
                     guard !Task.isCancelled, let policy else { self.complete(job, outcome: self.stopped(job)); return }
                     job.metadataPolicy = policy
@@ -289,7 +309,7 @@ final class ApplicationTransferQueue: ObservableObject {
                 let plan = try await job.engine.prepareTransfer(sources: job.sources,
                     destinationDirectory: job.destination, move: job.move, observing: observation,
                     metadataPolicy: job.metadataPolicy, copyExecution: job.copyExecution,
-                    requireVacantDestination: job.requireVacantDestination, progress: sink)
+                    requireVacantDestination: job.requireVacantDestination, chosenCloudRoots: job.currentCloudRoots, progress: sink)
                 job.executionDecision = plan.executionDecision
                 self.changed()
                 if job.move, let clipboard = job.clipboard {
@@ -310,10 +330,10 @@ final class ApplicationTransferQueue: ObservableObject {
                     self.changed()
                     let answer: [UUID: TransferConflictResolution]?
                     if let prompt = job.conflictPrompt { answer = await prompt(conflictChoices.asking) }
-                    else if let window = job.window {
+                    else {
                         let (alert, resolutions) = makeTransferConflictAlert(conflictChoices.asking)
-                        answer = try await job.prompt.present(alert, in: window) == .alertFirstButtonReturn ? resolutions() : nil
-                    } else { throw FileOperationFailure.unavailable }
+                        answer = try await confirm(alert, for: job) ? resolutions() : nil
+                    }
                     job.isAwaitingChoices = false
                     guard !Task.isCancelled, let answer else { self.complete(job, outcome: self.stopped(job)); return }
                     choices.merge(answer) { _, explicit in explicit }
@@ -325,7 +345,8 @@ final class ApplicationTransferQueue: ObservableObject {
                 names = await job.privateNames.prepareMoveNames(plan: plan, choices: choices, engine: job.engine)
                 try Task.checkCancellation()
                 self.recordQueue(job, phase: .transferring, checkpoint: .queueMutation)
-                let outcome = await job.engine.perform(names?.plan ?? plan, resolutions: choices, progress: sink)
+                let outcome = await job.engine.perform(names?.plan ?? plan, resolutions: choices,
+                    chosenCloudRoots: job.currentCloudRoots, progress: sink)
                 await job.privateNames.finishMoveNames(names, engine: job.engine, result: outcome)
                 // Terminal progress is presentation only. This point is reached
                 // only after the serial engine has returned and drained.
@@ -343,13 +364,26 @@ final class ApplicationTransferQueue: ObservableObject {
         }
     }
 
+    private func confirm(_ alert: NSAlert, for job: QueuedTransferJob) async throws -> Bool {
+        guard let window = job.window, job.isVerification || window.isVisible || window.isMiniaturized else {
+            job.preparationMessage = "The original window closed before confirmation. No files were changed."
+            return false
+        }
+        let response = try await job.prompt.present(alert, in: window)
+        if response == .abort, !Task.isCancelled {
+            job.preparationMessage = "The confirmation closed before any files were changed."
+        }
+        return response == .alertFirstButtonReturn
+    }
+
     private func complete(_ job: QueuedTransferJob, outcome: RecoverableOperationResult) {
         guard state.active?.id == job.id, jobs[job.id] === job else { return }
-        let wasStopped = state.active?.stopRequested == true || outcome.result.cancellationRequested
-        let disposition: SerialTransferQueue.Disposition = wasStopped ? .cancelled
-            : (outcome.result.disposition == .succeeded ? .succeeded : .needsReview)
+        let disposition: SerialTransferQueue.Disposition
+        if !outcome.transferIsSettled && outcome.result.disposition != .succeeded { disposition = .needsReview }
+        else if state.active?.stopRequested == true { disposition = .cancelled }
+        else { disposition = outcome.result.disposition == .succeeded ? .succeeded : .completedWithIssues }
         guard queue.finish(job.id, disposition: disposition) else { return }
-        if disposition != .succeeded, reviewResultID == nil { reviewResultID = job.id }
+        if disposition == .needsReview, reviewResultID == nil { reviewResultID = job.id }
         mailbox?.finish(); mailbox = nil
         progressTask?.cancel(); progressTask = nil
         activePresentation = nil
@@ -361,14 +395,18 @@ final class ApplicationTransferQueue: ObservableObject {
         job.clipboardState.consumeCompletedMove(job.clipboard, after: outcome.result)
         changed()
         var refreshed: BrowserViewController?
-        if let origin = job.origin, !origin.isBrowserSuspended,
-           origin.activeID == job.tabID, origin.sessionID == job.visitID, origin.location.directoryURL != nil {
+        if let origin = job.origin, origin.activeID == job.tabID, origin.sessionID == job.visitID,
+           let folder = origin.location.directoryURL, origin.canApplyDirectoryRefresh {
             let destinations = outcome.result.items.compactMap { $0.status == .succeeded ? $0.destination : nil }
-            let visibleDestinations = destinations.filter { $0.deletingLastPathComponent().path == origin.location.directoryURL?.path }
-            origin.saveViewState()
-            if !visibleDestinations.isEmpty { origin.tabs[origin.activeIndex].state.selection = Set(visibleDestinations) }
-            origin.loadLocation(preservingVisibleRows: true)
-            refreshed = origin
+            let visibleDestinations = destinations.filter {
+                $0.deletingLastPathComponent().path.utf8.elementsEqual(folder.path.utf8)
+            }
+            if !visibleDestinations.isEmpty {
+                origin.saveViewState()
+                origin.tabs[origin.activeIndex].state.selection = Set(visibleDestinations)
+                origin.loadLocation(preservingVisibleRows: true)
+                refreshed = origin
+            }
         }
         coordinator.reloadLocalDirectories(affectedBy: outcome.result, includingSources: job.move, excluding: refreshed)
         let host = promptBrowser(for: job)
@@ -382,20 +420,24 @@ final class ApplicationTransferQueue: ObservableObject {
 
     private func failAdmission(_ job: QueuedTransferJob, error: Error) {
         guard queue.cancelWaiting(job.id), jobs.removeValue(forKey: job.id) != nil else { return }
-        queue.pause()
-        if reviewResultID == nil { reviewResultID = job.id }
         job.preparation = nil
         job.access = nil
         let outcome = failed(job, error: error)
+        if !outcome.transferIsSettled {
+            queue.pause()
+            if reviewResultID == nil { reviewResultID = job.id }
+        }
         record(job, outcome: outcome)
         changed()
         promptBrowser(for: job)?.presentQueuedTransferResult(job.id)
+        startIfPossible()
     }
 
     private func record(_ job: QueuedTransferJob, outcome: RecoverableOperationResult) {
         recordQueue(job, phase: .finished, checkpoint: .queueTerminal)
         ApplicationDiagnostics.shared.recordOperationResult(outcome.result, trace: job.diagnosticTrace)
         job.history.lastResult = outcome.result
+        job.history.transferIsSettled = outcome.transferIsSettled
         job.history.diagnosticTrace = job.diagnosticTrace
         job.history.continuation = outcome.continuation
         job.history.moveClipboard = job.clipboard
@@ -414,18 +456,23 @@ final class ApplicationTransferQueue: ObservableObject {
 
     private func failed(_ job: QueuedTransferJob, error: Error) -> RecoverableOperationResult {
         let failure = error as? FileOperationFailure ?? .ioFailure
+        // Only admission and preflight call this helper. A refused selection
+        // can leave the next independent job runnable. Unknown storage and
+        // shared state failures still stop the queue for review.
+        let settled = failure.isTransferInputRefusal
         return RecoverableOperationResult(result: FileOperationResult(items:
             job.sources.map { FileOperationOutcome(source: $0,
                 destination: job.destination.appendingPathComponent($0.lastPathComponent), status: .notStarted, recoveryURLs: []) }
             + [FileOperationOutcome(source: nil, destination: job.destination,
-                status: .failed(failure), recoveryURLs: [], role: .job)], cancellationRequested: false), recordID: nil)
+                status: .failed(failure), recoveryURLs: [], role: .job)], cancellationRequested: false), recordID: nil,
+            transferIsSettled: settled)
     }
 
     private func stopped(_ job: QueuedTransferJob) -> RecoverableOperationResult {
         RecoverableOperationResult(result: FileOperationResult(items: job.sources.map {
             FileOperationOutcome(source: $0, destination: job.destination.appendingPathComponent($0.lastPathComponent),
                 status: .notStarted, recoveryURLs: [])
-        }, cancellationRequested: true), recordID: nil)
+        }, cancellationRequested: true), recordID: nil, transferIsSettled: true)
     }
 
     private func isWaiting(_ job: QueuedTransferJob) -> Bool {
@@ -450,13 +497,15 @@ final class ApplicationTransferQueue: ObservableObject {
         guard let job = jobs[id] else { return nil }
         let verb = job.move ? "Move" : "Copy"
         let item = job.sources.count == 1 ? job.sources[0].lastPathComponent : "\(job.sources.count) items"
-        return ("\(verb) \(item)", "\(copyExecutionDescription(request: job.copyExecution, decision: job.executionDecision)) · \(job.destination.path)")
+        return ("\(verb) \(item)", job.destination.path)
     }
 
     func showResult(_ id: UUID, in browser: BrowserViewController) {
         guard let result = results.first(where: { $0.id == id }), !browser.isBrowserSuspended,
               canInspectResults, browser.view.window?.attachedSheet == nil else { return }
         browser.lastOperationResult = result.outcome.result
+        browser.operationHistory.transferIsSettled = result.outcome.transferIsSettled
+        browser.operationHistory.diagnosticTrace = result.diagnosticTrace
         browser.lastTransferContinuation = result.engine === browser.recoverableFileOperations ? result.outcome.continuation : nil
         browser.continuationMoveClipboard = result.clipboard
         browser.lastRecoveryRecordID = result.outcome.recordID
@@ -494,6 +543,7 @@ private final class QueuedTransferJob {
     let move: Bool
     let duplicate: Bool
     let requireVacantDestination: Bool
+    private let admittedCloudRoots: [URL]
     let title: String
     let originDescription: String
     weak var origin: BrowserViewController?
@@ -521,6 +571,7 @@ private final class QueuedTransferJob {
     var preparationMessage: String?
     var isAwaitingChoices = false
     var chooseMetadata = false
+    var currentCloudRoots: [URL] { Array(Set(admittedCloudRoots + (origin?.chosenCloudRoots ?? []))) }
 
     init(id: UUID, sources: [URL], destination: URL, move: Bool, title: String,
          origin: BrowserViewController, engine: RecoverableFileOperations, clipboard: MoveClipboardContext?,
@@ -530,6 +581,7 @@ private final class QueuedTransferJob {
         self.id = id; self.sources = sources; self.destination = destination; self.move = move; self.title = title
         self.duplicate = duplicate
         self.requireVacantDestination = requireVacantDestination
+        admittedCloudRoots = origin.chosenCloudRoots
         // Paste is invoked from the destination pane. Its current folder is
         // not evidence of where the captured clipboard sources came from.
         let parents = Set(sources.map { $0.deletingLastPathComponent() })
@@ -562,32 +614,14 @@ struct QueuedTransferResult: Identifiable {
     var preparationMessage: String? = nil
     var diagnosticTrace: UUID? = nil
 
+    var resultDescription: OperationResultDescription {
+        .init(result: outcome.result, transferIsSettled: outcome.transferIsSettled)
+    }
+
     var contextDescription: String {
         let source = sources.count == 1 ? sources[0].path : "\(sources.count) captured sources"
         let preparation = preparationMessage.map { "\n\($0)" } ?? ""
-        return "\(title) · From \(originDescription)\n\(copyExecutionDescription(request: copyExecution, decision: executionDecision, completed: true))\(preparation)\nSource: \(source)\nDestination: \(destination.path)"
-    }
-}
-
-func copyExecutionDescription(request: CopyExecutionRequest, decision: TransferExecutionDecision?, completed: Bool = false) -> String {
-    guard let decision else {
-        if completed { return request == .previewIfAvailable ? "Preview requested · no execution path selected" : "Standard transfer · preparation did not finish" }
-        return request == .previewIfAvailable ? "Preview requested · checking eligibility" : "Standard transfer"
-    }
-    switch decision {
-    case .groupedCopy(let maximum): return "Preview Copy · up to \(maximum) files per group"
-    case .standard(let reason):
-        switch reason {
-        case .previewOff: return "Standard transfer"
-        case .qualificationPending: return "Standard Copy · preview qualification pending"
-        case .move: return "Standard Move"
-        case .unsupportedInput: return "Standard Copy · this job contains unsupported preview items"
-        case .destinationConflict: return "Standard Copy · destination choices required"
-        case .unqualifiedLocation: return "Standard Copy · preview unavailable for this job"
-        case .continuation: return "Standard Copy · continuing known remaining items"
-        case .outsidePreviewLimits: return "Standard Copy · outside preview eligibility"
-        case .historyUnavailable: return "Standard Copy · preview history unavailable"
-        }
+        return "\(title) · From \(originDescription)\(preparation)\nSource: \(source)\nDestination: \(destination.path)"
     }
 }
 

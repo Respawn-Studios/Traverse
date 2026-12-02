@@ -163,7 +163,7 @@ def admit_artifact(checked, item, entry, edition=FeedEdition.SCOPED):
     request = checked.get('versionOverride')
     if not isinstance(request, dict) or item.get('version') != request.get('version') \
             or item.get('build') != request.get('build') or entry.get('version') != item.get('version') \
-            or str(entry.get('build')) != item.get('build') or entry.get('state') == 'unreleased':
+            or str(entry.get('build')) != item.get('build') or not release_notes.eligible_for_update(entry):
         raise ValueError('Frozen notes, case and DMG version must agree')
     version = item['version']; build = item['build']
     if not VERSION.fullmatch(version) or not BUILD.fullmatch(build) or int(build) > 2_147_483_647 \

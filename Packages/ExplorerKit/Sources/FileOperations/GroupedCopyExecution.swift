@@ -63,7 +63,7 @@ extension RecoverableFileOperations {
                   admission.itemIDs == plan.entries.map(\.id),
                   hooks.groupedCopy.qualification != nil || admission.qualification.production != nil else { throw FileOperationFailure.invalidRequest }
             try cancellation.check()
-            try admission.revalidate(journal: directory, cancellation: cancellation)
+            try admission.revalidate(journal: directory, cloudAccess: plan.cloudAccess, cancellation: cancellation)
             hooks.afterAdmission?()
             try cancellation.check()
             for entry in plan.entries {
@@ -76,9 +76,21 @@ extension RecoverableFileOperations {
             journal = store
             try protection.historyOpened(store.anchor)
             if admission.qualification.production == nil { try store.upgradeForGroupedCopy() }
-            try admission.revalidate(journal: directory, cancellation: cancellation)
+            try admission.revalidate(journal: directory, cloudAccess: plan.cloudAccess, cancellation: cancellation)
+            let destination = try GroupedCopyFilesystemEvidence.checkedParent(admission.members[0].destination)
+            let storage = prefersPrivateTransferStorage && admission.qualification.production == nil
+                ? try ExternalCopyStorage.prepare(for: destination, journal: store, cloud: plan.cloudAccess) : nil
+            let groupParent = storage?.root ?? destination
+            func checkGroupParent() throws {
+                try plan.cloudAccess.requireDirectory(groupParent)
+                if let storage, let registration = storage.externalRegistration {
+                    try registration.requireRoot(groupParent, cloud: nil)
+                    try storage.validateRoot()
+                }
+            }
             let session = try store.beginGroupedEdit(members: admission.members,
-                groupSize: admission.qualification.groupSize, metadataPolicy: plan.metadataPolicy)
+                groupSize: admission.qualification.groupSize, metadataPolicy: plan.metadataPolicy,
+                privateStage: storage.map { .init(url: $0.root.url, identity: $0.root.identity) })
             edit = session
             try checkpoint(.manifestWillCommit); try save(); try checkpoint(.manifestCommitted)
             for start in stride(from: 0, to: admission.members.count, by: admission.qualification.groupSize) {
@@ -90,22 +102,24 @@ extension RecoverableFileOperations {
                     try cancellation.check()
                     try checkpoint(.groupWillDeclare, group: groupOrdinal)
                     try cancellation.check()
-                    let destination = try GroupedCopyFilesystemEvidence.checkedParent(admission.members[start].destination)
-                    let groupURL = destination.url.appendingPathComponent(".mac-explorer-group-" + session.id.uuidString + "-" + String(groupOrdinal), isDirectory: true)
+                    let groupURL = groupParent.url.appendingPathComponent(".mac-explorer-group-" + session.id.uuidString + "-" + String(groupOrdinal), isDirectory: true)
                     let ordinals = Array(start..<min(start + admission.qualification.groupSize, admission.members.count))
                     let memberURLs = ordinals.map { groupURL.appendingPathComponent("member-" + String($0), isDirectory: true) }
-                    try requireAbsent(groupURL.lastPathComponent, in: destination.fd)
+                    try checkGroupParent()
+                    try requireAbsent(groupURL.lastPathComponent, in: groupParent.fd)
                     try session.declareGroup(areaURL: groupURL, memberAreaURLs: memberURLs)
                     try save(); try checkpoint(.groupDeclared, group: groupOrdinal)
                     try cancellation.check(); try destination.validate()
-                    try protection.requireEntry(parent: destination, name: groupURL.lastPathComponent)
+                    try plan.cloudAccess.requireDirectory(destination)
+                    try checkGroupParent()
+                    if storage == nil { try protection.requireEntry(parent: groupParent, name: groupURL.lastPathComponent) }
                     groupCreationAttempted = true
-                    guard mkdirat(destination.fd, groupURL.lastPathComponent, 0o700) == 0 else { throw posixFailure() }
-                    let group = try DirectoryAnchor(groupURL, resolve: false)
+                    guard mkdirat(groupParent.fd, groupURL.lastPathComponent, 0o700) == 0 else { throw posixFailure() }
+                    let group = try groupParent.openDescendant(groupURL, requiringResident: true)
                     try session.recordGroupIdentity(group.identity, at: groupOrdinal)
                     try OperationJournal.writeExclusive(session.snapshot.groups[groupOrdinal].marker,
                         name: GroupedCopyGroup.markerName, anchor: group)
-                    try hooks.beforeSync?(groupURL); try syncDirectory(group); try syncDirectory(destination)
+                    try hooks.beforeSync?(groupURL); try syncDirectory(group); try syncDirectory(groupParent)
                     try checkpoint(.groupCreated, group: groupOrdinal)
                     for ordinal in ordinals {
                         activeMember = ordinal
@@ -114,10 +128,14 @@ extension RecoverableFileOperations {
                         try cancellation.check()
                         let member = admission.members[ordinal]
                         let source = try GroupedCopyFilesystemEvidence.checkedParent(member.source)
+                        let ordinarySource = OrdinaryCloudSource(root: member.source.url, access: plan.cloudAccess)
+                        try plan.cloudAccess.requireItem(in: source, name: member.source.name, matching: member.sourceTree.identity)
                         try GroupedCopyAdmission.requireResidentRegular(parent: source, name: member.source.name, expected: member.sourceTree.identity)
                         guard member.sourceTree.matches(try verifiedTree(parent: source.fd, name: member.source.name, cancellation: cancellation)) else { throw FileOperationFailure.sourceChanged }
+                        try checkGroupParent()
                         try validateGroupedArea(group, recorded: session.snapshot.groups[groupOrdinal], cancellation: cancellation)
                         let publicParent = try GroupedCopyFilesystemEvidence.checkedParent(member.destination)
+                        try plan.cloudAccess.requireDirectory(publicParent)
                         try protection.requireEntry(parent: source, name: member.source.name)
                         try protection.requireEntry(parent: publicParent, name: member.destination.name)
                         try requireAbsent(member.destination.name, in: publicParent.fd)
@@ -130,18 +148,20 @@ extension RecoverableFileOperations {
                             index: ordinal + 1, count: admission.members.count, bytes: member.sourceTree.identity.size, items: 1)
                         try copyVerifiedNode(sourceParent: source.fd, sourceName: member.source.name, destinationParent: area.fd,
                             destinationName: "payload", originalDevice: member.sourceTree.identity.device, cancellation: cancellation,
-                            faults: hooks.copyFaults, completed: { try receipts.completed($0, $1) }, securityReceipt: { try security.append($0) })
+                            faults: hooks.copyFaults, completed: { try receipts.completed($0, $1) }, securityReceipt: { try security.append($0) },
+                            ordinarySource: ordinarySource)
                         cancellation.progress?.begin(.verifying, source: member.source.url, destination: member.destination.url,
                             index: ordinal + 1, count: admission.members.count, bytes: member.sourceTree.identity.size * 2, items: 2)
                         let sourceComparison = CopyComparison(), payloadComparison = CopyComparison()
                         guard member.sourceTree.matches(try verifiedTree(parent: source.fd, name: member.source.name,
-                            cancellation: cancellation, copyComparison: sourceComparison)) else { throw FileOperationFailure.sourceChanged }
+                            cancellation: cancellation, copyComparison: sourceComparison, ordinarySource: ordinarySource))
+                        else { throw FileOperationFailure.sourceChanged }
                         let payload = try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation, copyComparison: payloadComparison)
                         try security.validate(source: sourceComparison, destination: payloadComparison, policy: plan.metadataPolicy)
                         let payloadURL = areaURL.appendingPathComponent("payload")
                         cancellation.progress?.begin(.syncing, source: member.source.url, destination: member.destination.url, items: 1)
                         try hooks.beforeSync?(payloadURL); try syncTree(payloadURL, cancellation: cancellation)
-                        try syncDirectory(area); try syncDirectory(group); try syncDirectory(destination)
+                        try syncDirectory(area); try syncDirectory(group); try syncDirectory(groupParent)
                         try hooks.beforeStagingProof?(session.id)
                         let proof = try receipts.proof(parent: area.fd, payload: payload, stepCount: 0, cancellation: cancellation)
                         guard payload.matches(try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation)),
@@ -172,16 +192,20 @@ extension RecoverableFileOperations {
                         try hooks.beforeExclusiveRename?(declaration.areaURL.appendingPathComponent("payload"), member.destination.url)
                         try cancellation.check()
                         try GroupedCopyAdmission.requireResidentRegular(parent: source, name: member.source.name, expected: member.sourceTree.identity)
-                        guard member.sourceTree.matches(try verifiedTree(parent: source.fd, name: member.source.name, cancellation: cancellation)),
+                        guard member.sourceTree.matches(try verifiedTree(parent: source.fd, name: member.source.name, cancellation: cancellation,
+                                  ordinarySource: .init(root: member.source.url, access: plan.cloudAccess))),
                               try NativeRenameEntry.observe(parent: source, name: member.source.name).nameBytes == member.source.nameBytes,
                               seal.proof.payload.matches(try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation)),
                               try GroupedCopyFilesystemEvidence.children(in: area, cancellation: cancellation, limit: 2) == ["payload"] else { throw FileOperationFailure.sourceChanged }
                         let pinned = try pinEntry(parent: area.fd, name: "payload", matching: seal.proof.payload.identity)
                         defer { Darwin.close(pinned) }
                         try source.validate(); try area.validate(); try target.validate()
+                        try plan.cloudAccess.requireItem(in: source, name: member.source.name, matching: member.sourceTree.identity)
+                        try plan.cloudAccess.requireDirectory(target)
                         try requireAbsent(member.destination.name, in: target.fd)
                         try protection.requireEntry(parent: source, name: member.source.name)
                         try protection.requireEntry(parent: target, name: member.destination.name)
+                        try checkGroupParent()
                         let segment = cancellation.segment()
                         try segment.beginMutation()
                         cancellation.progress?.begin(.publishing, source: member.source.url, destination: member.destination.url,
@@ -195,8 +219,10 @@ extension RecoverableFileOperations {
                         cancellation.progress?.begin(.syncing, source: member.source.url, destination: member.destination.url)
                         try hooks.beforeSync?(member.destination.url)
                         try syncDirectory(area); try syncDirectory(target)
+                        try checkGroupParent()
                         try area.validate(); try target.validate(); try validateGroupedArea(group, recorded: session.snapshot.groups[groupOrdinal], cancellation: draining)
-                        let outcome = try verifiedTree(parent: target.fd, name: member.destination.name, cancellation: draining)
+                        let outcome = try verifiedTree(parent: target.fd, name: member.destination.name, cancellation: draining,
+                            ordinarySource: .init(root: member.destination.url, access: plan.cloudAccess))
                         guard seal.proof.payload.matches(outcome), try EntrySnapshot(fd: pinned).sameObject(as: outcome.identity),
                               try NativeRenameEntry.observe(parent: target, name: member.destination.name).nameBytes == member.destination.nameBytes else { throw FileOperationFailure.recoveryUncertain }
                         try requireAbsent("payload", in: area.fd)

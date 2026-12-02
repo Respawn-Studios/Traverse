@@ -56,7 +56,7 @@ struct StorageOtherExplanationView: View {
             GeometryReader { geometry in
                 Capsule().fill(.quaternary)
                     .overlay(alignment: .leading) {
-                        Capsule().fill(Color.accentColor.opacity(0.7))
+                        Capsule().fill(InterfaceAccent.color.opacity(0.7))
                             .frame(width: geometry.size.width * fraction(row))
                     }
             }.frame(height: 3).accessibilityHidden(true)

@@ -180,7 +180,7 @@ def admitted_build(env: dict[str, str]) -> Path | None:
                 'TRAVERSE_PRIVATE_UPDATER', 'MAC_EXPLORER_DIRECT_ACCESS_QUALIFICATION'}
     target = Path(env.get('TARGET_BUILD_DIR', '/'))
     if bundle != identifier(tag) or env.get('CONFIGURATION') != 'Release' \
-            or target != case / 'Products/Release' or target.resolve() != target \
+            or target != signed_local_qa.STAGING_PRODUCT or target.resolve() != target \
             or env.get('CONTENTS_FOLDER_PATH') != 'Mac Explorer.app/Contents' \
             or env.get('ARCHS') != 'arm64' or env.get('ONLY_ACTIVE_ARCH') != 'YES' \
             or env.get('TRAVERSE_BUILD_ARCH') != 'arm64' \
@@ -249,15 +249,14 @@ def execution_controller_inputs() -> dict[str, str]:
 
     The broad Python set includes transitive and deferred imports in the live
     host/inspector path. Ordinary App and Package source may continue changing;
-    the six LocalStorage files compiled into the probe remain pinned.
+    the LocalStorage sources compiled into the probe remain pinned.
     """
     paths = {path for path in (REPO / 'tools').rglob('*.py')
              if all(not part.startswith('.') for part in path.relative_to(REPO / 'tools').parts)
              and not path.name.startswith('test_')}
     paths.add(REPO / 'tools/DrivePreparationProbe.swift')
-    paths.update(REPO / 'Packages/ExplorerKit/Sources/LocalStorage' / name for name in (
-        'VolumeLifecycle.swift', 'VolumeRemovalProtection.swift', 'MountedVolumeScope.swift',
-        'NativeDeviceScope.swift', 'DriveTopology.swift', 'VolumeInspection.swift'))
+    from verify_drive_lifecycle import DRIVE_PREPARATION_SOURCES
+    paths.update(REPO / 'Packages/ExplorerKit/Sources/LocalStorage' / name for name in DRIVE_PREPARATION_SOURCES)
     return {str(path.relative_to(REPO)): digest(path) for path in sorted(paths)}
 
 

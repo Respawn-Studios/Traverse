@@ -64,6 +64,11 @@
 	<key>NSRemovableVolumesUsageDescription</key>
 	<string>Browse and manage removable storage you choose.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to the SMB and SFTP servers you choose on your local network. Traverse does not scan for nearby devices automatically.</string>
+	<string>Find advertised SMB and SFTP servers when you choose Find Nearby Servers, and connect to servers you choose.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_smb._tcp</string>
+		<string>_sftp-ssh._tcp</string>
+	</array>
 </dict>
 </plist>

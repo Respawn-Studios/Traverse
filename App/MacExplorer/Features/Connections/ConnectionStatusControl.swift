@@ -5,6 +5,14 @@ enum ConnectionIndicatorPhase: Int {
     case disconnected = 1, connecting = 2, connected = 3
     case attention = 4
     var activeBars: Int { self == .attention ? 2 : rawValue }
+    var tone: InterfaceStatusTone {
+        switch self {
+        case .connecting: .progress
+        case .connected: .success
+        case .attention: .warning
+        case .disconnected: .error
+        }
+    }
     var title: String {
         switch self {
         case .disconnected: "Disconnected"
@@ -30,6 +38,7 @@ enum ConnectionIndicatorPhase: Int {
     private var detail = ""
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
     private var reconnect: (() -> Void)?
+    var contextAction: (() -> Void)?
     init(reconnect: @escaping () -> Void) {
         self.reconnect = reconnect
         super.init(frame: .zero)
@@ -45,38 +54,45 @@ enum ConnectionIndicatorPhase: Int {
     override var intrinsicContentSize: NSSize { .init(width: 33 * interfaceScale, height: 24 * interfaceScale) }
     func configure(_ next: ConnectionIndicatorPhase?, detail: String, motion: BrowserMotionPreferences) {
         let changed = phase != next
+        let scaleChanged = interfaceScale != InterfaceMetrics.scale
         self.motion = motion; phase = next; isHidden = next == nil
-        if interfaceScale != InterfaceMetrics.scale {
+        if scaleChanged {
             interfaceScale = InterfaceMetrics.scale; invalidateIntrinsicContentSize(); needsLayout = true
             dismissDetails()
         }
-        self.detail = detail
-        detailLabel.font = InterfaceMetrics.font(12)
-        detailLabel.textColor = .labelColor
-        detailLabel.attributedStringValue = formattedDetails(detail)
-        if let content = popover?.contentViewController { content.preferredContentSize = content.view.fittingSize }
         // Native tooltip delay is intentionally avoided: the owned, non-key
         // popover appears promptly without changing global tooltip preferences.
-        toolTip = nil
-        setAccessibilityValue(next?.title)
-        setAccessibilityHelp(detail)
-        if next == nil { dismissDetails() }
-        CATransaction.begin()
-        CATransaction.setDisableActions(!changed || !animates)
-        CATransaction.setAnimationDuration(0.18 * motion.mode.durationScale)
-        let color: NSColor = switch next {
-        case .connected: .systemGreen
-        case .connecting, .attention: .systemYellow
-        case .disconnected: .systemRed
-        case nil: .secondaryLabelColor
+        if self.detail != detail || scaleChanged {
+            self.detail = detail
+            detailLabel.attributedStringValue = formattedDetails(detail)
+            if let content = popover?.contentViewController { content.preferredContentSize = content.view.fittingSize }
+            setAccessibilityHelp(detail)
         }
-        for (index, bar) in bars.enumerated() {
-            bar.backgroundColor = color.cgColor
-            bar.opacity = index < (next?.activeBars ?? 0) ? 1 : 0.18
-            if !animates { bar.removeAllAnimations(); bar.transform = CATransform3DIdentity }
+        setAccessibilityValue(next?.title)
+        if next == nil { dismissDetails() }
+        updateBarAppearance(animated: changed)
+        arrangeBars(animated: changed)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBarAppearance(animated: false)
+    }
+
+    private func updateBarAppearance(animated: Bool) {
+        let allowsMotion = animates
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated || !allowsMotion)
+        CATransaction.setAnimationDuration(0.18 * motion.mode.durationScale)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let color = (phase?.tone.nativeColor ?? .secondaryLabelColor).cgColor
+            for (index, bar) in bars.enumerated() {
+                bar.backgroundColor = color
+                bar.opacity = index < (phase?.activeBars ?? 0) ? 1 : 0.18
+                if !allowsMotion { bar.removeAllAnimations(); bar.transform = CATransform3DIdentity }
+            }
         }
         CATransaction.commit()
-        arrangeBars(animated: changed)
     }
     override func layout() { super.layout(); arrangeBars(animated: false) }
     private var animates: Bool {
@@ -209,12 +225,14 @@ enum ConnectionIndicatorPhase: Int {
                 bar.add(animation, forKey: "connection-click")
             }
         }
-        if phase == .disconnected { reconnect?() }
+        if let contextAction { contextAction() }
+        else if phase == .disconnected { reconnect?() }
     }
     #if DEBUG
     var displayedDetailsForVerification: String { detail }
     var phaseForVerification: ConnectionIndicatorPhase? { phase }
     var detailsVisibleForVerification: Bool { popover?.isShown == true }
     var detailsWindowForVerification: NSWindow? { popover?.contentViewController?.view.window }
+    var barFillForVerification: CGColor? { bars.first?.backgroundColor }
     #endif
 }

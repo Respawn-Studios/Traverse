@@ -118,13 +118,20 @@ extension NameIndexDatabase {
 private enum NameExportFile {
     static func write(_ data: Data, records: Int, to url: URL, cancellation: RememberedNameCancellation,
                       probe: NameExportProbe?) -> NameExportOutcome {
+        (try? DatalessFilePolicy.withoutMaterialization {
+            writeLocally(data, records: records, to: url, cancellation: cancellation, probe: probe)
+        }) ?? .notCreated(.unsupportedDestination)
+    }
+
+    private static func writeLocally(_ data: Data, records: Int, to url: URL,
+                                     cancellation: RememberedNameCancellation, probe: NameExportProbe?) -> NameExportOutcome {
         var created = false
         do {
             try probe?(.admitted)
             guard url.isFileURL, url.path == url.standardizedFileURL.path, !url.path.utf8.contains(0),
                   !url.lastPathComponent.isEmpty, url.path != "/", url.lastPathComponent.utf8.count <= 255,
-                  !AutomaticMetadataPolicy.excludes(url),
-                  !url.pathComponents.contains(where: { ["CloudStorage", "Mobile Documents", "FileProvider", ".Trash", ".Trashes"].contains($0)
+                  !AutomaticMetadataPolicy.excludes(url), !KnownCloudLocation.contains(url),
+                  !url.pathComponents.contains(where: { [".Trash", ".Trashes"].contains($0)
                       || $0.hasSuffix(".icloud") || $0.lowercased().hasPrefix(".mac-explorer-recovery-") }) else {
                 throw NameExportFailure.invalidDestination
             }
@@ -136,10 +143,11 @@ private enum NameExportFile {
             guard fstatfs(parent, &fs) == 0, fs.f_flags & UInt32(MNT_LOCAL) != 0 else { throw NameExportFailure.unsupportedDestination }
             let type = withUnsafeBytes(of: fs.f_fstypename) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
             guard type == "apfs" else { throw NameExportFailure.unsupportedDestination }
-            let metadata = try parentURL.resourceValues(forKeys: [.isUbiquitousItemKey])
-            guard metadata.isUbiquitousItem != true else { throw NameExportFailure.unsupportedDestination }
             try probe?(.beforeCreate)
             try checkCancellation(cancellation)
+            try verifyParent(parentURL, parentID)
+            let metadata = try URL(fileURLWithPath: parentURL.path, isDirectory: true).resourceValues(forKeys: [.isUbiquitousItemKey])
+            guard metadata.isUbiquitousItem != true else { throw NameExportFailure.unsupportedDestination }
             try verifyParent(parentURL, parentID)
             let fd = openat(parent, url.lastPathComponent, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
             guard fd >= 0 else { throw failure(errno) }; created = true
@@ -178,6 +186,7 @@ private enum NameExportFile {
         var info = stat()
         guard fstat(fd, &info) == 0 else { throw NameExportFailure.destinationChanged }
         guard info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG), info.st_uid == geteuid(),
+              info.st_flags & UInt32(SF_DATALESS) == 0,
               directory || info.st_nlink == 1 && info.st_mode & 0o777 == 0o600 else { throw NameExportFailure.invalidDestination }
         if !directory {
             errno = 0

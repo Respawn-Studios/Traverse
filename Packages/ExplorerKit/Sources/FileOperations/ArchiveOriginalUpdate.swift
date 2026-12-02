@@ -17,6 +17,7 @@ public final class ArchiveUpdatePlan: @unchecked Sendable {
     internal let rootMetadata: ArchiveOriginalRootMetadata
     internal let producer: any ArchiveFileProducer
     internal let authoredFormat: AuthoredArchiveFormat
+    internal let ordinaryArchiveAccess: OrdinaryCloudAccess
     internal let engine: UUID
     private let lock = NSLock()
     private var consumed = false
@@ -24,7 +25,7 @@ public final class ArchiveUpdatePlan: @unchecked Sendable {
     internal init(sources: [URL], original: URL, identities: [EntrySnapshot],
                   sourceParents: [URL: EntrySnapshot], parentIdentity: EntrySnapshot,
                   rootMetadata: ArchiveOriginalRootMetadata, producer: any ArchiveFileProducer,
-                  engine: UUID, authoredFormat: AuthoredArchiveFormat) {
+                  engine: UUID, authoredFormat: AuthoredArchiveFormat, ordinaryArchiveAccess: OrdinaryCloudAccess) {
         self.sources = sources; destination = original
         directorySources = zip(sources, identities).compactMap { $0.1.isDirectory ? $0.0 : nil }
         files = producer.preview.files; folders = producer.preview.folders
@@ -33,6 +34,7 @@ public final class ArchiveUpdatePlan: @unchecked Sendable {
         self.parentIdentity = parentIdentity; sourcesIdentity = identities
         self.sourceParents = sourceParents; self.rootMetadata = rootMetadata
         self.producer = producer; self.engine = engine; self.authoredFormat = authoredFormat
+        self.ordinaryArchiveAccess = ordinaryArchiveAccess
     }
     internal func consume(by candidate: UUID) -> Bool {
         lock.withLock {
@@ -135,12 +137,17 @@ internal struct ArchiveOriginalRootMetadata: Equatable, Sendable {
 }
 
 extension RecoverableFileOperations {
+    internal var admittedNativeArchiveUpdateVersions: Set<Int> {
+        ArchiveUpdateProfile.admittedNativeVersions(allowing: nativeArchiveUpdateEnabled(for:))
+    }
+
     internal func nativeArchiveUpdateEnabled(for format: AuthoredArchiveFormat) -> Bool {
         switch format {
         case .zip: authoredZIPOriginalUpdateNativePolicy == .qualifiedNativeStage
         case .strictPortableTAR: authoredTAROriginalUpdatePolicy == .developmentNativeStage
         case .strictPortableTARGzip: authoredTARGzipOriginalUpdatePolicy == .developmentNativeStage
         case .strictPortableTARBzip2: authoredTARBzip2OriginalUpdatePolicy == .developmentNativeStage
+        case .strictPortableTARXZ: authoredTARXZOriginalUpdatePolicy == .developmentNativeStage
         }
     }
 
@@ -156,8 +163,8 @@ extension RecoverableFileOperations {
         authoredFormat: AuthoredArchiveFormat = .zip,
         makeProducer: @escaping @Sendable (@Sendable () throws -> Void) throws -> any ArchiveFileProducer
     ) async throws -> ArchiveUpdatePlan {
-        try await worker(archiveAction: .forward) { cancellation in
-            try self.requireArchiveFixturePaths(sources + [original])
+        let ordinary = OrdinaryCloudAccess(chosenCloudRoots: selection.archiveWriteCloudRoots)
+        return try await worker(archiveAction: .forward, preventingMaterialization: true) { cancellation in
             if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
             guard !sources.isEmpty, sources.count <= 512, sources.first == original,
                   sources.count == selection.urls.count, sources.count == selection.identities.count,
@@ -169,7 +176,10 @@ extension RecoverableFileOperations {
                 }
             }
             try validateName(original.lastPathComponent)
+            for source in sources { try ordinary.requirePath(source) }
+            try self.requireArchiveFixturePaths(sources + [original])
             let target = try DirectoryAnchor(original.deletingLastPathComponent())
+            try ordinary.requireDirectory(target)
             guard try NativeRenameVolume.qualified(in: target) != nil,
                   target.url.path.utf8.count + max(original.lastPathComponent.utf8.count + 2, 74) < PATH_MAX else {
                 throw FileOperationFailure.unsupported
@@ -186,11 +196,12 @@ extension RecoverableFileOperations {
             for source in observed {
                 try cancellation.check()
                 let parentURL = source.url.deletingLastPathComponent()
-                if sourceParents[parentURL] == nil {
-                    let parent = try DirectoryAnchor(parentURL, resolve: false)
-                    sourceParents[parentURL] = parent.identity
-                    try parent.validate()
+                let parent = try DirectoryAnchor(parentURL, resolve: false)
+                if let previous = sourceParents[parentURL], !parent.identity.sameObject(as: previous) {
+                    throw FileOperationFailure.sourceChanged
                 }
+                try ordinary.requireItem(in: parent, name: source.url.lastPathComponent, matching: source.snapshot)
+                sourceParents[parentURL] = parent.identity
                 try protection.requireEntry(source.url)
                 if source.snapshot.isDirectory,
                    original.path == source.url.path || original.path.hasPrefix(source.url.path + "/") {
@@ -221,7 +232,7 @@ extension RecoverableFileOperations {
             let plan = ArchiveUpdatePlan(sources: observed.map(\.url), original: original,
                 identities: observed.map(\.snapshot), sourceParents: sourceParents,
                 parentIdentity: target.identity, rootMetadata: metadata, producer: producer,
-                engine: self.continuationSession, authoredFormat: authoredFormat)
+                engine: self.continuationSession, authoredFormat: authoredFormat, ordinaryArchiveAccess: ordinary)
             try self.validateArchiveOriginalUpdate(plan, cancellation: cancellation)
             return plan
         }
@@ -232,7 +243,7 @@ extension RecoverableFileOperations {
         let reporter = OperationProgressReporter(callback: progress)
         let result: RecoverableOperationResult
         do {
-            result = try await worker(progress: reporter, archiveAction: .forward) { cancellation in
+            result = try await worker(progress: reporter, archiveAction: .forward, preventingMaterialization: true) { cancellation in
                 if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
                 guard plan.consume(by: self.continuationSession) else { throw FileOperationFailure.invalidRequest }
                 defer { plan.producer.finished() }
@@ -266,10 +277,18 @@ extension RecoverableFileOperations {
     internal func validateArchiveOriginalUpdate(_ plan: ArchiveUpdatePlan,
                                                 cancellation: OperationCancellation) throws {
         try cancellation.check()
+        let ordinary = plan.ordinaryArchiveAccess
+        for source in plan.sources { try ordinary.requirePath(source) }
         try requireArchiveFixturePaths(plan.sources + [plan.destination])
         if plan.authoredFormat != .zip {
             guard nativeArchiveUpdateEnabled(for: plan.authoredFormat),
-                  (plan.producer as? any NativeAuthoredArchiveFileProducer)?.authoredArchiveFormat == plan.authoredFormat else {
+                  let producer = plan.producer as? any NativeAuthoredArchiveFileProducer,
+                  producer.authoredArchiveFormat == plan.authoredFormat else {
+                throw FileOperationFailure.unsupported
+            }
+            if plan.authoredFormat == .strictPortableTARXZ,
+               producer.hasMarkedSource || plan.rootMetadata.quarantine != nil,
+               !nativeAuthoredUpdatePublicMarkPolicy.allows(plan.authoredFormat) {
                 throw FileOperationFailure.unsupported
             }
         }
@@ -281,6 +300,7 @@ extension RecoverableFileOperations {
               Set(plan.sourceParents.keys) == Set(plan.sources.map { $0.deletingLastPathComponent() }) else {
             throw FileOperationFailure.destinationChanged
         }
+        try ordinary.requireDirectory(target)
         let protection = try HistoryProtection(directory, cancellation: cancellation,
                                                protecting: protectedLocations)
         var parents: [URL: DirectoryAnchor] = [:]
@@ -291,10 +311,10 @@ extension RecoverableFileOperations {
         }
         for (source, expected) in zip(plan.sources, plan.sourcesIdentity) {
             try cancellation.check()
-            guard let parent = parents[source.deletingLastPathComponent()],
-                  try EntrySnapshot(parent: parent.fd, name: source.lastPathComponent) == expected else {
+            guard let parent = parents[source.deletingLastPathComponent()] else {
                 throw FileOperationFailure.sourceChanged
             }
+            try ordinary.requireItem(in: parent, name: source.lastPathComponent, matching: expected)
             try protection.requireEntry(source)
         }
         try plan.rootMetadata.requireMatch(plan.destination)
@@ -314,10 +334,12 @@ extension RecoverableFileOperations {
                   try NativeRenameVolume.qualified(in: target) != nil else {
                 throw FileOperationFailure.destinationChanged
             }
+            let ordinary = plan.ordinaryArchiveAccess
+            try ordinary.requireItem(in: target, name: plan.destination.lastPathComponent, matching: plan.sourcesIdentity[0])
             let protection = try HistoryProtection(directory, cancellation: cancellation,
                                                    protecting: protectedLocations)
             for source in plan.sources { try protection.requireEntry(source) }
-            let originalTree = try verifiedTree(plan.destination, cancellation: cancellation)
+            let originalTree = try verifiedTree(plan.destination, cancellation: cancellation, ordinaryCloudAccess: ordinary)
             guard originalTree.identity == plan.sourcesIdentity[0] else {
                 throw FileOperationFailure.sourceChanged
             }
@@ -349,7 +371,12 @@ extension RecoverableFileOperations {
                 throw FileOperationFailure.unsupported
             }
             let protocolKind: OperationCatalogProtocol
-            if nativeOriginalUpdate { protocolKind = ArchiveUpdateProfile.currentNativeProtocol(for: plan.authoredFormat) }
+            if nativeOriginalUpdate {
+                guard let native = ArchiveUpdateProfile.currentNativeProtocol(for: plan.authoredFormat) else {
+                    throw FileOperationFailure.unsupported
+                }
+                protocolKind = native
+            }
             else {
                 guard plan.authoredFormat == .zip else { throw FileOperationFailure.unsupported }
                 protocolKind = strictClone ? .archiveStrictCloneV6 : .archiveUpdateV5
@@ -358,7 +385,14 @@ extension RecoverableFileOperations {
             for source in plan.sources { try record.appendLocation(source) }
             try journal.save(record)
             failureStage = "archive-update-staging"
-            let area = try recoveryArea(in: target, record: record, journal: journal)
+            let privateStage: PrivateTransferStorage?
+            if nativeOriginalUpdate, prefersPrivateTransferStorage, archiveFixtureRoot == nil,
+               let storage = PrivateTransferStorage.prepare(for: target, journal: journal, cloud: ordinary),
+               storage.root.url.path.utf8.count + 76 < PATH_MAX {
+                privateStage = storage
+            } else { privateStage = nil }
+            let area = try recoveryArea(in: privateStage?.root ?? target, record: record, journal: journal,
+                ordinaryCloudAccess: privateStage == nil ? nil : ordinary, privateProduction: privateStage != nil)
             let exactClone: (descriptor: Int32, metadata: ArchiveOriginalRootMetadata,
                              identity: EntrySnapshot)?
             if strictClone {
@@ -391,7 +425,7 @@ extension RecoverableFileOperations {
             if authoredZIPMetadataPolicy == .nativeStageQualification || nativeOriginalUpdate {
                 authoredZIP = plan.producer as? any NativeAuthoredArchiveFileProducer
             } else { authoredZIP = nil }
-            if nativeOriginalUpdate, nativeAuthoredUpdatePublicMarkPolicy == .sourceQualification,
+            if nativeOriginalUpdate, nativeAuthoredUpdatePublicMarkPolicy.allows(plan.authoredFormat),
                authoredZIP?.hasMarkedSource == true {
                 try prepareNativeAuthoredPublicStageMark(fd, parent: area, name: "payload")
             }
@@ -503,15 +537,16 @@ extension RecoverableFileOperations {
                     descriptor: fd, parent: area, name: "payload", identity: pinned)
             }
             try validateArchiveOriginalUpdate(plan, cancellation: cancellation)
-            guard originalTree.matches(try verifiedTree(plan.destination, cancellation: cancellation)),
+            guard originalTree.matches(try verifiedTree(plan.destination, cancellation: cancellation, ordinaryCloudAccess: ordinary)),
                   staged.matches(try verifiedTree(payload, cancellation: cancellation)) else {
                 throw FileOperationFailure.sourceChanged
             }
             failureStage = "archive-update-publication"
             let segment = cancellation.segment()
             try renameStep(plan.destination, area.url.appendingPathComponent("displaced"),
-                expectedTree: originalTree, record: record, journal: journal,
-                cancellation: segment, protection: protection)
+                expectedTree: originalTree, expectedSourceParent: target.identity, expectedDestinationParent: area.identity,
+                record: record, journal: journal, cancellation: segment, protection: protection, ordinaryCloudAccess: ordinary,
+                privateTransferRename: privateStage.map { .init(storage: $0, entry: .archiveOriginal) })
             if let displacedZIP {
                 // renameStep proved this old object and its contents unchanged
                 // apart from its bounded native root security transition, and
@@ -555,8 +590,9 @@ extension RecoverableFileOperations {
                     area.url.appendingPathComponent("displaced"))
             }
             try renameStep(payload, plan.destination, expectedTree: staged,
-                expectedQuarantines: expectedQuarantines,
-                record: record, journal: journal, cancellation: segment, protection: protection)
+                expectedQuarantines: expectedQuarantines, expectedSourceParent: area.identity, expectedDestinationParent: target.identity,
+                record: record, journal: journal, cancellation: segment, protection: protection, ordinaryCloudAccess: ordinary,
+                privateTransferRename: privateStage.map { .init(storage: $0, entry: .archiveReplacement) })
             if let producedSecurity {
                 do {
                     try producedSecurity.requirePublished(parent: target.fd,
@@ -595,25 +631,49 @@ extension RecoverableFileOperations {
                 }
             }
             failureStage = "archive-update-completion"
+            if privateStage != nil {
+                try PrivateTransferStorage.validateRecordedProductionArea(record.snapshot,
+                    journalDirectory: directory, protecting: protectedLocations)
+            }
             record.setState("committed"); try journal.save(record)
             try hooks.archiveProduction.stage?(.committed, plan.destination)
             return .init(result: .init(items: [.init(source: nil, destination: plan.destination,
                 status: .succeeded, recoveryURLs: [])], cancellationRequested: cancellation.isCancelled),
                 recordID: record.id)
         } catch {
+            var settled = false
             if let store, let active {
-                active.setState("needsReview"); active.setFailureStage(failureStage)
-                try? store.save(active)
+                if active.steps.isEmpty, active.areas.first?.privateProductionRoot != nil,
+                   operationStatus(error) != .failed(.recoveryUncertain) {
+                    do {
+                        try withoutMaterialization {
+                            try PrivateTransferStorage.validateRecordedProductionArea(active.snapshot,
+                                journalDirectory: directory, protecting: protectedLocations)
+                        }
+                        // The first durable rename intent has never been written.
+                        // Keep this private preparation as history without an inverse.
+                        active.setState("committed")
+                        active.setFailureStage(JournalRecord.archivePreparationStoppedStage)
+                        try store.save(active)
+                        settled = true
+                    } catch {
+                        // An unverified or unacknowledged record still needs review.
+                    }
+                }
+                if !settled {
+                    active.setState("needsReview"); active.setFailureStage(failureStage)
+                    try? store.save(active)
+                }
             }
             return archiveUpdateFailure(error, plan: plan, record: active?.snapshot,
-                                        cancelled: cancellation.isCancelled)
+                                        cancelled: cancellation.isCancelled, settled: settled)
         }
     }
 
     private func archiveUpdateFailure(_ error: Error, plan: ArchiveUpdatePlan,
-        record: JournalRecord?, cancelled: Bool? = nil) -> RecoverableOperationResult {
+        record: JournalRecord?, cancelled: Bool? = nil, settled: Bool = false) -> RecoverableOperationResult {
         .init(result: .init(items: [.init(source: nil, destination: plan.destination,
-            status: operationStatus(error), recoveryURLs: record?.locations ?? [])],
+            status: operationStatus(error), recoveryURLs: settled ? [] : record?.locations ?? [])],
             cancellationRequested: cancelled ?? (error is CancellationError)), recordID: record?.id)
     }
 }

@@ -19,35 +19,52 @@ import LocalStorage
     private struct ColdTAR: Codable, Sendable {
         let gzip: Bool
         var bzip2: Bool? = nil
+        var xz: Bool? = nil
         let creation, firstSave: UUID
         let createdDigest, savedDigest, firstInputDigest, secondInputDigest: Data
+        var inputMarks: [ArchiveCreationMarkState]? = nil
     }
     private static func hash(_ url: URL) async throws -> Data {
         try await Task.detached { Data(SHA256.hash(data: try Data(contentsOf: url))) }.value
     }
+    private static func marks(_ urls: [URL]) async throws -> [ArchiveCreationMarkState] {
+        try await Task.detached { try urls.map(ArchiveCreationMarkState.observe) }.value
+    }
     static func coldTAR(root: URL) async throws -> [String] {
         let gzip = ProcessInfo.processInfo.arguments.contains("--gzip-tar-editor")
         let bzip2 = ProcessInfo.processInfo.arguments.contains("--bzip2-tar-editor")
+        let xz = ProcessInfo.processInfo.arguments.contains("--xz-tar-editor")
+        let marked = ProcessInfo.processInfo.arguments.contains("--marked-archive-editor")
         let packet = try await Task.detached {
             try JSONDecoder().decode(ColdTAR.self, from: Data(contentsOf: root.appendingPathComponent("evidence/tar-editor-cold-pending.json")))
         }.value
-        try need(packet.gzip == gzip && (packet.bzip2 ?? false) == bzip2 && !(gzip && bzip2) && packet.creation != packet.firstSave, "tar-cold-exact-profile")
+        try need(packet.gzip == gzip && (packet.bzip2 ?? false) == bzip2 && (packet.xz ?? false) == xz
+            && (packet.inputMarks != nil) == marked
+            && [gzip, bzip2, xz].filter { $0 }.count <= 1 && packet.creation != packet.firstSave, "tar-cold-exact-profile")
         let parent = root.appendingPathComponent("source/Generated Documents")
-        let source = parent.appendingPathComponent("Editor Archive." + (bzip2 ? "tbz" : gzip ? "tar.gz" : "tar"))
+        let source = parent.appendingPathComponent("Editor Archive." + (xz ? "txz" : bzip2 ? "tbz" : gzip ? "tar.gz" : "tar"))
         let engine = ApplicationOperationCoordinator.shared.engine(at: root.appendingPathComponent("state/history"))
         try await ApplicationOperationCoordinator.shared.prepareOperationState(for: engine)
         try need(try await hash(source) == packet.savedDigest, "tar-cold-current-bytes")
+        if marked { try need(try await marks([source]).allSatisfy(\.publiclyMarked), "tar-cold-current-protection") }
+        let history = try await engine.inspectExistingHistory()
+        try need(history.records.contains { $0.id == packet.firstSave && $0.canUndo }, "tar-cold-first-save-missing-undo")
         let restored = await engine.undo(recordID: packet.firstSave)
         let restoredDigest = try await hash(source)
         try need(restored.result.disposition == .succeeded && restoredDigest == packet.createdDigest,
             "tar-cold-first-save-undo")
+        if marked { try need(try await marks([source]).allSatisfy(\.publiclyMarked), "tar-cold-restored-protection") }
         let removed = await engine.undo(recordID: packet.creation)
         let exists = await Task.detached { FileManager().fileExists(atPath: source.path) }.value
         try need(removed.result.disposition == .succeeded && !exists, "tar-cold-create-undo")
-        let firstDigest = try await hash(parent.appendingPathComponent("Generated.json"))
-        let secondDigest = try await hash(parent.appendingPathComponent("Other.json"))
+        let inputs = [parent.appendingPathComponent("Generated.json"), parent.appendingPathComponent("Other.json")]
+        let firstDigest = try await hash(inputs[0])
+        let secondDigest = try await hash(inputs[1])
         try need(firstDigest == packet.firstInputDigest && secondDigest == packet.secondInputDigest, "tar-cold-original-inputs")
-        return ["A separate native app process uses the ordinary Development engine to Undo the first text Save to exact earlier archive bytes, then Undo archive creation; generated inputs stay unchanged"]
+        if let originalMarks = packet.inputMarks {
+            try need(try await marks(inputs) == originalMarks, "tar-cold-original-input-protection")
+        }
+        return ["A separate native app process Undoes the first text Save to exact earlier archive bytes, then Undoes archive creation with its generated inputs intact"]
     }
     private static func sheetButton(_ title: String, in window: NSWindow?) -> NSButton? {
         window?.attachedSheet?.contentView.flatMap { views($0).compactMap { $0 as? NSButton }.first { $0.title == title } }
@@ -69,6 +86,35 @@ import LocalStorage
         view.insertText(text, replacementRange: .init(location: 0, length: view.string.utf16.count))
         view.breakUndoCoalescing()
     }
+    private static func undoInVisibleTAR(_ browser: BrowserViewController, record: UUID, source: URL, member: String,
+                                         before: Int, after: Int) async throws {
+        guard let window = browser.view.window, let archive = browser.currentArchive, archive.source == source else {
+            throw Failure(stage: "tar-editor-undo-browser")
+        }
+        let originalTab = browser.activeID
+        func shownSize() -> UInt64? {
+            guard browser.currentArchive === archive, archive.hasRenderedCurrentRowsForVerification else { return nil }
+            return archive.tarModelForVerification?.items.first { $0.path == member }?.logicalBytes
+        }
+        window.makeKeyAndOrderFront(nil)
+        browser.focusBrowserContent()
+        browser.inspectOperationRecovery()
+        try await wait("tar-editor-undo-newer-member-visible") {
+            window.isKeyWindow && shownSize() == UInt64(before)
+                && browser.recoveryRecords.first?.id == record && browser.canUndoFileOperation
+        }
+        let menu = BrowserMenus.menu(.file, target: browser)
+        guard let item = menu.item(withTitle: "Undo File Operation"), let action = item.action,
+              browser.validateMenuItem(item), NSApp.sendAction(action, to: browser, from: item) else {
+            throw Failure(stage: "tar-editor-undo-menu-command")
+        }
+        try await wait("tar-editor-undo-refreshes-existing-tab") {
+            browser.operationTask == nil && browser.lastRecoveryRecordID == record
+                && browser.lastOperationResult?.disposition == .succeeded
+                && browser.activeID == originalTab && shownSize() == UInt64(after)
+        }
+    }
+
     static func prepareTARIfNeeded(_ source: URL, browser: BrowserViewController) async throws {
         guard TARBrowserModel.isCompressed(source) else { return }
         try await wait("tar-editor-preparation-page") {
@@ -229,7 +275,7 @@ import LocalStorage
         } else if let model = archive.zipModelForVerification {
             rowReady = model.visibleItems.contains { $0.name == "Created.json" && $0.logicalBytes == 0 } && model.selection.count == 1
         } else { rowReady = false }
-        try need(doc.opened.contents.text.isEmpty && rowReady, "archive-new-file-fresh-row-and-empty-text")
+        try need(doc.opened?.contents.text.isEmpty == true && rowReady, "archive-new-file-fresh-row-and-empty-text")
         edit("{\"created\":true}\n", in: doc); doc.window.saveButton.performClick(nil)
         try await wait("zip-new-file-editor-save") { !doc.isBusy && !doc.isDirty && doc.latestRecordID != nil }
         guard let saved = doc.latestRecordID else { throw Failure(stage: "zip-new-file-save-record") }
@@ -247,7 +293,7 @@ import LocalStorage
         try await wait("zip-new-file-return-browser") { !browser.isLoading && browser.rowsByURL[source] != nil }
         return "File → Create File inside the ordinary archive cancels without change, creates a fresh empty member, selects its live row and opens the native editor automatically; Save, cold Save Undo and creation Undo restore the exact original archive"
     }
-    private static func extractFile(source: URL, member: URL, expected: String,
+    private static func extractFile(source: URL, member: URL, expected: Data,
                                     browser: BrowserViewController, root: URL) async throws -> String {
         let before = try await Task.detached { (try Data(contentsOf: source), try Data(contentsOf: member)) }.value
         browser.setFileSelection([source]); browser.fileSelectionDidChange(); browser.focusBrowserContent()
@@ -278,7 +324,7 @@ import LocalStorage
         try await wait("zip-direct-extract-publication") { !review.isRunning && review.outcome != nil }
         try need(review.outcome?.result.disposition == .succeeded, "zip-direct-extract-result: " + review.notice)
         let received = try await Task.detached { try Data(contentsOf: destination) }.value
-        try need(received == Data(expected.utf8), "zip-direct-extract-exact-body")
+        try need(received == expected, "zip-direct-extract-exact-body")
         review.openFolder()
         try await wait("zip-direct-extract-reveal") { !browser.isLoading && browser.rowsByURL[destination] != nil }
         try need(browser.selectedURLs == [destination], "zip-direct-extract-reveal-selected-file")
@@ -375,8 +421,11 @@ import LocalStorage
         let tar = ProcessInfo.processInfo.arguments.contains("--tar-editor")
         let gzip = ProcessInfo.processInfo.arguments.contains("--gzip-tar-editor")
         let bzip2 = ProcessInfo.processInfo.arguments.contains("--bzip2-tar-editor")
-        let format = bzip2 ? "TAR.bz2" : gzip ? "TAR.gz" : tar ? "TAR" : "ZIP", suffix = bzip2 ? "tbz" : gzip ? "tar.gz" : tar ? "tar" : "zip"
-        if gzip || bzip2 { ApplicationCompressedArchives.shared.cacheDirectoryForVerification = root.appendingPathComponent("cache") }
+        let xz = ProcessInfo.processInfo.arguments.contains("--xz-tar-editor")
+        let marked = tar && ProcessInfo.processInfo.arguments.contains("--marked-archive-editor")
+        let format = xz ? "TAR.xz" : bzip2 ? "TAR.bz2" : gzip ? "TAR.gz" : tar ? "TAR" : "ZIP"
+        let suffix = xz ? "txz" : bzip2 ? "tbz" : gzip ? "tar.gz" : tar ? "tar" : "zip"
+        if gzip || bzip2 || xz { ApplicationCompressedArchives.shared.cacheDirectoryForVerification = root.appendingPathComponent("cache") }
         let settings = browser.settings, previous = browser.settings.editorPreferences
         let previousMotion = settings.motion
         defer { settings.updateEditorPreferences(previous); settings.motion = previousMotion }
@@ -386,7 +435,7 @@ import LocalStorage
         do {
             let coordinator = ApplicationOperationCoordinator.shared
             try await coordinator.prepareOperationState(for: engine)
-            if tar, ProcessInfo.processInfo.arguments.contains("--marked-archive-editor") {
+            if marked {
                 try await Task.detached {
                     for url in sources {
                         var values = URLResourceValues()
@@ -397,15 +446,19 @@ import LocalStorage
                     }
                 }.value
             }
+            let inputMarks = marked ? try await marks(sources) : nil
+            if let inputMarks { try need(inputMarks.allSatisfy(\.publiclyMarked), "tar-editor-marked-inputs") }
             let observed = try await engine.observeSelection(sources)
             let plan: ArchiveCreationPlan
             if tar { plan = try await engine.prepareTARCreation(sources: sources, parent: parent,
-                name: "Editor Archive." + suffix, compression: bzip2 ? .bzip2Balanced : gzip ? .gzipBalanced : .none, observing: observed) }
+                name: "Editor Archive." + suffix, compression: xz ? .xz : bzip2 ? .bzip2Balanced : gzip ? .gzipBalanced : .none,
+                observing: observed) }
             else { plan = try await engine.prepareZIPCreation(sources: sources, parent: parent, name: "Editor Archive.zip", observing: observed) }
             let created = await engine.performArchiveCreation(plan)
             try need(created.result.disposition == .succeeded,
                 "archive-editor-generated-create: \(created.result.disposition), \(created.result.items.map(\.status))")
             let source = parent.appendingPathComponent("Editor Archive." + suffix)
+            if marked { try need(try await marks([source]).allSatisfy(\.publiclyMarked), "tar-editor-created-protection") }
             let originalBytes = try await Task.detached { try Data(contentsOf: source) }.value
             var native = previous; try native.setTarget(.traverse, forExtension: "json")
             settings.updateEditorPreferences(native)
@@ -437,17 +490,38 @@ import LocalStorage
             try await wait("archive-editor-open-owner") { editors.archiveDocumentForVerification(source: source, path: itemPath) != nil }
             guard let doc = editors.archiveDocumentForVerification(source: source, path: itemPath) else { throw Failure(stage: "archive-editor-native-window-missing") }
             document = doc
+            if xz {
+                try need(doc.opened?.allowsOriginalUpdate == true && !doc.window.saveAsButton.isHidden
+                    && doc.window.saveAsButton.title == "Save TAR.xz Copy…"
+                    && browser.currentArchive?.isReadOnly == false, "tar-xz-original-and-copy-controls")
+            }
+            let originalText = try unwrap(doc.opened?.contents.text, "archive-editor-opened-text")
             let first = "{\"generated\":\"first archive edit\"}\n", second = "{\"generated\":\"second archive edit\"}\n"
-            edit(first, in: doc); doc.window.saveButton.performClick(nil)
+            let firstEncoded = first.replacingOccurrences(of: "\n", with: "\r\n")
+            let secondEncoded = second.replacingOccurrences(of: "\n", with: "\r\n")
+            let bom = doc.opened?.contents.format.bom == true ? Data([0xef, 0xbb, 0xbf]) : Data()
+            edit(first, in: doc)
+            try await wait("archive-editor-unsaved-status") { doc.isDirty && doc.window.navigationStatus == "Edited · " + format }
+            doc.window.surface.textView.undoManager?.undo()
+            try await wait("archive-editor-undo-clears-unsaved-status") {
+                !doc.isDirty && doc.window.navigationStatus == "Ready · " + format
+                    && doc.window.surface.textView.string == originalText
+            }
+            edit(first, in: doc)
+            doc.window.surface.chooseLineEnding(.crlf)
+            doc.window.saveButton.performClick(nil)
             try await wait("archive-editor-first-save") { !doc.isBusy && !doc.isDirty && doc.latestRecordID != nil }
-            try need(doc.opened.contents.text == first && !doc.needsReview, "archive-editor-first-save-not-rebound")
+            try need(doc.opened?.contents.text == first && doc.opened?.contents.encoded == bom + Data(firstEncoded.utf8)
+                && !doc.needsReview, "archive-editor-first-save-not-rebound")
             let firstRecord = try unwrap(doc.latestRecordID, "archive-editor-first-record")
             let firstBytes = try await Task.detached { try Data(contentsOf: source) }.value
+            if marked { try need(try await marks([source]).allSatisfy(\.publiclyMarked), "tar-editor-first-save-protection") }
             edit(second, in: doc); doc.window.saveButton.performClick(nil)
-            try await wait("archive-editor-second-save") { !doc.isBusy && !doc.isDirty && doc.opened.contents.text == second }
+            try await wait("archive-editor-second-save") { !doc.isBusy && !doc.isDirty && doc.opened?.contents.text == second }
+            try need(doc.opened?.contents.encoded == bom + Data(secondEncoded.utf8), "archive-editor-next-save-line-endings")
             guard let secondRecord = doc.latestRecordID else { throw Failure(stage: "archive-editor-second-record-missing") }
-            // A cold journal owner restores the earlier ZIP. The visible editor
-            // still has its newer binding and must refuse to overwrite it.
+            // The visible editor retains its newer binding across the inverse.
+            // Its next Save must still refuse a changed archive.
             let nativeZIPUpdate = ProcessInfo.processInfo.arguments.contains("--native-original-update")
             let cold = RecoverableFileOperations(journalDirectory: root.appendingPathComponent("state/history"),
                 protecting: [root.appendingPathComponent("state")],
@@ -455,12 +529,20 @@ import LocalStorage
                 authoredZIPOriginalUpdateNativePolicy: nativeZIPUpdate ? .qualifiedNativeStage : .held,
                 authoredTAROriginalUpdatePolicy: tar ? .developmentNativeStage : .held,
                 authoredTARGzipOriginalUpdatePolicy: gzip ? .developmentNativeStage : .held,
-                authoredTARBzip2OriginalUpdatePolicy: bzip2 ? .developmentNativeStage : .held)
+                authoredTARBzip2OriginalUpdatePolicy: bzip2 ? .developmentNativeStage : .held,
+                authoredTARXZOriginalUpdatePolicy: xz ? .developmentNativeStage : .held)
             await browser.recoveryInspectionTask?.value
-            let restored = await cold.undo(recordID: secondRecord)
+            if xz {
+                try await undoInVisibleTAR(browser, record: secondRecord, source: source, member: itemPath,
+                    before: bom.count + secondEncoded.utf8.count, after: bom.count + firstEncoded.utf8.count)
+            } else {
+                let restored = await cold.undo(recordID: secondRecord)
+                try need(restored.result.disposition == .succeeded,
+                    "archive-editor-cold-undo: \(restored.result.disposition), \(restored.result.items.map(\.status))")
+            }
             let afterUndo = try await Task.detached { try Data(contentsOf: source) }.value
-            try need(restored.result.disposition == .succeeded && afterUndo == firstBytes,
-                "archive-editor-cold-undo-not-exact: \(restored.result.disposition), \(restored.result.items.map(\.status)), bytesEqual=\(afterUndo == firstBytes)")
+            try need(afterUndo == firstBytes, "archive-editor-save-undo-bytes-changed")
+            doc.show()
             let refused = "{\"generated\":\"keep this unsaved draft\"}\n"
             edit(refused, in: doc); doc.window.saveButton.performClick(nil)
             try await wait("archive-editor-conflict-drain") { !doc.isBusy }
@@ -476,10 +558,11 @@ import LocalStorage
                 "archive-copy-prompt-shows-wrong-format")
             try await confirm("Save Copy", in: doc.window.window)
             let copy = parent.appendingPathComponent("Editor Archive-edited." + suffix)
-            try await wait("archive-editor-copy-follow") { !doc.isBusy && !doc.isDirty && doc.opened.archiveURL == copy }
+            try await wait("archive-editor-copy-follow") { !doc.isBusy && !doc.isDirty && doc.opened?.archiveURL == copy }
             guard let copyRecord = doc.latestRecordID else { throw Failure(stage: "archive-editor-copy-record-missing") }
             let afterCopy = try await Task.detached { try Data(contentsOf: source) }.value
-            try need(afterCopy == firstBytes && doc.opened.contents.text == first, "archive-editor-copy-changed-original")
+            try need(afterCopy == firstBytes && doc.opened?.contents.text == first, "archive-editor-copy-changed-original")
+            if marked { try need(try await marks([source, copy]).allSatisfy(\.publiclyMarked), "tar-editor-copy-protection") }
             if CGPreflightScreenCaptureAccess(), !ProcessInfo.processInfo.arguments.contains("--offscreen"), let window = doc.window.window {
                 try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/editor-" + suffix + ".png"))
             }
@@ -505,6 +588,7 @@ import LocalStorage
             let firstClosed = await firstQuit.value, secondClosed = await secondQuit.value
             try need(firstClosed && secondClosed, "archive-editor-chosen-save-quit-did-not-join")
             try await wait("archive-editor-owner-release") { doc.isClosed && editors.documentCount == 0 }
+            try need(doc.opened == nil, "archive-editor-closed-document-releases-selection")
             guard let closingSave = doc.latestRecordID, closingSave != copyRecord else {
                 throw Failure(stage: "archive-editor-close-save-record-missing")
             }
@@ -523,16 +607,25 @@ import LocalStorage
             try await wait("archive-editor-return-local-listing") {
                 browser.location.directoryURL == parent && !browser.isLoading && browser.rowsByURL[sources[0]] != nil
             }
-            var checks = ["Ordinary \(format) row Open uses the common native editor, Save twice rebinds the exact member, and cold archive Undo restores its prior bytes",
+            var checks = ["Ordinary \(format) row Open uses the common native editor. Save twice retains changed CRLF bytes, and archive Undo restores the exact prior archive.",
                 "Changed \(format) Save refuses without touching the archive or draft; explicit Reload, archive Copy-follow, dirty Close Cancel, chosen Save/joined Quit and exact inverses complete through existing owners with Full closing motion enabled",
                 "A drained feature's accepted close acknowledges native willClose exactly once inside performClose without a deferred fade or implicit AppKit animation"]
             if tar {
-                checks.append("\(format) shares native editor preferences, Save/Reload, metadata-preserving copy, and independent v\(bzip2 ? 20 : gzip ? 19 : 18) original-update/cold Undo admission")
+                checks.append("\(format) shares native editor preferences, Save/Reload, metadata-preserving copy, and independent v\(xz ? 21 : bzip2 ? 20 : gzip ? 19 : 18) original-update/cold Undo admission")
                 checks.append(try await createFile(source: source, browser: browser, cold: cold, root: root, tar: true))
                 checks += try await TARMemberVerification.check(source: source, browser: browser, cold: cold, root: root)
-                let packet = ColdTAR(gzip: gzip, bzip2: bzip2, creation: try unwrap(created.recordID, "tar-cold-create-record"), firstSave: firstRecord,
+                if gzip || bzip2 || xz {
+                    await ArchiveTabCatalogPool.shared.closeAndDrain()
+                    await ApplicationArchiveExtraction.shared.closeAndDrain()
+                    await ApplicationArchiveCreation.shared.closeAndDrain()
+                    try need(await ApplicationCompressedArchives.shared.closeAndDrain(), "tar-editor-shutdown-prepared-copies")
+                    withExtendedLifetime(doc) {}
+                    checks.append("After the closed editor and archive reviews join, the ordinary shutdown owner retires every prepared compressed archive")
+                }
+                let packet = ColdTAR(gzip: gzip, bzip2: bzip2, xz: xz,
+                    creation: try unwrap(created.recordID, "tar-cold-create-record"), firstSave: firstRecord,
                     createdDigest: Data(SHA256.hash(data: originalBytes)), savedDigest: Data(SHA256.hash(data: firstBytes)),
-                    firstInputDigest: try await hash(sources[0]), secondInputDigest: try await hash(sources[1]))
+                    firstInputDigest: try await hash(sources[0]), secondInputDigest: try await hash(sources[1]), inputMarks: inputMarks)
                 try await Task.detached {
                     try JSONEncoder().encode(packet).write(to: root.appendingPathComponent("evidence/tar-editor-cold-pending.json"), options: .withoutOverwriting)
                 }.value
@@ -541,7 +634,8 @@ import LocalStorage
                     checkpoint: zipRecoveryCheckpoint)
             } else {
                 checks.append(try await createFile(source: source, browser: browser, cold: cold, root: root))
-                checks.append(try await extractFile(source: source, member: sources[0], expected: first, browser: browser, root: root))
+                checks.append(try await extractFile(source: source, member: sources[0],
+                    expected: bom + Data(firstEncoded.utf8), browser: browser, root: root))
             }
             return checks
         } catch {
@@ -556,6 +650,7 @@ import LocalStorage
             throw error
         }
     }
+
     private static func unwrap<T>(_ value: T?, _ stage: String) throws -> T {
         guard let value else { throw Failure(stage: stage) }; return value
     }

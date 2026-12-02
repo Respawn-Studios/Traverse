@@ -67,16 +67,9 @@ extension RecoverableFileOperations {
     }
 }
 
-/// Thread policy must surround synchronous work, never an async suspension.
 package func withoutMaterialization<T>(_ action: () throws -> T) throws -> T {
-    let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-    guard previous >= 0 else { throw FileOperationFailure.unsupported }
-    defer { _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous) }
-    guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
-                        IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0,
-          getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-            == IOPOL_MATERIALIZE_DATALESS_FILES_OFF else { throw FileOperationFailure.unsupported }
-    return try action()
+    do { return try DatalessFilePolicy.withoutMaterialization(action) }
+    catch is DatalessFilePolicy.Unavailable { throw FileOperationFailure.unsupported }
 }
 
 /// All mutable native guards are confined to the creating engine's serial

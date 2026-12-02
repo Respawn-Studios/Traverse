@@ -71,21 +71,18 @@ struct DriveStatusView: View {
 }
 
 struct DriveControlsView: View {
-    @Environment(\.colorScheme) private var inheritedColorScheme
-    @State private var diskUtilityNotice = ""
     @ObservedObject var drives: ApplicationVolumeCoordinator
     @ObservedObject var settings: BrowserSettings
     var inspectQueue: () -> Void
     var embedded = false
     var inspectVolume: ((ManagedVolume) -> Void)? = nil
     var mediaIDs: Set<UInt64>? = nil
-    var manualUtilityAllowed = true
     private var displayedVolumes: [ManagedVolume] {
         drives.volumes.filter { volume in mediaIDs.map { ids in volume.mediaID.map(ids.contains) == true } ?? true }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Drives").interfaceFont(.headline)
+            if !embedded { Text("Drives").interfaceFont(.headline) }
             if !drives.protectionIssue.isEmpty {
                 Label(drives.protectionIssue, systemImage: "exclamationmark.shield").interfaceFont(.callout).fixedSize(horizontal: false, vertical: true)
             }
@@ -169,24 +166,6 @@ struct DriveControlsView: View {
                             } else { Text("System or unsupported volume").interfaceFont(.caption).foregroundStyle(.secondary) }
                         }
                     }
-                    if embedded {
-                        GroupBox("Format or partition") {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Use Disk Utility to format a volume or change partitions. Select and review the intended storage there; these changes can erase data.")
-                                    .interfaceFont(.caption).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                Button("Open Disk Utility…") {
-                                    diskUtilityNotice = DriveDiskUtilityHandoff.open()
-                                        ? "Disk Utility opened separately. Traverse did not select a device or request a format or partition change."
-                                        : "Disk Utility could not be opened."
-                                }.disabled(drives.isBusy || !manualUtilityAllowed)
-                                if !diskUtilityNotice.isEmpty {
-                                    Text(diskUtilityNotice).interfaceFont(.caption)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(minHeight: embedded ? 200 : nil, maxHeight: embedded ? .infinity : min(300, max(90, CGFloat(displayedVolumes.count) * 95)))
             if !drives.savedProtections.isEmpty {
@@ -213,7 +192,7 @@ struct DriveControlsView: View {
             Text("Normal macOS requests only. A busy drive stays connected. Eject requests are not restored after quitting.")
                 .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(16).frame(width: embedded ? nil : 400)
-            .environment(\.colorScheme, settings.appearance == .system ? inheritedColorScheme : settings.appearance == .dark ? .dark : .light)
+            .interfaceAppearance(settings.appearance)
     }
     private func action(_ title: String, _ volume: ManagedVolume, _ action: VolumeAction) -> some View {
         Button(title) { drives.request(volume, action: action, policy: settings.ejectNewWorkPolicy) }
@@ -269,9 +248,13 @@ extension BrowserViewController {
             item.target = self; item.representedObject = DriveMenuCommand(volume: volume, action: .eject)
             menu.addItem(item)
         }
-        if !menu.items.isEmpty { menu.addItem(.separator()) }
-        let inspect = NSMenuItem(title: "Drives…", action: #selector(showDriveControls(_:)), keyEquivalent: "")
-        inspect.target = self; menu.addItem(inspect)
+        if DriveManagementFeature.ordinaryEnabled, !isReadOnlyFileSession {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            let inspect = NSMenuItem(title: "Open in Drives…", action: #selector(showContextVolume(_:)), keyEquivalent: "")
+            inspect.target = self
+            inspect.representedObject = DriveDetailsMenuTarget(volume: volume)
+            menu.addItem(inspect)
+        }
         return menu
     }
     @objc private func requestContextDriveAction(_ sender: NSMenuItem) {
@@ -283,6 +266,11 @@ extension BrowserViewController {
         guard let target = sender.representedObject as? DriveDetailsMenuTarget else { return }
         if isControlledVerification { ApplicationDriveDetails.shared.show(target.volume, settings: settings, offscreen: true) }
         else { openDrives(.health, volume: target.volume) }
+    }
+    @objc private func showContextVolume(_ sender: NSMenuItem) {
+        guard !isBrowserSuspended, !isReadOnlyFileSession, let target = sender.representedObject as? DriveDetailsMenuTarget,
+              operationCoordinator.drives.volumes.contains(target.volume) else { return }
+        openDrives(.volumes, volume: target.volume)
     }
     func isSidebarEjectHidden(for volume: ManagedVolume) -> Bool {
         !operationCoordinator.drives.permitsRemoval(volume, action: .eject) || settings.hiddenEjectSessions.contains(volume.id)
@@ -375,6 +363,7 @@ extension BrowserViewController {
             add("Reveal in Finder", #selector(revealContextLocation(_:)))
             add(isPinned(url) ? "Unpin Folder" : "Pin Folder", #selector(toggleContextLocationPin(_:)), enabled: pinsController.canEdit)
             add("Properties…", #selector(propertiesContextLocation(_:)))
+            if canAnalyzeContextLocation(url) { add("Analyze Storage…", #selector(analyzeContextLocation(_:))) }
             if let actions = driveMenu(for: url) {
                 menu.addItem(.separator())
                 let item = NSMenuItem(title: "Drive", action: nil, keyEquivalent: "")
@@ -393,16 +382,25 @@ extension BrowserViewController {
               !isBrowserSuspended, isActiveCommandPane, view.window?.attachedSheet == nil else { return nil }
         return command.location
     }
+    private func canAnalyzeContextLocation(_ url: URL) -> Bool {
+        !isReadOnlyFileSession && !AutomaticMetadataPolicy.excludes(url) && !ordinaryOperationRequiresFinder([url])
+    }
+    @objc private func analyzeContextLocation(_ sender: NSMenuItem) {
+        guard let url = contextLocation(sender)?.directoryURL, canAnalyzeContextLocation(url) else { return }
+        ApplicationStorageAnalysis.shared.show(from: self, root: url)
+    }
     @objc private func toggleContextLocationPin(_ sender: NSMenuItem) {
         guard let url = contextLocation(sender)?.directoryURL else { return }
         toggleFolderPin(url)
     }
     @objc private func openContextLocation(_ sender: NSMenuItem) {
         guard let location = contextLocation(sender) else { return }
+        if let url = location.directoryURL, openSyncedDriveBreadcrumb(url) { return }
         navigate(to: location)
     }
     @objc private func openContextLocationInTab(_ sender: NSMenuItem) {
         guard let location = contextLocation(sender), canOpenBrowserTab else { return }
+        if let url = location.directoryURL, openSyncedDriveBreadcrumb(url, inNewTab: true) { return }
         saveViewState()
         let tab = BrowserTab(location: location)
         tabs.append(tab); activeID = tab.id; loadLocation()

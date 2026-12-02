@@ -551,13 +551,19 @@ extension ApplicationPrivateNames {
             for task in tasks { await task.value }
         }
     }
-    func prepareNameImport(_ file: URL, retaining access: (any Sendable)? = nil) async throws -> PreparedNameImport {
-        try await ApplicationDiagnostics.shared.perform(.importNames) { try await self.performPrepareNameImport(file, retaining: access) }
+    func prepareNameImport(_ file: URL) async throws -> PreparedNameImport {
+        try await ApplicationDiagnostics.shared.perform(.importNames) { try await self.performPrepareNameImport(file) }
     }
-    private func performPrepareNameImport(_ file: URL, retaining access: (any Sendable)?) async throws -> PreparedNameImport {
+    private func performPrepareNameImport(_ file: URL) async throws -> PreparedNameImport {
         guard !isSaving, !shuttingDown, let directory else { throw NameStoreFailure.busy }
+        guard file.isFileURL, !KnownCloudLocation.contains(file) else { throw NameImportFailure.unsupportedFile }
         cancelNameImport(); let token = importGeneration
         await drainNameImports()
+        guard importGeneration == token, !isSaving, !shuttingDown else { throw NameImportFailure.stalePreview }
+        let access: FolderAccessLease
+        do { access = try await FolderAccessLease.acquireWithoutMaterializing(file) }
+        catch is CancellationError { throw NameImportFailure.cancelled }
+        catch { throw NameImportFailure.inaccessibleFile }
         guard importGeneration == token, !isSaving, !shuttingDown else { throw NameImportFailure.stalePreview }
         let existing = try await writer()
         guard importGeneration == token, !isSaving, !shuttingDown else { throw NameImportFailure.stalePreview }
@@ -601,19 +607,28 @@ extension ApplicationPrivateNames {
         await session.close(); return result
     }
     func chooseNameImport(in window: NSWindow) {
-        guard enablesImport, !isSaving, !importInProgress, !shuttingDown else { return }
+        guard enablesImport, !isSaving, !importInProgress, !shuttingDown, window.attachedSheet == nil else { return }
         let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false; panel.allowedContentTypes = [.json]
+        panel.resolvesAliases = false
+        panel.canDownloadUbiquitousContents = false; panel.canResolveUbiquitousConflicts = false
         panel.message = "Choose a Traverse saved-name export. A preview follows; source files and exported paths will not be opened."
         panel.prompt = "Preview Import"
+        let token = importGeneration
         importInProgress = true
         Task {
             defer { importInProgress = false }
-            guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url, !shuttingDown else { return }
+            guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url, window.isVisible,
+                  importGeneration == token, !shuttingDown else { return }
             do {
-                let preview = try await prepareNameImport(url, retaining: FolderAccessLease(url: url, backend: SystemFolderAccessBackend()))
-                guard window.isVisible, !shuttingDown else { cancelNameImport(); return }
-                guard await reviewNameImport(preview, in: window), !shuttingDown else { cancelNameImport(); return }
+                let preview = try await prepareNameImport(url)
+                guard window.isVisible, window.attachedSheet == nil, !shuttingDown else { cancelNameImport(); return }
+                let reviewing = importGeneration
+                guard await reviewNameImport(preview, in: window), window.isVisible,
+                      importGeneration == reviewing, !shuttingDown else {
+                    if importGeneration == reviewing { cancelNameImport() }
+                    return
+                }
                 _ = await applyNameImport(preview)
             } catch { status = Self.importMessage(error); cancelNameImport() }
         }

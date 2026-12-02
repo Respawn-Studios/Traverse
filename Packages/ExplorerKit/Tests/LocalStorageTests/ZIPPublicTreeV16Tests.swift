@@ -116,6 +116,58 @@ final class ZIPPublicTreeV16Tests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path))
     }
 
+    func testFinishSavingRechecksEveryMarkedDescendantOfPrivateZIPStage() async throws {
+        for removesMark in [false, true] {
+            let f = try PublicTreeZIPFixture()
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let state = f.root.appendingPathComponent("Private", isDirectory: true)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let journal = state.appendingPathComponent("history", isDirectory: true)
+            func engine(_ hooks: RecoveryHooks = .init()) -> RecoverableFileOperations {
+                .init(journalDirectory: journal, hooks: hooks, protecting: [state], prefersPrivateTransferStorage: true,
+                    zipTreePublicExtractionPolicy: .sourceQualification)
+            }
+            let warm = engine(.init(beforeExclusiveRename: { _, _ in throw FileOperationFailure.ioFailure }))
+            let plan = try await f.plan(warm)
+            let interrupted = await warm.performArchiveExtraction(plan)
+            let id = try XCTUnwrap(interrupted.recordID)
+            XCTAssertNotEqual(interrupted.result.disposition, .succeeded)
+            let cold = engine(.init(beforeExclusiveRename: { stage, _ in
+                if removesMark, removexattr(stage.appendingPathComponent("Folder/Report.txt").path, "com.apple.quarantine", 0) != 0 {
+                    throw FileOperationFailure.ioFailure
+                }
+            }))
+            let row = try await cold.inspectExistingHistory().records.first { $0.id == id }
+            let request = try XCTUnwrap(row?.locationCheck)
+            let found = try await cold.checkRecoveryLocations(request)
+            let saved = try XCTUnwrap(OperationJournal(journal).inspectRecord(id))
+            let staged = try XCTUnwrap(saved.steps.first?.source)
+            let child = "Folder/Report.txt"
+            let bytes = try Data(contentsOf: staged.appendingPathComponent(child))
+            XCTAssertEqual(found.verification, .finishSaving)
+            XCTAssertTrue(found.from.isRecoveryStorage)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path))
+            if removesMark {
+                do {
+                    try await cold.finishStagedRecoveryOutput(request, excluding: [])
+                    XCTFail("A changed descendant was published")
+                } catch {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path))
+                    XCTAssertEqual(try Data(contentsOf: staged.appendingPathComponent(child)), bytes)
+                    XCTAssertNil(try staged.appendingPathComponent(child).resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+                }
+            } else {
+                try await cold.finishStagedRecoveryOutput(request, excluding: [])
+                let result = plan.destination.appendingPathComponent(child)
+                XCTAssertEqual(try Data(contentsOf: result), bytes)
+                XCTAssertNotNil(try result.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+                let undo = await engine().undo(recordID: id)
+                XCTAssertEqual(undo.result.disposition, .succeeded)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.path))
+            }
+        }
+    }
+
     func testMarkedZIPTreeColdUndoRefusesLostDescendantMarkWithoutRemovingOutput() async throws {
         let f = try PublicTreeZIPFixture(), engine = f.engine(publicTree: true)
         let plan = try await f.plan(engine)

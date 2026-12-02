@@ -4,6 +4,14 @@ import FileOperations
 struct EditorGrantedDirectory: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     let url: URL
     let access: any Sendable
+    let chosenCloudRoots: [URL]
+
+    init(url: URL, access: any Sendable, chosenCloudRoots: [URL] = []) {
+        self.url = url
+        self.access = access
+        self.chosenCloudRoots = chosenCloudRoots
+    }
+
     var description: String { "<chosen editor recovery directory>" }
     var debugDescription: String { description }
 }
@@ -346,7 +354,7 @@ struct EditorGrantedDirectory: Sendable, CustomStringConvertible, CustomDebugStr
         guard compareButton.isEnabled, let review = selected, let attempt = selectedAttempt, let parent = window else { return }
         let isSave = attempt.direction == .forward
         let filename = review.targetURL.lastPathComponent
-        let language = TextSyntaxLanguage.inferred(extension: EditorOpeningSupport.key(forFilename: filename) ?? "")
+        let language = EditorOpeningSupport.syntax(forFilename: filename)
         let labels = EditorComparisonWindow.Labels(title: "Compare Saved Versions", source: filename,
             left: isSave ? "Before Save" : "Before Undo", right: isSave ? "Submitted Text" : "Restore Target",
             detail: "Read-only versions retained for the selected " + (isSave ? "Save." : "Undo."), refresh: "Refresh")
@@ -362,7 +370,7 @@ struct EditorGrantedDirectory: Sendable, CustomStringConvertible, CustomDebugStr
         let isSave = attempt.direction == .forward
         let before = isSave ? "Before Save" : "Before Undo"
         let submitted = isSave ? "Submitted Text" : "Restore Target"
-        let language = TextSyntaxLanguage.inferred(extension: EditorOpeningSupport.key(forFilename: path.name) ?? "")
+        let language = EditorOpeningSupport.syntax(forFilename: path.name)
         status.stringValue = "Reading local Git revisions…"
         worker = Task { [weak self] in
             guard let self else { return }
@@ -540,7 +548,7 @@ struct EditorGrantedDirectory: Sendable, CustomStringConvertible, CustomDebugStr
                 permit = try await self.actions.acquireMutation(); try Task.checkCancellation()
                 let suffix = UUID().uuidString.prefix(8)
                 let result = try await self.files.copyVersions(recordID: selected.recordID, attemptID: attempt.attemptID,
-                    directory: chosen.url, beforeName: "Before-\(suffix).txt", submittedName: "Submitted-\(suffix).txt")
+                    destination: chosen, beforeName: "Before-\(suffix).txt", submittedName: "Submitted-\(suffix).txt")
                 self.resultsAffinityID = selected.recordID
                 self.status.stringValue = result.status == .succeeded
                     ? "Both versions were copied into the chosen folder. The original Save outcome is unchanged."
@@ -550,6 +558,8 @@ struct EditorGrantedDirectory: Sendable, CustomStringConvertible, CustomDebugStr
                     let state = outcome.state == .verified ? "Confirmed copy" : outcome.state == .publicationUnconfirmed ? "Copy may exist · not confirmed" : "Not copied"
                     return name + ": " + state + "\n" + outcome.intendedURL.path
                 }.joined(separator: "\n")
+            } catch FileOperationFailure.cloudTextDestinationUnsupported {
+                self.status.stringValue = FileOperationFailure.cloudTextDestinationUnsupported.userMessage
             } catch { self.status.stringValue = "The versions could not be copied. Retained versions stay protected." }
         }; refreshControls()
     }
@@ -688,6 +698,7 @@ struct EditorGrantedDirectory: Sendable, CustomStringConvertible, CustomDebugStr
         case .upgradeRequired: "Enable saving for this history before starting a new section."
         case .nothingToCheckpoint: "There are no saved changes in this section yet."
         case .legacyHistoryRequiresReview: "This file has older saved versions that need review before another Save. You can review those versions or keep your current text with Save a Text Copy."
+        case .requiresLocalFile: "Starting a new Undo section requires a local file. Use Save As to keep your edits in a local folder."
         case .checkpointRequired, .metadataUnavailable: "The saved versions could not be checked. Refresh before trying again; your visible text is still here."
         }
     }

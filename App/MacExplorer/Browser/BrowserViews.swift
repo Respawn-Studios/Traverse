@@ -1,5 +1,6 @@
 import AppKit
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import LocalStorage
 import QuickLookUI
 
 @MainActor
@@ -45,9 +46,9 @@ func pin(_ child: NSView, inside parent: NSView, inset: CGFloat = 0, belowTitleb
 final class FileNameCellView: NSTableCellView {
     let cutMarker = NSImageView()
     var nameTrailing: NSLayoutConstraint?
-    private var gitLabel: NSTextField?
-    private var gitTrailing: NSLayoutConstraint?
-    private var nameToGit: NSLayoutConstraint?
+    private var badgeLabel: NSTextField?
+    private var badgeTrailing: NSLayoutConstraint?
+    private var nameToBadge: NSLayoutConstraint?
     #if DEBUG
     private(set) static var createdCells = 0
     private(set) static var createdCutMarkers = 0
@@ -78,16 +79,16 @@ final class FileNameCellView: NSTableCellView {
         updateTrailingAccessories()
     }
 
-    func showGitBadge(_ badge: GitStatusBadge?) {
-        guard let badge else {
-            if let gitLabel, !gitLabel.isHidden {
-                gitLabel.isHidden = true
-                nameToGit?.isActive = false
+    func showNameBadge(_ text: String?) {
+        guard let text else {
+            if let badgeLabel, !badgeLabel.isHidden {
+                badgeLabel.isHidden = true
+                nameToBadge?.isActive = false
                 nameTrailing?.isActive = true
             }
             return
         }
-        if gitLabel == nil, let textField {
+        if badgeLabel == nil, let textField {
             let note = label("", size: 10, color: .secondaryLabelColor)
             InterfaceMetrics.setFont(note, base: .monospacedSystemFont(ofSize: 10, weight: .semibold))
             note.translatesAutoresizingMaskIntoConstraints = false
@@ -96,20 +97,20 @@ final class FileNameCellView: NSTableCellView {
             addSubview(note)
             let trailing = note.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
             NSLayoutConstraint.activate([trailing, note.centerYAnchor.constraint(equalTo: centerYAnchor)])
-            gitLabel = note; gitTrailing = trailing
-            nameToGit = textField.trailingAnchor.constraint(equalTo: note.leadingAnchor, constant: -6)
+            badgeLabel = note; badgeTrailing = trailing
+            nameToBadge = textField.trailingAnchor.constraint(equalTo: note.leadingAnchor, constant: -6)
         }
-        gitLabel?.stringValue = badge.text
-        gitLabel?.isHidden = false
+        badgeLabel?.stringValue = text
+        badgeLabel?.isHidden = false
         nameTrailing?.isActive = false
-        nameToGit?.isActive = true
+        nameToBadge?.isActive = true
         updateTrailingAccessories()
     }
 
     private func updateTrailingAccessories() {
         let offset: CGFloat = cutMarker.isHidden ? -6 : -23
         nameTrailing?.constant = offset
-        gitTrailing?.constant = offset
+        badgeTrailing?.constant = offset
     }
 }
 
@@ -153,7 +154,7 @@ final class FileNameCellView: NSTableCellView {
         cell.imageView?.image = role.flatMap { FileOpeningSymbol.image(role: $0, appearance: opening) }
         cell.imageView?.contentTintColor = FileOpeningSymbol.tint(opening, directory: role == .directory)
         if let name = cell as? FileNameCellView {
-            name.showCutMarker(cut); name.showGitBadge(nil)
+            name.showCutMarker(cut); name.showNameBadge(nil)
         }
         cell.alphaValue = 1; cell.toolTip = opening.explanation; cell.setAccessibilityLabel(text)
         cell.setAccessibilityHelp(cut ? "Cut: ready to move when pasted in this connection." : opening.explanation)
@@ -329,6 +330,11 @@ class ActionButton: NSButton {
     @objc private func invoke(_ sender: Any?) { actionHandler?() }
 }
 
+@MainActor
+final class BrowserKeyboardButton: ActionButton {
+    override var acceptsFirstResponder: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+}
+
 /// Native path truncation and keyboard accessibility, with Explorer's familiar
 /// click-on-unused-address-space to edit. No URL/icon filesystem resolution.
 @MainActor
@@ -403,6 +409,88 @@ final class AddressSurfaceView: NSView {
     }
 }
 
+/// Retain the native search editor, clear button and scope menu on Glass.
+@MainActor
+final class BrowserToolbarSearchField: NSSearchField {
+    override class var cellClass: AnyClass? {
+        get { BrowserToolbarSearchCell.self }
+        set { super.cellClass = newValue }
+    }
+
+    private var solidChrome: (bordered: Bool, bezeled: Bool, background: Bool)?
+    var isGlassEnabled = false {
+        didSet {
+            guard oldValue != isGlassEnabled else { return }
+            if isGlassEnabled {
+                solidChrome = (isBordered, isBezeled, drawsBackground)
+                isBezeled = false; isBordered = false; drawsBackground = false
+            } else if let solidChrome {
+                isBordered = solidChrome.bordered; isBezeled = solidChrome.bezeled
+                drawsBackground = solidChrome.background
+                self.solidChrome = nil
+            }
+            needsDisplay = true
+        }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        if isGlassEnabled {
+            let capsule = glassCapsule()
+            NSColor.textBackgroundColor.withAlphaComponent(0.22).setFill()
+            capsule.fill()
+            NSColor.separatorColor.setStroke()
+            capsule.lineWidth = 1
+            capsule.stroke()
+        }
+        super.draw(dirtyRect)
+    }
+
+    override var focusRingMaskBounds: NSRect { isGlassEnabled ? bounds : super.focusRingMaskBounds }
+
+    override func drawFocusRingMask() {
+        if isGlassEnabled { glassCapsule().fill() }
+        else { super.drawFocusRingMask() }
+    }
+
+    private func glassCapsule() -> NSBezierPath {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let radius = max(0, rect.height / 2)
+        return NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+    }
+}
+
+@MainActor
+private final class BrowserToolbarSearchCell: NSSearchFieldCell {
+    override func searchTextRect(forBounds rect: NSRect) -> NSRect {
+        var result = super.searchTextRect(forBounds: rect)
+        var start = result.minX
+        var end = result.maxX
+        for button in [searchButtonRect(forBounds: rect), cancelButtonRect(forBounds: rect)] where !button.isEmpty {
+            if button.midX < rect.midX { start = max(start, button.maxX + 2) }
+            else { end = min(end, button.minX - 2) }
+        }
+        result.origin.x = start
+        result.size.width = max(0, end - start)
+        if let font {
+            let height = min(result.height, ceil(font.ascender - font.descender + font.leading))
+            result.origin.y += (result.height - height) / 2
+            result.size.height = height
+        }
+        return result
+    }
+
+    // Borderless AppKit fields otherwise place the editor over the whole
+    // control, including the search icon and the clear button.
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor: NSText, delegate: Any?, start: Int, length: Int) {
+        let frame = isBezeled || isBordered ? rect : searchTextRect(forBounds: rect)
+        super.select(withFrame: frame, in: controlView, editor: editor, delegate: delegate, start: start, length: length)
+    }
+
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor: NSText, delegate: Any?, event: NSEvent?) {
+        let frame = isBezeled || isBordered ? rect : searchTextRect(forBounds: rect)
+        super.edit(withFrame: frame, in: controlView, editor: editor, delegate: delegate, event: event)
+    }
+}
+
 /// Use native font line metrics for the same rectangle in display, editing and
 /// selection. The field's visual height can change without a baseline offset.
 @MainActor
@@ -449,6 +537,15 @@ final class BrowserAddressRow: NSView {
 
 @MainActor
 final class SidebarNode: NSObject {
+    enum Action: Equatable {
+        case openTrash
+        case openSavedGoogleDrive(GoogleDriveAccountVault.SavedShortcut)
+        case openSavedOneDrive(OneDriveSavedSignIn.SavedShortcut)
+        case openSavedDropbox(DropboxSavedConnection.SavedShortcut)
+        case openSavedWebDAV(WebDAVSavedConnections.SavedShortcut)
+        case openSavedSeafile(SeafileSavedConnection.SavedShortcut)
+        case openSavedS3(S3SavedConnection.SavedShortcut)
+    }
     let acceptsFolderPins: Bool
     let title: String
     let location: BrowserLocation?
@@ -458,6 +555,8 @@ final class SidebarNode: NSObject {
     let serverBookmark: WorkspaceConnectionBookmark?
     var detail: String?
     let remotePin: UUID?
+    let action: Action?
+    let syncedDrive: MacSyncedCloudDrive?
     var children: [SidebarNode]?
     var loading = false
     var task: Task<Void, Never>?
@@ -465,7 +564,7 @@ final class SidebarNode: NSObject {
     init(_ title: String, location: BrowserLocation? = nil, icon: String = "folder",
          group: Bool = false, acceptsFolderPins: Bool = false, children: [SidebarNode]? = nil,
          connectionTarget: BrowserConnectionIdentity? = nil, detail: String? = nil, remotePin: UUID? = nil,
-         serverBookmark: WorkspaceConnectionBookmark? = nil) {
+         serverBookmark: WorkspaceConnectionBookmark? = nil, action: Action? = nil, syncedDrive: MacSyncedCloudDrive? = nil) {
         self.title = title
         self.location = location
         self.icon = icon
@@ -473,6 +572,8 @@ final class SidebarNode: NSObject {
         self.connectionTarget = connectionTarget; self.detail = detail
         self.serverBookmark = serverBookmark
         self.remotePin = remotePin
+        self.action = action
+        self.syncedDrive = syncedDrive
         self.acceptsFolderPins = acceptsFolderPins
         self.children = children
     }
@@ -481,22 +582,27 @@ final class SidebarNode: NSObject {
 struct OrderedRows: Sendable {
     var entries: [FileEntry]
     var rowsByURL: [URL: Int]
+    var onlineOnlyCount = 0
 }
 
 actor RowOrdering {
-    func order(_ entries: [FileEntry], sort: DirectorySort, filter: String) throws -> OrderedRows {
+    func order(_ entries: [FileEntry], sort: DirectorySort, filter: String,
+               availability: BrowserTab.AvailabilityFilter = .all) throws -> OrderedRows {
         try Task.checkCancellation()
         let ordered = try orderedEntries(entries, sort: sort, filter: filter,
+                                         availability: availability,
                                          checkCancellation: { try Task.checkCancellation() })
         try Task.checkCancellation()
         var lookup: [URL: Int] = [:]
+        var onlineOnlyCount = 0
         lookup.reserveCapacity(ordered.count)
         for (index, entry) in ordered.enumerated() {
             if index % 256 == 0 { try Task.checkCancellation() }
             lookup[entry.url] = index
+            if entry.isDataless { onlineOnlyCount += 1 }
         }
         try Task.checkCancellation()
-        return OrderedRows(entries: ordered, rowsByURL: lookup)
+        return OrderedRows(entries: ordered, rowsByURL: lookup, onlineOnlyCount: onlineOnlyCount)
     }
 }
 

@@ -6671,3 +6671,241 @@
 @@ -211 +224 @@
 -        reader.snapshot=Some(snapshot);Ok(reader)
 +        reader.snapshot=Some(snapshot);Ok(Some(reader))
+--- qualified-before-share-capacity/src/client/b10_metadata.rs
++++ qualified-share-capacity/src/client/b10_metadata.rs
+@@ -30,6 +30,7 @@
+             let requested = u32::from_le_bytes(data[92..96].try_into().unwrap());
+             requested > 0 && requested <= QUERY_CAP
+         }
++        16 => crate::client::tree::permits_share_capacity_query(data),
+         _ => false, // No file-body READ/WRITE, IOCTL, locks or metadata mutation.
+     }
+ }
+--- qualified-before-share-capacity/src/client/connection.rs
++++ qualified-share-capacity/src/client/connection.rs
+@@ -2122,7 +2122,7 @@
+         let policy=self.b12_download_policy.lock().unwrap().clone();
+         let folder=self.b12_folder_policy.lock().unwrap().clone();
+         let upload=self.b12_upload_policy.lock().unwrap().clone();
+-        let allowed=upload.map_or_else(||folder.map_or_else(||policy.map_or_else(||[0,1,2,3,4,5,6,12,13,14].contains(&code),|p|p.allows_command(code)),|p|p.allows_command(code)),|p|p.allows_command(code));
++        let allowed=upload.map_or_else(||folder.map_or_else(||policy.map_or_else(||[0,1,2,3,4,5,6,12,13,14,16].contains(&code),|p|p.allows_command(code)),|p|p.allows_command(code)),|p|p.allows_command(code));
+         if code >= 19 || !allowed
+             || (!bytes.starts_with(b"\xfdSMB") && !self.permitted_plaintext(bytes)) {
+             return Err(Error::invalid_data("B10 submission command refused"));
+--- qualified-before-share-capacity/src/client/selected_download.rs
++++ qualified-share-capacity/src/client/selected_download.rs
+@@ -60,7 +60,7 @@
+     }
+     pub(crate) fn allows_command(&self,code:usize)->bool {
+         match &*self.state.lock().unwrap(){
+-            State::Idle=>[0,1,2,3,4,5,6,12,13,14].contains(&code),State::Poisoned=>false,
++            State::Idle=>[0,1,2,3,4,5,6,12,13,14,16].contains(&code),State::Poisoned=>false,
+             State::Active{expected,..}=>matches!(code,2|4|12|13)||match expected{
+                 Expected::Opening(_)=>code==5,Expected::Query(..)=>code==16,Expected::Read(..)=>code==8,Expected::Close=>code==6,Expected::Held=>false,
+             },
+--- qualified-before-share-capacity/src/client/tree.rs
++++ qualified-share-capacity/src/client/tree.rs
+@@ -300,6 +300,72 @@
+     pub sectors_per_unit: u32,
+ }
+ 
++/// Caller-visible capacity reported by the authenticated share's root volume.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ShareCapacity {
++    /// Total bytes the server reports for this caller.
++    pub total_bytes: u64,
++    /// Free bytes currently available to this caller.
++    pub available_bytes: u64,
++}
++
++impl ShareCapacity {
++    const CLASS: u8 = 3;
++    const SIZE: u32 = 24;
++
++    fn from_size_information(raw: &[u8]) -> Option<Self> {
++        let raw: &[u8; 24] = raw.try_into().ok()?;
++        let total = i64::from_le_bytes(raw[0..8].try_into().ok()?);
++        let available = i64::from_le_bytes(raw[8..16].try_into().ok()?);
++        let sectors = u32::from_le_bytes(raw[16..20].try_into().ok()?);
++        let sector_bytes = u32::from_le_bytes(raw[20..24].try_into().ok()?);
++        if total <= 0 || available < 0 || available > total || sectors == 0 || sector_bytes == 0 {
++            return None;
++        }
++        let unit = u64::from(sectors) * u64::from(sector_bytes);
++        Some(Self {
++            total_bytes: (total as u64).checked_mul(unit)?,
++            available_bytes: (available as u64).checked_mul(unit)?,
++        })
++    }
++}
++
++/// The only standalone QUERY_INFO admitted by the idle metadata profile.
++#[doc(hidden)]
++pub fn permits_share_capacity_query(frame: &[u8]) -> bool {
++    if frame.len() != 104 {
++        return false;
++    }
++    let (header, body) = frame.split_at(64);
++    header.starts_with(b"\xfeSMB\x40\0")
++        && header[12..14] == (Command::QueryInfo as u16).to_le_bytes()
++        && u32::from_le_bytes(header[16..20].try_into().unwrap()) & !8 == 0
++        && header[20..24] == [0; 4]
++        && header[36..40] != [0; 4]
++        && header[40..48] != [0; 8]
++        && body[..4] == [41, 0, InfoType::Filesystem as u8, ShareCapacity::CLASS]
++        && body[4..8] == ShareCapacity::SIZE.to_le_bytes()
++        && body[8..24] == [0; 16]
++        && body[24..40] != [0; 16]
++        && body[24..32] != [0xff; 8]
++        && body[32..40] != [0xff; 8]
++}
++
++/// If a read is dropped after the open may have reached the server, retire
++/// the authenticated session. A later query must never reuse an unclear handle.
++struct ShareCapacityExchange {
++    connection: Connection,
++    settled: bool,
++}
++
++impl Drop for ShareCapacityExchange {
++    fn drop(&mut self) {
++        if !self.settled {
++            self.connection.mark_dead();
++        }
++    }
++}
++
+ /// How a rename treats a destination that already exists, for
+ /// [`Tree::rename_with`] and [`SmbClient::rename_with`](crate::SmbClient::rename_with).
+ ///
+@@ -1270,6 +1336,86 @@
+         results
+     }
+ 
++    /// Read caller-visible share-root capacity with three standalone messages:
++    /// open a directory, query only FileFsSizeInformation, and close the handle.
++    /// An acknowledged refusal reports no capacity and leaves browsing available.
++    pub async fn read_share_capacity(&self, conn: &Connection) -> Result<Option<ShareCapacity>> {
++        if self.is_dfs || self.dfs_origin.is_some() || self.tree_id.0 == 0 || conn.session_id().0 == 0 {
++            return Err(Error::invalid_data("Share capacity requires a bound, non-DFS share"));
++        }
++        let mut exchange = ShareCapacityExchange {
++            connection: self.pinned_conn(conn).pinned_to_session(),
++            settled: false,
++        };
++        let result = self.query_share_capacity(&exchange.connection).await;
++        exchange.settled = result.is_ok();
++        result
++    }
++
++    async fn query_share_capacity(&self, conn: &Connection) -> Result<Option<ShareCapacity>> {
++        use super::selected_download::{query_bytes, response, success};
++
++        let tree = self.tree_id;
++        let session = conn.session_id().0;
++        let open = self.directory_open_request("");
++        let opened = conn.execute(Command::Create, &open, Some(tree)).await?;
++        response(&opened, Command::Create, tree, session)?;
++        if opened.header.status == NtStatus::ACCESS_DENIED && empty_smb_error(&opened) {
++            return Ok(None);
++        }
++        success(&opened)?;
++        if opened.body.len() != 88 || !opened.body.starts_with(&[89, 0, 0, 0])
++            || opened.body[80..88] != [0; 8]
++        {
++            return Err(Error::invalid_data("Invalid share directory response"));
++        }
++        let opened = CreateResponse::unpack(&mut ReadCursor::new(&opened.body))?;
++        let file_id = opened.file_id;
++        if file_id == FileId::default() || file_id.persistent == u64::MAX || file_id.volatile == u64::MAX {
++            return Err(Error::invalid_data("Invalid share directory handle"));
++        }
++        let capacity = if opened.create_action != crate::msg::create::CreateAction::FileOpened {
++            Err(Error::invalid_data("Share capacity open reported an unexpected action"))
++        } else if opened.file_attributes & 0x450 == 0x10 {
++            let request = QueryInfoRequest {
++                info_type: InfoType::Filesystem,
++                file_info_class: ShareCapacity::CLASS,
++                output_buffer_length: ShareCapacity::SIZE,
++                additional_information: 0,
++                flags: 0,
++                file_id,
++                input_buffer: vec![],
++            };
++            async {
++                let reply = conn.execute(Command::QueryInfo, &request, Some(tree)).await?;
++                response(&reply, Command::QueryInfo, tree, session)?;
++                if matches!(
++                    reply.header.status,
++                    NtStatus::ACCESS_DENIED | NtStatus::INVALID_INFO_CLASS | NtStatus::NOT_SUPPORTED
++                        | NtStatus::INVALID_DEVICE_REQUEST | NtStatus::INVALID_PARAMETER
++                ) && empty_smb_error(&reply) {
++                    return Ok(None);
++                }
++                let bytes = query_bytes(&reply, ShareCapacity::SIZE, tree, session)?;
++                if bytes.len() != ShareCapacity::SIZE as usize {
++                    return Err(Error::invalid_data("Invalid share capacity response size"));
++                }
++                Ok(ShareCapacity::from_size_information(bytes))
++            }
++            .await
++        } else {
++            Ok(None)
++        };
++        let request = CloseRequest { flags: 0, file_id };
++        let closed = conn.execute(Command::Close, &request, Some(tree)).await?;
++        response(&closed, Command::Close, tree, session)?;
++        success(&closed)?;
++        if closed.body.len() != 60 || !closed.body.starts_with(&[60, 0, 0, 0, 0, 0, 0, 0]) {
++            return Err(Error::invalid_data("Unconfirmed share capacity handle close"));
++        }
++        capacity
++    }
++
+     /// Query file system space information for this share.
+     ///
+     /// Returns total capacity, free space, and allocation unit sizes.
+@@ -2595,11 +2741,8 @@
+         Ok(())
+     }
+ 
+-    /// Open a directory handle.
+-    async fn open_directory(&self, conn: &mut Connection, path: &str) -> Result<FileId> {
+-        let conn = &mut self.pinned_conn(conn);
+-        let path = self.format_path(path);
+-        let req = CreateRequest {
++    fn directory_open_request(&self, path: &str) -> CreateRequest {
++        CreateRequest {
+             requested_oplock_level: OplockLevel::None,
+             impersonation_level: ImpersonationLevel::Impersonation,
+             desired_access: FileAccessMask::new(
+@@ -2615,10 +2758,15 @@
+             ),
+             create_disposition: CreateDisposition::FileOpen,
+             create_options: FILE_DIRECTORY_FILE | 0x0020_0000, // OPEN_REPARSE_POINT
+-            name: path,
++            name: self.format_path(path),
+             create_contexts: vec![],
+-        };
+-
++        }
++    }
++
++    /// Open a directory handle.
++    async fn open_directory(&self, conn: &mut Connection, path: &str) -> Result<FileId> {
++        let conn = &mut self.pinned_conn(conn);
++        let req = self.directory_open_request(path);
+         let frame = conn
+             .execute(Command::Create, &req, Some(self.tree_id))
+             .await?;
+@@ -3390,6 +3538,10 @@
+     Ok(())
+ }
+ 
++fn empty_smb_error(frame: &Frame) -> bool {
++    matches!(frame.body.as_slice(), [9, 0, 0, 0, 0, 0, 0, 0] | [9, 0, 0, 0, 0, 0, 0, 0, 0])
++}
++
+ /// Build a FILE_RENAME_INFORMATION_TYPE_2 buffer (MS-FSCC 2.4.42.2).
+ pub(crate) fn build_rename_info_buffer(new_name: &str, replace_if_exists: bool) -> Vec<u8> {
+     let name_u16: Vec<u16> = new_name.encode_utf16().collect();

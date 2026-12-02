@@ -124,7 +124,8 @@ struct StorageRingChart: View {
                     })
                     .help(hovered.flatMap { items.indices.contains($0) ? items[$0].title + " · " + items[$0].amount + (items[$0].canOpen ? " · Click to explore" : "") : nil } ?? "Hover a segment for details. Use the adjacent labels to explore with the keyboard.")
             }
-            .animation(reduceMotion || !appearance.motion.allows(.charts) ? nil : .easeOut(duration: 0.16 * appearance.motion.mode.durationScale), value: hovered)
+            .animation(ToolPageMotionPolicy.detailAnimation(.valueChange, motion: appearance.motion, effect: .charts,
+                reduceMotion: reduceMotion), value: hovered)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Storage breakdown")
             .accessibilityValue("\(layout.segments.count) observed segments. Statistics and navigation are available in the adjacent list.")

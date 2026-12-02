@@ -71,11 +71,21 @@ def optimization_evidence(configuration: str) -> dict:
     worker = scratch / "out/Products" / configuration.title() / "FileOperationsTests.xctest/Contents/MacOS/FileOperationsTests"
     if not worker.is_file() or worker.resolve() != worker:
         raise RuntimeError("Expected an unredirected FileOperations profile worker")
+    worker_architectures = subprocess.run(["/usr/bin/lipo", "-archs", str(worker)], cwd=ROOT,
+                                           capture_output=True, text=True, timeout=20, check=True).stdout.split()
+    if worker_architectures not in (["arm64"], ["x86_64"]):
+        raise RuntimeError("Expected a single supported architecture in the profile worker")
+    architecture = worker_architectures[0]
     objects = scratch / "out/Intermediates.noindex/ExplorerKit.build" / configuration.title() / "FileOperations-t.build/Objects-normal"
-    candidates = list(objects.glob("*/FileOperations.o")) or list(objects.glob("*/VerifiedTree.o"))
-    if len(candidates) != 1 or candidates[0].resolve() != candidates[0]:
-        raise RuntimeError("Expected one unredirected FileOperations optimization object")
-    dwarf = subprocess.run(["xcrun", "dwarfdump", "--debug-info", "--recurse-depth=0", str(candidates[0])],
+    objects /= architecture
+    candidate = next((objects / name for name in ("FileOperations.o", "VerifiedTree.o") if (objects / name).is_file()), None)
+    if candidate is None or candidate.resolve() != candidate:
+        raise RuntimeError("Expected an unredirected optimization object for the profile worker architecture")
+    object_architectures = subprocess.run(["/usr/bin/lipo", "-archs", str(candidate)], cwd=ROOT,
+                                           capture_output=True, text=True, timeout=20, check=True).stdout.split()
+    if object_architectures != worker_architectures:
+        raise RuntimeError("Optimization object architecture disagrees with the profile worker")
+    dwarf = subprocess.run(["xcrun", "dwarfdump", "--debug-info", "--recurse-depth=0", str(candidate)],
                            cwd=ROOT, capture_output=True, text=True, timeout=20, check=True)
     if len(dwarf.stdout) > 1024 * 1024:
         raise RuntimeError("Unexpected optimization evidence size")
@@ -91,14 +101,16 @@ def optimization_evidence(configuration: str) -> dict:
             digest.update(block)
     return {"swiftOptimizationLevels": settings, "configurationManifest": str(pif.relative_to(ROOT)),
             "configurationManifestSHA256": hashlib.sha256(pif.read_bytes()).hexdigest(),
-            "object": str(candidates[0].relative_to(ROOT)), "swiftCompilationUnitsOptimized": optimized,
+            "object": str(candidate.relative_to(ROOT)), "swiftCompilationUnitsOptimized": optimized,
+            "workerArchitecture": architecture,
             "worker": str(worker.relative_to(ROOT)), "workerSHA256": digest.hexdigest(),
             "limit": "SwiftBuild configured settings and worker artifact; not a signed compiler dependency manifest."}
 
 
 def run() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["large", "fanout", "deep", "batch", "cycles"], action="append")
+    parser.add_argument("--case", choices=["large", "fanout", "deep", "batch", "private-batch", "grouped-batch", "cycles"],
+                        action="append", help="Private and grouped stages are explicit generated batch comparisons.")
     parser.add_argument("--repeat", type=int, default=1, choices=range(1, 4))
     parser.add_argument("--configuration", choices=["debug", "release"], default="debug",
                         help="Measure one explicit SwiftPM configuration; never combine modes as a speedup.")
@@ -153,8 +165,8 @@ def run() -> None:
                 report = reports[0]
                 if report["workload"] != workload or report["profiling"] != observer:
                     raise RuntimeError("Profile worker receipt does not match requested case")
-                if workload == "batch" and (report["regularFileCount"] != args.batch_inputs
-                                             or report["topLevelInputCount"] != args.batch_inputs):
+                if workload in ("batch", "private-batch", "grouped-batch") and (
+                        report["regularFileCount"] != args.batch_inputs or report["topLevelInputCount"] != args.batch_inputs):
                     raise RuntimeError("Batch receipt does not match requested input count")
                 if (report.get("journalMetrics") is not None) != args.journal_metrics:
                     raise RuntimeError("Journal measurement receipt does not match requested mode")

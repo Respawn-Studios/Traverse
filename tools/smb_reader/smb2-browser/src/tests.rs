@@ -3,6 +3,29 @@ use std::{fs::{self,File,OpenOptions},os::unix::{fs::{DirBuilderExt,OpenOptionsE
 use tokio::sync::oneshot;
 
 #[test]
+fn share_capacity_allows_only_the_fixed_filesystem_information_shape() {
+    use smb2::client::tree::permits_share_capacity_query;
+
+    let mut frame = [0u8; 104];
+    frame[..6].copy_from_slice(b"\xfeSMB\x40\0");
+    frame[12] = 16;
+    frame[36] = 5;
+    frame[40] = 7;
+    frame[64..72].copy_from_slice(&[41, 0, 2, 3, 24, 0, 0, 0]);
+    frame[88] = 9;
+    frame[96] = 11;
+    assert!(permits_share_capacity_query(&frame));
+    for offset in [12, 16, 20, 36, 40, 64, 66, 67, 68, 72, 76, 80, 84] {
+        let mut other = frame;
+        other[offset] = if other[offset] == 0 { 1 } else { 0 };
+        assert!(!permits_share_capacity_query(&other));
+    }
+    frame[88..96].fill(0xff);
+    assert!(!permits_share_capacity_query(&frame));
+    assert!(!permits_share_capacity_query(&frame[..103]));
+}
+
+#[test]
 fn locked_smb_signing_accepts_the_generated_message_and_refuses_an_edit() {
     use smb2::crypto::signing::{sign_message, verify_signature, SigningAlgorithm};
 

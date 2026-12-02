@@ -51,10 +51,9 @@ within reach of the file you're looking at.
 
 ### Archives without the detour
 
-We want to make it easier to get just what you need out of an archive, with fewer
-dialogs for the everyday actions and a fuller range of options when you need
-them. We're exploring more formats, including XZ, and more of the same keyboard
-and clipboard workflows you'd use in an ordinary folder.
+Private Preview builds can browse, extract and create TAR.xz archives and make
+separate copies with selected member changes. We want to bring more of the
+usual keyboard and clipboard workflows to archives and shorten common actions.
 
 ### A lightweight editor that earns its place
 
@@ -66,22 +65,22 @@ spend an afternoon in the same project.
 
 ### Know your drives
 
-Faster refreshes that reuse earlier analysis, clearer scan history, richer
-benchmark results, and health information for more drives and enclosures.
-Useful charts should help you spot a change, rather than make you decipher a
-wall of numbers.
+Compare saved scans in private Preview to see which files and folders grew.
+We want faster refreshes that reuse eligible earlier analysis, richer benchmark
+results, and health information for more drives and enclosures.
 
 We’re exploring clearer partition and volume maps, more useful workload choices,
-and safe APFS volume management. Disk Utility is the handoff for formatting and
-physical-drive changes today.
+and safe APFS volume management. Private Preview builds can create and format
+new detached disk-image files while preserving the source. Use Disk Utility
+to format a mounted volume or change a physical drive.
 
 ## Further down the trail
 
 - **Your storage, wherever you keep it.** Cloud providers alongside open-source
-  and self-hosted services, with the same familiar workspace. We want to start
-  with folders you choose from macOS, including iCloud Drive and folders made
-  available by installed sync apps. A file that still needs downloading should
-  look different from one that's ready to use.
+  and self-hosted services, with the same familiar workspace. Private Preview
+  can open iCloud Drive and supported Mac sync drives in named tabs and shows
+  which files are online only. We’re expanding direct provider connections so
+  more everyday file actions are available in those tabs.
 - **Your devices, closer together.** Better NAS and network discovery, plus
   native iPhone, iPad and Android companion apps for easy nearby transfers.
   Something with the ease of AirDrop, across more of your devices.

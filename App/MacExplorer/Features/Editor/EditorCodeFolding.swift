@@ -17,7 +17,8 @@ struct EditorFoldIndex: Sendable {
     let byLine: [Int: Block]
     let topLevel: [Block]
 
-    init(_ pairs: [EditorDelimiterWalk.Pair], scopes: [EditorDocumentOutline.Scope], lines: EditorLineIndex, text: String) {
+    init(_ pairs: [EditorDelimiterWalk.Pair], scopes: [EditorDocumentOutline.Scope], fencedCode: [Range<Int>] = [],
+         lines: EditorLineIndex, text: String) {
         let source = text as NSString
         var values: [Int: Block] = [:]
         for pair in pairs where pair.openingUnit == 123 || pair.openingUnit == 91 {
@@ -36,17 +37,25 @@ struct EditorFoldIndex: Sendable {
                 values[first.line] = block
             }
         }
-        for scope in scopes {
-            guard let header = scope.contentStartsAfterLine,
-                  let body = lines.start(ofLine: header + 1), body > 1,
-                  let followingLine = lines.location(at: min(scope.end, source.length)) else { continue }
-            let end = scope.end >= source.length ? source.length : scope.end + 1 - followingLine.column
-            guard end > body else { continue }
+        func addSection(line: Int, header: Int, endingAt boundary: Int) {
+            guard let body = lines.start(ofLine: header + 1), body > 1,
+                  let followingLine = lines.location(at: min(boundary, source.length)) else { return }
+            let end = boundary >= source.length ? source.length : boundary + 1 - followingLine.column
+            guard end > body else { return }
             let opening = source.rangeOfComposedCharacterSequence(at: body - 2)
-            let line = scope.entry.line
             let block = Block(line: line, opening: opening,
                 hidden: .init(location: body - 1, length: end - body + 1), separator: body - 1)
             if values[line].map({ $0.hidden.length < block.hidden.length }) ?? true { values[line] = block }
+        }
+        for scope in scopes {
+            guard let header = scope.contentStartsAfterLine else { continue }
+            // A lexical block already owns its brace-line control.
+            if let opening = scope.openingOffset, values[header]?.opening.location == opening { continue }
+            addSection(line: scope.entry.line, header: header, endingAt: scope.end)
+        }
+        for fence in fencedCode {
+            guard let line = lines.location(at: fence.lowerBound)?.line else { continue }
+            addSection(line: line, header: line, endingAt: fence.upperBound)
         }
         byLine = values
         topLevel = Self.outerBlocks(values.values)
@@ -68,6 +77,14 @@ struct EditorFoldIndex: Sendable {
         return byLine.values.filter {
             $0.hidden.location <= selection.location && NSMaxRange(selection) <= NSMaxRange($0.hidden)
         }.min { $0.hidden.length < $1.hidden.length }
+    }
+
+    func block(for scope: EditorDocumentOutline.Scope, lines: EditorLineIndex) -> Block? {
+        let openingLine = scope.openingOffset.flatMap { lines.location(at: $0)?.line } ?? scope.entry.line
+        guard let block = byLine[openingLine], scope.entry.offset <= block.opening.location,
+              NSMaxRange(block.hidden) <= scope.end,
+              scope.openingOffset.map({ $0 == block.opening.location }) != false else { return nil }
+        return block
     }
 }
 
@@ -113,14 +130,20 @@ final class EditorCodeFolding: NSObject, @MainActor NSLayoutManagerDelegate {
     }
 
     func reveal(_ range: NSRange, explicitly: Bool) -> Bool {
+        reveal(in: CollectionOfOne(range), explicitly: explicitly)
+    }
+
+    func reveal(in ranges: some Collection<NSRange>, explicitly: Bool) -> Bool {
         guard !folded.isEmpty else { return false }
         let retaining = folded.filter { _, block in
             let hidden = block.hidden
-            if explicitly {
-                return range.length == 0 ? !NSLocationInRange(range.location, hidden)
-                    : NSIntersectionRange(range, hidden).length == 0
+            return ranges.allSatisfy { range in
+                if explicitly {
+                    return range.length == 0 ? !NSLocationInRange(range.location, hidden)
+                        : NSIntersectionRange(range, hidden).length == 0
+                }
+                return !block.hidesSelectionEdge(range)
             }
-            return !block.hidesSelectionEdge(range)
         }
         guard retaining.count != folded.count else { return false }
         folded = retaining

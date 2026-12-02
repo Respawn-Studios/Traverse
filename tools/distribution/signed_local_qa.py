@@ -14,7 +14,6 @@ import subprocess
 import time
 from typing import Callable
 
-import development as development_owner
 from distribution import remote_editor_qa
 from distribution.preflight import entitlements, signing
 from distribution.traverse_packet import TOOLING, CLANG_CACHE, SWIFT_CACHE, directory
@@ -23,6 +22,8 @@ from native_build_inputs import digest, source_inputs
 REPO = Path(__file__).resolve().parents[2]
 TEAM = remote_editor_qa.DEVELOPER_ID_TEAM
 ARCH = 'arm64'
+STAGING_PRODUCT = remote_editor_qa.STAGING_PRODUCT
+RETAINED_ARTIFACTS = ('Mac Explorer.app', 'Mac Explorer.app.dSYM', 'storage-scanner-worker.dSYM')
 
 
 def _bounded_owned_tree(root: Path, *, maximum_bytes: int, maximum_entries: int) -> dict[str, int]:
@@ -73,6 +74,7 @@ def source_inventory(extra: tuple[str, ...]) -> dict[str, str]:
         'tools/distribution/signed_local_qa.py',
         'tools/build_storage_worker.py',
         'tools/distribution/sandbox.py',
+        'tools/native_build_processes.py',
         'tools/distribution/remote_editor_qa.py',
     ) + extra
     for name in names:
@@ -154,8 +156,14 @@ def inspect(case: Path, admission: dict, identifier: str,
 def build(case: Path, tag: str, admission: dict, config_leaf: str,
           inventory: Callable[[], dict[str, str]],
           inspect_role: Callable[[], dict], put: Callable[[Path, dict], None], label: str) -> dict:
+    from distribution.sandbox import (EditorReleaseResourceLimit, editor_release_audit,
+                                      live_build_audit, retain_editor_release_artifacts)
+    from native_build_processes import observation
     if (case / 'evidence/build-result.json').exists() or (case / 'Products').exists():
         raise ValueError(f'{label} built case is immutable')
+    if any(Path(row['executable']).is_relative_to(STAGING_PRODUCT / 'Mac Explorer.app')
+           for row in observation().values()):
+        raise RuntimeError('Close the shared Release build before compiling the signed review')
     # Embedding cannot repair a stale prepared dependency. Refuse before
     # compiling the app, so its caller can prepare the shared framework once.
     from build_crash_reporter import verify_prepared
@@ -163,9 +171,10 @@ def build(case: Path, tag: str, admission: dict, config_leaf: str,
     source = inventory()
     put(case / 'evidence/build-inputs.json', dict(sourceSHA256=source,
         sourceInputs=len(source), case=tag, bundleIdentifier=admission['bundleIdentifier'],
-        appLaunches=0, driveMutations=0))
+        appLaunches=0, driveMutations=0,
+        buildProductsPath=str(STAGING_PRODUCT), retainedProductsPath=str(case / 'Products/Release')))
     tooling = TOOLING
-    product = case / 'Products/Release'
+    product = directory(STAGING_PRODUCT)
     for path in [tooling / 'tmp', tooling / 'packages', tooling / 'package-cache',
                  CLANG_CACHE, SWIFT_CACHE, product]:
         directory(path)
@@ -193,6 +202,8 @@ def build(case: Path, tag: str, admission: dict, config_leaf: str,
         'SWIFT_MODULE_CACHE_PATH=' + str(SWIFT_CACHE), 'build']
     started = time.monotonic()
     failure = None
+    audit_failure = None
+    editor_release_audit(case)
     log = case / 'evidence/build.log'
     with log.open('xb') as output:
         child = subprocess.Popen(command, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
@@ -202,11 +213,11 @@ def build(case: Path, tag: str, admission: dict, config_leaf: str,
                 failure = 'Build deadline or log limit reached'
             if failure is None:
                 try:
-                    development_owner.audit()
-                    from distribution.sandbox import editor_release_audit
-                    editor_release_audit(case)
+                    live_build_audit(case, True)
                 except Exception as error:
                     failure = 'Build resource audit failed: ' + type(error).__name__
+                    if isinstance(error, EditorReleaseResourceLimit):
+                        audit_failure = error.usage
             if failure is not None:
                 child.terminate()
                 try: child.wait(timeout=5)
@@ -217,6 +228,8 @@ def build(case: Path, tag: str, admission: dict, config_leaf: str,
                   appLaunches=0, driveMutations=0, log=str(log.relative_to(REPO)))
     if child.returncode != 0 or failure is not None:
         result.update(passed=False, failure=failure or 'Xcode build failed')
+        if audit_failure is not None:
+            result['resourceAuditFailure'] = audit_failure
         put(case / 'evidence/build-result.json', result)
         return result
     if inventory() != source:
@@ -229,9 +242,10 @@ def build(case: Path, tag: str, admission: dict, config_leaf: str,
             '--timestamp=none', '--options', 'runtime', '--entitlements',
             str(REPO / 'Distribution/DirectParent.entitlements'), str(app)],
             capture_output=True, check=True, timeout=30, stdin=subprocess.DEVNULL)
-        for artifact in [app, product / 'Mac Explorer.app.dSYM', product / 'storage-scanner-worker.dSYM']:
-            if not artifact.is_dir() or artifact.is_symlink():
-                raise ValueError(f'Missing exact {label} app or symbols')
+        if plistlib.loads((app / 'Contents/Info.plist').read_bytes()).get('CFBundleIdentifier') != admission['bundleIdentifier']:
+            raise ValueError(f'{label} compiled product identity changed')
+        retain_editor_release_artifacts([product / name for name in RETAINED_ARTIFACTS], case / 'Products/Release')
+        editor_release_audit(case)
         inspected = inspect_role()
         result.update(passed=True, inspected=inspected)
     except Exception as error:

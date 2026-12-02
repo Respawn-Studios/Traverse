@@ -90,8 +90,8 @@ import SwiftUI
             }
         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .onAppear { focusedField = model.operation == .duplicate ? .name : .folder }
-            .animation(reduceMotion || !settings.motion.allows(.pages) ? nil
-                : .easeInOut(duration: 0.16 * settings.motion.mode.durationScale), value: model.issue)
+            .animation(ToolPageMotionPolicy.detailAnimation(.valueChange, motion: settings.motion, reduceMotion: reduceMotion),
+                       value: model.issue)
     }
 }
 

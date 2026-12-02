@@ -68,7 +68,9 @@ enum QueueWorkflowVerification {
             try await verifySourceReplacement(context, host: host)
             try await verifyStopAndClipboard(context, host: host)
             try await verifyNativeSheets(context, host: host)
+            try await verifyClosingWaitingSheetHost(context, host: host)
             try await verifyDestinationReplacement(context, host: host)
+            try await verifyReplacementDuringConflictReview(context, host: host)
             try await verifyPartialCopy(context, host: host)
             let admission = try await beginAdmissionReview(context, host: host)
             let oldQueueInspector = TransferQueueInspectionView(frame: NSRect(origin: .zero, size: OperationProgressDetailsView.cardSize))
@@ -117,11 +119,16 @@ enum QueueWorkflowVerification {
 
     private static func admit(_ context: RunContext, _ phase: Phase, _ name: String, origin: BrowserViewController,
                    move: Bool = false, clipboard: MoveClipboardContext? = nil,
-                   retaining access: FileAccessLifetimes? = nil, chooseMetadata: Bool = false) throws -> UUID {
+                   retaining access: FileAccessLifetimes? = nil, chooseMetadata: Bool = false,
+                   admissionFailure: FileOperationFailure? = nil) throws -> UUID {
             let queue = context.queue, engine = context.engine
+            let validateAdmission: (@Sendable () async throws -> Void)?
+            if let admissionFailure { validateAdmission = { throw admissionFailure } }
+            else { validateAdmission = nil }
             guard let id = queue.enqueue(sources: [phase.source(name)], destination: phase.destination,
                 move: move, title: "Generated queued \(name)", origin: origin, engine: engine,
-                retaining: access, clipboard: clipboard, metadataPolicy: .strict, chooseMetadata: chooseMetadata) else {
+                retaining: access, clipboard: clipboard, metadataPolicy: .strict, chooseMetadata: chooseMetadata,
+                validateAdmission: validateAdmission) else {
                 throw UIVerification.Failure(message: "Generated queue admission was refused: \(name)")
             }
             return id
@@ -173,19 +180,21 @@ enum QueueWorkflowVerification {
             try require(retainedProbe.value != nil && queue.state.active?.id == first,
                         "Waiting transfer lost access or overlapped the active engine")
             peer.showTransferQueue(nil)
-            guard let capturedPause = descendantsForReview(peer.transferQueueDetails).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Pause Queue" }) else {
-                throw UIVerification.Failure(message: "Active queue inspector has no native Pause Queue control")
+            guard let capturedPause = descendantsForReview(peer.transferQueueDetails).compactMap({ $0 as? NSButton })
+                .first(where: { $0.title == "Pause After Current" }) else {
+                throw UIVerification.Failure(message: "Active queue inspector has no native Pause After Current control")
             }
             queue.pause()
             capturedPause.performClick(nil)
-            try require(queue.state.isPaused,
-                        "A still-labelled Pause Queue native action resumed a queue that paused before inspector repaint")
+            try require(queue.state.isPaused && queue.state.active?.id == first && queue.state.active?.stopRequested == false
+                        && queue.presentation?.queueSummary == "Pauses after current · 3 waiting",
+                        "A stale Pause action resumed, stopped or misreported the running transfer")
             peer.transferQueueDetails.update(queue)
             guard let explicitResume = descendantsForReview(peer.transferQueueDetails).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Resume Queue" }) else {
                 throw UIVerification.Failure(message: "Manual paused queue has no native explicit Resume action")
             }
             explicitResume.performClick(nil)
-            try require(!queue.state.isPaused && queue.state.active?.id == first,
+            try require(!queue.state.isPaused && queue.state.active?.id == first && queue.activeQueueHold == nil,
                         "A current Resume intent for a manual pause did not preserve its existing active transfer")
             peer.operationDetails.onClose?()
             try require(queue.cancelWaiting(canceled), "Waiting cancellation was refused")
@@ -233,8 +242,8 @@ enum QueueWorkflowVerification {
             }
             queue.showResult(moved, in: host)
             guard let retiredSheet = window.attachedSheet,
-                  let recoveryAction = descendantsForReview(retiredSheet.contentView ?? NSView()).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Open Recovery" }) else {
-                throw UIVerification.Failure(message: "Retired-origin queued result has no reachable Open Recovery action")
+                  let recoveryAction = descendantsForReview(retiredSheet.contentView ?? NSView()).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Open History" }) else {
+                throw UIVerification.Failure(message: "Retired-origin queued result has no reachable Open History action")
             }
             try require(recoveryAction.isEnabled && host.canRunExclusiveFileCommand,
                         "Retired-origin Recovery action was disabled before its native click")
@@ -246,11 +255,10 @@ enum QueueWorkflowVerification {
                         && primary.isBrowserSuspended && !host.hasExclusiveBrowserOperation,
                         "Open Recovery selected an unrelated job or depended on the retired origin pane; selected=\(String(describing: host.recoveryWindow?.selectedRecordID)), expected=\(retiredOriginRecord), controller=\(host.recoveryWindow != nil), exclusive=\(host.hasExclusiveBrowserOperation), retired=\(primary.isBrowserSuspended), readOnly=\(host.isReadOnlyFileSession), live=\(!host.isBrowserSuspended), task=\(host.recoveryInspectionTask != nil), records=\(host.recoveryRecords.count)")
             host.recoveryWindow?.close()
-            state.checks.append("A queued result survives origin-pane retirement and Open Recovery selects its exact record through the surviving host without starting recovery")
+            state.checks.append("A completed queued result survives origin-pane retirement and Open History selects its exact record")
     }
 
     private static func verifySourceReplacement(_ context: RunContext, host: BrowserViewController) async throws -> Void {
-        let coordinator = context.coordinator
         let queue = context.queue
         let owned = context.owned
         let window = context.window
@@ -278,30 +286,19 @@ enum QueueWorkflowVerification {
                 try Data("new conflict created while queued".utf8).write(to: stale.target("Late conflict.txt"), options: .withoutOverwriting)
             }.value
             staleGate.release()
-            try await waitUntil("Changed source did not pause queue") { queue.state.isPaused && queue.state.active == nil }
-            try require(window.attachedSheet == nil,
-                        "A failed queued transfer automatically opened Results instead of in-window attention")
-            host.refreshStatus()
-            try require(!host.operationResultsButton.isHidden && host.operationResultsButton.isEnabled
-                        && host.operationResultsButton.title == "Needs attention",
-                        "The paused transfer lost persistent attention after its folder status refreshed")
-            try require(queue.results.first(where: { $0.id == changed })?.outcome.result.items.contains(where: { $0.status == .failed(.sourceChanged) }) == true
-                        && !FileManager().fileExists(atPath: stale.target("Changed.txt").path)
-                        && !FileManager().fileExists(atPath: stale.target("Later.txt").path),
-                        "Replaced source inherited old intent or later queued writes bypassed failure review")
-            try await verifyPausedSheet(queue, id: changed, browser: host)
-            let exclusive = UUID()
-            try require(coordinator.begin(owner: exclusive) && !queue.resume(), "Paused queue did not serialize exclusive recovery ownership")
-            queue.showResult(changed, in: host)
-            try require(window.attachedSheet == nil, "Queue result actions opened while exclusive recovery owned the writer lane")
-            coordinator.finish(owner: exclusive)
-            try require(queue.state.isPaused && queue.state.active == nil, "Exclusive completion silently resumed queued writes")
-            try require(queue.resume(), "Explicit queue resume failed")
-            try await waitUntil("Resumed queue did not finish") { !queue.hasOutstandingWork }
+            try await waitUntil("Independent jobs did not finish after the changed source") { !queue.hasOutstandingWork }
+            let refused = queue.results.first(where: { $0.id == changed })?.outcome
+            try require(window.attachedSheet == nil && !queue.state.isPaused && queue.reviewResult == nil,
+                        "A refused selection stopped independent work or opened an automatic review")
+            try require(refused?.recordID == nil && refused?.transferIsSettled == true
+                        && refused?.result.items.contains(where: { $0.status == .failed(.sourceChanged) }) == true
+                        && !FileManager().fileExists(atPath: stale.target("Changed.txt").path),
+                        "Replaced source inherited the old intent or lacked its own failure result")
             try require(lateConflicts == 1 && queue.results.contains { $0.id == conflict } && queue.results.contains { $0.id == later },
                         "Start-time destination conflict was not reviewed before later work")
             try await requireBytes(stale.target("Late conflict.txt"), expected: Data("new conflict created while queued".utf8))
-            state.checks.append("Equal-byte replacement fails source identity at start; queue pauses, exclusive recovery stays serialized, and newly created destination conflicts receive fresh review")
+            try await requireBytes(stale.target("Later.txt"), expected: stale.bytes("Later.txt"))
+            state.checks.append("Equal-byte source replacement keeps an individual result, later jobs proceed, and new destination conflicts receive fresh review")
     }
 
     private static func verifyStopAndClipboard(_ context: RunContext, host: BrowserViewController) async throws -> Void {
@@ -311,6 +308,12 @@ enum QueueWorkflowVerification {
         let state = context.state
             let stopped = try await makePhase(owned, "Stop", names: ["Hold.txt", "Newer clipboard Move.txt"], conflicts: ["Hold.txt"])
             let stopGate = Gate(); state.gates.append(stopGate)
+            host.navigate(to: .directory(stopped.destination))
+            try await waitUntil("The destination lists its held item before Stop") {
+                !host.isLoading && host.orderingTask == nil && host.rowsByURL[stopped.target("Hold.txt")] != nil
+            }
+            host.renderFilePresentation(selection: [stopped.target("Hold.txt")])
+            let before = host.loadStarted
             host.transferConflictPrompt = { await stopGate.answer($0) }
             let stopping = try admit(context, stopped, "Hold.txt", origin: host)
             try await waitUntil("Stop hold prompt") { stopGate.entered }
@@ -327,14 +330,18 @@ enum QueueWorkflowVerification {
             stopGate.release()
             try await waitUntil("Stopped prompt did not drain") { queue.state.active == nil }
             try require(queue.state.isPaused && queue.state.waiting.map(\.id) == [waitingMove]
-                        && !FileManager().fileExists(atPath: stopped.target("Newer clipboard Move.txt").path),
-                        "Stop advanced waiting work automatically")
-            try await verifyPausedSheet(queue, id: stopping, browser: host)
+                        && !FileManager().fileExists(atPath: stopped.target("Newer clipboard Move.txt").path)
+                        && host.loadStarted == before && host.selectedURLs == [stopped.target("Hold.txt")],
+                        "Stop advanced waiting work or replaced the unchanged directory and selection")
+            try await verifyPausedSheet(queue, id: stopping, browser: host, needsAttention: false)
             try require(queue.resume(), "Stopped queue could not explicitly resume")
             try await waitUntil("Move with newer clipboard did not complete") { !queue.hasOutstandingWork }
             try await requireBytes(stopped.target("Newer clipboard Move.txt"), expected: stopped.bytes("Newer clipboard Move.txt"))
+            try await waitUntil("The verified Move refreshes the destination") {
+                !host.isLoading && host.rowsByURL[stopped.target("Newer clipboard Move.txt")] != nil && host.loadStarted > before
+            }
             try require(ClipboardSnapshot(board) == newerClipboard, "Older queued Move cleared a newer native clipboard")
-            state.checks.append("Stop pauses before controlled prompt drain; later jobs require explicit resume and an older queued Move preserves newer private clipboard data")
+            state.checks.append("Stop keeps the unchanged listing and selection, pauses until controlled prompt drain and preserves newer private clipboard data; a completed Move refreshes the actual destination")
     }
 
     private static func verifyNativeSheets(_ context: RunContext, host: BrowserViewController) async throws -> Void {
@@ -382,13 +389,107 @@ enum QueueWorkflowVerification {
                 try FileManager().createDirectory(at: replacedDestination.destination, withIntermediateDirectories: false)
             }.value
             try require(queue.resume(), "Destination-replacement queue could not resume")
-            try await waitUntil("Replacement destination did not pause queue") { queue.state.isPaused && queue.state.active == nil }
-            try require(queue.results.first(where: { $0.id == destinationJob })?.outcome.result.items.contains(where: { $0.status == .failed(.destinationChanged) }) == true
+            try await waitUntil("Replacement destination did not settle") { !queue.hasOutstandingWork }
+            let refused = queue.results.first(where: { $0.id == destinationJob })?.outcome
+            try require(!queue.state.isPaused && refused?.transferIsSettled == true
+                        && refused?.result.items.contains(where: { $0.status == .failed(.destinationChanged) }) == true
                         && !FileManager().fileExists(atPath: replacedDestination.target("Preserved.txt").path),
                         "A replacement destination directory inherited admitted write authority")
             try await requireBytes(replacedDestination.source("Preserved.txt"), expected: replacedDestination.bytes("Preserved.txt"))
-            _ = queue.resume()
             state.checks.append("Replacing an observed destination directory before its turn refuses publication and preserves the generated source")
+    }
+
+    private static func verifyClosingWaitingSheetHost(_ context: RunContext, host: BrowserViewController) async throws {
+        let queue = context.queue
+        let options = try await makePhase(context.owned, "Closing options host", names: ["Select.txt"], conflicts: [])
+        let independent = try await makePhase(context.owned, "Independent after close", names: ["Copy.txt"], conflicts: [])
+        let origin = BrowserViewController(settings: context.settings)
+        origin.permitsBackgroundVerification = true
+        origin.folderAccess = FolderAccessController(stateDirectory: nil)
+        origin.operationResultPresenter = { _ in }
+        origin.operationErrorPresenter = { _ in }
+        let transient = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 550),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        transient.isReleasedWhenClosed = false
+        transient.contentViewController = origin
+        let blocking = NSAlert()
+        blocking.messageText = "Unrelated generated sheet"
+        blocking.addButton(withTitle: "Done")
+        blocking.beginSheetModal(for: transient) { _ in }
+        defer {
+            if transient.attachedSheet === blocking.window { transient.endSheet(blocking.window, returnCode: .abort) }
+            transient.orderOut(nil)
+        }
+        let waiting = try admit(context, options, "Select.txt", origin: origin, chooseMetadata: true)
+        try await waitUntil("The closing fixture did not wait behind its unrelated sheet") { queue.state.active?.id == waiting }
+        let later = try admit(context, independent, "Copy.txt", origin: host)
+        try await waitReady(context, [later])
+        try require(transient.attachedSheet === blocking.window, "The waiting transfer replaced another owner's sheet")
+        transient.close()
+        try await waitUntil("A closed sheet host must release the serial queue") { !queue.hasOutstandingWork }
+        guard let stopped = queue.results.first(where: { $0.id == waiting }) else {
+            throw UIVerification.Failure(message: "The unconfirmed transfer lost its result")
+        }
+        try require(!queue.state.isPaused && queue.reviewResult == nil
+                    && stopped.outcome.transferIsSettled && stopped.outcome.recordID == nil
+                    && stopped.outcome.result.cancellationRequested && stopped.preparationMessage != nil
+                    && !FileManager().fileExists(atPath: options.target("Select.txt").path),
+                    "A lost confirmation host created recovery, wrote a file, or blocked independent work")
+        try await requireBytes(options.source("Select.txt"), expected: options.bytes("Select.txt"))
+        try await requireBytes(independent.target("Copy.txt"), expected: independent.bytes("Copy.txt"))
+        context.state.checks.append("Closing a window behind an unrelated sheet retires the unconfirmed transfer and allows independent queued work")
+    }
+
+    private static func verifyReplacementDuringConflictReview(_ context: RunContext, host: BrowserViewController) async throws {
+        let queue = context.queue
+        let stale = try await makePhase(context.owned, "Changed while reviewing", names: ["Reviewed.txt"], conflicts: ["Reviewed.txt"])
+        let independent = try await makePhase(context.owned, "Independent after review", names: ["Later.txt"], conflicts: [])
+        let gate = Gate()
+        context.state.gates.append(gate)
+        host.transferConflictPrompt = { await gate.answer($0) }
+        var statusAtRefusal: [UUID: String] = [:]
+        host.queuedTransferStatusPresentedForVerification = { statusAtRefusal[$0] = $1 }
+        defer { host.queuedTransferStatusPresentedForVerification = nil }
+        let reviewedJob = try admit(context, stale, "Reviewed.txt", origin: host)
+        try await waitUntil("The checked conflict review did not open") { gate.entered }
+        let laterJob = try admit(context, independent, "Later.txt", origin: host)
+        try await waitReady(context, [laterJob])
+        let retained = stale.destination.deletingLastPathComponent().appendingPathComponent("Original reviewed folder", isDirectory: true)
+        try await Task.detached {
+            try FileManager().moveItem(at: stale.destination, to: retained)
+            try FileManager().createDirectory(at: stale.destination, withIntermediateDirectories: false)
+        }.value
+        gate.release(resolvingWith: .replace)
+        try await waitUntil("The independent job did not finish after conflict review became stale") { !queue.hasOutstandingWork }
+        let refused = queue.results.first(where: { $0.id == reviewedJob })?.outcome
+        try require(!queue.state.isPaused && queue.reviewResult == nil && refused?.recordID == nil
+                    && refused?.transferIsSettled == true
+                    && refused?.result.items.contains(where: { $0.status == .failed(.destinationChanged) }) == true
+                    && !FileManager().fileExists(atPath: stale.target("Reviewed.txt").path),
+                    "Stale conflict review published to another folder or interrupted independent work")
+        try await requireBytes(stale.source("Reviewed.txt"), expected: stale.bytes("Reviewed.txt"))
+        try await requireBytes(independent.target("Later.txt"), expected: independent.bytes("Later.txt"))
+        try require(statusAtRefusal[reviewedJob]?.contains("Destination changed") == true
+                    && statusAtRefusal[reviewedJob]?.contains("needs review") == false,
+                    "The footer described a definite input refusal as unfinished recovery")
+        queue.showResult(reviewedJob, in: host)
+        func requireRefusalDetails() throws -> NSWindow {
+            guard let sheet = context.window.attachedSheet,
+                  let results = descendantsForReview(sheet.contentView ?? NSView()).compactMap({ $0 as? OperationResultsView }).first,
+                  let failed = results.resultDescription.result.items.first(where: { $0.status == .failed(.destinationChanged) })
+            else { throw UIVerification.Failure(message: "The refused transfer did not retain its Results sheet") }
+            try require(results.resultDescription.itemTitle(failed) == "Destination changed"
+                        && results.resultDescription.summary.contains("Destination changed"),
+                        "The completed refusal lost its checked presentation")
+            return sheet
+        }
+        context.window.endSheet(try requireRefusalDetails(), returnCode: .alertFirstButtonReturn)
+        try await waitUntil("The captured results sheet did not close") { context.window.attachedSheet == nil }
+        host.showLastOperationResult(nil)
+        context.window.endSheet(try requireRefusalDetails(), returnCode: .alertFirstButtonReturn)
+        try await waitUntil("The latest results sheet did not close") { context.window.attachedSheet == nil }
+        context.state.checks.append("A checked conflict that changed before submission refused its own job and left the independent queue running")
+        context.state.checks.append("The footer, captured result and Latest Results explain the checked refusal directly")
     }
 
     private static func verifyPartialCopy(_ context: RunContext, host: BrowserViewController) async throws -> Void {
@@ -472,7 +573,18 @@ enum QueueWorkflowVerification {
             host.transferConflictPrompt = { await reviewGate.answer($0) }
             let cleanActive = try admit(context, review, "Hold.txt", origin: host)
             try await waitUntil("Admission-review hold prompt") { reviewGate.entered }
-            let missing = try admit(context, review, "Missing.txt", origin: host)
+            let vanished = try admit(context, review, "Vanished.txt", origin: host)
+            let protected = try admit(context, review, "Protected.txt", origin: host, admissionFailure: .protectedLocation)
+            try await waitUntil("Missing selection did not settle alongside an active job") {
+                queue.results.contains { $0.id == vanished && $0.outcome.transferIsSettled
+                    && $0.outcome.result.items.contains { $0.status == .failed(.notFound) } }
+                    && queue.results.contains { $0.id == protected && $0.outcome.transferIsSettled
+                        && $0.outcome.result.items.contains { $0.status == .failed(.protectedLocation) } }
+            }
+            try require(!queue.state.isPaused && queue.reviewResult == nil && queue.state.active?.id == cleanActive,
+                        "A refused selection interrupted the active job or pinned a queue review")
+            state.checks.append("Missing and protected selections report their own refusal while existing work stays active")
+            let missing = try admit(context, review, "Missing.txt", origin: host, admissionFailure: .ioFailure)
             let afterReview = try admit(context, review, "After review.txt", origin: host)
             try await waitUntil("Later admission failure did not pause active queue") {
                 queue.state.isPaused && queue.reviewResultID == missing && queue.state.active?.id == cleanActive
@@ -528,7 +640,8 @@ enum QueueWorkflowVerification {
             try require(host.operationResultsButton.title == "Needs attention" && !host.operationResultsButton.isHidden,
                         "A normal listing refresh cleared pinned transfer attention")
             try verifyAttentionInEmptyWindow(queue, id: missing, settings: settings, engine: engine)
-            try verifyInspector(queue, waiting: afterReview, review: missing)
+            try verifyInspector(queue, waiting: afterReview, review: missing, continuation: cleanActive)
+            state.checks.append("Clear Finished removes settled result cards without changing waiting work or the current review")
         return AdmissionReviewPhase(phase: review, missing: missing)
     }
 
@@ -537,6 +650,13 @@ enum QueueWorkflowVerification {
         let window = context.window
         let state = context.state
         let review = admission.phase, missing = admission.missing
+            let exclusive = UUID()
+            try require(context.coordinator.begin(owner: exclusive) && !queue.resume(),
+                        "Paused queue did not serialize exclusive recovery ownership")
+            queue.showResult(missing, in: host)
+            try require(window.attachedSheet == nil, "Queue results opened during exclusive ownership")
+            context.coordinator.finish(owner: exclusive)
+            try require(queue.state.isPaused && queue.state.active == nil, "Exclusive completion silently resumed queued writes")
             oldQueueInspector.onPauseOrResume = host.transferQueueDetails.onPauseOrResume
             oldQueueInspector.update(queue)
             guard let oldQueueResume = descendantsForReview(oldQueueInspector).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Resume Queue" }) else {
@@ -564,7 +684,7 @@ enum QueueWorkflowVerification {
             // remains open, then a newer admission failure requiring review B.
             try require(queue.resume(), "Another host could not explicitly resume the reviewed queue")
             try await waitUntil("Earlier reviewed waiting job did not finish") { !queue.hasOutstandingWork }
-            let newerMissing = try admit(context, review, "Missing newer.txt", origin: host)
+            let newerMissing = try admit(context, review, "Missing newer.txt", origin: host, admissionFailure: .ioFailure)
             let afterNewerReview = try admit(context, review, "After newer review.txt", origin: host)
             try await waitUntil("Newer review failure did not become the pinned cause") { queue.reviewResultID == newerMissing && queue.state.active == nil }
             try await waitReady(context, [afterNewerReview])
@@ -626,7 +746,7 @@ enum QueueWorkflowVerification {
             queue.showResult(remainingJob, in: host)
             guard let remainingSheet = window.attachedSheet else { throw UIVerification.Failure(message: "Guarded continuation Results missing") }
             let remainingButtons = descendantsForReview(remainingSheet.contentView ?? NSView()).compactMap { $0 as? NSButton }
-            try require(["Continue Remaining", "Open Recovery", "Resume Queue"].allSatisfy { title in
+            try require(["Continue Remaining", "Open History", "Resume Queue"].allSatisfy { title in
                 remainingButtons.contains { $0.title == title && $0.isEnabled }
             }, "Queued Results did not expose distinct guarded continuation, recovery and waiting-only resume actions")
             remainingButtons.first { $0.title == "Continue Remaining" }?.performClick(nil)
@@ -640,7 +760,7 @@ enum QueueWorkflowVerification {
                         "Canceling guarded continuation resumed waiting work or discarded its original token")
             queue.showResult(remainingJob, in: host)
             guard let recoverySheet = window.attachedSheet,
-                  let openRecovery = descendantsForReview(recoverySheet.contentView ?? NSView()).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Open Recovery" }) else {
+                  let openRecovery = descendantsForReview(recoverySheet.contentView ?? NSView()).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Open History" }) else {
                 throw UIVerification.Failure(message: "Guarded result recovery action missing")
             }
             openRecovery.performClick(nil)
@@ -845,19 +965,22 @@ enum QueueWorkflowVerification {
         let actual = try await Task.detached { try Data(contentsOf: url) }.value
         try require(actual == expected, "Generated queue destination bytes differ")
     }
-    private static func verifyInspector(_ queue: ApplicationTransferQueue, waiting: UUID, review: UUID) throws {
+    private static func verifyInspector(_ queue: ApplicationTransferQueue, waiting: UUID, review: UUID, continuation: UUID) throws {
         let inspector = TransferQueueInspectionView(frame: NSRect(origin: .zero, size: OperationProgressDetailsView.cardSize))
         let window = NSWindow(contentRect: inspector.frame, styleMask: [], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = inspector
         defer { window.orderOut(nil); window.close() }
+        inspector.onClearFinished = { [weak queue] in queue?.clearFinishedResults() }
         inspector.update(queue)
         inspector.layoutSubtreeIfNeeded()
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap { descendants($0) } }
         let controls = descendants(inspector)
         guard let table = controls.compactMap({ $0 as? NSTableView }).first,
               let result = table.view(atColumn: 1, row: 0, makeIfNecessary: true) as? NSButton,
-              let cancel = table.view(atColumn: 1, row: 1, makeIfNecessary: true) as? NSButton else {
+              let cancel = table.view(atColumn: 1, row: 1, makeIfNecessary: true) as? NSButton,
+              let clear = controls.compactMap({ $0 as? NSButton }).first(where: { $0.title == "Clear Finished" }),
+              !clear.isHidden else {
             throw UIVerification.Failure(message: "Native queue inspector did not materialize waiting/review actions")
         }
         var canceled: UUID?, inspected: UUID?
@@ -875,6 +998,16 @@ enum QueueWorkflowVerification {
         }
         inspector.focusPrimaryAction()
         try require((window.firstResponder as? NSButton)?.title == "Resume Queue", "Paused queue inspector cannot focus its Resume Queue action")
+        guard let finished = queue.results.first(where: {
+            $0.outcome.transferIsSettled && $0.outcome.continuation == nil && $0.outcome.result.disposition == .succeeded
+        }), queue.results.first(where: { $0.id == continuation })?.outcome.continuation != nil else {
+            throw UIVerification.Failure(message: "Clear Finished needs both a completed transfer and a skipped transfer with remaining work")
+        }
+        clear.performClick(nil)
+        try require(queue.state == before && queue.reviewResultID == review
+            && !queue.results.contains { $0.id == finished.id } && queue.results.contains { $0.id == review }
+            && queue.results.contains { $0.id == continuation },
+            "Clearing finished results changed waiting work, the active review or a continuation")
         inspector.cancelOperation(nil)
         try require(closed && queue.state == before, "Closing queue inspection canceled or resumed file work")
     }
@@ -882,12 +1015,19 @@ enum QueueWorkflowVerification {
         [view] + view.subviews.flatMap { descendantsForReview($0) }
     }
     private static func verifyPausedSheet(_ queue: ApplicationTransferQueue, id: UUID,
-                                          browser: BrowserViewController) async throws {
+                                          browser: BrowserViewController, needsAttention: Bool = true) async throws {
         guard let window = browser.view.window else { throw UIVerification.Failure(message: "Paused review host is unavailable") }
         let before = queue.state
         try require(window.attachedSheet == nil,
                     "A stopped or failed transfer opened Results before an explicit Review action")
-        try openAttentionReview(queue, id: id, browser: browser)
+        if needsAttention { try openAttentionReview(queue, id: id, browser: browser) }
+        else {
+            browser.validateNavigationButtons()
+            try require(queue.reviewResultID == nil && browser.operationResultsButton.title == "Results"
+                && !browser.operationResultsButton.isHidden && browser.operationResultsButton.isEnabled,
+                "A safe, user-requested Stop did not leave ordinary Results available")
+            queue.showResult(id, in: browser)
+        }
         guard let sheet = window.attachedSheet else { throw UIVerification.Failure(message: "Paused review has no native Results route") }
         let controls = descendantsForReview(sheet.contentView ?? NSView())
         let buttons = controls.compactMap { $0 as? NSButton }
@@ -989,8 +1129,8 @@ enum QueueWorkflowVerification {
             return await withCheckedContinuation { answerContinuation = $0 }
         }
         func suspend() async { entered = true; await withCheckedContinuation { suspension = $0 } }
-        func release() {
-            answerContinuation?.resume(returning: Dictionary(uniqueKeysWithValues: conflicts.map { ($0.id, .skip) }))
+        func release(resolvingWith resolution: TransferConflictResolution = .skip) {
+            answerContinuation?.resume(returning: Dictionary(uniqueKeysWithValues: conflicts.map { ($0.id, resolution) }))
             answerContinuation = nil
             suspension?.resume(); suspension = nil
         }

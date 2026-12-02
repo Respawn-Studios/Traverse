@@ -1,5 +1,6 @@
 import AppKit
 import ExplorerCore
+import LocalStorage
 
 #if DEBUG
 private final class PresentationDiscoveryGate: @unchecked Sendable {
@@ -135,16 +136,18 @@ extension UIVerification {
             browser.fileSelectionDidChange()
             let orders = browser.iconBrowser.fullSelectionOrderCount
             browser.refreshStatus()
+            try require(browser.iconBrowser.fullSelectionOrderCount == orders, "The footer ordered the complete Icons selection")
             _ = browser.commandEnabled(#selector(BrowserViewController.copyFileURLs(_:)))
             _ = browser.commandEnabled(#selector(BrowserViewController.openSelection(_:)))
             _ = browser.fileResponderCommandEnabled(#selector(FileTableView.cut(_:)))
+            try require(browser.iconBrowser.fullSelectionOrderCount == orders, "Validating Copy, Open or Cut ordered the complete Icons selection")
             try require(!browser.canOpenWithSelection && !browser.canShareSelection
                 && browser.dragDrop.pasteboardWriter(for: selected.url) == nil
                 && browser.iconBrowser.fullSelectionOrderCount == orders,
                 "Oversized Icons selection triggered full ordering before drag/menu admission limits")
             let previewOrders = browser.iconBrowser.fullSelectionOrderCount
             _ = browser.commandEnabled(#selector(BrowserViewController.showQuickLook(_:)))
-            if browser.selectedItemCount > QuickLookSelectionReader.maximumItems {
+            if browser.selectedItemCount > LocalQuickLookSelection.maximumItems {
                 try require(browser.iconBrowser.fullSelectionOrderCount == previewOrders,
                             "Quick Look sorted the full selection beyond its independent preview limit")
             }

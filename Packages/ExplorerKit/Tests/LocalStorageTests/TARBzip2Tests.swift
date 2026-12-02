@@ -111,7 +111,7 @@ struct TARBzip2Tests {
                 if stage == .originalRetained { throw FileOperationFailure.ioFailure }
             }
             let engine = RecoverableFileOperations(journalDirectory: history, hooks: hooks,
-                nativeAuthoredUpdatePublicMarkPolicy: .sourceQualification,
+                nativeAuthoredUpdatePublicMarkPolicy: .tarSourceQualification,
                 authoredTARBzip2OriginalUpdatePolicy: .developmentNativeStage)
             let text = try TextDocumentValue.edited("{\"retained\":true}\n", format: document.contents.format)
             let plan = try await engine.prepareTARMemberTextReplacementOriginal(document, contents: text,
@@ -195,7 +195,8 @@ struct TARBzip2Tests {
         let decoded = open(output.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         try #require(input >= 0 && decoded >= 0); defer { close(input); close(decoded) }
         let outcome = try TARCompressedDecoder.expand(input: input, output: decoded, codec: .bzip2, cancellation: .init())
-        #expect(outcome.members == 3 && outcome.compressedBytes == combined.count && outcome.peakCodecHeap <= 4 << 20)
+        let peak = try #require(outcome.peakCodecHeap)
+        #expect(outcome.members == 3 && outcome.compressedBytes == combined.count && peak <= 4 << 20)
         #expect(try Data(contentsOf: output) == f.bytes)
         #expect(try TARTestFixture.decodedBzip2(source) == f.bytes)
         let cache = f.root.appendingPathComponent("cache")

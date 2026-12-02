@@ -11,6 +11,7 @@ import SwiftUI
 /// Descriptor-bound I/O for the one generated persistence case. It never
 /// follows a replaced fixture child into another location.
 private enum PersistenceFixtureIO {
+    static let refreshedProjectLogicalBytes: UInt64 = 4_125
     private static func refuse(_ label: String) -> AnalysisReuseFixtureAuthority.Failure { .refused(label) }
 
     static func privateDirectory(_ url: URL) throws -> Int32 {
@@ -390,7 +391,10 @@ private enum PersistenceFixtureIO {
               named.st_size == 1,
               try read(folder.appendingPathComponent("Project/Delete-me.txt"), maximum: 8) == Data([1]),
               unlinkat(project, "Delete-me.txt", 0) == 0 else { throw refuse("incremental-fixture-remove") }
-        try writeNew(Data([2]), to: folder.appendingPathComponent("Project/Added-🧭.txt"))
+        try writeNew(Data([2]), to: folder.appendingPathComponent("Project/Project/Added-🧭.txt"))
+        for number in 1...8 {
+            try writeNew(Data([3]), to: folder.appendingPathComponent("Project/Z-extra-\(number).txt"))
+        }
         let nested = try privateDirectory(folder.appendingPathComponent("Project/Project"))
         defer { close(nested) }
         guard fstatat(nested, "Empty", &facts, AT_SYMLINK_NOFOLLOW) == 0,
@@ -444,8 +448,10 @@ private enum PersistenceFixtureIO {
     private struct Projection: View {
         let inventory: RecentAnalysisInventory
         let actions: Callbacks
+        var showsFeedback = false
         var body: some View {
             RecentAnalysesSection(inventory: inventory, enabled: true,
+                showsFeedback: showsFeedback,
                 onRefresh: { actions.refreshes += 1 },
                 onOpen: { actions.opened.append($0) })
                 .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -513,8 +519,9 @@ private enum PersistenceFixtureIO {
         // This is the actual Drives composition and passive owner inventory,
         // with an empty generated topology so no native drive is sampled.
         let model = ApplicationDriveManagement(reader: EmptyTopology())
+        let visible = ProcessInfo.processInfo.arguments.contains("--record-analysis-persistence")
         var appearanceFacts = ""
-        model.show(settings: settings, offscreen: true, initialPage: .analysis)
+        model.show(settings: settings, offscreen: !visible, initialPage: .analysis)
         do {
             await model.drain()
             guard case .ready(let rows) = model.recentAnalyses, rows.count == 1,
@@ -522,8 +529,28 @@ private enum PersistenceFixtureIO {
                   let window = model.window else {
                 throw UIVerification.Failure(message: "recent-visual-real-drive-inventory")
             }
+            if visible {
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+                try await UIVerification.waitUntil("recent-drives-window-visible") {
+                    window.isKeyWindow && window.occlusionState.contains(.visible)
+                }
+            }
+            func captureDrives(_ size: Int) async throws {
+                let path = root.appendingPathComponent("evidence/recent-drives-one-\(size).png")
+                if visible { try await GlassVerification.captureOwnedWindow(window, to: path) }
+                else { try await UIVerification.snapshot(window, to: path) }
+            }
             let scanStarts = ApplicationStorageAnalysis.shared.allScanStartsForSessionReuseVerification
+            model.refreshRecentAnalyses()
+            guard case .ready(let retained) = model.recentAnalyses, retained.map(\.id) == [row.id],
+                  !model.showsRecentFeedback else {
+                throw UIVerification.Failure(message: "recent-drive-refresh-keeps-visible-rows")
+            }
             settings.analysisKeepsResults = false
+            guard case .disabled = model.recentAnalyses, !model.showsRecentFeedback else {
+                throw UIVerification.Failure(message: "recent-drive-setting-off-clears-during-refresh")
+            }
             await model.drain()
             guard case .disabled = model.recentAnalyses else {
                 throw UIVerification.Failure(message: "recent-drive-setting-off-must-hide-rows")
@@ -551,8 +578,18 @@ private enum PersistenceFixtureIO {
             }
             try UIVerification.require(scanStarts == ApplicationStorageAnalysis.shared.allScanStartsForSessionReuseVerification,
                 "recent-drive-preference-refresh-must-not-start-scanner")
-            try await UIVerification.snapshot(window,
-                to: root.appendingPathComponent("evidence/recent-drives-one-100.png"))
+            model.selectPage(.overview)
+            settings.analysisKeepsResults = false
+            guard case .disabled = model.recentAnalyses else {
+                throw UIVerification.Failure(message: "recent-drive-setting-off-clears-while-away")
+            }
+            settings.analysisKeepsResults = true
+            model.selectPage(.analysis)
+            await model.drain()
+            guard case .ready(let reopened) = model.recentAnalyses, reopened.map(\.id) == [row.id] else {
+                throw UIVerification.Failure(message: "recent-drive-return-checks-current-retention")
+            }
+            try await captureDrives(100)
             let chrome = window.contentViewController as? ToolWindowChrome
             let name: (NSAppearance?) -> String = { $0?.name.rawValue ?? "nil" }
             var hosted: [String] = []
@@ -568,8 +605,8 @@ private enum PersistenceFixtureIO {
                 + "content=\(name(window.contentView?.effectiveAppearance)) "
                 + "chromeHost=\(name(chrome?.contentHost.effectiveAppearance)) hosts=\(hosted.joined(separator: ","))"
             settings.interfaceSize = .init(150)
-            try await UIVerification.snapshot(window,
-                to: root.appendingPathComponent("evidence/recent-drives-one-150.png"))
+            try await UIVerification.waitUntil("recent-drives-enlarged-metrics") { InterfaceMetrics.scale == settings.interfaceSize.scale }
+            try await captureDrives(150)
         } catch {
             await model.closeAndDrain()
             throw error
@@ -609,7 +646,7 @@ private enum PersistenceFixtureIO {
         ]
         for (name, inventory, size) in states {
             settings.interfaceSize = size
-            host.rootView = InterfaceRoot(content: Projection(inventory: inventory, actions: actions))
+            host.rootView = InterfaceRoot(content: Projection(inventory: inventory, actions: actions, showsFeedback: name == "loading-100"))
             try await UIVerification.snapshot(window,
                 to: root.appendingPathComponent("evidence/recent-leaf-" + name + ".png"))
         }
@@ -629,7 +666,8 @@ private enum PersistenceFixtureIO {
         try UIVerification.require(press(first) && press(other), "recent-accessible-row-press")
         try UIVerification.require(actions.opened == [row.id, second.id] && actions.refreshes == 0,
             "recent-accessible-row-exact-id")
-        return ["Actual Drives Analysis shows the one recorded row at 100% and 150% without device sampling",
+        return ["Actual Drives Analysis retains the dated row during a refresh; turning retention off hides it immediately and drains the old read",
+            "The recorded row appears again after returning to Analysis with retention enabled, at 100% and 150% without device sampling",
             "The production Recent Analyses leaf renders zero, one, two, loading, disabled, busy, unavailable and needs-attention states from generated display inputs; screenshots require human visual review",
             "Two same-named rows expose distinct full paths, scope and state to the owned accessibility tree; accessible press dispatches their exact IDs without refresh",
             "Generated Drives appearance: \(appearanceFacts)"]
@@ -914,7 +952,7 @@ private enum PersistenceFixtureIO {
                     model.openFullAnalysis()
                     try hideFunctionalWindows()
                     guard let window = owner.toolWindow else { throw UIVerification.Failure(message: "successful-source-window") }
-                    try await UIVerification.waitUntil(stage) { window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { window.pagedResultReadyForVerification }
                     guard let baseline = owner.pagedSummaryForVerification, baseline.complete,
                           let baselineMetadata = owner.recordedMetadataForVerification,
                           let baselineCheckpoint = baselineMetadata.refreshCheckpoint,
@@ -924,7 +962,7 @@ private enum PersistenceFixtureIO {
                         && window.scopeLabel.stringValue == successfulSource.folder.path, "successful-source-full-scope")
                     stage = "successful-source-unchanged-update"
                     window.refreshButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     guard let unchanged = owner.pagedSummaryForVerification, unchanged.complete,
                           let unchangedMetadata = owner.recordedMetadataForVerification,
                           let unchangedCheckpoint = unchangedMetadata.refreshCheckpoint else {
@@ -935,9 +973,15 @@ private enum PersistenceFixtureIO {
                         try UIVerification.require((unchangedCheckpoint.reusedDirectories ?? 0) >= 1
                             && unchangedCheckpoint.enumeratedDirectories < baselineCheckpoint.enumeratedDirectories,
                             "successful-source-unchanged-reuses-real-directories")
+                        try UIVerification.require(window.refreshComparisonForVerification?.totalSize.magnitude == 0
+                            && window.refreshComparisonForVerification?.fileCount.magnitude == 0
+                            && window.refreshComparisonForVerification?.folderChanges?.rows == [],
+                            "successful-source-unchanged-measured-delta")
                     } else {
                         try UIVerification.require(unchangedCheckpoint.fallbackReason != nil
-                            && unchangedCheckpoint.reusedEntries == 0 && (unchangedCheckpoint.reusedDirectories ?? 0) == 0,
+                            && unchangedCheckpoint.reusedEntries == 0 && (unchangedCheckpoint.reusedDirectories ?? 0) == 0
+                            && window.refreshComparisonForVerification?.totalSize.magnitude == 0
+                            && window.refreshComparisonForVerification?.fileCount.magnitude == 0,
                             "successful-source-unchanged-fallback-is-honest")
                     }
                     refreshEvidence["unchangedIncremental"] = unchangedCheckpoint.isIncremental
@@ -956,7 +1000,7 @@ private enum PersistenceFixtureIO {
                     try await Task.detached { try leaf.write(in: successfulSource) }.value
                     stage = "successful-source-dirty-update"
                     window.refreshButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     guard let mixed = owner.pagedSummaryForVerification, mixed.complete,
                           let metadata = owner.recordedMetadataForVerification,
                           let checkpoint = metadata.refreshCheckpoint else { throw UIVerification.Failure(message: "successful-source-mixed-result") }
@@ -973,11 +1017,34 @@ private enum PersistenceFixtureIO {
                         && metadata.catalogID != unchangedMetadata.catalogID
                         && checkpoint.originalObservedThrough == unchangedCheckpoint.originalObservedThrough
                         && window.statusLabel.stringValue.contains("reused"), "successful-source-mixed-reuse-and-owned-delta")
+                    guard let change = window.refreshComparisonForVerification else {
+                        throw UIVerification.Failure(message: "successful-source-checked-change-summary")
+                    }
+                    let one = AnalysisRefreshComparison.Change(from: 0, to: 1)
+                    try UIVerification.require(change.previousDate == unchangedMetadata.observedThrough && change.totalSize == one
+                        && change.fileCount == one && change.fileTypes == [.init(id: .textAndSource, size: one)]
+                        && change.folderChanges?.rows == [],
+                        "successful-source-exact-change-and-file-type")
+                    var folderChange = change
+                    let expanded = Data("Expanded".utf8), removed = Data("Removed".utf8), added = Data("Added".utf8)
+                    let beforeFolders = AnalysisRefreshComparison.TopLevelSizes(catalog: unchangedMetadata.catalogID,
+                        sizes: [expanded: .init(id: 1, bytes: 4), removed: .init(id: 2, bytes: 7)])
+                    let afterFolders = AnalysisRefreshComparison.TopLevelSizes(catalog: metadata.catalogID,
+                        sizes: [expanded: .init(id: 4, bytes: 16), added: .init(id: 3, bytes: 7)])
+                    folderChange.compareTopLevelItems(from: beforeFolders, to: afterFolders)
+                    try UIVerification.require(folderChange.folderChanges?.rows == [
+                        .init(id: expanded, size: .init(from: 4, to: 16), currentFolder: 4),
+                        .init(id: added, size: .init(from: 0, to: 7), currentFolder: 3),
+                        .init(id: removed, size: .init(from: 7, to: 0), currentFolder: nil),
+                    ], "refresh-folders-rank-signed-logical-size-changes")
                     stage = "successful-source-full-reference"
                     window.scanEveryFolderButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(owner.pagedSummaryForVerification?.value == mixed.value
-                        && owner.recordedMetadataForVerification?.refreshCheckpoint?.isIncremental == false,
+                        && owner.recordedMetadataForVerification?.refreshCheckpoint?.isIncremental == false
+                        && window.refreshComparisonForVerification?.previousDate == metadata.observedThrough
+                        && window.refreshComparisonForVerification?.totalSize.magnitude == 0
+                        && window.refreshComparisonForVerification?.fileCount.magnitude == 0,
                         "successful-source-complete-value-equals-full-reference")
                     guard let referenceMetadata = owner.recordedMetadataForVerification else {
                         throw UIVerification.Failure(message: "successful-source-reference-record")
@@ -986,7 +1053,8 @@ private enum PersistenceFixtureIO {
                     refreshEvidence["retainedCatalog"] = referenceMetadata.catalogID.uuidString
                     refreshEvidence["retainedObserved"] = referenceMetadata.observedThrough.timeIntervalSince1970
                     checks += ["Older exact successful generated tree uses fresh current-helper state; unchanged Update preserves the complete value",
-                        "One owned UUID leaf adds one byte/entry; actual mixed Update borrows directories/rows and matches a complete independent full reference"]
+                        "One owned UUID leaf adds one byte/entry; actual mixed Update borrows directories/rows and matches a complete independent full reference with a checked change summary",
+                        "Folder comparison reads the paged root catalog and ranks observed folder-name deltas without attributing direct files to folders"]
                 } else if phase == "unchanged-reopen" {
                     stage = "successful-source-cold-reopen"
                     let priorData = try await Task.detached {
@@ -1010,7 +1078,7 @@ private enum PersistenceFixtureIO {
                     model.openFullAnalysis()
                     try hideFunctionalWindows()
                     guard let window = owner.toolWindow else { throw UIVerification.Failure(message: "successful-source-cold-window") }
-                    try await UIVerification.waitUntil(stage) { window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { window.pagedResultReadyForVerification }
                     guard let saved = owner.pagedSummaryForVerification, saved.complete,
                           let savedBytes = saved.value.bytes.dataLogical.knownBytes,
                           let metadata = owner.recordedMetadataForVerification else { throw UIVerification.Failure(message: "successful-source-cold-record") }
@@ -1024,7 +1092,7 @@ private enum PersistenceFixtureIO {
                     try await UIVerification.waitUntil(stage) { !owner.hasWork && model.analysisValue?.isRunning == false }
                     model.openFullAnalysis()
                     try hideFunctionalWindows()
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     guard let removed = owner.pagedSummaryForVerification, removed.complete,
                           let checkpoint = owner.recordedMetadataForVerification?.refreshCheckpoint else {
                         throw UIVerification.Failure(message: "successful-source-cold-refresh")
@@ -1043,7 +1111,7 @@ private enum PersistenceFixtureIO {
                     stage = "successful-source-cold-full-reference"
                     settings.analysisRefreshesChangedFolders = false
                     window.refreshButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(owner.pagedSummaryForVerification?.value == removed.value
                         && owner.recordedMetadataForVerification?.refreshCheckpoint?.isIncremental == false,
                         "successful-source-cold-removal-equals-independent-full-reference")
@@ -1166,9 +1234,12 @@ private enum PersistenceFixtureIO {
                     model.openFullAnalysis()
                     try hideFunctionalWindows()
                     guard let window = owner.toolWindow else { throw UIVerification.Failure(message: "full-window") }
-                    try await UIVerification.waitUntil(stage) { window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { window.pagedResultReadyForVerification }
+                    window.selectFoldersForVerification()
+                    try await UIVerification.waitUntil("cold-full-paged-rows") { window.pagedReadyForVerification }
                     try UIVerification.require(window.pagedRowCountForVerification > 0 && window.chartCanBrowseForVerification,
                         "cold-full-chart-and-paged-rows")
+                    window.selectOverviewForVerification()
                     try UIVerification.require(window.pagedModelForVerification?.canActOnSelection == false,
                         "cold-view-grants-no-file-mutation")
                     try UIVerification.require(model.analysisValue?.counts?.regularFiles == counts.regularFiles
@@ -1184,7 +1255,7 @@ private enum PersistenceFixtureIO {
                     window.close()
                     model.openFullAnalysis()
                     try hideFunctionalWindows()
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(window.chartCanBrowseForVerification
                         && model.analysisValue?.counts?.regularFiles == counts.regularFiles
                         && model.analysisValue?.observedAt == value.observedAt
@@ -1223,7 +1294,7 @@ private enum PersistenceFixtureIO {
                             }, "refresh-header-layout-stable")
                         }
                     } else { window.refreshButton.performClick(nil) }
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(owner.allScanStartsForSessionReuseVerification == 1
                         && owner.pagedSummaryForVerification?.value.bytes.dataLogical.knownBytes == 4107
                         && owner.recordedMetadataForVerification != nil && window.chartCanBrowseForVerification,
@@ -1239,7 +1310,7 @@ private enum PersistenceFixtureIO {
                     // receive the completed, fsynced generated edits before Update.
                     try await Task.sleep(for: .milliseconds(250))
                     window.refreshButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     guard let updated = owner.recordedMetadataForVerification,
                           let refresh = updated.refreshCheckpoint, let incremental = owner.pagedSummaryForVerification else {
                         throw UIVerification.Failure(message: "incremental-observation-published")
@@ -1269,8 +1340,128 @@ private enum PersistenceFixtureIO {
                             && window.statusLabel.stringValue.contains("full scan"),
                             "fresh-creation-overlap-or-recursive-root-runs-honest-complete-full-fallback")
                     }
-                    try UIVerification.require(incremental.value.bytes.dataLogical.knownBytes == 4117
+                    try UIVerification.require(incremental.value.bytes.dataLogical.knownBytes == PersistenceFixtureIO.refreshedProjectLogicalBytes
                         && updated.catalogID != baseline.catalogID, "refresh-publishes-exact-new-observation")
+                    let projectName = Data("Project".utf8)
+                    guard let comparison = window.refreshComparisonForVerification,
+                          let branch = comparison.branches[projectName]?.rows(for: .logical),
+                          let changedFolder = comparison.logical.folders?.rows.first(where: { $0.id == projectName }),
+                          let currentFile = branch.entries.first, let removed = branch.entries.first(where: { $0.current == nil }),
+                          let changedChild = branch.entries.first(where: { $0.currentFolder != nil }) else {
+                        throw UIVerification.Failure(message: "The changing branch was not available")
+                    }
+                    let largestChanges = branch.entries.prefix(3)
+                    try UIVerification.require(branch.total == 11 && largestChanges.map(\.title) == ["Two.swift", "Delete-me.txt", "Project"]
+                        && largestChanges.map(\.previous) == [10, 1, 0] && largestChanges.map(\.current) == [20, nil, 1]
+                        && branch.entries.dropFirst(3).map(\.title) == (1...8).map { "Z-extra-\($0).txt" }
+                        && currentFile.currentFile != nil && removed.currentNode == nil && changedChild.currentFile == nil,
+                        "Refresh compares the exact recorded names inside the changing project before retiring the old catalog")
+                    do {
+                        window.selectOverviewForVerification()
+                        let board = NSPasteboard.withUniqueName()
+                        defer { board.releaseGlobally() }
+                        guard let collapsed = comparison.reportText(metric: .logical, direction: .increases, expandedBranch: projectName),
+                              let expanded = comparison.reportText(metric: .logical, direction: .all, expandedBranch: projectName,
+                                  showsMore: true) else { throw UIVerification.Failure(message: "Could not format the current recorded comparison") }
+                        try UIVerification.require(collapsed.contains("Changes inside Project · 6 of 10")
+                            && collapsed.contains("Two.swift · 10 bytes → 20 bytes · +10 bytes")
+                            && !collapsed.contains("Delete-me.txt") && !collapsed.contains("Z-extra-8.txt")
+                            && expanded.contains("Changes inside Project · 11 of 11")
+                            && expanded.contains("Delete-me.txt · 1 byte → Absent · Removed") && expanded.contains("Z-extra-8.txt")
+                            && window.copyComparedReport(expanded, comparison: comparison, to: board)
+                            && board.string(forType: .string) == expanded,
+                            "Copy only the displayed recorded comparison, respecting direction and expansion")
+                        window.selectLargestForVerification()
+                        try UIVerification.require(!window.copyComparedReport(collapsed, comparison: comparison, to: board)
+                            && board.string(forType: .string) == expanded, "An inactive comparison cannot replace the clipboard")
+                        window.selectOverviewForVerification()
+                        let previousAction = window.onLocationAction
+                        defer { window.onLocationAction = previousAction }
+                        var delivered: (StorageAnalysisResult, UInt64, StoredLocationAction)?
+                        window.onLocationAction = { result, node, action, completion in
+                            delivered = (result, node, action)
+                            completion("")
+                        }
+                        window.openComparedBranchItemForVerification(removed, in: projectName, comparison: comparison,
+                            metric: .logical, action: .showInExplorer)
+                        window.openComparedBranchItemForVerification(currentFile, in: Data("Other".utf8), comparison: comparison,
+                            metric: .logical, action: .showInExplorer)
+                        window.openComparedBranchItemForVerification(changedChild, in: Data("Other".utf8), comparison: comparison,
+                            metric: .logical, action: .properties)
+                        window.openComparedFolderForVerification(changedFolder, comparison: comparison,
+                            metric: .logical, action: .reviewTrash)
+                        try UIVerification.require(delivered == nil, "A removed item, different branch or Trash action reached location resolution")
+                        window.openComparedBranchItemForVerification(currentFile, in: projectName, comparison: comparison,
+                            metric: .logical, action: .showInExplorer)
+                        guard let (result, node, action) = delivered else {
+                            throw UIVerification.Failure(message: "The checked branch file did not reach location resolution")
+                        }
+                        let resolved = try await result.resolveLocation(node: node, retainingAccess: folder)
+                        try UIVerification.require(result.id == updated.catalogID && node == currentFile.currentFile
+                            && action == .showInExplorer && resolved.url == folder.appendingPathComponent("Project/Two.swift"),
+                            "The changed file did not resolve to the current recorded leaf in its branch")
+                        delivered = nil
+                        window.openComparedFolderForVerification(changedFolder, comparison: comparison,
+                            metric: .logical, action: .copyPath)
+                        guard let (folderResult, folderNode, folderAction) = delivered else {
+                            throw UIVerification.Failure(message: "The checked top-level folder did not reach location resolution")
+                        }
+                        let top = try await folderResult.resolveLocation(node: folderNode, retainingAccess: folder)
+                        try UIVerification.require(folderResult.id == updated.catalogID && folderNode == changedFolder.currentFolder
+                            && folderAction == .copyPath && top.url.path == folder.appendingPathComponent("Project").path,
+                            "Copy Path must resolve the current folder with the same catalog")
+                        delivered = nil
+                        window.openComparedBranchItemForVerification(changedChild, in: projectName, comparison: comparison,
+                            metric: .logical, action: .properties)
+                        guard let (childResult, childNode, childAction) = delivered else {
+                            throw UIVerification.Failure(message: "The checked nested folder did not reach location resolution")
+                        }
+                        let nested = try await childResult.resolveLocation(node: childNode, retainingAccess: folder)
+                        try UIVerification.require(childResult.id == updated.catalogID && childNode == changedChild.currentFolder
+                            && childAction == .properties && nested.url.path == folder.appendingPathComponent("Project/Project").path,
+                            "Properties must resolve the selected nested folder and avoid the same-named parent")
+                    }
+                    stage = "find-changed-branch-disclosure"
+                    guard let native = window.window else { throw UIVerification.Failure(message: stage) }
+                    func compareButton(_ name: String) -> UIVerification.OwnedAccessibilityControl? {
+                        UIVerification.ownedAccessibilityControls(in: native, roles: [
+                            NSAccessibility.Role.button.rawValue, NSAccessibility.Role.disclosureTriangle.rawValue,
+                            NSAccessibility.Role.link.rawValue
+                        ]).first { $0.name == name }
+                    }
+                    try await UIVerification.waitUntil(stage) { compareButton("Show Changes") != nil }
+                    stage = "expand-changed-branch"
+                    try UIVerification.require(compareButton("Show Changes")?.accessibilityPerformPress() == true,
+                        stage)
+                    stage = "expand-the-recorded-change-list"
+                    try await UIVerification.waitUntil(stage) { compareButton("Show 11 Changes") != nil }
+                    let startsBeforeExpansion = owner.allScanStartsForSessionReuseVerification
+                    try UIVerification.require(compareButton("Z-extra-8.txt") == nil
+                        && compareButton("Show 11 Changes")?.accessibilityPerformPress() == true, stage)
+                    try await UIVerification.waitUntil("Reveal the recorded lower-ranked change") {
+                        compareButton("Z-extra-8.txt") != nil && compareButton("Show Fewer Changes") != nil
+                    }
+                    try UIVerification.require(compareButton("Show Fewer Changes")?.accessibilityPerformPress() == true, stage)
+                    try await UIVerification.waitUntil("Return to the short list without rescanning") {
+                        compareButton("Z-extra-8.txt") == nil && compareButton("Show 11 Changes") != nil
+                    }
+                    try UIVerification.require(owner.allScanStartsForSessionReuseVerification == startsBeforeExpansion,
+                        "Expanding recorded changes started a new scan")
+                    let rank = "Largest Files in \(changedChild.title)"
+                    stage = "find-largest-files-action-in-changed-child"
+                    try await UIVerification.waitUntil(stage) { compareButton(rank) != nil }
+                    let scanStarts = owner.allScanStartsForSessionReuseVerification
+                    stage = "press-largest-files-action-in-changed-child"
+                    try UIVerification.require(compareButton(rank)?.accessibilityPerformPress() == true, stage)
+                    stage = "read-exact-largest-files-in-changed-child"
+                    try await UIVerification.waitUntil(stage) {
+                        guard let model = window.pagedModelForVerification, model.mode == .largest, !model.loading else { return false }
+                        return model.catalogID == updated.catalogID && model.title == changedChild.title
+                            && model.rows.map(\.rawName) == [Data("Added-🧭.txt".utf8)]
+                    }
+                    try UIVerification.require(owner.allScanStartsForSessionReuseVerification == scanStarts,
+                        "Ranking a changed child did not start another scan")
+                    window.selectOverviewForVerification()
                     let oldEmpty = await owner.datedHoverSummaryForVerification(root: folder.appendingPathComponent("Project/Project/Empty"), access: access)
                     let renamed = await owner.datedHoverSummaryForVerification(root: folder.appendingPathComponent("Project/Project/Renamed-🧭"), access: access)
                     try UIVerification.require(oldEmpty == nil && renamed?.counts?.total == 0
@@ -1279,7 +1470,7 @@ private enum PersistenceFixtureIO {
                         "refresh-rename-removal-and-honest-hover-provenance")
                     stage = "incremental-full-reference"
                     window.scanEveryFolderButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(owner.pagedSummaryForVerification?.value == incremental.value
                         && owner.recordedMetadataForVerification?.refreshCheckpoint?.isIncremental == false,
                         "incremental-totals-equal-independent-full-reference")
@@ -1287,14 +1478,14 @@ private enum PersistenceFixtureIO {
                     let beforeStop = owner.recordedMetadataForVerification?.catalogID
                     window.refreshButton.performClick(nil)
                     owner.stopForSessionReuseVerification()
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(owner.recordedMetadataForVerification?.catalogID == beforeStop
                         && window.chartCanBrowseForVerification,
                         "Stop-keeps-original-recorded-generation-and-query-consumer")
                     stage = "incremental-history-gap-full-fallback"
                     owner.invalidateNextRefreshHistoryForVerification()
                     window.refreshButton.performClick(nil)
-                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil(stage) { !owner.hasWork && window.pagedResultReadyForVerification }
                     guard let fallback = owner.recordedMetadataForVerification?.refreshCheckpoint else {
                         throw UIVerification.Failure(message: "gap-fallback-published")
                     }
@@ -1308,6 +1499,8 @@ private enum PersistenceFixtureIO {
                             ? "Change-plan Refresh accounts for every generated directory after edit/add/remove/Unicode rename and reports its actual borrowed listings"
                             : "Fresh creation-history overlap selects a complete full Refresh, reports its fallback and claims no borrowed folders",
                         "Refreshed totals equal a separate full scan; Properties/Analyzer retain scope, actual duration and honest observation provenance",
+                        "Inline branch changes show growing and removed files, expand or collapse bounded lower-ranked entries, and keep both checked catalogs without a new scan",
+                        "The branch’s Largest Files link ranks the exact current child using the refreshed catalog without another scan",
                         "Stop preserves the old generation and its live queries; a mismatched event UUID causes a visible ordinary full scan"]
                     guard let savedBeforeRecordingOff = owner.recordedMetadataForVerification else {
                         throw UIVerification.Failure(message: "recent-analysis-record-before-recording-off")
@@ -1318,7 +1511,7 @@ private enum PersistenceFixtureIO {
                     let startsBeforeRecordingOff = owner.allScanStartsForSessionReuseVerification
                     settings.analysisKeepsResults = false
                     window.refreshButton.performClick(nil)
-                    try await UIVerification.waitUntil("recording-off-scan") { !owner.hasWork && window.pagedReadyForVerification }
+                    try await UIVerification.waitUntil("recording-off-scan") { !owner.hasWork && window.pagedResultReadyForVerification }
                     try UIVerification.require(owner.allScanStartsForSessionReuseVerification == startsBeforeRecordingOff + 1
                         && owner.recordedMetadataForVerification == nil && window.chartCanBrowseForVerification,
                         "recording-off-keeps-normal-scan-and-shared-pool-accounting")
@@ -1383,7 +1576,7 @@ private enum PersistenceFixtureIO {
                     model.analyzeStorage()
                     try await UIVerification.waitUntil("scan-after-repair") { !owner.hasWork && model.analysisValue?.isRunning == false }
                     try UIVerification.require(model.analysisValue?.isComplete == true
-                        && model.analysisValue?.bytes?.dataLogical.knownBytes == 4117
+                        && model.analysisValue?.bytes?.dataLogical.knownBytes == PersistenceFixtureIO.refreshedProjectLogicalBytes
                         && owner.allScanStartsForSessionReuseVerification == 1,
                         "explicit-repair-restores-normal-analysis")
                     // Reproduce a second user action arriving after maintenance's

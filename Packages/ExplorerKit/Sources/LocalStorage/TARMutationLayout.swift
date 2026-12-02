@@ -38,7 +38,8 @@ internal struct TARMutationLayout: Sendable {
     var entries: [Entry] { originals.compactMap { $0 } + appended }
 
     init(_ mutation: TARMemberMutation, source: TARMutationSource, parsed: TARParsedDirectory,
-        additionCollisions: ZIPMemberAdditionCollisionPolicy = .keepBoth, check: () throws -> Void) throws {
+        additionCollisions: ZIPMemberAdditionCollisionPolicy = .keepBoth, chosenCloudRoots: [URL] = [],
+        check: () throws -> Void) throws {
         originalRecords = parsed.records; endOffset = parsed.endOffset
         binding = mutation.binding
         preservedPhysicalRecords = parsed.physicalRecords - parsed.records.reduce(0) { $0 + ($1.extensionOffset == nil ? 1 : 2) }
@@ -123,7 +124,7 @@ internal struct TARMutationLayout: Sendable {
             let inventory = try ZIPCreationInventory(sources, prefix: destination.virtualFolder,
                 allowNativeMarkedSources: true,
                 reserving: additionCollisions == .keepBoth ? Self.children(in: destination.virtualFolder, namespace: namespace) : nil,
-                check: check)
+                singleRegularFile: destination.copyAddsOneRegularFile, chosenCloudRoots: chosenCloudRoots, check: check)
             additions = inventory
             if additionCollisions != .keepBoth {
                 var existing: [String: String] = [:], ambiguous = Set<String>()

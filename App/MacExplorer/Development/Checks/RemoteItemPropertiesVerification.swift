@@ -391,7 +391,7 @@ import FileOperations
             }
             checks.append("Both protocol labels reuse the same native read-only text window: writing/Save As are disabled, captured context and line navigation remain, and close drains without a network or export handler")
             clips += try await OwnedTrashWindowVerification.run(root: admitted, settings: settings, parent: parent, recording: recording)
-            checks.append("The generated native Trash view preserves whole-group IDs, disables busy/review/unavailable actions, reflows at150%, retains its frame and clears on close; no Trash or file action is installed")
+            checks.append("The generated native Trash view preserves group and selected-item IDs, exposes a location check for an unconfirmed restore, disables unavailable mutations, reflows at 150%, and clears selection on close")
             let export = admitted.appendingPathComponent("evidence/remote-properties-logs.jsonl")
             guard case let .saved(records,_,incomplete) = await service.export(to:export,retainingAccess:"Generated remote-item log destination") else { throw Failure.scope }
             let text = try await Task.detached { try String(contentsOf:export,encoding:.utf8) }.value

@@ -10,6 +10,7 @@ import ctypes
 from dataclasses import dataclass
 import bz2
 import gzip
+import lzma
 import hashlib
 import io
 import json
@@ -28,7 +29,7 @@ import zlib
 from urllib.parse import unquote, urlsplit
 
 from dev import (
-    APP, BUILD, ROOT, build, compiled_debug_inputs, environment, local_directory,
+    APP, BUILD, HEADLESS_EDITOR_CASES, NATIVE_OPERATION_CASES, ROOT, build, compiled_debug_inputs, environment, local_directory,
     product_inputs, read_artifact, require_unlocked_console,
 )
 
@@ -55,13 +56,13 @@ def generated_quarantine(path: Path) -> bytes:
         os.close(descriptor)
 
 
-def verify_native_archive_creation(case: Path, feature: str, *, marked_source_create: bool, gzip_tar: bool = False, bzip2_tar: bool = False) -> Path:
+def verify_native_archive_creation(case: Path, feature: str, *, marked_source_create: bool, tar_format: str = "tar") -> Path:
     """Finish independent archive checks without launching another App process."""
     if feature not in ("create-zip", "create-tar"):
         raise ValueError("Only generated archive creation can use this verification")
     evidence = case / "evidence"
     report = json.loads((evidence / "native.json").read_bytes())
-    expected_format = "tar.bz2" if bzip2_tar else "tar.gz" if gzip_tar else "tar" if feature == "create-tar" else "zip"
+    expected_format = tar_format if feature == "create-tar" else "zip"
     if report.get("passed") is not True or report.get("format") != expected_format:
         raise RuntimeError("Native archive creation receipt is missing or unsuccessful")
     if marked_source_create:
@@ -81,7 +82,8 @@ def verify_native_archive_creation(case: Path, feature: str, *, marked_source_cr
             raise RuntimeError("Independent generated source mark check failed after cold Undo")
     source_report = json.loads((evidence / "source.json").read_bytes())
     if feature == "create-tar":
-        with tarfile.open(evidence / ("Created." + expected_format), mode="r:bz2" if bzip2_tar else "r:gz" if gzip_tar else "r:") as archive:
+        mode = {"tar": "r:", "tar.gz": "r:gz", "tar.bz2": "r:bz2", "tar.xz": "r:xz"}[expected_format]
+        with tarfile.open(evidence / ("Created." + expected_format), mode=mode) as archive:
             members = archive.getmembers()
             if len(members) != source_report["files"] + source_report["folders"] or any(
                     not (member.isfile() or member.isdir()) for member in members):
@@ -121,15 +123,15 @@ def verify_stopped_marked_archive_creation(case: Path) -> Path:
         raise ValueError("Resume case is not an owned private directory")
     marker = json.loads((case / "reservation.json").read_bytes())
     if marker.get("packet") != "traverse-development-v1" or marker.get("action") != "archive-creation" \
-            or marker.get("markedSourceCreate") is not True or marker.get("format") not in ("zip", "tar"):
+            or marker.get("markedSourceCreate") is not True or marker.get("format") not in ("zip", "tar", "tar.xz"):
         raise ValueError("Resume case has no marked archive creation reservation")
     compiled = json.loads((case / "evidence/compiled-inputs.json").read_bytes())
     if compiled.get("format") != "traverse-native-build-v1" or compiled.get("passed") is not True \
             or compiled.get("configuration") != "Debug" or compiled.get("application") != str(APP) \
             or not isinstance(compiled.get("productSHA256"), dict) or not compiled["productSHA256"]:
         raise RuntimeError("The stopped case has no compiled ordinary App receipt")
-    feature = "create-tar" if marker["format"] == "tar" else "create-zip"
-    return verify_native_archive_creation(case, feature, marked_source_create=True)
+    feature = "create-zip" if marker["format"] == "zip" else "create-tar"
+    return verify_native_archive_creation(case, feature, marked_source_create=True, tar_format=marker["format"])
 
 
 def _write_generated_archive(path: Path, bodies: dict[str, bytes], format: str) -> None:
@@ -138,7 +140,7 @@ def _write_generated_archive(path: Path, bodies: dict[str, bytes], format: str) 
             for name, body in bodies.items():
                 target.writestr(name, body)
     else:
-        mode = {"tar": "w", "tar.gz": "w:gz", "tar.bz2": "w:bz2"}[format]
+        mode = {"tar": "w", "tar.gz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}[format]
         with tarfile.open(path, mode, format=tarfile.USTAR_FORMAT) as target:
             for name, body in bodies.items():
                 member = tarfile.TarInfo(name)
@@ -420,25 +422,231 @@ def _run_generated_finder_promise(command: list[str], case: Path, env: dict[str,
                     process.wait(timeout=5)
 
 
+def write_gpt_gap_fixture(path: Path, sector: int = 512, middle_mib: int = 80) -> None:
+    """Create a sparse disposable image with leading and middle gaps of different sizes."""
+    if sector not in (512, 4096):
+        raise ValueError("Unexpected GPT fixture sector size")
+    sectors_per_mib = (1 << 20) // sector
+    table_sectors = 16_384 // sector
+    last = (224 + middle_mib) * sectors_per_mib - 1
+    regions = ((80, 96), (96 + middle_mib, 160 + middle_mib))
+    table = bytearray(128 * 128)
+    kind = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4")
+    for index, (start, end) in enumerate(regions):
+        part = uuid.uuid5(uuid.NAMESPACE_OID, f"Traverse generated partition {index}")
+        struct.pack_into("<16s16sQQQ", table, 128 * index, kind.bytes_le, part.bytes_le,
+                         start * sectors_per_mib, end * sectors_per_mib - 1, 0)
+    protective = bytearray(sector)
+    struct.pack_into("<BBBBBBBBII", protective, 446, 0, 0, 2, 0, 0xee, 255, 255, 255, 1, last)
+    protective[510:512] = b"\x55\xaa"
+    disk = uuid.uuid5(uuid.NAMESPACE_OID, "Traverse generated GPT gap fixture")
+    with path.open("xb") as output:
+        path.chmod(0o600)
+        output.truncate((last + 1) * sector)
+        output.write(protective)
+        for here, other, at in ((1, last, 2), (last, 1, last - table_sectors)):
+            header = bytearray(sector)
+            struct.pack_into("<8sIIIIQQQQ16sQIII", header, 0, b"EFI PART", 0x10000, 92, 0, 0, here, other,
+                             2 + table_sectors, last - table_sectors - 1, disk.bytes_le, at, 128, 128, zlib.crc32(table))
+            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            output.seek(here * sector)
+            output.write(header)
+            output.seek(at * sector)
+            output.write(table)
+        for start, _ in regions:
+            output.seek(start * (1 << 20) + 8_192)
+            output.write(b"Traverse generated allocated extent\n")
+
+
+def write_vhdx_metadata_fixture(path: Path, variant: str) -> None:
+    """Write a small detached image with two independently checksummed copies."""
+    mib = 1 << 20
+    capacity = 8 * mib
+    metadata_offset = 3 * mib
+    disk_id = uuid.UUID("46a53284-e4c9-4058-a7ec-dd385aaf108e")
+
+    def seal(data: bytearray) -> bytearray:
+        crc = 0xffffffff
+        for byte in data:
+            crc ^= byte
+            for _ in range(8):
+                crc = (crc >> 1) ^ (0x82f63b78 if crc & 1 else 0)
+        struct.pack_into("<I", data, 4, crc ^ 0xffffffff)
+        return data
+
+    def header(sequence: int, pending: bool) -> bytearray:
+        data = bytearray(4096)
+        struct.pack_into("<4sIQ", data, 0, b"head", 0, sequence)
+        data[16:32] = uuid.UUID("e4969aa8-56b0-474d-9488-bc5a4e6d8f76").bytes_le
+        data[32:48] = disk_id.bytes_le
+        if pending:
+            data[48:64] = uuid.UUID("8efde417-f288-459a-8c5a-1ce100088c79").bytes_le
+        struct.pack_into("<HHIQ", data, 64, 0, 1, mib, mib)
+        return seal(data)
+
+    def regions(metadata: int) -> bytearray:
+        data = bytearray(64 << 10)
+        struct.pack_into("<4sIII", data, 0, b"regi", 0, 2, 0)
+        for index, (identifier, offset) in enumerate((
+            ("2dc27766-f623-4200-9d64-115e9bfd4a08", 2 * mib),
+            ("8b7ca206-4790-4b9a-b8fe-575f050f886e", metadata),
+        )):
+            struct.pack_into("<16sQII", data, 16 + 32 * index, uuid.UUID(identifier).bytes_le, offset, mib, 1)
+        return seal(data)
+
+    fixed = variant in ("fixed", "conversion-fixed")
+    metadata = bytearray(64 << 10)
+    struct.pack_into("<8sHH", metadata, 0, b"metadata", 0, 5)
+    values = bytearray()
+    for index, (identifier, flags, body) in enumerate((
+        ("caa16737-fa36-4d43-b3b6-33f0aa44e76b", 4, struct.pack("<II", mib, int(fixed))),
+        ("2fa54224-cd1b-4876-b211-5dbed83bf4b8", 6, struct.pack("<Q", capacity)),
+        ("beca12ab-b2e6-4523-93ef-c309e000c746", 6, disk_id.bytes_le),
+        ("8141bf1d-a96f-4709-ba47-f233a8faab5f", 6, struct.pack("<I", 512)),
+        ("cda348c7-445d-4471-9cc9-e9885251c556", 6, struct.pack("<I", 4096)),
+    )):
+        struct.pack_into("<16sIIII", metadata, 32 + 32 * index, uuid.UUID(identifier).bytes_le,
+                         len(metadata) + len(values), len(body), flags, 0)
+        values.extend(body)
+    first, second = header(1, False), header(2, variant == "pending")
+    table, duplicate = regions(metadata_offset), regions(4 * mib if variant == "conflict" else metadata_offset)
+    if variant == "degraded":
+        first[4] ^= 1
+        table[4] ^= 1
+    if fixed:
+        blocks = [block * mib | 6 for block in range(4, 12)]
+    elif variant in ("dynamic", "aliased"):
+        # The same virtual data as the fixed image, with reordered extents,
+        # an explicit zero block, and canonical unallocated entries.
+        blocks = [5 * mib | 6, 0, 2, 4 * mib | 6, 0, 0, 6 * mib | 6, 0]
+        if variant == "aliased":
+            blocks[3] = blocks[0]
+    else:
+        blocks = []
+    with path.open("xb") as stream:
+        path.chmod(0o600)
+        stream.truncate(12 * mib if fixed else 7 * mib if blocks else 5 * mib)
+        for offset, data in ((0, b"vhdxfile"), (64 << 10, first), (128 << 10, second),
+                             (192 << 10, table), (256 << 10, duplicate), (metadata_offset, metadata + values)):
+            stream.seek(offset)
+            stream.write(data)
+        if blocks:
+            stream.seek(2 * mib)
+            stream.write(struct.pack("<8Q", *blocks))
+        if variant in ("dynamic", "conversion-fixed"):
+            for index in (0, 3, 6):
+                stream.seek((blocks[index] & ~(mib - 1)) + 8_192)
+                stream.write(f"Traverse generated VHDX virtual block {index}\n".encode())
+
+
+def write_apfs_recovery_fixture(path: Path) -> str:
+    """Make a small erased locator with a synthetic descriptor and volume map."""
+    block = 4096
+    data = bytearray(256 * block)
+    transaction = 10
+
+    def seal(contents):
+        a = b = 0
+        modulus = 0xffffffff
+        for (word,) in struct.iter_unpack("<I", contents[8:]):
+            a += word
+            b += a
+        low = modulus - (a + b) % modulus
+        high = modulus - (a + low) % modulus
+        struct.pack_into("<II", contents, 0, low, high)
+        return contents
+
+    def record(object_id, kind, subtype=0):
+        contents = bytearray(block)
+        struct.pack_into("<QQII", contents, 8, object_id, transaction, kind, subtype)
+        return contents
+
+    def store(index, contents):
+        data[index * block:(index + 1) * block] = seal(contents)
+
+    header = record(1, 0x80000001)
+    struct.pack_into("<4sIQQQQ", header, 32, b"NXSB", block, len(data) // block, 0, 0, 2)
+    header[72] = 5
+    struct.pack_into("<IIQQIIIIII", header, 104, 4, 4, 1, 16, 2, 2, 0, 2, 0, 2)
+    struct.pack_into("<QQQIIQ", header, 152, 1100, 8, 1101, 0, 1, 1026)
+    store(2, header)
+
+    descriptor = record(1, 0x4000000c)
+    struct.pack_into("<II", descriptor, 32, 1, 2)
+    for index, kind in enumerate((0x80000005, 0x80000011)):
+        struct.pack_into("<IIIIQQQ", descriptor, 40 + index * 40, kind, 0, block, 0, 0, 1100 + index, 16 + index)
+        store(16 + index, record(1100 + index, kind))
+    store(1, descriptor)
+
+    omap = record(8, 0x4000000b)
+    struct.pack_into("<I", omap, 40, 0x40000002)
+    struct.pack_into("<Q", omap, 48, 9)
+    store(8, omap)
+    leaf = record(9, 0x40000002, 11)
+    end = block - 40
+    struct.pack_into("<HHIHHHH", leaf, 32, 7, 0, 1, 0, 4, 16, end - 16 - 76)
+    struct.pack_into("<HHQQ", leaf, 56, 0, 16, 1026, transaction)
+    struct.pack_into("<IIQ", leaf, end - 16, 0, block, 11)
+    struct.pack_into("<IIIIIIQQ", leaf, end, 0x12, block, 16, 16, 16, 16, 1, 1)
+    store(9, leaf)
+    volume = record(1026, 13)
+    volume[32:36] = b"APSB"
+    volume[240] = 7
+    struct.pack_into("<Q", volume, 264, 1)
+    volume[704:723] = b"Generated APFS Data"
+    store(11, volume)
+
+    with path.open("xb") as output:
+        path.chmod(0o600)
+        output.write(data)
+    header[128:152] = bytes(24)
+    data[:block] = seal(header)
+    return hashlib.sha256(data).hexdigest()
+
+
 def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: bool, large_interface: bool = False,
-                 motion_mode: str = "full", offscreen: bool = False,
+                 motion_mode: str = "full", offscreen: bool = False, typing_only: bool = False,
+                 editor_case: str | tuple[str, ...] | None = None,
+                 operation_case: str | None = None,
                  generated_port: int | None = None, private_input: bytes | None = None,
                  generated_fingerprint: str | None = None,
-                 generated_flow: str = "uploads", sample_health: bool = False, random_benchmark: bool = False,
-                 quick_mix_benchmark: bool = False,
+                 generated_flow: str = "uploads", sample_health: bool = False, random_benchmark: int | None = None,
+                 quick_mix_benchmark: bool = False, all_workloads_benchmark: bool = False,
                  promise_flow: bool = False, folder_flow: bool = False, external_promise_receiver: bool = False,
                  public_tree: bool = False, public_archive: bool = False,
                  incremental_analysis: bool = False, connection_phase: str = "persistence",
                  marked_source_create: bool = False, archive_format: str = "zip") -> Path:
     """Run existing feature checks in the ordinary app, with generated data only."""
+    if typing_only and feature != "editor-lines":
+        raise ValueError("Typing-only coverage requires editor-lines")
+    editor_cases = (editor_case,) if isinstance(editor_case, str) else editor_case or ()
+    if editor_cases and (feature != "editor-lines" or typing_only or len(set(editor_cases)) != len(editor_cases)
+                         or any(re.fullmatch(r"[a-zA-Z0-9-]{1,110}", case) is None for case in editor_cases)):
+        raise ValueError("Focused editor cases must be distinct exact names for editor-lines without --typing-only")
+    if feature == "editor-lines" and offscreen and not (editor_cases and HEADLESS_EDITOR_CASES.issuperset(editor_cases)):
+        raise ValueError("Native editor-line checks require a foreground window")
+    if operation_case is not None and (feature != "operation-access"
+                                       or operation_case not in NATIVE_OPERATION_CASES):
+        raise ValueError("Select a supported operation-access journey")
+    foreground_operation = operation_case in ("folder-comparison-editor", "disk-image-move-vhd-partition",
+                                               "synced-drive-pane-copy", "icloud-drive-pane-copy")
+    if foreground_operation and offscreen:
+        raise ValueError("This operation check requires its foreground fixture window")
+    offscreen = offscreen or operation_case is not None and not foreground_operation
     if feature == "storage-chart-integration" and offscreen:
         raise ValueError("Chart integration requires its visible native Properties and analysis windows")
     if feature == "external-tools" and (not interactive or offscreen):
         raise ValueError("External-tools requires --interactive: opens Terminal and FileMerge on generated fixtures")
     if feature == "selection-group" and motion and motion_mode != "full":
         raise ValueError("Rename motion recording uses Full motion")
-    if archive_format not in ("zip", "tar", "tar.gz", "tar.bz2") or archive_format != "zip" and feature != "archive-export":
-        raise ValueError("Choose an archive format only for archive-export")
+    xz_tar = archive_format == "tar.xz" and feature == "compressed-tar" and not public_archive
+    xz_create = archive_format == "tar.xz" and feature == "create-tar" and not public_archive
+    xz_tar_editor = archive_format == "tar.xz" and feature == "tar-editor" and not (interactive or public_archive)
+    tar_export = feature == "archive-export" and (
+        archive_format in ("tar", "tar.gz", "tar.bz2")
+        or archive_format == "tar.xz" and not (external_promise_receiver or public_archive))
+    if archive_format != "zip" and not (xz_tar or tar_export or xz_create or xz_tar_editor):
+        raise ValueError("Select the archive format supported by this generated check")
     gzip_tar = feature == "create-targz"
     bzip2_tar = feature == "create-tarbz2"
     if gzip_tar or bzip2_tar:
@@ -457,7 +665,7 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         feature = "editor-preferences"
     if not offscreen:
         require_unlocked_console()
-    if connection_phase not in ("address", "find", "selection", "persistence", "completion", "escape", "viewport", "pin-readiness") \
+    if connection_phase not in ("address", "find", "selection", "persistence", "completion", "escape", "viewport", "pin-readiness", "storage-space") \
             or feature != "connection-metadata" and connection_phase != "persistence":
         raise ValueError("Choose a connection phase only for connection-metadata")
     if incremental_analysis and (feature != "analysis-persistence" or
@@ -465,9 +673,12 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         raise ValueError("Incremental analysis uses the existing two-process standard persistence flow")
     if feature == "analysis-persistence" and offscreen and any((interactive, motion, large_interface)):
         raise ValueError("Offscreen analysis is functional only, without motion, visual sizing or interaction")
-    if sample_health and feature != "drive-status" or (random_benchmark or quick_mix_benchmark) and feature != "drive-benchmark" \
-            or random_benchmark and quick_mix_benchmark:
-        raise ValueError("Choose the matching existing drive flow for hardware sampling or a random benchmark")
+    largest_generated = feature in ("largest-direct-folders", "largest-expanded")
+    if largest_generated and not offscreen:
+        raise ValueError("The focused Largest Files and Folders checks use the generated offscreen flow")
+    benchmark_modes = sum(map(bool, (random_benchmark, quick_mix_benchmark, all_workloads_benchmark)))
+    if sample_health and feature != "drive-status" or benchmark_modes and feature != "drive-benchmark" or benchmark_modes > 1:
+        raise ValueError("Choose the matching drive flow for hardware sampling or one benchmark mode")
     if folder_flow:
         promise_flow = True
         if feature == "archive-export" and not external_promise_receiver:
@@ -553,11 +764,15 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         "zip-remove-copy": ("native-zip-rename-copy", "--check-zip-rename-copy", "native-zip-rename-copy.json"),
         "zip-remove-folder-copy": ("native-zip-rename-copy", "--check-zip-rename-copy", "native-zip-rename-copy.json"),
         "analysis-persistence": ("native-analysis-persistence", "--check-analysis-persistence", "persistence-repair-result.json"),
+        "largest-direct-folders": ("native-largest-direct-folders", "--check-largest-files-ui", "result.json"),
+        "largest-expanded": ("native-largest-expanded", "--check-largest-files-ui", "result.json"),
         "settings-motion": ("settings-sidebar-v1", "--check-settings-sidebar", "native-settings-sidebar.json"),
         "help-motion": ("help-form-motion-v1", "--check-help-motion", "native-help-motion.json"),
         "tool-windows": ("motion-audit", "--check-development-motion", "native.json"),
         "window-lifecycle": ("motion-audit", "--check-development-motion", "native.json"),
         "pane-motion": ("motion-audit", "--check-development-motion", "native.json"),
+        "appearance-motion": ("motion-audit", "--check-development-motion", "native.json"),
+        "sidebar-motion": ("motion-audit", "--check-development-motion", "native.json"),
         "storage-chart": ("motion-audit", "--check-development-motion", "native.json"),
         "storage-chart-integration": ("native-storage-chart-integration", "--check-chart-integration", "native.json"),
         "server-prompts": ("motion-audit", "--check-development-motion", "native.json"),
@@ -590,7 +805,7 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         report = "persistence-unchanged-reopen-result.json"
     controller_inputs = {name: hashlib.sha256(read_artifact(ROOT / name, 1 << 20)).hexdigest()
                          for name in ("tools/dev.py", "tools/native_checks.py")}
-    compiled_bytes, compiled = compiled_debug_inputs(require_current_source=marked_source_create)
+    compiled_bytes, compiled = compiled_debug_inputs(require_current_source=marked_source_create or largest_generated)
     case = local_directory("traverse-development/" + str(uuid.uuid4()).upper())
     case.chmod(0o700)
     # The older sealed Trash adapter owns capitalized State; avoid a second
@@ -604,8 +819,10 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         marker["externalPromiseReceiver"] = True
     if feature == "editor-comparison":
         marker["editorComparisonOnly"] = True
+    if operation_case:
+        marker["operationCase"] = operation_case
     if marked_source_create:
-        marker.update(markedSourceCreate=True, format="tar" if feature == "create-tar" else "zip")
+        marker.update(markedSourceCreate=True, format="tar.xz" if xz_create else "tar" if feature == "create-tar" else "zip")
     if sample_health:
         if feature != "drive-status":
             raise ValueError("Hardware sampling applies only to the existing drive-status flow")
@@ -615,6 +832,14 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
     # Independent source work may continue while this immutable app is checked.
     (case / "evidence/compiled-inputs.json").write_bytes(compiled_bytes)
     (case / "evidence/controller-inputs.json").write_text(json.dumps(controller_inputs, sort_keys=True) + "\n")
+    if feature in ("appearance-motion", "sidebar-motion"):
+        folder = case / "source/Appearance"
+        folder.mkdir(mode=0o700)
+        (folder / "Sample folder").mkdir(mode=0o700)
+        (folder / "Sample file.txt").write_bytes(b"Traverse appearance review\n")
+    if feature == "drive-status" and offscreen:
+        for variant in ("fixed", "degraded", "pending", "conflict"):
+            write_vhdx_metadata_fixture(case / f"source/Generated {variant} VHDX.vhdx", variant)
     archive_export_source, finder_destination = None, None
     if feature == "archive-export":
         if external_promise_receiver:
@@ -664,6 +889,16 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
     if feature == "operation-access":
         (case / "source/Destination").mkdir(mode=0o700)
         (case / "source/Generated.txt").write_bytes(b"Generated access UI fixture.\n")
+        four_kib_fat = operation_case == "disk-image-add-fat32-4kn"
+        four_kib_gap = four_kib_fat or operation_case in ("disk-image-add-4kn", "disk-image-add-exfat-4kn", "disk-image-add-apfs-4kn")
+        if four_kib_gap or operation_case == "disk-image-add-gap":
+            write_gpt_gap_fixture(case / "source/Original.img", sector=4096 if four_kib_gap else 512,
+                                  middle_mib=264 if four_kib_fat else 80)
+        if operation_case == "disk-image-rebuild-apfs":
+            marker["apfsRecoveredSHA256"] = write_apfs_recovery_fixture(case / "source/Original.apfs")
+        if operation_case == "disk-image-convert-vhdx":
+            for variant in ("dynamic", "conversion-fixed", "aliased"):
+                write_vhdx_metadata_fixture(case / f"source/Generated {variant}.vhdx", variant)
         with zipfile.ZipFile(case / "source/Access.zip", mode="x", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("Received.txt", b"Generated cold Undo access.\n")
         marker["archiveSHA256"] = hashlib.sha256((case / "source/Access.zip").read_bytes()).hexdigest()
@@ -745,6 +980,33 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         for name in ("One.txt", "Two.txt"):
             with (folder / name).open("xb") as output:
                 output.write(b"Generated folder summary fixture.\n.")
+    if feature == "largest-direct-folders":
+        source = case / "source"
+        (source / "Archive/Movies").mkdir(mode=0o700, parents=True)
+        (source / "Build").mkdir(mode=0o700)
+        for name, size in (("Archive/Top.bin", 8_192), ("Archive/Movies/Clip.bin", 131_072),
+                           ("Archive/Movies/Zero.bin", 0), ("Build/Artifact.out", 65_536), ("Readme.txt", 1_024)):
+            path = source / name
+            with path.open("xb") as output:
+                output.write(b"F" * size)
+            path.chmod(0o600)
+        os.link(source / "Archive/Movies/Clip.bin", source / "Archive/Movies/Alias.bin")
+    if feature == "largest-expanded":
+        folder = case / "source/Archive"
+        (folder / "Nested").mkdir(mode=0o700, parents=True)
+        for number in range(1, 133):
+            with (folder / f"Generated {number:03}.txt").open("xb") as output:
+                output.write(b"A" * number)
+        with (folder / "Nested/Generated outside.txt").open("xb") as output:
+            output.write(b"B" * 512)
+        reserved = case / "source" / (".traverse-copy-storage-" + case.name)
+        reserved.mkdir(mode=0o700)
+        with (reserved / "Generated private stage.txt").open("xb") as output:
+            output.truncate(1 << 20)
+        legacy = case / "source" / (".mac-explorer-recovery-" + case.name)
+        legacy.mkdir(mode=0o700)
+        with (legacy / "Generated retained stage.txt").open("xb") as output:
+            output.truncate(1 << 20)
     if feature == "connection-metadata":
         (case / "source/GeneratedMetadataOnly.txt").write_bytes(b"Generated metadata only.\n")
         (case / "packet-admission.json").write_text(json.dumps({
@@ -790,12 +1052,35 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
                 raster.extend((246, 187, 124) if dusk else (18, 65, 83) if land else (26 + y // 6, 99 + y // 5, 133 + y // 4))
         poster = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
                   + png_chunk(b"IDAT", zlib.compress(raster, level=0)) + png_chunk(b"IEND", b""))
-        invalid_image = b"Generated data with a mismatched filename."
+        poster_name = "Poster.psd" if xz_tar else "Poster.png"
+        if xz_tar:
+            stride = 1 + width * 3
+            pixels = b"".join(raster[row + 1:row + stride] for row in range(0, len(raster), stride))
+            header = struct.pack(">4sH6xHIIHH", b"8BPS", 1, 3, height, width, 8, 3)
+            poster = header + bytes(14) + b"".join(pixels[channel::3] for channel in range(3))
+        # Two ordinary PDF pages with different solid colors and a known crop.
+        page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 200] /Contents %d 0 R >>"
+        stream = b"<< /Length %d >>\nstream\n%s\nendstream"
+        colors = (b"0.15 0.48 0.72 rg 25 25 350 150 re f", b"0.68 0.20 0.08 rg 25 25 350 150 re f")
+        objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+                   page % 5, page % 6, *(stream % (len(content), content) for content in colors)]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = []
+        for number, body in enumerate(objects, start=1):
+            offsets.append(len(pdf))
+            pdf.extend(b"%d 0 obj\n%s\nendobj\n" % (number, body))
+        xref = len(pdf)
+        pdf.extend(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+        for offset in offsets:
+            pdf.extend(b"%010d 00000 n \n" % offset)
+        pdf.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+        invalid_image = b"\x00\xfd\x80\x7fGenerated data with a mismatched filename."
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode="w", format=tarfile.PAX_FORMAT if feature == "compressed-tar" else tarfile.USTAR_FORMAT) as archive:
             for name, body in (("Folder/", None), ("Folder/Empty/", None),
                                ("Folder/Member.txt", b"abc"), ("Note.txt", b"note"),
-                               ("Folder/Poster.png", poster), ("Folder/Broken.png", invalid_image)):
+                               ("Folder/Guide.pdf", pdf),
+                               ("Folder/" + poster_name, poster), ("Folder/Broken.png", invalid_image)):
                 entry = tarfile.TarInfo(name)
                 entry.mode = 0o700 if body is None else 0o600
                 entry.type = tarfile.DIRTYPE if body is None else tarfile.REGTYPE
@@ -803,17 +1088,30 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
                 if name == "Folder/Member.txt":
                     entry.mtime = 1_700_000_123.125 if feature == "compressed-tar" else 1_700_000_123
                 archive.addfile(entry, None if body is None else io.BytesIO(body))
-        source = case / "source" / ("Review.tar.gz" if feature == "compressed-tar" else "Review.tar")
-        source.write_bytes(gzip.compress(data.getvalue(), mtime=0) if feature == "compressed-tar" else data.getvalue())
         if feature == "compressed-tar":
+            if xz_tar:
+                (case / "source/Review.tar.xz").write_bytes(lzma.compress(data.getvalue(), check=lzma.CHECK_CRC64))
+            else:
+                (case / "source/Review.tar.gz").write_bytes(gzip.compress(data.getvalue(), mtime=0))
             (case / "source/Review bzip2.tbz").write_bytes(bz2.compress(data.getvalue()))
         if feature == "tar-archive":
+            (case / "source/Review.tar").write_bytes(data.getvalue())
+            with tarfile.open(case / "source/Links.tar", mode="x", format=tarfile.PAX_FORMAT) as archive:
+                symbolic = tarfile.TarInfo("Cover link")
+                symbolic.type = tarfile.SYMTYPE
+                symbolic.linkname = "Artwork/" + "r" * 110 + ".jpg"
+                archive.addfile(symbolic)
+                hardlink = tarfile.TarInfo("Cover copy")
+                hardlink.type = tarfile.LNKTYPE
+                hardlink.linkname = "Cover.jpg"
+                archive.addfile(hardlink)
             with zipfile.ZipFile(case / "source/Review.zip", mode="x", compression=zipfile.ZIP_DEFLATED) as archive:
                 item = zipfile.ZipInfo("Note.txt", date_time=(2024, 2, 29, 13, 34, 56))
                 item.compress_type = zipfile.ZIP_DEFLATED
                 archive.writestr(item, b"note")
                 archive.writestr("Poster.png", poster)
                 archive.writestr("Broken.png", invalid_image)
+                archive.writestr("Guide.pdf", pdf)
                 archive.writestr("Folder/", b"")
                 archive.writestr("Folder/Empty/", b"")
                 archive.writestr("Folder/Member.txt", b"abc")
@@ -853,6 +1151,8 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         (first / "Added.txt").write_bytes(b"added\n")
         (tree / "Child.txt").write_bytes(b"nested\n")
     command = [str(APP / "Contents/MacOS/Mac Explorer"), "--verify-ui", flag]
+    if largest_generated:
+        command.append(f"--{feature}-only")
     if public_tree or public_archive:
         command.append("--public-tree-candidate")
     if public_archive:
@@ -865,6 +1165,7 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
             command.append("--create-tar")
             if gzip_tar: command.append("--gzip-tar")
             if bzip2_tar: command.append("--bzip2-tar")
+            if xz_create: command.append("--xz-tar")
     if offscreen:
         command.append("--offscreen")
     if marked_source_create:
@@ -878,13 +1179,23 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
     if sample_health:
         command.append("--sample-selected-internal-health")
     if random_benchmark:
-        command.append("--random-benchmark")
+        command.extend(("--random-benchmark", str(random_benchmark)))
     if quick_mix_benchmark:
         command.append("--quick-mix-benchmark")
+    if all_workloads_benchmark:
+        command.append("--all-workloads-benchmark")
     if feature == "compressed-tar":
         command.append("--compressed-tar")
+        if xz_tar:
+            command.append("--xz-tar")
     if feature == "editor-comparison":
         command.append("--editor-comparison-only")
+    if typing_only:
+        command.append("--editor-typing-only")
+    for editor_case_name in editor_cases:
+        command.extend(("--editor-case", editor_case_name))
+    if operation_case:
+        command.extend(("--operation-case", operation_case))
     if feature == "startup-analysis":
         command.append("--startup-data-fallback")
     if feature == "sftp-batch-download":
@@ -908,6 +1219,10 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         command += ["--motion-surface", surface]
     if feature == "storage-chart":
         command += ["--motion-surface", "chart"]
+    if feature == "appearance-motion":
+        command += ["--motion-surface", "appearance"]
+    if feature == "sidebar-motion":
+        command += ["--motion-surface", "sidebar-drag"]
     if feature == "storage-chart-integration":
         command += ["--analysis-source", str(case / "source/Steam"), "--without-chart-captures"]
     if feature == "connect-model":
@@ -936,6 +1251,7 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         command.extend(["--tar-editor", "--archive-editor-only"])
         if gzip_tar_editor: command.append("--gzip-tar-editor")
         if bzip2_tar_editor: command.append("--bzip2-tar-editor")
+        if xz_tar_editor: command.append("--xz-tar-editor")
         if marked_archive_editor:
             command.append("--marked-archive-editor")
     if native_zip_update:
@@ -956,7 +1272,7 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         command.append("--large-interface")
     if feature == "editor-comparison":
         command += ["--motion-mode", motion_mode]
-    if feature in ("settings-motion", "help-motion", "tool-windows", "window-lifecycle", "pane-motion", "server-prompts", "sftp-profiles", "storage-chart"):
+    if feature in ("settings-motion", "help-motion", "tool-windows", "window-lifecycle", "pane-motion", "appearance-motion", "sidebar-motion", "server-prompts", "sftp-profiles", "storage-chart"):
         command += ["--motion-mode", motion_mode]
         if large_interface:
             command += ["--motion-large", "--motion-light"]
@@ -1019,6 +1335,18 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
             phase_value = json.loads(phase_receipt.read_text()) if phase_receipt.is_file() else {}
             if phase_value.get("passed") is not True or phase_value.get("actualOwnerDrain") is not True:
                 raise RuntimeError(f"Native TAR editor {phase or ''} failed at {phase_value.get('failure', 'missing report')}; inspect {case / 'evidence'}")
+            if xz_tar_editor and phase == "suite":
+                parent = case / "source/Generated Documents"
+                with tarfile.open(parent / "Editor Archive.txz", "r:xz") as edited:
+                    expected = {"Generated.json", "Other.json"}
+                    if set(edited.getnames()) != expected:
+                        raise RuntimeError("TAR.xz editor changed its checked member set")
+                    for name in expected:
+                        replacement = (b'{"generated":"first archive edit"}\r\n' if name == "Generated.json"
+                                       else (parent / name).read_bytes())
+                        if edited.extractfile(name).read() != replacement:
+                            raise RuntimeError("Independent TAR.xz editor verification failed")
+                (case / "evidence/xz-editor-independent.json").write_text(json.dumps({"passed": True, "exactMembers": 2}))
         if feature == "archive-export" and external_promise_receiver:
             name = "native-archive-promise-gesture.json" if phase == "deliver" else "native-archive-promise-cold.json"
             observed = json.loads((case / "evidence" / name).read_bytes())
@@ -1067,15 +1395,32 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
                 if label.startswith("selection-group-new-folder") and (clip.get("fieldOwnerVerified") is not True
                         or clip.get("fieldPresentBeforeAction") is not True):
                     raise RuntimeError(f"Native {feature} {phase} did not record the visible local filename viewport")
-    receipt = case / report if feature in ("trash-command", "operation-access", "archive-pane") else case / "evidence" / report
+    receipt = case / report if largest_generated or feature in ("trash-command", "operation-access", "archive-pane") \
+        else case / "evidence" / report
     value = json.loads(receipt.read_text()) if receipt.is_file() else {}
     if result.returncode or value.get("passed") is not True:
         stage = next((value[key] for key in ("failure", "failureStage", "line", "failureLine", "stage", "failures")
                       if value.get(key) is not None), "unsuccessful native report" if receipt.is_file() else "missing report")
         failure_type = f" ({value['failureType']})" if value.get("failureType") else ""
-        raise RuntimeError(f"Native {feature} failed at {stage}{failure_type}; inspect {case / 'evidence'}")
+        raise RuntimeError(f"Native {feature} failed at {stage}{failure_type} (process exit {result.returncode}); "
+                           f"inspect {case / 'evidence'}")
+    if feature == "editor-lines":
+        mode = ("focused-cases" if len(editor_cases) > 1 else "focused-case" if editor_cases else
+                "typing-only" if typing_only else "full-line-commands")
+        recorded = [case.get("case") for case in value.get("cases", [])]
+        if value.get("mode") != mode or (editor_cases and
+                                         (len(recorded) != len(editor_cases) or set(recorded) != set(editor_cases))):
+            raise RuntimeError("Native editor line check returned different coverage")
+        if offscreen and (value.get("modelOnly") is not True or value.get("visibleWindows") != 0):
+            raise RuntimeError("Offscreen editor model check did not prove window-free coverage")
+    if feature == "operation-access" and value.get("operationCase") != operation_case:
+        raise RuntimeError("Native operation-access check returned different coverage")
     if feature == "editor-comparison" and (value.get("focusedComparison") is not True or value.get("actualOwnerDrain") is not True):
         raise RuntimeError(f"Native comparison did not complete its focused flow; inspect {case / 'evidence'}")
+    if xz_tar and value.get("archiveName") != "Review.tar.xz":
+        raise RuntimeError(f"Native compressed TAR did not exercise XZ; inspect {case / 'evidence'}")
+    if all_workloads_benchmark and value.get("workload") != "allWorkloads":
+        raise RuntimeError(f"Native benchmark did not exercise All Workloads; inspect {case / 'evidence'}")
     if feature == "storage-chart-integration":
         steam = case / "source/Steam"
         expected = {"steamapps": None, "steamapps/common": None, "steamapps/common/Game": None,
@@ -1141,11 +1486,12 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
             exact &= not any((state / name).exists() for name in ("Replay/Replay.txt", "Partial/Untouched Folder", "ClosedSource/Late.txt",
                 "SessionReuse/Cancelled.txt", "SessionReuse/One.txt", "SessionReuse/Two.txt", "OutOfOrder/Receiver First.txt", "OutOfOrder/Receiver Last.txt"))
             exact &= all(next((state / name).iterdir(), None) is None for name in
-                ("Stopped", "BoundParent", "OtherParent", "Busy", "PostedCallback", "ClosedSource/Folder/Empty"))
+                ("Stopped", "BoundParent", "OtherParent", "Busy", "PostedCallback", "ClosedSource/Folder/Empty",
+                 "ChosenSyncDestination"))
             if archive_format == "zip":
                 exact &= _generated_path_absent(state / "RepeatedSelection/Again.txt")
             keyboard_required = archive_format == "zip" and not offscreen
-            if not exact or len(value.get("checks", [])) != 12 \
+            if not exact or len(value.get("checks", [])) != 13 \
                     or keyboard_required and value.get("archiveKeyboardMenus") is not True:
                 raise RuntimeError("Independent archive callback outputs differ")
     if compiled["productSHA256"] != product_inputs(APP):
@@ -1154,7 +1500,8 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
             (case / "source/Local" / name).read_bytes() != body for name, body in upload_bodies.items()):
         raise RuntimeError("Native upload admission changed its generated local originals")
     if feature in ("create-zip", "create-tar"):
-        verify_native_archive_creation(case, feature, marked_source_create=marked_source_create, gzip_tar=gzip_tar, bzip2_tar=bzip2_tar)
+        tar_format = "tar.xz" if xz_create else "tar.bz2" if bzip2_tar else "tar.gz" if gzip_tar else "tar"
+        verify_native_archive_creation(case, feature, marked_source_create=marked_source_create, tar_format=tar_format)
     if feature == "batch-rename":
         with zipfile.ZipFile(case / "source/Batch Rename.zip") as original, \
              zipfile.ZipFile(case / "evidence/Batch Edited.zip") as edited:

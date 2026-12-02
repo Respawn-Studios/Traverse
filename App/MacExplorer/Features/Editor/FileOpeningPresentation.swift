@@ -41,7 +41,7 @@ struct FileOpeningAppearance: Equatable, Sendable {
 
     static func resolve(name: String, kind: String, preferences: EditorPreferences,
                         editorAvailable: Bool, localEditorEligible: Bool,
-                        opensArchives: Bool, zipAvailable: Bool, tarAvailable: Bool) -> Self {
+                        opensArchives: Bool, zipAvailable: Bool, tarAvailable: Bool, xzAvailable: Bool = false) -> Self {
         guard kind == "file" else { return .init(mode: preferences.openingIndicator, cue: .none) }
         let target = preferences.route(forFilename: name, command: .ordinaryOpen, editorAvailable: editorAvailable)
         let cue: FileNativeOpeningCue
@@ -50,15 +50,18 @@ struct FileOpeningAppearance: Equatable, Sendable {
         case .externalApplication: cue = .none
         case .systemDefault:
             let explicitSystem = preferences.explicitTarget(forFilename: name) == .systemDefault
-            cue = !explicitSystem && opensArchives && archiveKind(name: name, zipAvailable: zipAvailable, tarAvailable: tarAvailable) != nil ? .archive : .none
+            cue = !explicitSystem && opensArchives
+                && archiveKind(name: name, zipAvailable: zipAvailable, tarAvailable: tarAvailable, xzAvailable: xzAvailable) != nil
+                ? .archive : .none
         }
         return .init(mode: preferences.openingIndicator, cue: cue)
     }
 
     enum ArchiveKind: Sendable, Equatable { case zip, tar }
-    static func archiveKind(name: String, zipAvailable: Bool, tarAvailable: Bool) -> ArchiveKind? {
+    static func archiveKind(name: String, zipAvailable: Bool, tarAvailable: Bool, xzAvailable: Bool = false) -> ArchiveKind? {
         switch ArchiveFilename(name)?.kind {
         case .tar, .tarGzip, .tarBzip2: return tarAvailable ? .tar : nil
+        case .tarXZ: return tarAvailable && xzAvailable ? .tar : nil
         case .zip: return zipAvailable ? .zip : nil
         default: return nil
         }

@@ -29,6 +29,12 @@ actual drain. A disconnected, busy, denied or uncertain result remains distinct.
 View/Properties/Find must not manufacture an operation receipt or silently retry
 an uncertain publication. Shared status projections are display-only.
 
+The status bar's Check Space action reports available bytes for the active SFTP
+folder or the root of the connected SMB share. SMB uses one filesystem-capacity
+query on a read-only directory handle, and reports the caller's available space
+after the server acknowledges closing that handle. Navigation drops the displayed
+measurement. Each transfer checks its own source and destination at submission.
+
 ## File actions and transfer
 
 Rename/Move/Copy/Duplicate operate on captured observations, revalidate at mutation

@@ -20,6 +20,9 @@ internal struct GroupedCopyRetentionHooks: Sendable {
 extension RecoverableFileOperations {
     internal func groupedRetentionRecord(_ record: GroupedCopyRecord,
         cancellation: OperationCancellation) throws -> RecoveryRetentionRecord {
+        if record.head.privateStage != nil {
+            return try inspectPrivateGroupedRetention(record, cancellation: cancellation)
+        }
         if record.head.state == .cleaned {
             let reason = "Recovery copies were already moved to Trash. Undo has ended for this operation."
             let areas = record.groups.compactMap { group -> RecoveryRetentionArea? in
@@ -62,6 +65,48 @@ extension RecoverableFileOperations {
         return RecoveryRetentionRecord(id: record.head.id, operation: "copy", createdAt: record.head.createdAt,
             state: record.head.state.rawValue, areas: areas, logicalBytes: reason == nil ? bytes : nil,
             canCleanup: reason == nil, protectionReason: reason)
+    }
+
+    /// Reports the contents of the original registered storage without granting
+    /// the adjacent staging protocol's cleanup authority to a private group.
+    private func inspectPrivateGroupedRetention(_ record: GroupedCopyRecord,
+        cancellation: OperationCancellation) throws -> RecoveryRetentionRecord {
+        let groups = record.groups.filter { $0.creationClosure != .neverCreated }
+        let areas: [RecoveryRetentionArea]
+        let logicalBytes: Int64?
+        let reason: String
+        do {
+            guard [.completed, .stoppedSettled, .undone].contains(record.head.state) else {
+                throw FileOperationFailure.recoveryUncertain
+            }
+            let observed = try withoutMaterialization {
+                try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: directory, cancellation: cancellation)
+            }
+            let checked = try GroupedCopyRecoveryClassifier.classify(record, observed: observed)
+            guard checked.fullyAccounted else { throw FileOperationFailure.recoveryUncertain }
+            var bytes: Int64 = 0
+            areas = try groups.map { group in
+                try cancellation.check()
+                let logical = try groupedRetainedBytes(group, record: record)
+                let (sum, overflow) = bytes.addingReportingOverflow(logical)
+                guard !overflow else { throw FileOperationFailure.unsupported }
+                bytes = sum
+                let holdsPayload = group.members.contains { [.sealedUnpublished, .confirmedUndone].contains(checked.members[$0].state) }
+                return RecoveryRetentionArea(url: group.areaURL, logicalBytes: logical, verified: true,
+                    protectionReason: nil, containsRetainedItems: holdsPayload)
+            }
+            logicalBytes = bytes
+            reason = groups.isEmpty ? "This job has no retained recovery area." : "Private staging is kept with this operation."
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            reason = error as? FileOperationFailure == .copyStorageUnavailable
+                ? "The registered private copy storage is unavailable. Its recovery data remains protected."
+                : "Private recovery data is unfinished, changed or unavailable. It remains protected."
+            areas = groups.map { RecoveryRetentionArea(url: $0.areaURL, logicalBytes: nil, verified: false, protectionReason: reason) }
+            logicalBytes = nil
+        }
+        return RecoveryRetentionRecord(id: record.head.id, operation: "copy", createdAt: record.head.createdAt,
+            state: record.head.state.rawValue, areas: areas, logicalBytes: logicalBytes, canCleanup: false, protectionReason: reason)
     }
 
     /// Called only by the existing explicitly confirmed cleanup command, under the
@@ -185,7 +230,8 @@ extension RecoverableFileOperations {
     private func groupedRetentionInventory(_ record: GroupedCopyRecord, liveIntent: UUID? = nil,
         cancellation: OperationCancellation) throws -> [Int: VerifiedTree] {
         try record.validate()
-        guard [.completed, .stoppedSettled, .undone, .cleanupReview].contains(record.head.state),
+        guard record.head.privateStage == nil,
+              [.completed, .stoppedSettled, .undone, .cleanupReview].contains(record.head.state),
               record.head.reviewIntent == nil else { throw FileOperationFailure.recoveryUncertain }
         let observed = try GroupedCopyFilesystemEvidence.inspect(record, cancellation: cancellation)
         let parent = try GroupedCopyFilesystemEvidence.checkedParent(record.members[0].manifest.destination)

@@ -1,7 +1,7 @@
 import CoreGraphics
 import Darwin
 import ExplorerCore
-import FileOperations
+@_spi(ApplicationOwnership) import FileOperations
 import Foundation
 
 public struct ListingIssue: Sendable {
@@ -50,7 +50,7 @@ public struct VolumeInfo: Identifiable, Hashable, Sendable {
 }
 
 public enum LocalStorageError: Error, Sendable {
-    case accessDenied, notFound, notDirectory, unavailable, busy, other(String)
+    case accessDenied, notFound, notDirectory, unavailable, onlineOnly, busy, other(String)
 
     public var userMessage: String {
         switch self {
@@ -58,6 +58,7 @@ public enum LocalStorageError: Error, Sendable {
         case .notFound: "This location could not be found."
         case .notDirectory: "This location is not a folder."
         case .unavailable: "This location is currently unavailable."
+        case .onlineOnly: "Make this folder available in Finder, then try again."
         case .busy: "Location inspection is busy. Wait for the current checks to finish, then try again."
         case .other: "This location could not be read."
         }
@@ -105,10 +106,90 @@ public final class LocalFileSystem: @unchecked Sendable {
         queue.qualityOfService = .userInitiated
     }
 
+    /// Use on the actual worker for composed application metadata observations.
+    @_spi(ApplicationOwnership)
+    public static func withoutMaterializingDatalessFiles<T>(_ observe: () throws -> T) throws -> T {
+        try DatalessFilePolicy.withoutMaterialization(observe)
+    }
+
+    @_spi(ApplicationOwnership)
+    public enum DirectoryListingAccess: String, Sendable {
+        case available = "Can open"
+        case denied = "Permission needed"
+        case unavailable = "Unavailable to check"
+    }
+
+    /// A short, explicit permissions check. Read no names or file contents and
+    /// avoid following aliases or materializing an online-only directory.
+    @_spi(ApplicationOwnership)
+    public func checkDirectoryListingAccess(_ folder: URL) async throws -> DirectoryListingAccess {
+        try await locationRead(retaining: nil) { cancellation in
+            try cancellation.check()
+            return try DatalessFilePolicy.withoutMaterialization {
+                guard folder.isFileURL, folder.host == nil || folder.host == "" || folder.host == "localhost" else { return .unavailable }
+                func failure(_ error: Int32) -> DirectoryListingAccess {
+                    error == EACCES || error == EPERM ? .denied : .unavailable
+                }
+                let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+                guard fd >= 0 else { return failure(errno) }
+                var state = stat()
+                guard fstat(fd, &state) == 0, state.st_flags & UInt32(SF_DATALESS) == 0 else { close(fd); return .unavailable }
+                guard let stream = fdopendir(fd) else { let error = errno; close(fd); return failure(error) }
+                defer { closedir(stream) }
+                errno = 0
+                return readdir(stream) != nil || errno == 0 ? .available : failure(errno)
+            }
+        }
+    }
+
+    /// Only the operating system's home Trash is included in this indicator.
+    @_spi(ApplicationOwnership)
+    public func inspectHomeTrash(measuring measure: NativeTrashMeasure, stopAt: Int64) async throws -> NativeTrashFill {
+        try await locationRead(retaining: nil) { cancellation in
+            try NativeTrashFill.observe(.trashDirectory, measure: measure, stopAt: stopAt, check: cancellation.check)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func readHomeTrashContents() async throws -> NativeTrashContents {
+        try await locationRead(retaining: nil) { cancellation in
+            try NativeTrashContents.observe(.trashDirectory, check: cancellation.check)
+        }
+    }
+
+    /// Rechecks one visible Home Trash item before handing its URL to Finder.
+    @_spi(ApplicationOwnership)
+    public func finderURL(forHomeTrashItem item: NativeTrashContents.Item) async throws -> URL {
+        try await checkedHomeTrashLocation(for: item).url
+    }
+
+    @_spi(ApplicationOwnership)
+    public func checkedHomeTrashLocation(for item: NativeTrashContents.Item) async throws -> HomeTrashLookupSelection {
+        try await locationRead(retaining: nil) { cancellation in
+            try NativeTrashContents.checkedLocation(for: item, at: .trashDirectory, check: cancellation.check)
+        }
+    }
+
     /// Retains a caller-supplied access lease through actual filesystem-worker
     /// completion, including after the consumer cancels its stream.
     public func entries(in url: URL, showHidden: Bool = false, retaining lifetime: (any Sendable)? = nil,
                         didDrain: (@Sendable () -> Void)? = nil) -> AsyncThrowingStream<ListingEvent, Error> {
+        entries(in: url, showHidden: showHidden, retaining: lifetime, didDrain: didDrain, readNext: { readdir($0) })
+    }
+
+    /// Enumerates the checked cloud folder itself and verifies the held root
+    /// and visible folder before returning each batch of names.
+    @_spi(ApplicationOwnership)
+    public func entries(in folder: CloudFolderObservation, showHidden: Bool = false, retaining lifetime: (any Sendable)? = nil)
+        -> AsyncThrowingStream<ListingEvent, Error> {
+        entries(in: folder.url, showHidden: showHidden, retaining: lifetime, cloudFolder: folder, readNext: { readdir($0) })
+    }
+
+    internal func entries(in url: URL, showHidden: Bool = false, retaining lifetime: (any Sendable)? = nil,
+                          didDrain: (@Sendable () -> Void)? = nil,
+                          cloudFolder: CloudFolderObservation? = nil,
+                          readNext: @escaping @Sendable (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>?)
+        -> AsyncThrowingStream<ListingEvent, Error> {
         let batchSize = batchSize
         let activityGate = activityGate
         return AsyncThrowingStream { continuation in
@@ -118,9 +199,16 @@ public final class LocalFileSystem: @unchecked Sendable {
                 do {
                     let activity = try activityGate?.begin()
                     defer { withExtendedLifetime(activity) {} }
-                    _ = try Self.enumerate(url, showHidden: showHidden, batchSize: batchSize, cancellation: cancellation) {
-                        if case .terminated = continuation.yield($0) { return false }
-                        return true
+                    try withoutMaterialization {
+                        let checked = try cloudFolder?.openCurrentDirectory()
+                        _ = try Self.enumerate(url, showHidden: showHidden, batchSize: batchSize,
+                            cancellation: cancellation, anchor: checked?.current, includesOnlineItems: cloudFolder != nil,
+                            readNext: readNext) {
+                            try checked?.current.validate()
+                            if let checked, checked.root !== checked.current { try checked.root.validate() }
+                            if case .terminated = continuation.yield($0) { return false }
+                            return true
+                        }
                     }
                     continuation.finish()
                 } catch {
@@ -140,34 +228,356 @@ public final class LocalFileSystem: @unchecked Sendable {
         }
     }
 
-    public func thumbnail(for entry: FileEntry, in directory: URL,
-                          retaining lifetime: (any Sendable)? = nil) async throws -> CGImage? {
-        guard LocalFileThumbnail.supports(entry), entry.url.deletingLastPathComponent().path == directory.path else { return nil }
-        return try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
-            if let layout = LocalFileThumbnail.packageLayout(for: entry.name) {
-                return try withoutMaterialization {
-                    let root = try DirectoryAnchor(directory, resolve: false)
-                    let source = try PinnedLocalFileSource(entry.url)
-                    let stamp = source.observed
-                    let date = Date(timeIntervalSince1970: Double(stamp.modifiedSeconds)
-                        + Double(stamp.modifiedNanoseconds) / 1_000_000_000)
-                    guard stamp.device == root.device, stamp.flags & UInt32(SF_FIRMLINK) == 0,
-                          entry.byteCount == stamp.size, entry.modifiedAt == date else {
-                        throw TextComparisonReadFailure.changed
-                    }
-                    let image = try LocalFileThumbnail.packageImage(source, layout: layout, check: cancellation.check)
-                    try source.validate()
-                    try root.validate()
+    public func prepareInlinePreview(_ entry: FileEntry, asSourceText: Bool = false,
+                                     retaining lifetime: (any Sendable)? = nil) async throws -> InlineFilePreview {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try InlineFilePreview.prepare(entry, asSourceText: asSourceText, check: cancellation.check) }
+        }
+    }
+
+    public func prepareQuickLookSelection(_ entries: [FileEntry], retaining lifetime: (any Sendable)? = nil) async throws
+        -> LocalQuickLookSelection {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try LocalQuickLookSelection.observe(entries, check: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeGoogleDriveUpload(_ url: URL, excluding chosenCloudRoots: [URL], retaining lifetime: (any Sendable)?,
+                                         allowingLargeFile: Bool = false, matching expected: FileOperationSelection? = nil)
+        async throws -> GoogleDriveLocalUpload {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization {
+                try GoogleDriveLocalUpload.observe(url, excluding: chosenCloudRoots, allowingLargeFile: allowingLargeFile,
+                    matching: expected, check: cancellation.check)
+            }
+        }
+    }
+
+    func readGoogleDriveUpload(_ selection: GoogleDriveLocalUpload, retaining lifetime: (any Sendable)?,
+                               excluding roots: [URL] = []) async throws -> Data {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization { try selection.read(excluding: roots, check: cancellation.check) }
+        }
+    }
+
+    func captureGoogleDriveUpload(_ selection: GoogleDriveLocalUpload, in spool: ProviderTransferSpool,
+                                  retaining lifetime: (any Sendable)?, excluding roots: [URL] = []) async throws -> ProviderStagedTransferBody {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization { try selection.capture(in: spool, excluding: roots, check: cancellation.check) }
+        }
+    }
+
+    func validateGoogleDriveUpload(_ selection: GoogleDriveLocalUpload, retaining lifetime: (any Sendable)?,
+                                   excluding roots: [URL] = []) async throws {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization { try selection.validate(excluding: roots, check: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeGoogleDriveFolderUpload(_ url: URL, excluding cloudRoots: [URL], retaining lifetime: (any Sendable)?,
+                                             allowingSubfolders: Bool = false)
+        async throws -> GoogleDriveLocalFolderUpload {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization {
+                try GoogleDriveLocalFolderUpload.observe(url, excluding: cloudRoots, retaining: lifetime,
+                    allowingSubfolders: allowingSubfolders, checking: cancellation.check)
+            }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeGoogleDriveDrop(_ url: URL, excluding cloudRoots: [URL], retaining lifetime: (any Sendable)?,
+                                      allowingLargeFile: Bool, matching expected: FileOperationSelection?,
+                                      allowingSubfolders: Bool = false) async throws -> GoogleDriveLocalDrop {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization {
+                try GoogleDriveLocalDrop.observe(url, excluding: cloudRoots, allowingLargeFile: allowingLargeFile,
+                    matching: expected, retaining: lifetime, allowingSubfolders: allowingSubfolders, checking: cancellation.check)
+            }
+        }
+    }
+
+    func validateGoogleDriveFolderUpload(_ selection: GoogleDriveLocalFolderUpload, retaining lifetime: (any Sendable)?,
+                                       excluding extraRoots: [URL] = []) async throws {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization { try selection.validate(excluding: extraRoots, checking: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeChosenCloudFolder(_ url: URL, retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { _ in
+            try withoutMaterialization { try CloudFolderObservation.observe(url) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func rememberChosenCloudRoot(_ folder: CloudFolderObservation, retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation.RememberedRoot {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization {
+                try cancellation.check()
+                return try folder.rememberedRoot()
+            }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeRememberedCloudRoot(_ url: URL, matching root: CloudFolderObservation.RememberedRoot,
+                                           retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
+        try await locationRead(retaining: lifetime) { cancellation in
+            try withoutMaterialization {
+                try cancellation.check()
+                return try root.open(url)
+            }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeChosenCloudNeighbor(_ url: URL, from folder: CloudFolderObservation,
+                                            matching child: FileEntry? = nil,
+                                            retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try folder.neighboringFolder(url, matching: child, check: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeChosenCloudAncestor(_ url: URL, from folder: CloudFolderObservation,
+                                            retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try folder.ancestorFolder(url, check: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeChosenCloudSearchDestination(for entry: FileEntry, in folder: CloudFolderObservation,
+                                                     retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
+        try await observeChosenCloudSearchDestination(for: [entry], in: folder,
+            enteringDirectory: entry.kind == .directory, retaining: lifetime)
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeChosenCloudSearchDestination(for entries: [FileEntry], in folder: CloudFolderObservation,
+        enteringDirectory: Bool = false, retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try folder.destinationForSearchResults(entries, enteringDirectory: enteringDirectory, check: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func revalidateChosenCloudFolder(_ folder: CloudFolderObservation, retaining lifetime: (any Sendable)? = nil) async throws {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization {
+                try cancellation.check()
+                try folder.revalidate()
+                try cancellation.check()
+            }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func chosenCloudFileAvailability(_ entry: FileEntry, in folder: CloudFolderObservation,
+                                            retaining lifetime: (any Sendable)? = nil) async throws -> LocalCloudAvailability? {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try folder.availability(of: entry, check: cancellation.check) }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeICloudCopySyncStatus(_ publication: ICloudTextCopyPublication,
+                                            retaining lifetime: (any Sendable)? = nil) async throws -> LocalCloudAvailability? {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try LocalCloudAvailability.observePublishedCopy(publication, check: cancellation.check)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func readICloudVersions(_ selection: ICloudVersionSelection,
+                                           retaining lifetime: (any Sendable)? = nil) async throws -> ICloudVersionReport {
+        let coordination = ICloudFileCoordination()
+        return try await withTaskCancellationHandler {
+            try await locationRead(retaining: lifetime) { cancellation in
+                try selection.report(using: coordination.native, check: cancellation.check)
+            }
+        } onCancel: { coordination.cancel() }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func readICloudOnlineVersions(_ selection: ICloudVersionSelection,
+                                         retaining lifetime: (any Sendable)? = nil) async throws -> ICloudOnlineVersionReport {
+        guard selection.canCheckOnlineHistory else { throw LocalStorageError.unavailable }
+        let before = ICloudFileCoordination()
+        let after = ICloudFileCoordination()
+        let inquiry = ICloudOnlineVersionInquiry()
+        defer { inquiry.retire() }
+        return try await withTaskCancellationHandler {
+            try await locationRead(retaining: lifetime) { cancellation in
+                try selection.withCurrentHistory(using: before.native, check: cancellation.check) { url in
                     try cancellation.check()
-                    return image
+                    try inquiry.start(at: url, retaining: lifetime)
                 }
             }
-            let bytes = try withoutMaterialization {
-                let root = try DirectoryAnchor(directory, resolve: false)
-                return try LocalTextComparisonRead.fileBytes(at: entry.url, within: root,
-                    maximumBytes: LocalFileThumbnail.maximumBytes, matching: entry, checkCancellation: cancellation.check)
+            let report = try await inquiry.result()
+            try await locationRead(retaining: lifetime) { cancellation in
+                try selection.withCurrentHistory(using: after.native, check: cancellation.check) { _ in }
             }
-            return try LocalFileThumbnail.render(bytes, filename: entry.name, check: cancellation.check)
+            return report
+        } onCancel: {
+            inquiry.retire()
+            before.cancel()
+            after.cancel()
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func prepareChosenCloudTextPreview(_ entry: FileEntry, asSourceText: Bool, in folder: CloudFolderObservation,
+                                              offersLocalCopy: Bool = false,
+                                              retaining lifetime: (any Sendable)? = nil) async throws -> InlineFilePreview {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization {
+                try InlineFilePreview.prepareChosenCloudText(entry, asSourceText: asSourceText, offersLocalCopy: offersLocalCopy,
+                                                             folder: folder, check: cancellation.check)
+            }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func prepareSyncedDriveRasterPreview(_ entry: FileEntry, in folder: CloudFolderObservation,
+                                               retaining lifetime: (any Sendable)? = nil) async throws -> InlineFilePreview {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization {
+                try InlineFilePreview.prepareSyncedDriveRaster(entry, folder: folder, check: cancellation.check)
+            }
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public static func supportsSyncedMediaCopy(_ entry: FileEntry) -> Bool { SyncedMediaCopySource.supports(entry) }
+
+    @_spi(ApplicationOwnership)
+    public func prepareSyncedDriveMediaCopy(_ entry: FileEntry, in folder: CloudFolderObservation, into directory: URL,
+        observing destination: FileOperationSelection, excluding chosenCloudRoots: [URL], using engine: RecoverableFileOperations,
+        retaining lifetime: (any Sendable)? = nil) async throws -> ReceivedFilePlan {
+        defer { withExtendedLifetime(lifetime) {} }
+        let source = try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization { try folder.mediaCopySelection(entry, check: cancellation.check) }
+        }
+        return try await engine.prepareSyncedMediaCopy(source, into: directory, observing: destination, chosenCloudRoots: chosenCloudRoots)
+    }
+
+    @_spi(ApplicationOwnership)
+    public func prepareICloudDrivePreview(_ entry: FileEntry, asSourceText: Bool, in folder: CloudFolderObservation,
+                                         retaining lifetime: (any Sendable)? = nil) async throws -> InlineFilePreview {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization {
+                try InlineFilePreview.prepare(entry, asSourceText: asSourceText, inICloudDrive: folder, check: cancellation.check)
+            }
+        }
+    }
+
+    public func requestInlineICloudDownload(_ download: InlineOnlineFile,
+                                           retaining lifetime: (any Sendable)? = nil) async throws {
+        _ = try await submitICloudDownload(download, retaining: lifetime)
+    }
+
+    @_spi(ApplicationOwnership)
+    public func submitICloudDownload(_ download: InlineOnlineFile,
+                                    retaining lifetime: (any Sendable)? = nil) async throws -> Bool {
+        try await enqueueRead(retaining: lifetime, checkAfterWork: false, didDrain: {}) { cancellation in
+            try download.request(check: cancellation.check)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func removeICloudDownload(_ selection: ICloudDownloadRemoval,
+                                    retaining lifetime: (any Sendable)? = nil) async throws -> ICloudDownloadRemoval.Outcome {
+        try await enqueueRead(retaining: lifetime, checkAfterWork: false, didDrain: {}) { cancellation in
+            try selection.request(check: cancellation.check)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func prepareOlderICloudTextPreview(_ entry: FileEntry, selection: InlineOnlineFile,
+                                            retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try selection.readOlderText(for: entry, check: cancellation.check)
+        }
+    }
+
+    public func prepareAvailableInlinePreview(_ entry: FileEntry, onlineFile: InlineOnlineFile, asSourceText: Bool,
+                                              retaining lifetime: (any Sendable)? = nil) async throws
+        -> (preview: InlineFilePreview, entry: FileEntry)? {
+        let result = try await observeInlinePreviewAvailability(entry, onlineFile: onlineFile, asSourceText: asSourceText,
+                                                               retaining: lifetime)
+        if case .ready(let preview, let entry) = result { return (preview, entry) }
+        return nil
+    }
+
+    public enum InlinePreviewAvailability: Sendable {
+        case pending(LocalCloudAvailability.Download, request: InlineOnlineFile? = nil)
+        case ready(InlineFilePreview, FileEntry)
+    }
+
+    public func observeInlinePreviewAvailability(_ entry: FileEntry, onlineFile: InlineOnlineFile, asSourceText: Bool,
+                                                 retaining lifetime: (any Sendable)? = nil) async throws -> InlinePreviewAvailability {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            let observation = try onlineFile.observeAvailability(for: entry, check: cancellation.check)
+            guard let available = observation.file else { return .pending(observation.download, request: observation.request) }
+            return try withoutMaterialization {
+                let preview = try InlineFilePreview.prepare(entry, asSourceText: asSourceText, expecting: available,
+                    inICloudDrive: onlineFile.iCloudFolder, check: cancellation.check)
+                try cancellation.check()
+                try available.validate()
+                return .ready(preview, available.entry)
+            }
+        }
+    }
+
+    public func sha256(for selection: LocalFileChecksumSelection, retaining lifetime: (any Sendable)? = nil) async throws -> String {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try selection.compute(check: cancellation.check)
+        }
+    }
+
+    public func thumbnail(for entry: FileEntry, in directory: URL,
+                          excludingCloudRoots: [URL] = [],
+                          retaining lifetime: (any Sendable)? = nil) async throws -> CGImage? {
+        guard LocalFileThumbnail.supports(entry),
+              entry.url.deletingLastPathComponent().path.utf8.elementsEqual(directory.path.utf8),
+              entry.url.lastPathComponent.utf8.elementsEqual(entry.name.utf8),
+              !KnownCloudLocation.contains(directory, including: excludingCloudRoots) else { return nil }
+        return try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try withoutMaterialization {
+                let parent = try DirectoryAnchor(directory, resolve: false)
+                guard parent.isOnLocalVolume else { return nil }
+                var facts = stat()
+                guard fstatat(parent.fd, entry.name, &facts, AT_SYMLINK_NOFOLLOW) == 0,
+                      entry.matchesListedFile(facts) else { throw TextComparisonReadFailure.changed }
+                let identity = EntrySnapshot(facts)
+                let cloud = OrdinaryCloudAccess(chosenCloudRoots: excludingCloudRoots)
+                func checkCurrent() throws {
+                    try cancellation.check()
+                    try cloud.requireItem(in: parent, name: entry.name, matching: identity)
+                }
+                do {
+                    try checkCurrent()
+                    let image: CGImage?
+                    if let layout = LocalFileThumbnail.packageLayout(for: entry.name) {
+                        image = try LocalFileThumbnail.readPackageImage(entry, layout: layout, expecting: (parent, identity),
+                            check: cancellation.check)
+                    } else {
+                        let bytes = try LocalTextComparisonRead.fileBytes(at: entry.url, within: parent,
+                            maximumBytes: LocalFileThumbnail.maximumBytes, expecting: identity, checkCancellation: cancellation.check)
+                        image = try LocalFileThumbnail.render(bytes, filename: entry.name, check: cancellation.check)
+                    }
+                    try checkCurrent()
+                    return image
+                } catch FileOperationFailure.cloudOperationUnsupported {
+                    return nil
+                }
+            }
         }
     }
 
@@ -327,6 +737,32 @@ public final class LocalFileSystem: @unchecked Sendable {
         }
     }
 
+    @_spi(ApplicationOwnership)
+    public func readListedTextComparison(left: FileEntry, right: FileEntry, refreshing selection: LocalTextComparisonPairSelection? = nil,
+                                         retaining lifetime: (any Sendable)? = nil) async throws
+        -> (documents: TextComparisonDocuments, selection: LocalTextComparisonPairSelection) {
+        try await comparisonRead(retaining: lifetime) { cancellation in
+            try LocalTextComparisonRead.readListedPair(left: left, right: right, refreshing: selection,
+                                                      checkCancellation: cancellation.check)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func observeSelectedTextComparison(_ entry: FileEntry, expecting selection: LocalTextComparisonSelection?,
+                                              retaining lifetime: (any Sendable)? = nil) async throws -> LocalTextComparisonSelection {
+        try await comparisonRead(retaining: lifetime) { cancellation in
+            try LocalTextComparisonRead.observeSelected(entry, expecting: selection, checkCancellation: cancellation.check)
+        }
+    }
+
+    @_spi(ApplicationOwnership)
+    public func readSelectedTextComparison(_ entry: FileEntry, expecting selection: LocalTextComparisonSelection,
+                                           retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
+        try await comparisonRead(retaining: lifetime) { cancellation in
+            try LocalTextComparisonRead.readSelected(entry, expecting: selection, checkCancellation: cancellation.check)
+        }
+    }
+
     public func readFolderComparisonText(_ selection: FolderComparisonReport.TextSelection,
                                          retaining lifetime: (any Sendable)? = nil) async throws -> TextComparisonDocuments {
         try await comparisonRead(retaining: lifetime) { cancellation in
@@ -380,14 +816,14 @@ public final class LocalFileSystem: @unchecked Sendable {
                 candidateLoop: for entry in candidates.prefix(LocalProjectTextBatch.maximumFiles) {
                     try cancellation.check()
                     if ContinuousClock.now >= deadline { break }
-                    guard entry.kind == .file, let size = entry.byteCount,
+                    guard entry.kind == .file, entry.listedIdentity != nil, let size = entry.byteCount,
                           !AutomaticMetadataPolicy.excludesProjectText(entry.url) else { consumed += 1; skipped += 1; continue }
                     switch budget.admit(size: size, copies: 1) {
                     case .accepted(let maximum):
                         consumed += 1
                         do {
                             let bytes = try LocalTextComparisonRead.fileBytes(at: entry.url, within: root,
-                                maximumBytes: maximum, checkCancellation: cancellation.check)
+                                maximumBytes: maximum, matching: entry, checkCancellation: cancellation.check)
                             guard bytes.count == maximum else { skipped += 1; continue }
                             files.append(.init(entry: entry, contents: try .original(bytes)))
                         } catch is CancellationError { throw CancellationError() }
@@ -536,6 +972,13 @@ public final class LocalFileSystem: @unchecked Sendable {
         }
     }
 
+    public func gitIndexSummary(in location: GitRepositoryLocation, scratch: URL,
+                                retaining lifetime: (any Sendable)? = nil) async throws -> GitIndexSummary {
+        try await inspectGit(location, scratch: scratch, retaining: lifetime, metadataOnly: true) { view, cancellation in
+            try view.indexSummary(check: cancellation.check)
+        }
+    }
+
     public func gitFileStatuses(in location: GitRepositoryLocation, urls: [URL], inspectWorkingBytes: Bool = false, scratch: URL,
                                 retaining lifetime: (any Sendable)? = nil) async throws -> [GitFileStatus] {
         let paths = urls.compactMap { location.filePath(for: $0) }
@@ -620,6 +1063,13 @@ public final class LocalFileSystem: @unchecked Sendable {
         try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
             try view.commitChanges(commit, against: parent, relativeFolder: wholeRepository ? "" : location.relativeFolder,
                 check: cancellation.check)
+        }
+    }
+
+    public func readGitFirstParentChanges(in location: GitRepositoryLocation, commit: GitObjectID, scratch: URL,
+                                          retaining lifetime: (any Sendable)? = nil) async throws -> GitCommitChanges {
+        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
+            try view.firstParentChanges(in: commit, check: cancellation.check)
         }
     }
 
@@ -716,30 +1166,32 @@ public final class LocalFileSystem: @unchecked Sendable {
             releaseLocationRead()
         }) { cancellation in
             guard url.isFileURL else { throw LocalStorageError.unavailable }
-            var candidate = url
-            for _ in 0..<64 {
-                try cancellation.check()
-                var observation = stat()
-                let (status, failure) = candidate.withUnsafeFileSystemRepresentation { pointer -> (Int32, Int32) in
-                    guard let pointer else { return (-1, EINVAL) }
-                    let status = lstat(pointer, &observation)
-                    return (status, errno)
+            return try withoutMaterialization {
+                var candidate = url
+                for _ in 0..<64 {
+                    try cancellation.check()
+                    var observation = stat()
+                    let (status, failure) = candidate.withUnsafeFileSystemRepresentation { pointer -> (Int32, Int32) in
+                        guard let pointer else { return (-1, EINVAL) }
+                        let status = lstat(pointer, &observation)
+                        return (status, errno)
+                    }
+                    afterProbe?(candidate)
+                    try cancellation.check()
+                    if status == 0 {
+                        // Deleting a component adds a directory hint, even if
+                        // the resulting ancestor is a regular file.
+                        let isDirectory = observation.st_mode & S_IFMT == S_IFDIR
+                        return candidate.hasDirectoryPath == isDirectory ? candidate
+                            : URL(fileURLWithPath: candidate.path, isDirectory: isDirectory)
+                    }
+                    guard failure == ENOENT || failure == ENOTDIR else { throw Self.storageError(errno: failure) }
+                    let parent = candidate.deletingLastPathComponent()
+                    if parent == candidate { return nil }
+                    candidate = parent
                 }
-                afterProbe?(candidate)
-                try cancellation.check()
-                if status == 0 {
-                    // Deleting a component adds a directory hint, even if
-                    // the resulting ancestor is a regular file.
-                    let isDirectory = observation.st_mode & S_IFMT == S_IFDIR
-                    return candidate.hasDirectoryPath == isDirectory ? candidate
-                        : URL(fileURLWithPath: candidate.path, isDirectory: isDirectory)
-                }
-                guard failure == ENOENT || failure == ENOTDIR else { throw Self.storageError(errno: failure) }
-                let parent = candidate.deletingLastPathComponent()
-                if parent == candidate { return nil }
-                candidate = parent
+                return nil
             }
-            return nil
         }
     }
 
@@ -770,11 +1222,13 @@ public final class LocalFileSystem: @unchecked Sendable {
 
     private static func enumerate(
         _ url: URL, showHidden: Bool, batchSize: Int, cancellation: ReadCancellation,
-        anchor: DirectoryAnchor? = nil, maximum: Int? = nil,
-        yield: (ListingEvent) -> Bool
+        anchor: DirectoryAnchor? = nil, maximum: Int? = nil, includesOnlineItems: Bool = false,
+        readNext: (UnsafeMutablePointer<DIR>) -> UnsafeMutablePointer<dirent>? = { readdir($0) },
+        yield: (ListingEvent) throws -> Bool
     ) throws -> Bool {
         try cancellation.check()
         guard url.isFileURL else { throw LocalStorageError.unavailable }
+        guard !ExternalCopyStorageNames.isReservedPath(url) else { throw LocalStorageError.accessDenied }
         let directory: UnsafeMutablePointer<DIR>?
         if let anchor {
             let fd = openat(anchor.fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
@@ -792,6 +1246,7 @@ public final class LocalFileSystem: @unchecked Sendable {
         var issues: [ListingIssue] = []
         var omittedIssues = 0
         var complete = true
+        var readFailure: LocalStorageError?
         var visited = 0
         var accepted = 0
         func recordIssue(_ entryURL: URL) {
@@ -803,9 +1258,8 @@ public final class LocalFileSystem: @unchecked Sendable {
         while true {
             try cancellation.check()
             errno = 0
-            guard let item = readdir(directory) else {
-                let failure = errno
-                if failure != 0 { throw storageError(errno: failure) }
+            guard let item = readNext(directory) else {
+                if errno != 0 { readFailure = storageError(errno: errno) }
                 break
             }
             if let maximum {
@@ -815,7 +1269,8 @@ public final class LocalFileSystem: @unchecked Sendable {
             let name: String = withUnsafePointer(to: &item.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
             }
-            if name == "." || name == ".." || (!showHidden && name.hasPrefix(".")) { continue }
+            if name == "." || name == ".." || (!showHidden && name.hasPrefix("."))
+                || ExternalCopyStorageNames.containsComponent(name) { continue }
             let entryURL = url.appendingPathComponent(name)
             var observation = stat()
             let status = fstatat(dirfd(directory), name, &observation, AT_SYMLINK_NOFOLLOW)
@@ -827,8 +1282,8 @@ public final class LocalFileSystem: @unchecked Sendable {
             var isDataless = false
             if status == 0 {
                 if !showHidden && observation.st_flags & UInt32(UF_HIDDEN) != 0 { continue }
-                if let anchor, observation.st_dev != anchor.device ||
-                    observation.st_flags & UInt32(SF_DATALESS | SF_FIRMLINK) != 0 || AutomaticMetadataPolicy.excludes(entryURL) {
+                if let anchor, observation.st_dev != anchor.device || observation.st_flags & UInt32(SF_FIRMLINK) != 0
+                    || (!includesOnlineItems && (observation.st_flags & UInt32(SF_DATALESS) != 0 || AutomaticMetadataPolicy.excludes(entryURL))) {
                     recordIssue(entryURL)
                     continue
                 }
@@ -859,20 +1314,23 @@ public final class LocalFileSystem: @unchecked Sendable {
                 if accepted == maximum { complete = false; break }
                 accepted += 1
             }
-            batch.append(FileEntry(url: entryURL, name: name, kind: kind,
-                                   byteCount: byteCount, modifiedAt: modifiedAt,
-                                   createdAt: createdAt, accessedAt: accessedAt, isDataless: isDataless))
+            var entry = FileEntry(url: entryURL, name: name, kind: kind,
+                                  byteCount: byteCount, modifiedAt: modifiedAt,
+                                  createdAt: createdAt, accessedAt: accessedAt, isDataless: isDataless)
+            if status == 0 { entry.recordListedIdentity(observation) }
+            batch.append(entry)
             if batch.count >= batchSize {
-                if !yield(.batch(batch)) { return false }
+                if try !yield(.batch(batch)) { return false }
                 batch.removeAll(keepingCapacity: true)
             }
         }
         try cancellation.check()
-        if !batch.isEmpty, !yield(.batch(batch)) { return false }
+        if !batch.isEmpty, try !yield(.batch(batch)) { return false }
+        if let readFailure { throw readFailure }
         if omittedIssues > 0 {
             issues.append(ListingIssue(message: "Metadata was unavailable for additional items."))
         }
-        _ = yield(.finished(issues: issues))
+        _ = try yield(.finished(issues: issues))
         return complete
     }
 
@@ -881,6 +1339,7 @@ public final class LocalFileSystem: @unchecked Sendable {
         case EACCES, EPERM: .accessDenied
         case ENOENT: .notFound
         case ENOTDIR: .notDirectory
+        case EDEADLK: .onlineOnly
         case ENODEV, ENXIO, ESTALE, ENOTCONN, ETIMEDOUT, EIO: .unavailable
         default: .other("Filesystem metadata read failed.")
         }

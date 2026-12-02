@@ -21,12 +21,17 @@ from runtime_diagnostics import inspect as inspect_runtime
 from verify_integrity_volume import identity, read_json, tool, write_json
 
 
+DRIVE_PREPARATION_SOURCES = (
+    "VolumeLifecycle.swift", "VolumeRemovalProtection.swift", "MountedVolumeScope.swift",
+    "NativeDeviceScope.swift", "DriveTopology.swift", "VolumeInspection.swift", "NativeVolumeUsedSpace.swift",
+)
+
+
 def build_preparation_probe() -> None:
     execute(["xcrun", "swiftc", "-swift-version", "6", "-warnings-as-errors", "-parse-as-library",
         str(ROOT / "tools/DrivePreparationProbe.swift"),
         *[str(ROOT / "Packages/ExplorerKit/Sources/LocalStorage" / name) for name in
-          ("VolumeLifecycle.swift", "VolumeRemovalProtection.swift", "MountedVolumeScope.swift", "NativeDeviceScope.swift",
-           "DriveTopology.swift", "VolumeInspection.swift")],
+          DRIVE_PREPARATION_SOURCES],
         "-module-cache-path", str(local_directory("compiler-cache/probe")),
         "-o", str(local_directory("tools") / "drive-preparation-probe")], "build-drive-preparation-probe", timeout=120)
 

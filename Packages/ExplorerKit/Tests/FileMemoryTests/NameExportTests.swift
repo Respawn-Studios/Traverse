@@ -102,8 +102,18 @@ import Testing
         let target = f.destination.appendingPathComponent("Existing.json"), original = Data("Keep existing".utf8)
         try original.write(to: target, options: .withoutOverwriting)
         let existingPreview = try await store.prepareExport()
-        #expect(await store.export(existingPreview, to: target) == .notCreated(.alreadyExists))
+        let existing = await store.export(existingPreview, to: target, probe: { phase in
+            if phase == .beforeCreate {
+                #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+            }
+        })
+        #expect(existing == .notCreated(.alreadyExists))
         #expect(try Data(contentsOf: target) == original)
+        let cloud = f.destination.appendingPathComponent("fiLePROvider", isDirectory: true)
+        try FileManager().createDirectory(at: cloud, withIntermediateDirectories: false)
+        let cloudPreview = try await store.prepareExport()
+        #expect(await store.export(cloudPreview, to: cloud.appendingPathComponent("Held.json")) == .notCreated(.invalidDestination))
+        #expect(try FileManager().contentsOfDirectory(atPath: cloud.path).isEmpty)
         let retained = f.root.appendingPathComponent("Retained destination")
         let changedPreview = try await store.prepareExport()
         let result = await store.export(changedPreview, to: f.destination.appendingPathComponent("changed.json"), probe: {

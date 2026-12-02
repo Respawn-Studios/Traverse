@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 import ExplorerCore
-import LocalStorage
+@_spi(ArchiveProduction) import LocalStorage
 
 struct TARClipboardSource {
     let archiveURL: URL
@@ -29,6 +29,7 @@ struct TARClipboardSource {
     @Published private(set) var isPreparingPreview=false
     @Published private(set) var notice=""
     @Published private(set) var requiresPreparation = false
+    @Published private(set) var contentReport: TARContentReport?
     @Published var selection=Set<TARItemID>() {
         didSet { if selection != oldValue { prepareExternalExport() } }
     }
@@ -62,6 +63,7 @@ struct TARClipboardSource {
     private var token=UUID(),pageToken=UUID(),closed=false,installing=false
     private var readTask:Task<TARArchiveSession,Error>?,queryTask:Task<Page,Error>?
     private var work:Task<Void,Never>?,filterWork:Task<Void,Never>?,selectionWork:Task<Void,Never>?
+    private var contentCheck: Task<Void, Never>?
     private let exportPreparation = ArchivePromisePreparation<Set<TARItemID>>()
     private var handedExports: [ArchivePromiseExport] = []
     #if DEBUG || TRAVERSE_ARCHIVE_DRIVE_QA
@@ -73,7 +75,12 @@ struct TARClipboardSource {
     #endif
     private var isPreparingDrag = false
     private var createdMemberToReveal: (archive: URL, path: String)?
-    private struct Open {let source:URL;let token:UUID;let preparesCompressed:Bool}
+    private struct Open {
+        let source: URL
+        let token: UUID
+        let preparesCompressed: Bool
+        let folderRefresh: ArchiveFolderRefresh?
+    }
     private struct Visit {let folder:TARFolderID;var query="",scope=ArchiveNameScope.folder,order=TARArchiveOrder(),offset=0}
     private struct Pending {let visit:Visit;let token:UUID;var selected:TARItemID?}
     private struct Page:Sendable {let items:[TARArchiveItem],breadcrumbs:[TARBreadcrumb];let offset:Int,total:Int}
@@ -103,11 +110,90 @@ struct TARClipboardSource {
     }
     var canForward:Bool { !closed && !suspended && (embeddedForward != nil || historyIndex+1<history.count) }
     var canUp:Bool { !closed && !suspended && !busy && (embeddedUp != nil || scope == .archive || breadcrumbs.count>1) }
-    var canExtract:Bool { ArchiveExtractionActivation.wholeArchiveAvailable && permitsEmbeddedAction && current && !busy && !isPreviewing && !isPreparingPreview && !suspended && !closed && source != nil && browser?.canStartArchiveExtraction == true }
-    var observedMember: ArchiveMemberObservation? {
+    var publicationUnavailableHelp: String? {
+        guard source.map(CompressedTARFeature.allowsExtraction) == false else { return nil }
+        return "This archive is available to browse, preview and check in read-only mode."
+    }
+    var canExtract:Bool {
+        ArchiveExtractionActivation.wholeArchiveAvailable && permitsEmbeddedAction && current && !busy
+            && !isPreviewing && !isPreparingPreview && !suspended && !closed
+            && source.map(CompressedTARFeature.allowsExtraction) == true && browser?.canStartArchiveExtraction == true
+    }
+    func canExtractSelected(presentation: ArchiveExtractionModel.Presentation = .extract) -> Bool {
+        guard canExtract, selectedSupported else { return false }
+        if presentation != .direct { return true }
+        guard ApplicationArchiveExtraction.shared.canAcceptPreparedSelection, let source, let browser else { return false }
+        return !browser.ordinaryOperationRequiresFinder([source.deletingLastPathComponent()])
+    }
+    var canCheckContents: Bool {
+        ArchiveContentCheckActivation.available && permitsEmbeddedAction && current && !busy
+            && !isPreparingPreview && !isPreviewing && !closed && !suspended && !ApplicationFileActivity.gate.isClosed
+            && session != nil && source != nil && browser?.isBrowserSuspended == false
+    }
+    var isCheckingContents: Bool { contentCheck != nil }
+
+    var checkedContentSummary: String? {
+        guard let contentReport else { return nil }
+        let size = FileSizeText.string(Int64(clamping: contentReport.tarBytes))
+        return contentReport.verifiedCompression
+            ? "Compressed stream checked · \(size) of TAR data · No per-file checksums"
+            : "TAR readable · \(size) read · No per-file checksums"
+    }
+
+    func checkContents() {
+        guard canCheckContents, let source, let session, let browser else { return }
+        let epoch = token, page = pageToken
+        let diagnostic = ApplicationDiagnostics.shared.begin(.archiveCheck)
+        busy = true
+        contentReport = nil
+        notice = "Checking the archive locally…"
+        contentCheck = Task { [self] in
+            defer {
+                contentCheck = nil
+                busy = false
+                continueBrowsing()
+            }
+            @MainActor func isCurrent() -> Bool {
+                permitsEmbeddedAction && !closed && !suspended && !Task.isCancelled && token == epoch && pageToken == page
+            }
+            let lifetime = await browser.accessLifetime(for: [source])
+            guard isCurrent() else {
+                ApplicationDiagnostics.shared.event(.archiveCheck, .cancelled, trace: diagnostic)
+                return
+            }
+            ApplicationDiagnostics.shared.event(.archiveCheck, .reading, trace: diagnostic)
+            do {
+                let result = try await reader.checkContents(in: session, retaining: lifetime)
+                guard isCurrent() else {
+                    ApplicationDiagnostics.shared.event(.archiveCheck, .cancelled, trace: diagnostic)
+                    return
+                }
+                contentReport = result
+                if let checkedContentSummary { notice = checkedContentSummary }
+                ApplicationDiagnostics.shared.event(.archiveCheck, .completed, trace: diagnostic, count: result.archiveBytes)
+            } catch {
+                let cancelled = !isCurrent() || error is CancellationError || error as? TARArchiveFailure == .stopped
+                if isCurrent() {
+                    notice = error as? TARArchiveFailure == .limited
+                        ? "This archive exceeds the size or time limit for checking contents." : Self.message(error)
+                }
+                ApplicationDiagnostics.shared.event(.archiveCheck, cancelled ? .cancelled : .failed, trace: diagnostic,
+                    error: DiagnosticErrors.project(error))
+            }
+        }
+    }
+    private var selectedMember: TARArchiveItem? {
         guard permitsEmbeddedAction, current, !busy, !closed, !suspended, selection.count == 1,
-              let id = selection.first, let source, let item = items.first(where: { $0.id == id }) else { return nil }
+              let id = selection.first else { return nil }
+        return items.first { $0.id == id }
+    }
+    var observedMember: ArchiveMemberObservation? {
+        guard let item = selectedMember, let source else { return nil }
         return .init(tar: item, source: source)
+    }
+    var canOpenSelectedMember: Bool {
+        guard !isPreparingPreview, let item = selectedMember else { return false }
+        return item.folder != nil || item.kind.isLink || canPreviewSelected
     }
     func showMemberProperties(relativeTo parent: NSWindow?) {
         guard let member = observedMember, let browser, !browser.isBrowserSuspended else { return }
@@ -124,18 +210,47 @@ struct TARClipboardSource {
     }
     var canPreviewSelected:Bool {canPreviewSelection(selection)}
     var canEditSelectedText: Bool { canEditTextSelection(selection) }
+    var offersEditInXZCopy: Bool { source.map(TARXZCreationFeature.offersTextCopy) == true }
+    var canEditSelectedTextInCopy: Bool {
+        offersEditInXZCopy && browser?.canOpenTARTextEditor == true
+            && summary?.blockedMembers == 0 && hasEditableText(selection)
+    }
     var allowsTextEditing: Bool {
         browser?.canOpenTARTextEditor == true && summary?.blockedMembers == 0
-            && (!isCompressedSource || source.map(Self.allowsCompressedEditing) == true && compressedSummary != nil && !requiresPreparation)
+            && (!isCompressedSource || source.map(Self.allowsCompressedEditing) == true
+                && compressedSummary != nil && !requiresPreparation)
     }
     func canEditTextSelection(_ ids: Set<TARItemID>) -> Bool {
-        allowsTextEditing && canPreviewSelection(ids) && items.contains { ids.contains($0.id) && supportsTextReview($0) }
+        allowsTextEditing && hasEditableText(ids)
+    }
+    private func hasEditableText(_ ids: Set<TARItemID>) -> Bool {
+        canPreviewSelection(ids) && items.contains { ids.contains($0.id) && supportsTextReview($0) }
     }
     private func supportsTextReview(_ item: TARArchiveItem) -> Bool {
         item.kind == .file && !ArchiveImagePreview.supportsFilename(item.name)
             && item.logicalBytes <= TARTextPreview.maximumUTF8Bytes
     }
     var canCompareSelectedText: Bool { comparisonPair != nil }
+    var selectedTextForPaneComparison: ArchiveTextComparisonMember? {
+        guard canReviewMemberText, let item = selectedMember, supportsTextReview(item), let session, let source else { return nil }
+        let id = item.id
+        return .init(archive: source, path: item.path, read: { [reader] lifetime in
+            let member = try await session.selectionForTextPreview(id)
+            return try await reader.readComparisonText(member, retaining: lifetime)
+        }, sourceIsCurrent: { await session.matchesCurrentSourceObservation() })
+    }
+
+    func listingForPaneComparison(_ location: ArchiveLocation) -> ArchiveFolderListing? {
+        guard let session, source == location.source else { return nil }
+        return .init(location: location, read: {
+            let folder = try await session.folder(at: location.folderPath)
+            return try await ArchiveFolderListing.document { offset in
+                let page = try await session.page(in: folder, offset: offset)
+                return (page.items.map(ArchiveFolderListing.Entry.init), page.total)
+            }
+        }, sourceIsCurrent: { await session.matchesCurrentSourceObservation() })
+    }
+
     private var comparisonPair: (TARArchiveItem, TARArchiveItem)? {
         guard canReviewMemberText, selection.count == 2, browser?.workspace != nil else { return nil }
         let candidates = items.filter { selection.contains($0.id) }
@@ -163,8 +278,9 @@ struct TARClipboardSource {
             }
         }
     }
-    func editSelectedText() {
-        guard canEditSelectedText, let id = selection.first, let session, let source,
+    func editSelectedText(inCopy: Bool = false) {
+        guard inCopy ? canEditSelectedTextInCopy : canEditSelectedText,
+              let id = selection.first, let session, let source,
               let item = items.first(where: { $0.id == id }), let browser else { return }
         let currentToken = token, currentPage = pageToken
         isPreparingPreview = true
@@ -174,26 +290,50 @@ struct TARClipboardSource {
                 let chosen = try await session.selectionForTextPreview(id)
                 let access = await browser.accessLifetime(for: [source, source.deletingLastPathComponent()])
                 guard permitsEmbeddedAction, !Task.isCancelled, !closed, !suspended,
-                      currentToken == token, currentPage == pageToken, !browser.isBrowserSuspended else { return }
+                      currentToken == token, currentPage == pageToken, selection == [id],
+                      !browser.isBrowserSuspended else { return }
                 ApplicationLocalTextEditors.shared.openArchiveText(chosen, source: source, path: item.path,
-                    reader: reader, retaining: access, from: browser)
+                    reader: reader, inCopy: inCopy, retaining: access, from: browser)
             } catch {
                 if !closed, !Task.isCancelled, currentToken == token { notice = ArchiveTextDocumentController.message(error) }
             }
         }
     }
     enum MutationAction: Equatable { case rename, remove, duplicate, group, newFile, newFolder, add }
-    var canModifyMembers: Bool {
-        allowsTextEditing && permitsEmbeddedAction && current && !busy && !isPreviewing && !isPreparingPreview
+    private var canReviewMutation: Bool {
+        permitsEmbeddedAction && current && !busy && !isPreviewing && !isPreparingPreview
             && !closed && !suspended && !ApplicationFileActivity.gate.isClosed && browser?.canStartArchiveCreation == true
     }
+    var canModifyMembers: Bool {
+        allowsTextEditing && (!isCompressedSource || source.map(Self.allowsCompressedEditing) == true)
+            && canReviewMutation
+    }
     var canModifySelectedMembers: Bool { canModifyMembers && selectedSupported && selection.count <= 128 }
+    var offersRenameInXZCopy: Bool { source.map(TARXZCreationFeature.offersRenameInCopy) == true }
+    var offersRemovalInXZCopy: Bool { source.map(TARXZCreationFeature.offersRemovalInCopy) == true }
+    private var canChangeFileInXZCopy: Bool {
+        canReviewMutation && summary?.blockedMembers == 0
+            && selection.count == 1 && items.contains { selection.contains($0.id) && $0.kind == .file }
+    }
+    var canRenameSelectedMemberInCopy: Bool { canModifySelectedMembers || offersRenameInXZCopy && canChangeFileInXZCopy }
+    var canRemoveSelectedMembersInCopy: Bool { canModifySelectedMembers || offersRemovalInXZCopy && canChangeFileInXZCopy }
     var canCreateMember: Bool { canModifyMembers && query.isEmpty && scope == .folder && breadcrumbs.last != nil }
     var canGroupMembers: Bool { canCreateMember && canModifySelectedMembers }
+    var canAddFileToXZCopy: Bool {
+        canReviewMutation && query.isEmpty && scope == .folder && breadcrumbs.last != nil
+            && summary?.blockedMembers == 0 && source.map(TARXZCreationFeature.offersAdditionInCopy) == true
+    }
+    func reviewFileAdditionToXZCopy() {
+        reviewMutation(.add, updateOriginal: false, addingFileToXZCopy: true)
+    }
     func reviewMutation(_ action: MutationAction, updateOriginal: Bool = true,
-        addedSource: ArchiveAdditionInput? = nil, destinationFolder: TARFolderID? = nil) {
+        addedSource: ArchiveAdditionInput? = nil, destinationFolder: TARFolderID? = nil, addingFileToXZCopy: Bool = false) {
         let creates = action == .newFile || action == .newFolder || action == .add
-        guard creates ? canCreateMember : canModifySelectedMembers,
+        let changesXZCopy = !updateOriginal && addedSource == nil && destinationFolder == nil
+            && ((action == .rename && offersRenameInXZCopy) || (action == .remove && offersRemovalInXZCopy))
+            && canChangeFileInXZCopy
+        let addsToXZCopy = action == .add && !updateOriginal && addedSource == nil && destinationFolder == nil && canAddFileToXZCopy
+        guard addingFileToXZCopy ? addsToXZCopy : changesXZCopy || (creates ? canCreateMember : canModifySelectedMembers),
               action != .group || canGroupMembers,
               let session, let source, let browser else { return }
         let currentToken = token, currentPage = pageToken, ids = selection
@@ -205,7 +345,8 @@ struct TARClipboardSource {
                 let intent: TARMemberMutation
                 if creates {
                     guard let folder else { throw TARArchiveFailure.invalidSelection }
-                    let destination = try await session.destinationForMemberChanges(folder)
+                    let destination = if addingFileToXZCopy { try await session.destinationForAddingFileToXZCopy(folder) }
+                        else { try await session.destinationForMemberChanges(folder) }
                     switch action {
                     case .newFile: intent = .newFile(destination, name: "New File.txt")
                     case .newFolder: intent = .newFolder(destination, name: "New Folder")
@@ -213,7 +354,12 @@ struct TARClipboardSource {
                     default: throw TARArchiveFailure.invalidSelection
                     }
                 } else {
-                    let selected = try await session.selectionForMemberChanges(ids)
+                    let selected: TARMemberSelection
+                    if changesXZCopy, let id = ids.first {
+                        selected = try await session.selectionForSingleFileXZCopy(id)
+                    } else {
+                        selected = try await session.selectionForMemberChanges(ids)
+                    }
                     switch action {
                     case .rename:
                         guard let path = selected.archivePaths.first else { throw TARArchiveFailure.invalidSelection }
@@ -227,7 +373,7 @@ struct TARClipboardSource {
                     }
                 }
                 guard !Task.isCancelled, permitsEmbeddedAction, !closed, !suspended,
-                      currentToken == token, currentPage == pageToken, !browser.isBrowserSuspended,
+                      currentToken == token, currentPage == pageToken, selection == ids, !browser.isBrowserSuspended,
                       addedSource?.isCurrent() != false else { return }
                 ApplicationArchiveCreation.shared.show(sources: [source], from: browser, memberEdit: .tar(intent),
                     updateOriginal: updateOriginal, addedSource: addedSource, onMemberCreated: { [weak self] archive, path in
@@ -297,10 +443,12 @@ struct TARClipboardSource {
         let kind = ArchiveFilename(source.lastPathComponent)?.kind
         // Recognizing a readable wrapper must not require permission to edit it.
         // Preparation still passes the separate browsing and source checks.
-        return kind == .tarGzip || kind == .tarBzip2
+        return kind == .tarGzip || kind == .tarBzip2 || (kind == .tarXZ && CompressedTARFeature.xzAvailable)
     }
     static func allowsCompressedEditing(_ source: URL) -> Bool {
-        isCompressed(source) && CompressedTARFeature.writable
+        let kind = ArchiveFilename(source.lastPathComponent)?.kind
+        if kind == .tarXZ { return CompressedTARFeature.xzWritable }
+        return (kind == .tarGzip || kind == .tarBzip2) && CompressedTARFeature.writable
     }
     func prepareCompressed() {
         guard canPrepareCompressed, let source, let browser else { return }
@@ -312,11 +460,17 @@ struct TARClipboardSource {
         guard canPreviewSelection(ids),let id=ids.first,let session,let source,let browser,!browser.isBrowserSuspended else{return}
         let mode = explicitMode ?? .preferred(for: items.first { $0.id == id }?.name)
         let currentToken=token,currentPage=pageToken
+        let openHex: (() -> Bool)? = mode == .text && ZIPBytePreviewFeature.available ? { [weak self] in
+            guard let self, token == currentToken, pageToken == currentPage, selection == ids,
+                  canPreviewSelection(ids), self.browser?.isBrowserSuspended == false else { return false }
+            previewSelection(ids, mode: .hexadecimal)
+            return true
+        } : nil
         isPreparingPreview=true
         selectionWork=Task{[self]in
             defer{selectionWork=nil;isPreparingPreview=false}
             do {
-                let chosen = if mode == .image { try await session.selectionForImagePreview(id) }
+                let chosen = if mode.usesRasterCanvas { try await session.selectionForImagePreview(id) }
                     else { try await session.selectionForTextPreview(id) }
                 #if DEBUG
                 if let beforePreviewSelectionForVerification{await beforePreviewSelectionForVerification()}
@@ -329,7 +483,7 @@ struct TARClipboardSource {
                 #if DEBUG
                 if let previewOffscreenForVerification{offscreen=previewOffscreenForVerification}
                 #endif
-                textPreview.open(chosen,retaining:lifetime,offscreen:offscreen,mode:mode)
+                textPreview.open(chosen,retaining:lifetime,offscreen:offscreen,mode:mode,openHex:openHex)
             }catch{if !Task.isCancelled,!closed,currentToken==token{notice=ArchiveTextPreviewOwner.message(error,mode:mode)}}
         }
     }
@@ -415,6 +569,7 @@ struct TARClipboardSource {
 
     func canExportClipboard(_ copied: TARClipboardSource) -> Bool {
         SelectedArchiveExtractionActivation.available && retainsClipboard(copied)
+            && CompressedTARFeature.allowsExtraction(of: copied.archiveURL)
             && !busy && !isPreviewing && !isPreparingPreview && browser?.isBrowserSuspended == false
     }
 
@@ -436,6 +591,7 @@ struct TARClipboardSource {
             && !ApplicationFileActivity.gate.isClosed
     }
     private func canPrepareExternalPromise(_ ids: Set<TARItemID>) -> Bool {
+        guard source.map(CompressedTARFeature.allowsFinderExport) == true else { return false }
         #if TRAVERSE_ARCHIVE_DRIVE_QA && MAC_EXPLORER_DISTRIBUTION && !DEBUG
         if GeneratedArchiveDriveReview.tarPromisesForwardAdmitted {
             return selection == ids && selectedSupported && session != nil && source != nil
@@ -575,6 +731,10 @@ struct TARClipboardSource {
         }
     }
     func open(_ url:URL,from browser:BrowserViewController,reviewExtraction:Bool=false,preparesCompressed:Bool=false) {
+        open(url, from: browser, reviewExtraction: reviewExtraction, preparesCompressed: preparesCompressed, folderRefresh: nil)
+    }
+    private func open(_ url: URL, from browser: BrowserViewController, reviewExtraction: Bool,
+                      preparesCompressed: Bool, folderRefresh: ArchiveFolderRefresh?) {
         guard !closed,!suspended else{return}
         if source != url { createdMemberToReveal = nil }
         textPreview.stop(closeWindow:true)
@@ -582,23 +742,42 @@ struct TARClipboardSource {
         opensExtractionReview=reviewExtraction
         requiresPreparation = CompressedTARFeature.available && Self.isCompressed(url) && !preparesCompressed
         current=false;selection=[]
-        notice = requiresPreparation ? "Prepare this archive to browse its folders and preview files. Preparation reads the archive and uses temporary space on this Mac." : "Reading archive names…"
-        summary=nil;compressedSummary=nil;items=[];breadcrumbs=[];total=0;offset=0;history=[];historyIndex=0
-        desiredOpen = .init(source:url,token:token,preparesCompressed:preparesCompressed);desiredPage=nil
+        notice = requiresPreparation ? "Prepare a temporary copy on this Mac to browse folders and preview files. The original archive stays unchanged." : "Reading archive names…"
+        summary=nil;compressedSummary=nil;contentReport=nil;items=[];breadcrumbs=[];total=0;offset=0;history=[];historyIndex=0
+        desiredOpen = .init(source: url, token: token, preparesCompressed: preparesCompressed, folderRefresh: folderRefresh)
+        desiredPage=nil
         desiredEmbedded=nil;desiredEmbeddedNavigation=nil
         readTask?.cancel();queryTask?.cancel();filterWork?.cancel();selectionWork?.cancel();start()
     }
-    func refresh(){if let source,let browser{
-        if let embeddedPresentation {self.embeddedPresentation = .init(location:embeddedPresentation.location,
-            state:embeddedViewState,token:UUID(),preparesCompressed:false)}
-        open(source,from:browser,preparesCompressed:compressedSummary != nil && !requiresPreparation)
-    }}
-    private func start(){if work==nil{busy=true;work=Task{[self]in await pump()}}}
+    func refresh() {
+        guard let source, let browser else { return }
+        let folderRefresh: ArchiveFolderRefresh?
+        if let embeddedPresentation {
+            self.embeddedPresentation = .init(location: embeddedPresentation.location,
+                state: embeddedViewState, token: UUID(), preparesCompressed: false)
+            folderRefresh = nil
+        } else if current, scope == .folder, !breadcrumbs.isEmpty {
+            folderRefresh = .init(path: breadcrumbs.dropFirst().map(\.name), state: embeddedViewState)
+        } else { folderRefresh = nil }
+        open(source, from: browser, reviewExtraction: false, preparesCompressed: compressedSummary != nil && !requiresPreparation,
+             folderRefresh: folderRefresh)
+    }
+    private func start() {
+        if let contentCheck { contentCheck.cancel(); return }
+        guard work == nil else { return }
+        busy = true
+        work = Task { [self] in await pump() }
+    }
+    private func continueBrowsing() {
+        guard !closed, !suspended,
+              desiredOpen != nil || desiredEmbedded != nil || desiredEmbeddedNavigation != nil || desiredPage != nil else { return }
+        start()
+    }
     private func pump()async {
         defer{
             work=nil;readTask=nil;queryTask=nil;busy=false
             if opensExtractionReview,current,!closed,!suspended{opensExtractionReview=false;extract(selected:false)}
-            if !closed,!suspended,desiredOpen != nil || desiredEmbedded != nil || desiredEmbeddedNavigation != nil || desiredPage != nil{start()}
+            continueBrowsing()
             revealCreatedMemberIfReady()
         }
         while !closed && !suspended && !Task.isCancelled {
@@ -667,9 +846,21 @@ struct TARClipboardSource {
                     ApplicationDiagnostics.shared.event(action, .completed, trace: diagnostic,
                         count: opened.compressedPreparation?.decodedTARBytes)
                     guard !closed,!suspended,request.token==token else{await opened.close();continue}
+                    var visit = Visit(folder: opened.root)
+                    if let refresh = request.folderRefresh {
+                        do {
+                            let folder = try await opened.folder(at: refresh.path)
+                            visit = Visit(folder: folder, query: refresh.state.query, order: Self.tarOrder(refresh.state))
+                        } catch TARArchiveFailure.invalidSelection {
+                            // The old folder may have disappeared in the new archive.
+                        } catch { await opened.close(); throw error }
+                        guard !closed, !suspended, !Task.isCancelled, request.token == token else { await opened.close(); continue }
+                    }
                     session=opened;summary=opened.summary;compressedSummary=opened.compressedPreparation
-                    if embeddedPresentation == nil{install(Visit(folder:opened.root))};history=[Visit(folder:opened.root)];historyIndex=0
-                    if let embeddedPresentation{desiredEmbedded=embeddedPresentation;pageToken=embeddedPresentation.token}else{requestPage(history[0],starting:false)}
+                    if embeddedPresentation == nil { install(visit) }
+                    history = [visit]; historyIndex = 0
+                    if let embeddedPresentation { desiredEmbedded = embeddedPresentation; pageToken = embeddedPresentation.token }
+                    else { requestPage(visit, starting: false) }
                 }catch{
                     let stopped = error is CancellationError || error as? TARArchiveFailure == .stopped
                     ApplicationDiagnostics.shared.event(action, stopped ? .cancelled : .failed, trace: diagnostic, error: DiagnosticErrors.project(error))
@@ -738,8 +929,8 @@ struct TARClipboardSource {
                 if let selected=pending.selected {selection=page.items.contains{$0.id==selected} ? [selected]:[]}
                 else if embeddedPresentation != nil {selection=Set(page.items.filter{item in embeddedSelectedPaths.contains{$0.utf8.elementsEqual(item.path.utf8)}}.map(\.id));embeddedSelectedPaths=[]}
                 else{selection=[]}
-                notice=(summary?.blockedMembers ?? 0)>0 ? "Links and special items can be viewed by name; they cannot be extracted."
-                    : ArchiveBrowsingGuidance.navigationHint
+                notice=(summary?.blockedMembers ?? 0)>0 ? "Open a link to inspect its target. Links and special items are for viewing."
+                    : publicationUnavailableHelp ?? ArchiveBrowsingGuidance.navigationHint
             }catch{if !closed,pending.token==pageToken{notice=Self.message(error);current=false}}
         }
     }
@@ -751,6 +942,7 @@ struct TARClipboardSource {
         queryTask?.cancel();if starting{start()}
     }
     private func scheduleQuery() {
+        contentCheck?.cancel()
         current=false;selection=[];filterWork?.cancel();queryTask?.cancel();desiredPage=nil;pageToken=UUID()
         filterWork=Task{[weak self]in
             do{try await Task.sleep(for:.milliseconds(160))}catch{return}
@@ -770,9 +962,10 @@ struct TARClipboardSource {
         requestPage(visit)
     }
     func order(by value:TARArchiveOrder){guard !closed,!suspended,history.indices.contains(historyIndex)else{return};order=value;scheduleQuery()}
-    func openSelection() {
-        guard current,!busy,!isPreparingPreview,selection.count==1,let item=items.first(where:{selection.contains($0.id)}) else{return}
+    func openSelection(relativeTo parent: NSWindow? = nil) {
+        guard canOpenSelectedMember, let item = selectedMember else { return }
         if let folder=item.folder{visit(folder)}
+        else if item.kind.isLink { showMemberProperties(relativeTo: parent) }
         else if canEditSelectedText, settings.editorPreferences.route(forFilename: item.name, command: .ordinaryOpen) == .traverse {
             editSelectedText()
         } else if item.kind == .file { previewSelected() }
@@ -794,8 +987,9 @@ struct TARClipboardSource {
         guard current,!busy,history.indices.contains(historyIndex),forward ? hasNext:offset>0 else{return}
         var visit=history[historyIndex];visit.offset=forward ? offset+items.count:max(0,offset-256);history[historyIndex]=visit;requestPage(visit)
     }
-    func extract(selected:Bool) {
-        guard canExtract,(!selected || selectedSupported),let session,let source,let browser else{return}
+    func extract(selected: Bool, presentation: ArchiveExtractionModel.Presentation = .extract) {
+        guard selected ? canExtractSelected(presentation: presentation) : canExtract,
+              let session, let source, let browser else { return }
         let currentToken=token,currentPage=pageToken,ids=selection
         busy=true
         selectionWork=Task{[self]in
@@ -804,15 +998,33 @@ struct TARClipboardSource {
                 let members=selected ? try await session.selectionForExtraction(ids):try await session.selectionForWholeExtraction()
                 guard permitsEmbeddedAction,!Task.isCancelled,!closed,!suspended,currentToken==token,currentPage==pageToken,
                       !selected || ids==selection,browser.canStartArchiveExtraction else{return}
-                if selected { ApplicationArchiveExtraction.shared.showSelection(source: source, from: browser, selection: .tar(members)) }
+                if selected {
+                    ApplicationArchiveExtraction.shared.showSelection(source: source, from: browser, selection: .tar(members), presentation: presentation)
+                }
                 else { ApplicationArchiveExtraction.shared.show(source: source, from: browser, tarMembers: members) }
             }catch{if !closed,currentToken==token{notice=Self.message(error)}}
         }
     }
-    func stop(){exportPreparation.stop();externalExportReady=false;createdMemberToReveal=nil;token=UUID();pageToken=UUID();desiredOpen=nil;desiredPage=nil;desiredEmbedded=nil;desiredEmbeddedNavigation=nil;work?.cancel();readTask?.cancel();queryTask?.cancel();filterWork?.cancel();selectionWork?.cancel();textPreview.stop();current=false;requiresPreparation = CompressedTARFeature.available && isCompressedSource;notice="Stopped. Refresh the archive when you’re ready."}
+    func stop() {
+        if let contentCheck {
+            contentCheck.cancel()
+            if !closed, !suspended, current {
+                notice = "Stopped checking archive contents."
+                return
+            }
+        }
+        exportPreparation.stop(); externalExportReady = false; createdMemberToReveal = nil
+        token = UUID(); pageToken = UUID()
+        desiredOpen = nil; desiredPage = nil; desiredEmbedded = nil; desiredEmbeddedNavigation = nil
+        work?.cancel(); readTask?.cancel(); queryTask?.cancel(); filterWork?.cancel(); selectionWork?.cancel()
+        textPreview.stop(); current = false
+        requiresPreparation = CompressedTARFeature.available && isCompressedSource
+        notice = "Stopped. Refresh the archive when you’re ready."
+    }
     func suspend(){suspended=true;stop();handedExports.forEach { $0.retireUncalled() };textPreview.prepareForVolumeQuiescence()}
     func resume(){suspended=false;textPreview.resumeAfterVolumeQuiescence();notice="Refresh to read this archive again."}
     func drain()async {
+        if let contentCheck { await contentCheck.value }
         if let work{await work.value};if let filterWork{await filterWork.value};if let selectionWork{await selectionWork.value}
         await exportPreparation.drain()
         for export in handedExports { await export.drain() }

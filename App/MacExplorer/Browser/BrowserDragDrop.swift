@@ -1,6 +1,7 @@
 import AppKit
-import FileOperations
-import LocalStorage
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// A native local-file offer only. It carries no remote path or file promise;
 /// consumers still perform their own source/destination admission and checks.
@@ -9,6 +10,7 @@ struct LocalFileDropKey: Hashable {
 }
 struct LocalFileDropSource {
     let key: LocalFileDropKey, urls: [URL], access: FileAccessLifetimes
+    var observation: FileOperationSelection? = nil
 }
 
 /// Acceptance means an async recoverable job was admitted, never that a native
@@ -67,13 +69,15 @@ private actor DragFileURLReader {
         let activity = try ApplicationFileActivity.beginOperation()
         defer { withExtendedLifetime(activity) {} }
         guard BrowserDragDropController.validURLs(urls) else { throw FileOperationFailure.invalidRequest }
-        for url in urls {
-            try Task.checkCancellation()
-            let values = try url.resourceValues(forKeys: [.isAliasFileKey, .isSymbolicLinkKey,
-                                                         .isRegularFileKey, .isDirectoryKey])
-            guard values.isAliasFile != true, values.isSymbolicLink != true,
-                  values.isRegularFile == true || values.isDirectory == true else {
-                throw FileOperationFailure.unsupported
+        try LocalFileSystem.withoutMaterializingDatalessFiles {
+            for url in urls {
+                try Task.checkCancellation()
+                let values = try url.resourceValues(forKeys: [.isAliasFileKey, .isSymbolicLinkKey,
+                                                             .isRegularFileKey, .isDirectoryKey])
+                guard values.isAliasFile != true, values.isSymbolicLink != true,
+                      values.isRegularFile == true || values.isDirectory == true else {
+                    throw FileOperationFailure.unsupported
+                }
             }
         }
     }
@@ -112,11 +116,12 @@ final class BrowserDragDropController {
         let tab: UUID
         let visit: UUID
         let presentation: UUID
+        let syncedFile: FileEntry?
         let diagnosticTrace: UUID?
         init(view: NSView, owner: BrowserDragDropController, prepared: PreparedSource, sequence: Int,
-             tab: UUID, visit: UUID, presentation: UUID, diagnosticTrace: UUID? = nil) {
+             tab: UUID, visit: UUID, presentation: UUID, syncedFile: FileEntry?, diagnosticTrace: UUID? = nil) {
             self.view = view; self.owner = owner; self.prepared = prepared; self.sequence = sequence
-            self.tab = tab; self.visit = visit; self.presentation = presentation
+            self.tab = tab; self.visit = visit; self.presentation = presentation; self.syncedFile = syncedFile
             self.diagnosticTrace = diagnosticTrace
         }
     }
@@ -136,18 +141,76 @@ final class BrowserDragDropController {
         let sequence: Int
         let board: NSPasteboard.Name
     }
+    private struct ICloudPaneMoveDrop {
+        let drag: ActiveSource
+        let row: FileEntry
+        let sourceFolder: BrowserICloudTextFolder
+        let destinationFolder: BrowserICloudTextFolder
+        let pane: LocalPaneDestination
+    }
+    private struct ICloudDropTarget {
+        let source: LocalFileDropKey
+        let choice: UUID
+        let child: FileEntry?
+        let revision: UUID
+
+        func matches(_ other: Self) -> Bool {
+            guard source == other.source, choice == other.choice, revision == other.revision else { return false }
+            guard let child else { return other.child == nil }
+            guard let other = other.child else { return false }
+            return child.url.path.utf8.elementsEqual(other.url.path.utf8)
+                && child.identifiesSameListedItem(as: other)
+        }
+    }
+
+    private enum ICloudCopyDrop {
+        case files(LocalFileDropSource)
+        case folder(LocalFileDropSource)
+        case fileIntoChild(LocalFileDropSource, FileEntry)
+
+        var action: ApplicationLocalTextEditors.ICloudFolderAction {
+            switch self {
+            case .files, .fileIntoChild: .copyFiles
+            case .folder: .developmentOnly
+            }
+        }
+
+        func target(in folder: UUID, revision: UUID) -> ICloudDropTarget {
+            switch self {
+            case .files(let source), .folder(let source):
+                .init(source: source.key, choice: folder, child: nil, revision: revision)
+            case .fileIntoChild(let source, let child):
+                .init(source: source.key, choice: folder, child: child, revision: revision)
+            }
+        }
+
+        init?(_ source: LocalFileDropSource, excluding cloudRoots: [URL]) {
+            guard (1...ICloudLocalCopySource.maximumGroupCount).contains(source.urls.count),
+                  !source.urls.contains(where: { KnownCloudLocation.contains($0, including: cloudRoots) }) else { return nil }
+            if source.urls.count == 1, source.urls[0].hasDirectoryPath, source.observation != nil {
+                self = .folder(source)
+            } else if source.urls.allSatisfy({ !$0.hasDirectoryPath }) {
+                self = .files(source)
+            } else { return nil }
+        }
+    }
+
     private struct NativeDropRequest {
         enum Payload {
             case prepared(BrowserDropRequest)
             case pendingExternal(BrowserPendingExternalDropRequest)
             case archive(ArchiveMemberDragOffer, ArchiveExtractionDestination)
-            case sftp(RemoteDownloadDragOffer, ArchiveExtractionDestination)
+            case remoteDownload(RemoteDownloadDragOffer, ArchiveExtractionDestination)
+            case iCloud(ICloudCopyDrop, folder: UUID)
+            case iCloudPaneMove(ICloudPaneMoveDrop)
+            case syncedPaneCopy(ActiveSource, LocalPaneDestination)
         }
         let payload: Payload
         let context: Context
         let revision: UUID
         var operation: NSDragOperation {
             if case .prepared(let request) = payload { return request.move ? .move : .copy }
+            if case .iCloudPaneMove = payload { return .move }
             return .copy
         }
     }
@@ -175,6 +238,7 @@ final class BrowserDragDropController {
     private var visibleRowsObservation: BrowserNotificationObservation?
     private var admittedNativeDrops: [NativeDropKey] = []
     private var admittingNativeDrops = Set<NativeDropKey>()
+    private var proposedICloudDrop: ICloudDropTarget?
     private var destinationActivationID = UUID()
     private var destinationActivationObservations: [BrowserNotificationObservation] = []
     var hooks = BrowserDragDropHooks()
@@ -310,7 +374,7 @@ final class BrowserDragDropController {
                 try await DragFileURLReader.shared.validate([url])
                 let observed: FileOperationSelection
                 if let observeTarget { observed = try await observeTarget(url) }
-                else { observed = try await fileOperations.observeDirectory(url) }
+                else { observed = try await fileOperations.observeDirectory(url, preventingMaterialization: true) }
                 guard self.isCurrent(context, revision: revision), self.targetPreparationID == targetRevision,
                       self.preparingTarget == url else { return }
                 self.targets[url] = PreparedTarget(observation: observed, access: access)
@@ -345,6 +409,34 @@ final class BrowserDragDropController {
         guard acceptsDrop, context?.navigationTargets.contains(destination) == true,
               let request = nativeRequest(info, destination: destination) else { return false }
         return admitNative(request, info: info)
+    }
+
+    func validateTrashDrop(_ info: NSDraggingInfo, onto item: Any?) -> NSDragOperation {
+        trashDropSource(info, onto: item) == nil ? [] : .move
+    }
+
+    func acceptTrashDrop(_ info: NSDraggingInfo, onto item: Any?) -> Bool {
+        guard let browser, let source = trashDropSource(info, onto: item), let view = source.view,
+              browser.moveLocalSelectionToTrash(matching: source.prepared.selection, retaining: source.prepared.access)
+        else { return false }
+        Self.activeSources.removeValue(forKey: ObjectIdentifier(view))
+        return true
+    }
+
+    private func trashDropSource(_ info: NSDraggingInfo, onto item: Any?) -> ActiveSource? {
+        guard enabled, let browser, browser.canShowOwnedTrash, browser.canTrashCurrentSelection,
+              let node = item as? SidebarNode, node.action == .openTrash,
+              browser.sidebarLayout.root(for: .places)?.children?.contains(where: { $0 === node }) == true,
+              let window = browser.viewIfLoaded?.window, info.draggingDestinationWindow === window,
+              let view = info.draggingSource as? NSView, let source = Self.activeSources[ObjectIdentifier(view)],
+              source.view === view, source.owner === self, source.sequence == info.draggingSequenceNumber,
+              source.prepared.selection.urls == browser.orderedSelectedURLs, sourceIsCurrent(source),
+              Self.operation(internalSource: true, sameFileSystem: true, modifiers: NSEvent.modifierFlags,
+                  allowed: info.draggingSourceOperationMask, controlAliases: browser.settings.behavior.controlAliasesEnabled) == .move
+        else { return nil }
+        let row = browser.outline.row(forItem: node)
+        guard row >= 0, browser.outline.rect(ofRow: row).intersects(browser.outline.visibleRect) else { return nil }
+        return source
     }
 
     nonisolated static func validURLs(_ urls: [URL]) -> Bool {
@@ -473,7 +565,7 @@ final class BrowserDragDropController {
                 guard self.isCurrent(next, revision: revision) else { return }
                 do {
                     try await DragFileURLReader.shared.validate([url])
-                    let observed = try await fileOperations.observeSelection([url])
+                    let observed = try await fileOperations.observeSelection([url], preventingMaterialization: true)
                     guard self.isCurrent(next, revision: revision) else { return }
                     self.objects[url] = observed
                     ready += 1
@@ -491,7 +583,7 @@ final class BrowserDragDropController {
                 guard self.isCurrent(next, revision: revision) else { return }
                 do {
                     try await DragFileURLReader.shared.validate([url])
-                    let observed = try await fileOperations.observeDirectory(url)
+                    let observed = try await fileOperations.observeDirectory(url, preventingMaterialization: true)
                     guard self.isCurrent(next, revision: revision) else { return }
                     self.targets[url] = PreparedTarget(observation: observed, access: access)
                     ready += 1
@@ -595,7 +687,8 @@ final class BrowserDragDropController {
         }
         Self.activeSources[ObjectIdentifier(sourceView)] = ActiveSource(view: sourceView, owner: self,
             prepared: source, sequence: session.draggingSequenceNumber, tab: browser.activeID,
-            visit: browser.sessionID, presentation: browser.filePresentationID, diagnosticTrace: preparationDiagnosticTrace)
+            visit: browser.sessionID, presentation: browser.filePresentationID, syncedFile: browser.selectedSyncedFileForPaneCopy,
+            diagnosticTrace: preparationDiagnosticTrace)
         ApplicationDiagnostics.shared.event(.drag, .admitted, trace: preparationDiagnosticTrace,
             count: UInt64(urls.count), context: .init(.dragSession, flags: [.sourceObserved]))
     }
@@ -634,7 +727,8 @@ final class BrowserDragDropController {
         if let view = info.draggingSource as? NSView, let active = activeSources[ObjectIdentifier(view)] {
             guard active.view === view, let owner = active.owner, owner.sourceIsCurrent(active),
                   active.sequence == info.draggingSequenceNumber else { return nil }
-            return .init(key: key, urls: active.prepared.selection.urls, access: active.prepared.access)
+            return .init(key: key, urls: active.prepared.selection.urls, access: active.prepared.access,
+                observation: active.prepared.selection)
         }
         guard info.draggingSource == nil, let items = board.pasteboardItems, (1...maximumItems).contains(items.count),
               items.allSatisfy({ $0.types.contains(.fileURL) }),
@@ -647,6 +741,24 @@ final class BrowserDragDropController {
                 && url.path.hasPrefix("/") && bytes.count <= 8192 && !bytes.contains(0) && url.path == url.standardizedFileURL.path && seen.insert(bytes).inserted
         }), board.changeCount == change else { return nil }
         return .init(key: key, urls: urls, access: .init(leases: []))
+    }
+
+    static func captureSingleLocalFileCopy(_ info: NSDraggingInfo, excluding roots: [URL], controlAliases: Bool) -> LocalFileDropSource? {
+        captureLocalFileCopies(info, upTo: 1, excluding: roots, controlAliases: controlAliases)
+    }
+
+    /// Provider destinations accept local Copy offers with their original
+    /// checked selection and leases when present.
+    static func captureLocalFileCopies(_ info: NSDraggingInfo, upTo maximum: Int,
+                                       excluding roots: [URL], controlAliases: Bool,
+                                       allowingSingleFolder: Bool = false) -> LocalFileDropSource? {
+        guard operation(internalSource: false, sameFileSystem: false, modifiers: NSEvent.modifierFlags,
+                        allowed: info.draggingSourceOperationMask, controlAliases: controlAliases) == .copy,
+              let source = captureLocalFileDropSource(info), (1...maximum).contains(source.urls.count),
+              source.urls.allSatisfy({ !KnownCloudLocation.contains($0, including: roots) }),
+              !source.urls.contains(where: \.hasDirectoryPath) || allowingSingleFolder && source.urls.count == 1
+        else { return nil }
+        return source
     }
 
     func windowWillClose() {
@@ -663,6 +775,7 @@ final class BrowserDragDropController {
     }
 
     func draggingExited() {
+        proposedICloudDrop = nil
         externalGeneration = UUID(); externalPreparation?.cancel(); externalPreparation = nil
         externalKey = nil; externalSource = nil
         cancelTargetPreparation()
@@ -718,7 +831,7 @@ final class BrowserDragDropController {
             let access = await browser.accessLifetime(for: key.urls)
             do {
                 try await DragFileURLReader.shared.validate(key.urls)
-                let observed = try await fileOperations.observeSelection(key.urls)
+                let observed = try await fileOperations.observeSelection(key.urls, preventingMaterialization: true)
                 guard !Task.isCancelled, self.externalGeneration == revision, self.externalKey == key,
                       self.enabled, browser.sessionID == visit, browser.activeID == tab else { return }
                 self.externalSource = ExternalSource(key: key, source: PreparedSource(selection: observed, access: access))
@@ -728,31 +841,76 @@ final class BrowserDragDropController {
 
     private func request(source: PreparedSource, internalSource: Bool, destination: URL,
                          allowed: NSDragOperation, modifiers: NSEvent.ModifierFlags) -> BrowserDropRequest? {
-        guard acceptsDrop, let target = targets[destination],
+        guard acceptsDrop, let browser, let target = targets[destination],
+              !browser.ordinaryOperationRequiresFinder(source.selection.urls + [destination]),
               source.selection.urls.allSatisfy({ url in
                   destination != url && !destination.path.hasPrefix(url.path.hasSuffix("/") ? url.path : url.path + "/")
               }) else { return nil }
         let operation = Self.operation(internalSource: internalSource,
             sameFileSystem: source.selection.sharesFileSystem(with: target.observation), modifiers: modifiers, allowed: allowed,
-            controlAliases: browser?.settings.behavior.controlAliasesEnabled == true)
+            controlAliases: browser.settings.behavior.controlAliasesEnabled)
         guard !operation.isEmpty, operation != .move || source.selection.urls.allSatisfy({ $0.deletingLastPathComponent() != destination }) else { return nil }
         return BrowserDropRequest(sources: source.selection.urls, destination: destination, move: operation == .move,
             observation: source.selection.combining(target.observation),
             access: FileAccessLifetimes(leases: source.access.leases + target.access.leases),
-            metadataPolicy: browser?.settings.transferMetadata.policy ?? .strict,
-            copyExecution: operation == .move ? .standard : browser?.settings.copyExecutionRequest ?? .standard)
+            metadataPolicy: browser.settings.transferMetadata.policy,
+            copyExecution: operation == .move ? .standard : browser.settings.copyExecutionRequest)
     }
 
-    private func nativeRequest(_ info: NSDraggingInfo, destination: URL) -> NativeDropRequest? {
+    private func nativeRequest(_ info: NSDraggingInfo, destination: URL, onFileCanvas: Bool = false) -> NativeDropRequest? {
         guard let expectedContext = context else { return nil }
         let expectedRevision = generation
-        if let offer = RemoteDownloadDrag.capture(info) {
+        if let browser, let folder = browser.chosenICloudTextFolder,
+           folder.folder.url == destination {
+            guard onFileCanvas, expectedContext.directory == destination,
+                  isCurrent(expectedContext, revision: expectedRevision) else { return nil }
+            let modifiers = NSEvent.modifierFlags
+            let controlAliases = browser.settings.behavior.controlAliasesEnabled
+            if let view = info.draggingSource as? NSView, let drag = Self.activeSources[ObjectIdentifier(view)],
+               drag.view === view, drag.sequence == info.draggingSequenceNumber,
+               Self.operation(internalSource: true, sameFileSystem: true, modifiers: modifiers,
+                  allowed: info.draggingSourceOperationMask, controlAliases: controlAliases) == .move,
+               let move = iCloudPaneMove(from: drag, to: folder) {
+                return .init(payload: .iCloudPaneMove(move), context: expectedContext, revision: expectedRevision)
+            }
             guard Self.operation(internalSource: false, sameFileSystem: false,
+                    modifiers: modifiers, allowed: info.draggingSourceOperationMask, controlAliases: controlAliases) == .copy,
+                  let source = Self.captureLocalFileDropSource(info),
+                  let drop = ICloudCopyDrop(source, excluding: browser.chosenCloudRoots),
+                  ApplicationLocalTextEditors.shared.canRunICloudFolderCommand(folder, from: browser,
+                    action: drop.action, requiresActivePane: false),
+                  isCurrent(expectedContext, revision: expectedRevision) else { return nil }
+            return .init(payload: .iCloud(drop, folder: folder.id), context: expectedContext, revision: expectedRevision)
+        }
+        if onFileCanvas, let browser, let folder = browser.chosenICloudTextFolder,
+           expectedContext.directory == folder.folder.url, expectedContext.targets.contains(destination),
+           let child = browser.listedICloudCopyChild(at: destination, in: folder) {
+            guard let source = Self.captureSingleLocalFileCopy(info, excluding: browser.chosenCloudRoots,
+                      controlAliases: browser.settings.behavior.controlAliasesEnabled),
+                  ApplicationLocalTextEditors.shared.canRunICloudFolderCommand(folder, from: browser,
+                    action: .copyFiles, requiresActivePane: false),
+                  isCurrent(expectedContext, revision: expectedRevision) else { return nil }
+            return .init(payload: .iCloud(.fileIntoChild(source, child), folder: folder.id),
+                context: expectedContext, revision: expectedRevision)
+        }
+        if onFileCanvas, destination == expectedContext.directory, let browser,
+           info.draggingDestinationWindow === browser.viewIfLoaded?.window,
+           let view = info.draggingSource as? NSView, let drag = Self.activeSources[ObjectIdentifier(view)],
+           drag.view === view, drag.sequence == info.draggingSequenceNumber,
+           Self.operation(internalSource: false, sameFileSystem: false, modifiers: NSEvent.modifierFlags,
+               allowed: info.draggingSourceOperationMask, controlAliases: browser.settings.behavior.controlAliasesEnabled) == .copy,
+           let pane = syncedPaneDestination(from: drag), pane.directory == destination,
+           isCurrent(expectedContext, revision: expectedRevision) {
+            return .init(payload: .syncedPaneCopy(drag, pane), context: expectedContext, revision: expectedRevision)
+        }
+        if let offer = RemoteDownloadDrag.capture(info) {
+            guard let browser, offer.allowsDestination(destination, in: browser, onFileCanvas: onFileCanvas),
+                  Self.operation(internalSource: false, sameFileSystem: false,
                     modifiers: NSEvent.modifierFlags, allowed: info.draggingSourceOperationMask,
-                    controlAliases: browser?.settings.behavior.controlAliasesEnabled == true) == .copy,
+                    controlAliases: browser.settings.behavior.controlAliasesEnabled) == .copy,
                   expectedContext.targets.contains(destination) || expectedContext.navigationTargets.contains(destination),
                   let target = targets[destination], isCurrent(expectedContext, revision: expectedRevision) else { return nil }
-            return NativeDropRequest(payload: .sftp(offer,.init(directory: destination,
+            return NativeDropRequest(payload: .remoteDownload(offer,.init(directory: destination,
                 observation: target.observation,access: target.access)),
                 context: expectedContext,revision: expectedRevision)
         }
@@ -773,6 +931,7 @@ final class BrowserDragDropController {
         guard info.draggingSource == nil, let browser, let context,
               context.targets.contains(destination) || context.navigationTargets.contains(destination),
               !failedTargets.contains(destination), let key = readExternalKey(info),
+              !browser.ordinaryOperationRequiresFinder(key.urls + [destination]),
               Self.operation(internalSource: false, sameFileSystem: false,
                   modifiers: NSEvent.modifierFlags, allowed: info.draggingSourceOperationMask,
                   controlAliases: browser.settings.behavior.controlAliasesEnabled) == .copy,
@@ -785,35 +944,73 @@ final class BrowserDragDropController {
             context: expectedContext, revision: expectedRevision)
     }
 
+    private func iCloudPaneMove(from drag: ActiveSource, to destinationFolder: BrowserICloudTextFolder) -> ICloudPaneMoveDrop? {
+        guard let browser, let view = drag.view, Self.activeSources[ObjectIdentifier(view)] === drag,
+              let owner = drag.owner, owner.sourceIsCurrent(drag), let source = owner.browser,
+              let window = browser.viewIfLoaded?.window, source.viewIfLoaded?.window === window,
+              browser.chosenICloudTextFolder?.id == destinationFolder.id,
+              let selected = source.iCloudRenameSelection, drag.prepared.selection.urls == [selected.row.url],
+              let pane = source.iCloudMovePeers.first(where: { $0.pane == browser.paneID }),
+              pane.directory == destinationFolder.folder.url else { return nil }
+        return .init(drag: drag, row: selected.row, sourceFolder: selected.folder, destinationFolder: destinationFolder, pane: pane)
+    }
+
+    private func syncedPaneDestination(from drag: ActiveSource) -> LocalPaneDestination? {
+        guard let browser, let view = drag.view, Self.activeSources[ObjectIdentifier(view)] === drag,
+              let owner = drag.owner, owner.sourceIsCurrent(drag), let source = owner.browser,
+              let window = browser.viewIfLoaded?.window, source.viewIfLoaded?.window === window, window.isKeyWindow,
+              let file = drag.syncedFile, drag.prepared.selection.urls == [file.url],
+              source.selectedSyncedFileForPaneCopy == file else { return nil }
+        return source.syncedFileCopyPeers.first { $0.pane == browser.paneID }
+    }
+
     func validateFileDrop(_ info: NSDraggingInfo, destination: URL?) -> NSDragOperation {
         selectionDidChange()
         guard let browser, browser.activeFileView === browser.iconBrowser.collectionView,
               acceptsDrop, let destination = destination ?? browser.location.directoryURL,
               context?.targets.contains(destination) == true,
-              let request = nativeRequest(info, destination: destination) else { return [] }
-        return request.operation
+              let request = nativeRequest(info, destination: destination, onFileCanvas: true) else { return [] }
+        return rememberFileCanvasDrop(request)
     }
 
     func acceptFileDrop(_ info: NSDraggingInfo, destination: URL?) -> Bool {
         guard let browser, browser.activeFileView === browser.iconBrowser.collectionView,
               acceptsDrop, let destination = destination ?? browser.location.directoryURL,
               context?.targets.contains(destination) == true,
-              let request = nativeRequest(info, destination: destination) else { return false }
-        return admitNative(request, info: info)
+              let request = nativeRequest(info, destination: destination, onFileCanvas: true) else { return false }
+        return admitFileCanvasDrop(request, info: info)
     }
 
     func validateDrop(_ info: NSDraggingInfo, row: Int, operation: NSTableView.DropOperation) -> NSDragOperation {
         guard let browser, browser.activeFileView === browser.table,
               acceptsDrop, let destination = destination(row: row, operation: operation),
-              let request = nativeRequest(info, destination: destination) else { return [] }
+              let request = nativeRequest(info, destination: destination, onFileCanvas: true) else { return [] }
         browser.table.setDropRow(operation == .on && row >= 0 ? row : -1, dropOperation: .on)
-        return request.operation
+        return rememberFileCanvasDrop(request)
     }
 
     func acceptDrop(_ info: NSDraggingInfo, row: Int, operation: NSTableView.DropOperation) -> Bool {
         guard let browser, browser.activeFileView === browser.table,
               acceptsDrop, let destination = destination(row: row, operation: operation),
-              let request = nativeRequest(info, destination: destination) else { return false }
+              let request = nativeRequest(info, destination: destination, onFileCanvas: true) else { return false }
+        return admitFileCanvasDrop(request, info: info)
+    }
+
+    private func rememberFileCanvasDrop(_ request: NativeDropRequest) -> NSDragOperation {
+        if case .iCloud(let drop, let folder) = request.payload {
+            proposedICloudDrop = drop.target(in: folder, revision: request.revision)
+        } else { proposedICloudDrop = nil }
+        return request.operation
+    }
+
+    private func admitFileCanvasDrop(_ request: NativeDropRequest, info: NSDraggingInfo) -> Bool {
+        let proposal = proposedICloudDrop
+        proposedICloudDrop = nil
+        if case .iCloud(let drop, let folder) = request.payload {
+            guard proposal?.matches(drop.target(in: folder, revision: request.revision)) == true else { return false }
+        } else {
+            guard proposal == nil else { return false }
+        }
         return admitNative(request, info: info)
     }
 
@@ -840,11 +1037,39 @@ final class BrowserDragDropController {
                 }
             }) else { return false }
             activateDestinationForAdmission()
-        case .sftp(let offer, let destination):
-            guard offer.admit(to: destination, current: { [weak self] in
+        case .remoteDownload(let offer, let destination):
+            guard let browser, offer.admit(to: destination, in: browser, current: { [weak self] in
                 self?.isCurrent(request.context, revision: request.revision) == true && self?.acceptsDrop == true
             }) else { return false }
             activateDestinationForAdmission()
+        case .iCloud(let drop, let folder):
+            guard let browser, let choice = browser.chosenICloudTextFolder, choice.id == folder,
+                  ApplicationLocalTextEditors.shared.canRunICloudFolderCommand(choice, from: browser,
+                    action: drop.action, requiresActivePane: false) else { return false }
+            // The accepted gesture schedules review. Only the checked cloud
+            // worker can make a copy after the user confirms its name.
+            activateDestinationForAdmission { receiver in
+                guard receiver.sessionID == request.context.visit, let current = receiver.chosenICloudTextFolder,
+                      current.id == folder else { return }
+                switch drop {
+                case .files(let source):
+                    ApplicationLocalTextEditors.shared.uploadLocalFileToICloud(current, from: receiver, offer: .init(drop: source))
+                case .folder(let source):
+                    ApplicationLocalTextEditors.shared.copyLocalFolderToICloud(current, from: receiver, drop: source)
+                case .fileIntoChild(let source, let child):
+                    ApplicationLocalTextEditors.shared.uploadLocalFileToICloud(current, from: receiver,
+                        offer: .init(drop: source), into: child)
+                }
+            }
+        case .iCloudPaneMove(let drop):
+            guard let current = iCloudPaneMove(from: drop.drag, to: drop.destinationFolder),
+                  current.pane == drop.pane, current.row == drop.row, current.sourceFolder.id == drop.sourceFolder.id,
+                  let origin = drop.drag.owner?.browser,
+                  ApplicationLocalTextEditors.shared.moveICloudFile(drop.row, from: drop.sourceFolder, browser: origin,
+                    to: drop.destinationFolder, pane: drop.pane) else { return false }
+        case .syncedPaneCopy(let drag, let pane):
+            guard syncedPaneDestination(from: drag) == pane, let file = drag.syncedFile,
+                  let origin = drag.owner?.browser, origin.copySyncedFileToLocalPane(pane, matchingDroppedFile: file) else { return false }
         }
         admittedNativeDrops.append(key)
         accepted = true
@@ -878,7 +1103,7 @@ final class BrowserDragDropController {
         return true
     }
 
-    private func activateDestinationForAdmission() {
+    private func activateDestinationForAdmission(then completion: (@MainActor (BrowserViewController) -> Void)? = nil) {
         guard let browser, let window = browser.view.window else { return }
         let tab = browser.activeID, visit = browser.sessionID, presentation = browser.filePresentationID
         let pane = browser.workspace?.activePaneID
@@ -899,6 +1124,7 @@ final class BrowserDragDropController {
                 browser.workspace?.activate(browser, focus: true)
                 if browser.workspace == nil { browser.focusBrowserContent() }
                 if !browser.isControlledVerification { window.makeKeyAndOrderFront(nil) }
+                completion?(browser)
             }
         }
     }
@@ -922,7 +1148,7 @@ final class BrowserDragDropController {
         let view = browser.activeFileView
         Self.activeSources[ObjectIdentifier(view)] = ActiveSource(view: view, owner: self,
             prepared: source, sequence: sequence, tab: browser.activeID, visit: browser.sessionID,
-            presentation: browser.filePresentationID)
+            presentation: browser.filePresentationID, syncedFile: browser.selectedSyncedFileForPaneCopy)
         return true
     }
     func endSourceForVerification() {

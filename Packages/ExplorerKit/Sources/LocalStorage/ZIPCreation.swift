@@ -37,12 +37,12 @@ internal final class PreparedZIPFile: NativeZIPCreationSourceWitness, Sendable {
     private let inventory: ZIPCreationInventory
     private let compression: ZIPCompression
     private let hooks: ZIPCreationHooks
-    init(_ sources: [URL], compression: ZIPCompression, allowNativeMarkedSources: Bool = false,
+    init(_ sources: [URL], compression: ZIPCompression, allowNativeMarkedSources: Bool = false, chosenCloudRoots: [URL] = [],
          check: @Sendable () throws -> Void,
          hooks: ZIPCreationHooks = .init()) throws {
         let started = ProcessInfo.processInfo.systemUptime
         let inventory = try ZIPCreationInventory(sources,
-            allowNativeMarkedSources: allowNativeMarkedSources) {
+            allowNativeMarkedSources: allowNativeMarkedSources, chosenCloudRoots: chosenCloudRoots) {
             try check()
             guard ProcessInfo.processInfo.systemUptime - started < 300 else { throw ZIPCreationFailure.limitOrPrivacy }
         }
@@ -218,11 +218,12 @@ internal enum ZIPDeflateEncoder {
 
 extension RecoverableFileOperations {
     public func prepareZIPCreation(sources: [URL], parent: URL, name: String, compression: ZIPCompression = .balanced,
-                                   observing selection: FileOperationSelection) async throws -> ArchiveCreationPlan {
+        observing selection: FileOperationSelection, chosenCloudRoots: [URL] = []) async throws -> ArchiveCreationPlan {
         let allowNativeMarkedSources = nativeZIPCreationAcceptsMarkedSources
+        let selection = selection.excludingCloudRootsFromArchiveWrites(chosenCloudRoots)
         return try await prepareArchiveCreation(sources: sources, parent: parent, name: name, observing: selection) { check in
             try PreparedZIPFile(sources, compression: compression,
-                allowNativeMarkedSources: allowNativeMarkedSources, check: check)
+                allowNativeMarkedSources: allowNativeMarkedSources, chosenCloudRoots: selection.archiveWriteCloudRoots, check: check)
         }
     }
 }

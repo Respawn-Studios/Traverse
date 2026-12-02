@@ -74,8 +74,10 @@ final class BrowserPinnedSidebar {
         ids = [:]
         let nodes = controller.collection.pins.map { pin in
             let unavailable = controller.availability[pin.id] == .unavailable
+            let cloud = KnownCloudLocation.contains(pin.url)
+            let icon = unavailable ? "exclamationmark.circle" : cloud ? "icloud" : "pin"
             let node = SidebarNode(pin.label, location: .directory(pin.url),
-                                   icon: unavailable ? "exclamationmark.circle" : "pin", children: [])
+                                   icon: icon, children: [], detail: cloud ? "Cloud folder" : nil)
             ids[ObjectIdentifier(node)] = pin.id
             return node
         }

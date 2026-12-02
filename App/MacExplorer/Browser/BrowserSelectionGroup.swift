@@ -23,6 +23,7 @@ extension BrowserViewController {
             && recoverableFileOperations != nil && !isArchiveLocation && !isRemoteLocation
             && !(view.window?.firstResponder is NSTextView) && !inlineRename.isEditing
             && !selectionGroupDraft.isPresenting && (1...512).contains(orderedSelectedURLs.count)
+            && !ordinaryOperationRequiresFinder(selectedURLs)
     }
 
     @objc func newFolderWithSelection(_ sender: Any?) {
@@ -31,6 +32,7 @@ extension BrowserViewController {
               let engine = recoverableFileOperations, let host = view.window else { return }
         let context = BrowserSelectionGroupDraftController.Context(tab: activeID, visit: sessionID,
             presentation: filePresentationID, parent: parent, orderedSelection: orderedSelectedURLs)
+        let initialCloudRoots = chosenCloudRoots
         let preparation = UUID(), coordinator = operationCoordinator
         guard coordinator.beginPreparation(owner: preparation) else { return }
         operationPreparationID = preparation
@@ -54,7 +56,7 @@ extension BrowserViewController {
                 let access = await self.accessLifetime(for: [parent] + context.orderedSelection)
                 defer { withExtendedLifetime(access) {} }
                 guard self.selectionGroupContextIsCurrent(context, engine: engine, host: host) else { return }
-                let selection = try await fileOperations.observeSelection(context.orderedSelection)
+                let selection = try await fileOperations.observeSelection(context.orderedSelection, preventingMaterialization: true)
                 guard self.selectionGroupContextIsCurrent(context, engine: engine, host: host) else { return }
                 // The human naming interval owns no process-wide writer lane.
                 // The original source observation and access stay retained here.
@@ -66,7 +68,10 @@ extension BrowserViewController {
                         continue
                     }
                     let plan: SelectionGroupPlan
-                    do { plan = try await engine.prepareSelectionGroup(selection: selection, name: name) }
+                    do {
+                        plan = try await engine.prepareSelectionGroup(selection: selection, name: name,
+                            chosenCloudRoots: Array(Set(initialCloudRoots + self.chosenCloudRoots)))
+                    }
                     catch {
                         coordinator.finishPreparation(owner: preparation)
                         guard self.selectionGroupContextIsCurrent(context, engine: engine, host: host) else { return }
@@ -110,6 +115,7 @@ extension BrowserViewController {
             && activeID == context.tab && sessionID == context.visit && filePresentationID == context.presentation
             && location.directoryURL?.standardizedFileURL == context.parent.standardizedFileURL
             && orderedSelectedURLs == context.orderedSelection
+            && !ordinaryOperationRequiresFinder(context.orderedSelection)
     }
 
     /// Only this explicit command can prepare or upgrade grouping history.
@@ -277,7 +283,7 @@ extension BrowserViewController {
         let presentation = operationHistory.selectionGroup.flatMap {
             $0.engine === engine && $0.recordID == recordID ? $0 : nil
         }
-        let roots = (recoveryRecords.first { $0.id == recordID }?.locations ?? [])
+        let roots = (recoverySummary(for: recordID)?.locations ?? [])
             + (presentation?.knownLocations ?? []) + (location.directoryURL.map { [$0] } ?? [])
             + rememberedFolders.compactMap(\.url)
         guard startOperationPresentation("Checking grouping before Undo…") else { return }
@@ -384,7 +390,7 @@ extension BrowserViewController {
               let inspection = operationCoordinator.beginInspection() else { return }
         let coordinator = operationCoordinator, engine = controller.engine
         guard let generation = controller.beginLoading() else { coordinator.finishInspection(inspection); return }
-        let roots = (recoveryRecords.first { $0.id == recordID }?.locations ?? [])
+        let roots = (recoverySummary(for: recordID)?.locations ?? [])
             + (controller.presentation?.knownLocations ?? []) + (location.directoryURL.map { [$0] } ?? [])
             + rememberedFolders.compactMap(\.url)
         controller.inspectionTask = Task { [weak self, controller] in

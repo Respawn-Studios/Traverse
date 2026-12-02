@@ -45,34 +45,77 @@ internal struct GroupedCopyFilesystemSnapshot: Sendable {
     let members: [GroupedCopyMemberObservation]
     /// Actual observations only; excludes revision and mutable journal state.
     let inventoryDigest: String
+    var liveVolume: NativeRenameVolume? = nil
 }
 
 internal enum GroupedCopyFilesystemEvidence {
-    static func inspect(_ record: GroupedCopyRecord, cancellation: OperationCancellation) throws -> GroupedCopyFilesystemSnapshot {
+    /// Only registered private external stages may reopen on a changed mount.
+    /// Journal comparisons stay in the original device namespace. Syscalls
+    /// and descriptor guards continue to use the actual current mount.
+    struct RecoveryNamespace {
+        let destination: DirectoryAnchor
+        let liveVolume: NativeRenameVolume
+        fileprivate let recordedVolume: NativeRenameVolume
+        fileprivate let storage: PrivateTransferStorage?
+        var stagingParent: DirectoryAnchor { storage?.root ?? destination }
+
+        func recordedIdentity(_ current: EntrySnapshot) throws -> EntrySnapshot {
+            guard current.device == liveVolume.device else { throw FileOperationFailure.sourceChanged }
+            return .init(current, recordedDevice: recordedVolume.device)
+        }
+
+        func matches(_ current: EntrySnapshot, recorded: EntrySnapshot) -> Bool {
+            (try? recordedIdentity(current).sameObject(as: recorded)) == true
+        }
+
+        func recordedTree(_ tree: VerifiedTree) throws -> VerifiedTree {
+            .init(identity: try recordedIdentity(tree.identity), digest: tree.digest, nativeTrashDigest: tree.nativeTrashDigest,
+                  osManagedSecurityV1: tree.osManagedSecurityV1, publicTreeQuarantineV16: tree.publicTreeQuarantineV16)
+        }
+
+        func validate() throws {
+            try destination.validate()
+            try liveVolume.validate(in: destination)
+            if let storage {
+                do {
+                    try storage.externalRegistration?.requireRoot(storage.root, cloud: nil)
+                    try storage.validateRoot()
+                    try storage.root.validate()
+                } catch { throw FileOperationFailure.copyStorageUnavailable }
+            }
+        }
+    }
+
+    static func inspect(_ record: GroupedCopyRecord, journalDirectory: URL? = nil,
+                        cancellation: OperationCancellation) throws -> GroupedCopyFilesystemSnapshot {
         try record.validate()
         try cancellation.check()
         let destination = record.members[0].manifest.destination
-        let parent: DirectoryAnchor?
+        let namespace: RecoveryNamespace?
         let parentObservation: GroupedCopyObservedParent
         do {
-            let opened = try checkedParent(destination)
-            parent = opened
-            parentObservation = .matched(opened.identity, destination.volume)
+            let opened = try recoveryNamespace(record, journalDirectory: journalDirectory)
+            parentObservation = .matched(try opened.recordedIdentity(opened.destination.identity), destination.volume)
+            namespace = opened
         } catch {
-            parent = nil
+            if error as? FileOperationFailure == .copyStorageUnavailable { throw error }
+            namespace = nil
             parentObservation = .unavailable(reason(error))
         }
+        let groupParent = namespace?.stagingParent
         var groups: [GroupedCopyGroupObservation] = []
         var members: [GroupedCopyMemberObservation] = []
         for group in record.groups {
             try cancellation.check()
             let observed = try observeArea(group.areaURL, expected: group.areaIdentity,
-                parent: parent, limit: group.members.count + 1, cancellation: cancellation)
+                parent: groupParent, namespace: namespace, limit: group.members.count + 1, cancellation: cancellation)
             let marker: GroupedCopyObservedMarker
             if case .present = observed, group.areaIdentity != nil {
                 do {
-                    let area = try DirectoryAnchor(group.areaURL, resolve: false)
-                    guard let identity = group.areaIdentity, area.identity.sameObject(as: identity) else { throw FileOperationFailure.sourceChanged }
+                    guard let groupParent, let namespace else { throw FileOperationFailure.recoveryUncertain }
+                    let area = try groupParent.openDescendant(group.areaURL, requiringResident: true)
+                    guard let identity = group.areaIdentity, namespace.matches(area.identity, recorded: identity)
+                    else { throw FileOperationFailure.sourceChanged }
                     let entry = try NativeRenameEntry.observe(parent: area, name: GroupedCopyGroup.markerName)
                     guard entry.nameBytes == Data(GroupedCopyGroup.markerName.utf8), entry.identity.size <= 256 else { throw FileOperationFailure.recoveryUncertain }
                     let bytes = try OperationJournal.read(name: GroupedCopyGroup.markerName, anchor: area)
@@ -85,28 +128,28 @@ internal enum GroupedCopyFilesystemEvidence {
         }
         for member in record.members {
             try cancellation.check()
-            let publicSlot = try observeSlot(parent: parent, name: member.manifest.destination.nameBytes,
+            let publicSlot = try observeSlot(parent: namespace?.destination, namespace: namespace, name: member.manifest.destination.nameBytes,
                 seal: member.progress.seal, cancellation: cancellation)
             var areaObservation: GroupedCopyObservedArea?
             var privateSlot: GroupedCopyObservedSlot?
             if let declaration = member.progress.declaration {
                 let group = record.groups[declaration.groupOrdinal]
-                let groupParent: DirectoryAnchor?
-                if case .present = groups[group.ordinal].area, groups[group.ordinal].marker == .matched {
-                    let candidate = try? DirectoryAnchor(group.areaURL, resolve: false)
-                    groupParent = candidate.flatMap { candidate in
-                        group.areaIdentity.map { candidate.identity.sameObject(as: $0) ? candidate : nil } ?? nil
+                let memberParent: DirectoryAnchor?
+                if case .present = groups[group.ordinal].area, groups[group.ordinal].marker == .matched, let namespace {
+                    let candidate = try? groupParent?.openDescendant(group.areaURL, requiringResident: true)
+                    memberParent = candidate.flatMap { candidate in
+                        group.areaIdentity.map { namespace.matches(candidate.identity, recorded: $0) ? candidate : nil } ?? nil
                     }
-                } else { groupParent = nil }
+                } else { memberParent = nil }
                 areaObservation = try observeArea(declaration.areaURL, expected: member.progress.seal?.areaIdentity,
-                    parent: groupParent, limit: 1, cancellation: cancellation)
+                    parent: memberParent, namespace: namespace, limit: 1, cancellation: cancellation)
                 let privateParent: DirectoryAnchor?
-                if case .present? = areaObservation, let seal = member.progress.seal {
-                    let candidate = try? DirectoryAnchor(declaration.areaURL, resolve: false)
-                    privateParent = candidate.flatMap { $0.identity.sameObject(as: seal.areaIdentity) ? $0 : nil }
+                if case .present? = areaObservation, let seal = member.progress.seal, let namespace {
+                    let candidate = try? memberParent?.openDescendant(declaration.areaURL, requiringResident: true)
+                    privateParent = candidate.flatMap { namespace.matches($0.identity, recorded: seal.areaIdentity) ? $0 : nil }
                 } else { privateParent = nil }
                 if case .absent? = areaObservation { privateSlot = .absent }
-                else { privateSlot = try observeSlot(parent: privateParent, name: declaration.payloadName,
+                else { privateSlot = try observeSlot(parent: privateParent, namespace: namespace, name: declaration.payloadName,
                     seal: member.progress.seal, cancellation: cancellation) }
             }
             members.append(GroupedCopyMemberObservation(ordinal: member.ordinal, area: areaObservation,
@@ -115,19 +158,27 @@ internal enum GroupedCopyFilesystemEvidence {
         try cancellation.check()
         // This second parent guard catches a moved/replaced anchor during the scan.
         var finalParent = parentObservation
-        if let parent { do { try parent.validate(); try destination.volume.validate(in: parent) }
-            catch { finalParent = .unavailable(reason(error)) } }
+        if let namespace {
+            do { try namespace.validate() }
+            catch {
+                if error as? FileOperationFailure == .copyStorageUnavailable { throw error }
+                finalParent = .unavailable(reason(error))
+            }
+        }
         struct Inventory: Encodable {
             let owner: UUID; let job: UUID
             let parent: GroupedCopyObservedParent
+            let reboundVolume: NativeRenameVolume?
             let groups: [GroupedCopyGroupObservation]; let members: [GroupedCopyMemberObservation]
         }
+        let liveVolume = namespace?.liveVolume
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(Inventory(owner: record.head.owner, job: record.head.id,
-            parent: finalParent, groups: groups, members: members))
+            parent: finalParent, reboundVolume: liveVolume == destination.volume ? nil : liveVolume, groups: groups, members: members))
         let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         return GroupedCopyFilesystemSnapshot(owner: record.head.owner, job: record.head.id,
-            revision: record.head.revision, destinationParent: finalParent, groups: groups, members: members, inventoryDigest: digest)
+            revision: record.head.revision, destinationParent: finalParent, groups: groups, members: members,
+            inventoryDigest: digest, liveVolume: liveVolume)
     }
 
     static func checkedParent(_ slot: GroupedCopySlot) throws -> DirectoryAnchor {
@@ -138,52 +189,68 @@ internal enum GroupedCopyFilesystemEvidence {
         return parent
     }
 
-    /// DirectoryAnchor deliberately grants search-only access. Enumeration needs
-    /// a separate readable descriptor pinned to that same directory incarnation.
-    static func children(in anchor: DirectoryAnchor, cancellation: OperationCancellation, limit: Int) throws -> [String] {
-        try cancellation.check(); try anchor.validate()
-        let descriptor = openat(anchor.fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw posixFailure() }
-        defer { close(descriptor) }
-        let before = try EntrySnapshot(fd: descriptor)
-        guard before.sameObject(as: anchor.identity) else { throw FileOperationFailure.destinationChanged }
-        let names = try childNames(in: descriptor, cancellation: cancellation, limit: limit)
-        guard try EntrySnapshot(fd: descriptor) == before else { throw FileOperationFailure.destinationChanged }
-        try anchor.validate()
-        return names
+    static func recoveryNamespace(_ record: GroupedCopyRecord, journalDirectory: URL?) throws -> RecoveryNamespace {
+        let slot = record.members[0].manifest.destination
+        guard let stage = record.head.privateStage else {
+            return .init(destination: try checkedParent(slot), liveVolume: slot.volume, recordedVolume: slot.volume, storage: nil)
+        }
+        try slot.validate()
+        let destination = try DirectoryAnchor(slot.parent, resolve: false)
+        guard let live = try NativeRenameVolume.qualified(in: destination), live.uuid == slot.volume.uuid else {
+            throw FileOperationFailure.destinationChanged
+        }
+        guard EntrySnapshot(destination.identity, recordedDevice: slot.volume.device).sameObject(as: slot.parentIdentity) else {
+            throw FileOperationFailure.destinationChanged
+        }
+        guard let journalDirectory,
+              let storage = try ExternalCopyStorage.openRegistered(for: destination, journalDirectory: journalDirectory,
+                  owner: record.head.owner, cloud: .init(chosenCloudRoots: [])), storage.externalRegistration != nil,
+              OperationJournal.sameURLRepresentation(stage.url, storage.root.url), storage.root.device == live.device else {
+            throw FileOperationFailure.copyStorageUnavailable
+        }
+        let namespace = RecoveryNamespace(destination: destination, liveVolume: live, recordedVolume: slot.volume, storage: storage)
+        guard namespace.matches(storage.root.identity, recorded: stage.identity) else { throw FileOperationFailure.copyStorageUnavailable }
+        try namespace.validate()
+        return namespace
     }
 
-    private static func observeSlot(parent: DirectoryAnchor?, name: Data, seal: GroupedCopySeal?,
+    static func children(in anchor: DirectoryAnchor, cancellation: OperationCancellation, limit: Int) throws -> [String] {
+        try checkedDirectoryNames(in: anchor, limit: limit, checking: cancellation.check)
+    }
+
+    private static func observeSlot(parent: DirectoryAnchor?, namespace: RecoveryNamespace?, name: Data, seal: GroupedCopySeal?,
                                     cancellation: OperationCancellation) throws -> GroupedCopyObservedSlot {
         try cancellation.check()
-        guard let parent, let literal = String(data: name, encoding: .utf8) else { return .unavailable(.unavailable) }
+        guard let parent, let namespace, let literal = String(data: name, encoding: .utf8) else { return .unavailable(.unavailable) }
         do {
             guard let entry = try NativeRenameEntry.optional(parent: parent, name: literal) else { return .absent }
             guard entry.nameBytes == name else { return .occupied(entry.identity) }
-            guard let seal, seal.proof.payload.identity.sameObject(as: entry.identity), entry.identity.type == S_IFREG else {
+            guard let seal, namespace.matches(entry.identity, recorded: seal.proof.payload.identity), entry.identity.type == S_IFREG else {
                 return .occupied(entry.identity)
             }
             try GroupedCopyAdmission.requireResidentRegular(parent: parent, name: literal, expected: entry.identity)
             let tree = try verifiedTree(parent: parent.fd, name: literal, cancellation: cancellation)
             let nodes = try snapshotTree(parent: parent.fd, name: literal, cancellation: cancellation)
-            guard nodes.count == 1, tree.identity == entry.identity,
-                  try NativeRenameEntry.observe(parent: parent, name: literal).nameBytes == name else { return .unavailable(.changed) }
+            let current = try NativeRenameEntry.observe(parent: parent, name: literal)
+            guard nodes.count == 1, tree.identity == entry.identity, current.identity == entry.identity,
+                  current.nameBytes == name else { return .unavailable(.changed) }
             try parent.validate()
-            return .verified(tree, identityDigest: stagingIdentityDigest(nodes))
+            let recorded = try nodes.mapValues { TreeNode(snapshot: try namespace.recordedIdentity($0.snapshot), linkTarget: $0.linkTarget) }
+            return .verified(try namespace.recordedTree(tree), identityDigest: stagingIdentityDigest(recorded))
         } catch is CancellationError { throw CancellationError() }
         catch { return .unavailable(reason(error)) }
     }
 
-    private static func observeArea(_ url: URL, expected: EntrySnapshot?, parent: DirectoryAnchor?, limit: Int,
+    private static func observeArea(_ url: URL, expected: EntrySnapshot?, parent: DirectoryAnchor?, namespace: RecoveryNamespace?, limit: Int,
                                     cancellation: OperationCancellation) throws -> GroupedCopyObservedArea {
         try cancellation.check()
-        guard let parent else { return .unavailable(.unavailable) }
+        guard let parent, let namespace else { return .unavailable(.unavailable) }
         do {
             guard let entry = try NativeRenameEntry.optional(parent: parent, name: url.lastPathComponent) else { return .absent }
             guard entry.nameBytes == Data(url.lastPathComponent.utf8), entry.identity.type == S_IFDIR,
-                  let expected, entry.identity.sameObject(as: expected) else { return .unavailable(.changed) }
-            let area = try DirectoryAnchor(url, resolve: false)
-            guard area.identity.sameObject(as: expected) else { return .unavailable(.changed) }
+                  let expected, namespace.matches(entry.identity, recorded: expected) else { return .unavailable(.changed) }
+            let area = try parent.openDescendant(url, requiringResident: true)
+            guard namespace.matches(area.identity, recorded: expected) else { return .unavailable(.changed) }
             let names = try children(in: area, cancellation: cancellation, limit: limit + 1)
             guard names.count <= limit else { return .unavailable(.invalidInventory) }
             let bytes = try names.map { name -> Data in
@@ -192,7 +259,7 @@ internal enum GroupedCopyFilesystemEvidence {
                 return child.nameBytes
             }
             try area.validate(); try parent.validate()
-            return .present(area.identity, children: bytes)
+            return .present(try namespace.recordedIdentity(area.identity), children: bytes)
         } catch is CancellationError { throw CancellationError() }
         catch { return .unavailable(reason(error)) }
     }

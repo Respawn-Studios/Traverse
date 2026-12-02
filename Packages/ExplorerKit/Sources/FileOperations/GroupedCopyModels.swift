@@ -134,6 +134,13 @@ internal struct GroupedCopyReviewIntent: Codable, Sendable {
     let inventoryDigest: String
 }
 
+/// The private root changes where this grouped job stages data. Public
+/// slots keep their own destination binding and the original mount witness.
+internal struct GroupedCopyPrivateStage: Codable, Equatable, Sendable {
+    let url: URL
+    let identity: EntrySnapshot
+}
+
 internal struct GroupedCopyHead: Codable, Sendable {
     let protocolKind: OperationCatalogProtocol
     let protocolVersion: Int
@@ -148,6 +155,7 @@ internal struct GroupedCopyHead: Codable, Sendable {
     var state: GroupedCopyState
     var undoInvalidated: Bool
     var reviewIntent: GroupedCopyReviewIntent?
+    var privateStage: GroupedCopyPrivateStage? = nil
 }
 
 internal struct GroupedCopyRecord: Codable, Sendable {
@@ -155,17 +163,33 @@ internal struct GroupedCopyRecord: Codable, Sendable {
     var groups: [GroupedCopyGroup]
     var members: [GroupedCopyMember]
 
+    var stageParent: (url: URL, identity: EntrySnapshot) {
+        if let stage = head.privateStage { return (stage.url, stage.identity) }
+        let slot = members[0].manifest.destination
+        return (slot.parent, slot.parentIdentity)
+    }
+
+    func groupSlot(named name: String) -> GroupedCopySlot {
+        GroupedCopySlot(parent: stageParent.url, nameBytes: Data(name.utf8),
+            parentIdentity: stageParent.identity, volume: members[0].manifest.destination.volume)
+    }
+
     static func isDigest(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     static func validateHead(_ h: GroupedCopyHead) throws {
-        guard h.protocolKind == .groupedCopyV1, h.protocolVersion == 1, h.revision >= 0,
+        guard h.protocolKind == .groupedCopyV1, h.protocolVersion == (h.privateStage == nil ? 1 : 2), h.revision >= 0,
               h.revision < Int.max - 1, (1...16).contains(h.groupSize),
               (1...OperationJournal.maximumInputs).contains(h.admittedCount),
               h.groupCount >= 0, h.groupCount <= (h.admittedCount + h.groupSize - 1) / h.groupSize,
               h.createdAt.timeIntervalSinceReferenceDate.isFinite,
               ![.cleanupReview, .cleaned].contains(h.state) || h.undoInvalidated else { throw FileOperationFailure.recoveryUncertain }
+        if let stage = h.privateStage {
+            try OperationJournal.validateLocation(stage.url)
+            guard stage.url.lastPathComponent == ExternalCopyStorage.rootPrefix + h.owner.uuidString,
+                  stage.identity.isDirectory, !h.undoInvalidated else { throw FileOperationFailure.recoveryUncertain }
+        }
         // Account for all member areas, group areas, source/public/private locations
         // and future native results against the existing whole-job ceilings.
         let groups = (h.admittedCount + h.groupSize - 1) / h.groupSize
@@ -207,6 +231,13 @@ internal struct GroupedCopyRecord: Codable, Sendable {
         var sourceNamespace = Set<Data>(), destinationNamespace = Set<Data>()
         var destinationNames = Set<String>()
         let destination = members[0].manifest.destination
+        if let stage = head.privateStage {
+            let mount = stage.url.deletingLastPathComponent().path
+            guard mount != "/", stage.identity.device == destination.volume.device,
+                  destination.parent.path == mount || destination.parent.path.hasPrefix(mount + "/"),
+                  !ExternalCopyStorage.contains(destination.parent)
+            else { throw FileOperationFailure.recoveryUncertain }
+        }
         for (i, m) in members.enumerated() {
             guard m.ordinal == i else { throw FileOperationFailure.recoveryUncertain }
             try Self.validateMember(m, head: head)
@@ -228,8 +259,7 @@ internal struct GroupedCopyRecord: Codable, Sendable {
         var declared = Set<Int>(), areaURLs = Set<Data>()
         for (i, group) in groups.enumerated() {
             try validateGroup(at: i)
-            let areaSlot = GroupedCopySlot(parent: destination.parent, nameBytes: Data(group.areaURL.lastPathComponent.utf8),
-                parentIdentity: destination.parentIdentity, volume: destination.volume)
+            let areaSlot = groupSlot(named: group.areaURL.lastPathComponent)
             guard areaURLs.insert(Self.namespaceKey(areaSlot)).inserted,
                   !occupiedNamespace.contains(Self.namespaceKey(areaSlot)) else { throw FileOperationFailure.recoveryUncertain }
             for ordinal in group.members {
@@ -259,7 +289,7 @@ internal struct GroupedCopyRecord: Codable, Sendable {
               group.members == Array((index * head.groupSize)..<min((index + 1) * head.groupSize, members.count)),
               !group.members.isEmpty, group.members.count <= head.groupSize,
               group.marker == GroupedCopyGroup.marker(owner: head.owner, job: head.id, ordinal: index),
-              OperationJournal.sameURLRepresentation(group.areaURL.deletingLastPathComponent(), destination.parent) else { throw FileOperationFailure.recoveryUncertain }
+              OperationJournal.sameURLRepresentation(group.areaURL.deletingLastPathComponent(), stageParent.url) else { throw FileOperationFailure.recoveryUncertain }
         try OperationJournal.validateLocation(group.areaURL)
         if let identity = group.areaIdentity {
             guard group.creationClosure == nil, identity.type == S_IFDIR, identity.device == destination.parentIdentity.device else { throw FileOperationFailure.recoveryUncertain }

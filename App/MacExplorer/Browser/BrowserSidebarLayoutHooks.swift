@@ -32,7 +32,22 @@ import Combine
         outline.setDraggingSourceOperationMask(.move, forLocal: true)
         outline.setDraggingSourceOperationMask([], forLocal: false)
         outline.onSidebarLayoutMenu = { [weak self] node, existing in
-            self?.sidebarLayout.drag.appendAlternatives(to: existing, for: node) ?? existing
+            guard let self else { return existing }
+            let menu: NSMenu?
+            if node.group && self.sidebarLayout.section(for: node) == .locations { menu = BrowserMenus.locationsMenu(target: self) }
+            else if node.action == .openTrash { menu = self.trashSidebarMenu() }
+            else if case .openSavedGoogleDrive(let shortcut) = node.action { menu = self.savedGoogleDriveMenu(shortcut) }
+            else if case .openSavedOneDrive(let shortcut) = node.action { menu = self.savedOneDriveMenu(shortcut) }
+            else if case .openSavedDropbox(let shortcut) = node.action { menu = self.savedDropboxMenu(shortcut) }
+            else if case .openSavedWebDAV(let shortcut) = node.action { menu = self.savedWebDAVMenu(shortcut) }
+            else if case .openSavedSeafile(let shortcut) = node.action { menu = self.savedSeafileMenu(shortcut) }
+            else if case .openSavedS3(let shortcut) = node.action { menu = self.savedS3Menu(shortcut) }
+            else if let url = node.location?.directoryURL, let group = self.outline.parent(forItem: node) as? SidebarNode,
+                    self.sidebarLayout.section(for: group) == .locations, let driveMenu = self.syncedCloudLocationMenu(url) {
+                menu = driveMenu
+            }
+            else { menu = existing }
+            return self.sidebarLayout.drag.appendAlternatives(to: menu, for: node) ?? menu
         }
         // Preserve BrowserDragDrop's existing exit callback, including its
         // transfer admission/focus cleanup, and add only expansion reconciliation.
@@ -40,6 +55,25 @@ import Combine
         outline.onFileDragExited = { [weak self] in
             existingExit?(); self?.sidebarLayout.restoreExpansion()
         }
+    }
+
+    private func trashSidebarMenu() -> NSMenu {
+        let menu = NSMenu(title: "Trash")
+        menu.autoenablesItems = false
+        let open = BrowserMenus.item("Open Trash", #selector(showOwnedTrash(_:)), target: self)
+        open.isEnabled = canShowOwnedTrash
+        menu.addItem(open)
+        if TrashIndicator.isAvailable {
+            let finder = BrowserMenus.item("Empty Trash in Finder…", #selector(openSidebarTrashInFinder(_:)), target: self)
+            finder.toolTip = "Opens your Home Trash in Finder so you can choose Empty Trash."
+            finder.isEnabled = !isBrowserSuspended
+            menu.addItem(finder)
+        }
+        return menu
+    }
+
+    @objc private func openSidebarTrashInFinder(_ sender: Any?) {
+        if !ownedTrash.openHomeTrashInFinder() { status.stringValue = "Finder couldn’t open your Home Trash." }
     }
 
     func sidebarLayoutPlaces(_ nodes: [SidebarNode]) -> [SidebarNode] {

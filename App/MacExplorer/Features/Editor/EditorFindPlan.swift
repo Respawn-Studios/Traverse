@@ -99,6 +99,29 @@ enum EditorFindPlan {
     // Nonoverlapping, nonempty matches cannot outnumber the bounded input bytes.
     static let maximumMatches = TextDocumentValue.maximumBytes
 
+    static func nextLiteralOccurrence(in source: NSString, of query: String, after selection: [NSRange]) -> NSRange? {
+        guard let first = selection.first, let last = selection.last,
+              !query.isEmpty, query.utf8.count <= maximumQueryBytes,
+              first.location >= 0, NSMaxRange(last) <= source.length else { return nil }
+        // AppKit coalesces adjacent native selections. Find a match with a gap
+        // on each side so each added occurrence retains its own selection.
+        func next(from lower: Int, to upper: Int) -> NSRange? {
+            var offset = lower
+            while offset < upper {
+                let found = source.range(of: query, options: .literal, range: .init(location: offset, length: upper - offset))
+                guard found.location != NSNotFound else { return nil }
+                let proposedEnd = NSMaxRange(found)
+                let separated = selection.allSatisfy { NSMaxRange($0) < found.location || proposedEnd < $0.location }
+                if separated && source.rangeOfComposedCharacterSequences(for: found) == found { return found }
+                let character = source.rangeOfComposedCharacterSequence(at: found.location)
+                offset = NSMaxRange(character)
+            }
+            return nil
+        }
+        let following = NSMaxRange(last)
+        return next(from: following, to: source.length) ?? next(from: 0, to: following)
+    }
+
     static func excerpt(for range: NSRange, in source: NSString, lines: EditorLineIndex)
         -> (line: Int, text: String, highlight: NSRange?)? {
         guard range.location >= 0, range.location <= source.length, range.length >= 0,

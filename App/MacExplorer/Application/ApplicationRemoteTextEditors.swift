@@ -314,11 +314,10 @@ import FileOperations
             displayName: displayName, locationContext: location, interactions: interactions, installChrome: { native in
                 native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings)
             })
-        document.window.bindKeyboardBehavior(to: settings)
-        let observation = settings.$editorPreferences.removeDuplicates().sink { [weak document] value in
-            document?.applyPreferences(value, pointSize: CGFloat(value.basePointSize) * InterfaceMetrics.scale)
-            if let document { InterfaceMetrics.setFont(document.window.surface.textView,
-                base: .monospacedSystemFont(ofSize: CGFloat(value.basePointSize), weight: .regular)) }
+        document.window.bindPreferences(to: settings)
+        let observation = settings.$editorPreferences.removeDuplicates().sink { [weak document, weak settings] value in
+            guard let document, let settings else { return }
+            document.applyPreferences(value, pointSize: CGFloat(value.basePointSize) * settings.interfaceSize.scale)
         }
         documents[document.id] = .init(selection: key, document: document, observation: observation)
         let documentID = document.id, protocolKind = backend.protocolKind

@@ -374,14 +374,19 @@ final class BrowserSidebarLayoutAdapter {
             update = { browser.sidebarRoots = next.compactMap { self.roots[$0] } }
         case let (.row(section, item), .row(targetSection, _)) where section == targetSection:
             guard let node = roots[section], let existing = rows[section], let nextRows,
+                  let children = node.children,
                   let from = existing.firstIndex(where: { $0.id == item }), let to = nextRows.firstIndex(of: item),
-                  existing.count == nextRows.count, node.children?.count == existing.count else { return false }
+                  existing.count == nextRows.count, children.count >= existing.count,
+                  zip(children, existing).allSatisfy({ child, row in child === row.node }) else { return false }
+            // Fixed utility rows follow the reorderable locations and keep
+            // their native views when a location moves above them.
+            let trailing = children.dropFirst(existing.count)
+            guard trailing.allSatisfy({ self.subject(for: $0) == nil }) else { return false }
             let byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
             let ordered = nextRows.compactMap { byID[$0] }
             guard ordered.count == existing.count else { return false }
-            guard node.children?[from] === existing[from].node else { return false }
             parent = node; movingNode = existing[from].node; oldIndex = from; newIndex = to
-            update = { node.children = ordered.map(\.node); self.rows[section] = ordered }
+            update = { node.children = ordered.map(\.node) + trailing; self.rows[section] = ordered }
         default: return false
         }
         let count = parent?.children?.count ?? browser.sidebarRoots.count
@@ -583,11 +588,11 @@ final class BrowserSidebarLayoutAdapter {
         }
     }
     func toggleDisclosure(_ section: SidebarLayoutSection, captured: Fence) -> Bool {
-        guard isActive, fence() == captured, section.canCollapse else { return false }
-        let changed = owner.setCollapsed(!owner.preferences.collapsed.contains(section), for: section,
-                                         expectedRevision: captured.layoutRevision)
-        if changed { restoreExpansion() }
-        return changed
+        guard isActive, fence() == captured, section.canCollapse, let browser,
+              let node = browser.sidebarRoots.first(where: { $0.group && self.section(for: $0) == section }) else { return false }
+        let expanded = owner.preferences.collapsed.contains(section)
+        browser.outline.setUserExpansion(of: node, expanded: expanded)
+        return owner.preferences.collapsed.contains(section) == !expanded
     }
 
     private func mode(for section: SidebarLayoutSection, observed: [Row]) -> Mode {

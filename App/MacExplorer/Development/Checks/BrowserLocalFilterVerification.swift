@@ -70,6 +70,29 @@ extension UIVerification {
             && !browser.metadataSearch.hasActiveSession
             && browser.commandEnabled(#selector(BrowserViewController.focusFilter(_:))),
             "This Mac failed to offer an idle indexed-search field instead of an unavailable folder filter")
+        window.setContentSize(NSSize(width: 1180, height: max(size.height, 760)))
+        window.contentView?.layoutSubtreeIfNeeded()
+        let search = browser.metadataSearch.queryField
+        guard let searchCell = search.cell as? NSSearchFieldCell, let address = browser.pathField.superview else {
+            throw Failure(message: "This Mac has no native search cell or address surface")
+        }
+        try require(!controller.isCompact && search.superview === controller.view
+            && search.bounds.height >= controller.view.bounds.height - 3
+            && !window.contentView!.convert(search.bounds, from: search).intersects(window.contentView!.convert(address.bounds, from: address)),
+            "This Mac search is shorter than its toolbar slot or overlaps the address")
+        let searchBounds = search.bounds
+        try require(!searchCell.searchTextRect(forBounds: searchBounds).intersects(searchCell.searchButtonRect(forBounds: searchBounds)),
+            "The native search button overlaps the query")
+        if window.isVisible {
+            try require(window.makeFirstResponder(search) && search.currentEditor() != nil, "This Mac search did not start its native editor")
+            window.contentView?.layoutSubtreeIfNeeded()
+            if let editor = search.currentEditor() as? NSTextView {
+                let editing = search.convert(editor.bounds, from: editor)
+                try require(!editing.intersects(searchCell.searchButtonRect(forBounds: searchBounds)),
+                    "The focused query overlaps the native search button")
+            }
+            window.makeFirstResponder(browser.volumeBrowser.collectionView)
+        }
         browser.navigate(to: .directory(owned)); try await settled(browser)
         browser.showMetadataSearch(nil)
         try require(controller.displaysSearch && controller.displayedField === browser.metadataSearch.queryField

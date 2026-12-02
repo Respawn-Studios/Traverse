@@ -23,6 +23,7 @@ import ExplorerCore
     static func run() async {
         var root: URL?, owner: BrowserWindowController?, recorder: DiagnosticRecorder?
         var probe: GeneratedTrashRouteProbe?, failure: UInt?, checks: [String] = []
+        var promptFacts: [String: Int] = [:]
         do {
             guard let raw = ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"] else { throw Failure.scope }
             let admitted = URL(fileURLWithPath: raw)
@@ -95,11 +96,14 @@ import ExplorerCore
             checks.append("The optional local confirmation can be cancelled without adapter calls or history; its setting roundtrips and defaults off for older preferences")
 
             settings.asksBeforeMovingToTrash = false
+            try await wait { scope.active == 0 && !browser.isLoading && browser.orderingTask == nil }
             let denyBefore = scope.snapshot
             var promptCount = 0, promptHadScope = false
             browser.operationTrashPrompt = { count in
                 promptCount += 1
                 let live = scope.snapshot
+                promptFacts = ["items": count, "activeScopes": live.active, "scopeStarts": live.starts - denyBefore.starts,
+                               "scopeStops": live.stops - denyBefore.stops]
                 promptHadScope = count == 1 && live.active > 0 && live.stops == denyBefore.stops
                 return false
             }
@@ -107,11 +111,15 @@ import ExplorerCore
             try await wait { browser.operationPreparationTask == nil && browser.operationTask == nil }
             try await wait { scope.active == 0 && ApplicationFileActivity.gate.activeCount == 0 }
             let deniedHistory = try await engine.inspectExistingHistory()
+            promptFacts["calls"] = promptCount
+            promptFacts["selectedItems"] = browser.selectedURLs.count
+            promptFacts["canTrashSelection"] = browser.canTrashCurrentSelection ? 1 : 0
             try require(promptCount == 1 && promptHadScope && adapter.callCount == 0
                 && FileManager().fileExists(atPath: source.path) && deniedHistory.records.isEmpty)
             checks.append("An injected deny prompt remains authoritative while the ordinary local command is direct")
 
             browser.operationTrashPrompt = nil
+            try await wait { scope.active == 0 && !browser.isLoading && browser.orderingTask == nil }
             try require(browser.validateMenuItem(sender) && sender.title == "Move to Trash")
             let before = scope.snapshot
             try require(NSApplication.shared.sendAction(action, to: browser, from: sender))
@@ -123,13 +131,16 @@ import ExplorerCore
             adapter.release()
             try await wait { browser.operationTask == nil && browser.operationPreparationTask == nil
                 && browser.lastOperationResult != nil && browser.lastRecoveryRecordID != nil }
+            try await wait { !browser.isLoading && browser.orderingTask == nil && ApplicationFileActivity.gate.activeCount == 0 }
+            try require(browser.summaryBrowsingAccess?.leases.count == 1 && scope.active == 1)
+            owner?.suspendBrowsing()
             try await wait { scope.active == 0 && ApplicationFileActivity.gate.activeCount == 0 }
             let result = browser.lastOperationResult!, recordID = browser.lastRecoveryRecordID!
             let after = scope.snapshot
             try require(after.starts == after.stops && adapter.callCount == 1
-                && result.disposition == .partial && result.items.count == 2
+                && result.disposition == .failed && result.items.count == 2
                 && result.items[0].source == source && result.items[0].destination == target
-                && result.items[0].status == .succeeded)
+                && result.items[0].status == .failed(.recoveryUncertain) && result.items[0].recoveryURLs.contains(target))
             let history = try await engine.inspectExistingHistory()
             try require(history.records.count == 1 && history.records[0].id == recordID
                 && history.records[0].state == "needsReview" && !history.records[0].canUndo)
@@ -168,7 +179,7 @@ import ExplorerCore
         await recorder?.closeAndDrain(); ApplicationDiagnostics.shared.configureForVerification(nil)
         if let root {
             let report: [String: Any] = ["passed": failure == nil, "failureLine": failure ?? 0,
-                "checks": checks, "adapterCalls": probe?.callCount ?? 0,
+                "checks": checks, "adapterCalls": probe?.callCount ?? 0, "denyPrompt": promptFacts,
                 "activityDrained": ApplicationFileActivity.gate.activeCount == 0,
                 "systemTrashCalls": 0, "generatedOnly": true, "networkRequests": 0, "keychainCalls": 0]
             try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])

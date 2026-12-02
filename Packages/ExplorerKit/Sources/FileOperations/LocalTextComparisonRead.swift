@@ -12,16 +12,36 @@ public struct TextComparisonDocuments: Sendable {
     }
 }
 
+@_spi(ApplicationOwnership)
+public struct LocalTextComparisonSelection: Sendable {
+    package let url: URL
+    package let parent: EntrySnapshot
+    package let file: EntrySnapshot
+    fileprivate let flags: UInt32
+}
+
+/// Both files from the last successful comparison. Refresh may read changed
+/// contents in these objects, but a different file or parent needs reselection.
+@_spi(ApplicationOwnership)
+public struct LocalTextComparisonPairSelection: Sendable {
+    fileprivate let left: LocalTextComparisonSelection
+    fileprivate let right: LocalTextComparisonSelection
+}
+
 public enum TextComparisonReadFailure: Error, Equatable, Sendable {
     case leftUnavailable, rightUnavailable, leftUnsupportedText, rightUnsupportedText, changed
+    case selectedFileUnavailable, selectedFileUnsupportedText, selectedFileNeedsLatestVersion
 
     public var userMessage: String {
         switch self {
         case .leftUnavailable: "The left file could not be read."
         case .rightUnavailable: "The right file could not be read."
-        case .leftUnsupportedText: "The left file is outside Traverse’s supported UTF-8 text limits."
-        case .rightUnsupportedText: "The right file is outside Traverse’s supported UTF-8 text limits."
+        case .leftUnsupportedText: "The left file needs UTF‑8 text, or UTF‑16 or UTF‑32 with a byte order mark."
+        case .rightUnsupportedText: "The right file needs UTF‑8 text, or UTF‑16 or UTF‑32 with a byte order mark."
         case .changed: "A file changed during the comparison. Refresh to read the current files."
+        case .selectedFileUnavailable: "The selected file is no longer available to compare."
+        case .selectedFileUnsupportedText: "The selected file needs UTF‑8 text, or UTF‑16 or UTF‑32 with a byte order mark."
+        case .selectedFileNeedsLatestVersion: "Check the file’s availability and get the latest version before comparing it."
         }
     }
 }
@@ -54,7 +74,20 @@ package enum LocalTextComparisonRead {
     package static func fileBytes(at url: URL, within root: DirectoryAnchor? = nil, maximumBytes: Int,
                                   expecting observation: EntrySnapshot? = nil,
                                   matching entry: FileEntry? = nil,
+                                  requiresUnquarantinedSource: Bool = false,
                                   checkCancellation: () throws -> Void) throws -> Data {
+        try withRegularFile(at: url, within: root, expecting: observation, matching: entry,
+            requiresUnquarantinedSource: requiresUnquarantinedSource, checkCancellation: checkCancellation) { fd in
+            try boundedRegularFileBytes(fd, maximumBytes: maximumBytes, checkCancellation: checkCancellation)
+        }
+    }
+
+    /// The descriptor is borrowed for this synchronous read, then the same
+    /// observed file and its directory are revalidated before returning.
+    package static func withRegularFile<Result>(at url: URL, within root: DirectoryAnchor? = nil,
+        expecting observation: EntrySnapshot? = nil, matching entry: FileEntry? = nil,
+        requiresUnquarantinedSource: Bool = false, checkCancellation: () throws -> Void,
+        read: (Int32) throws -> Result) throws -> Result {
         try checkCancellation()
         let file = try Pin(url, within: root)
         if let observation, file.observation != observation { throw TextComparisonReadFailure.changed }
@@ -62,15 +95,40 @@ package enum LocalTextComparisonRead {
             let modified = Date(timeIntervalSince1970: Double(file.observation.modifiedSeconds)
                 + Double(file.observation.modifiedNanos) / 1_000_000_000)
             guard entry.url == url, entry.kind == .file, entry.byteCount == file.observation.size,
+                  entry.listedIdentity.map({ $0 == file.listedIdentity }) ?? true,
                   entry.modifiedAt.map({ abs($0.timeIntervalSince(modified)) < 0.000_001 }) == true else {
                 throw TextComparisonReadFailure.changed
             }
         }
-        let bytes = try boundedRegularFileBytes(file.fd, maximumBytes: maximumBytes, checkCancellation: checkCancellation)
+        if requiresUnquarantinedSource { try requireUnquarantinedSource(at: url, descriptor: file.fd) }
+        let result = try read(file.fd)
+        if requiresUnquarantinedSource { try requireUnquarantinedSource(at: url, descriptor: file.fd) }
         try file.validate()
         try root?.validate()
         try checkCancellation()
-        return bytes
+        return result
+    }
+
+    private static func requireUnquarantinedSource(at url: URL, descriptor: Int32) throws {
+        // A new text document receives its own native provenance. Keep
+        // sources with any quarantine mark in their existing preview.
+        guard fgetxattr(descriptor, CopySecurity.quarantineName, nil, 0, 0, 0) < 0, errno == ENOATTR else {
+            throw FileOperationFailure.copyMetadataMismatch
+        }
+        guard try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties == nil else {
+            throw FileOperationFailure.copyMetadataMismatch
+        }
+    }
+
+    package static func allowsFreshTextCopy(at url: URL, within root: DirectoryAnchor, expecting observation: EntrySnapshot) -> Bool {
+        do {
+            let file = try Pin(url, within: root)
+            guard file.observation == observation else { return false }
+            try requireUnquarantinedSource(at: url, descriptor: file.fd)
+            try file.validate()
+            try root.validate()
+            return true
+        } catch { return false }
     }
 
     package static func read(left: URL, right: URL, checkCancellation: () throws -> Void) throws -> TextComparisonDocuments {
@@ -84,6 +142,117 @@ package enum LocalTextComparisonRead {
             try second.validate()
             return .init(left: before, right: after)
         }
+    }
+
+    package static func observeSelected(_ entry: FileEntry, expecting selection: LocalTextComparisonSelection?,
+                                        checkCancellation: () throws -> Void) throws -> LocalTextComparisonSelection {
+        try withoutMaterialization {
+            try inspectSelected(entry, expecting: selection.map(SelectionExpectation.exact) ?? .listed,
+                                checkCancellation: checkCancellation).selection
+        }
+    }
+
+    package static func readSelected(_ entry: FileEntry, expecting selection: LocalTextComparisonSelection,
+                                     checkCancellation: () throws -> Void) throws -> TextDocumentValue {
+        try withoutMaterialization {
+            let (parent, checked) = try inspectSelected(entry, expecting: .exact(selection), checkCancellation: checkCancellation)
+            let pin = try pinSelected(checked, within: parent)
+            let text = try read(pin, failure: .selectedFileUnsupportedText, checkCancellation: checkCancellation)
+            try pin.validate()
+            try parent.validate()
+            try checkCancellation()
+            return text
+        }
+    }
+
+    package static func readListedPair(left: FileEntry, right: FileEntry, refreshing selection: LocalTextComparisonPairSelection?,
+                                       checkCancellation: () throws -> Void)
+        throws -> (documents: TextComparisonDocuments, selection: LocalTextComparisonPairSelection) {
+        try withoutMaterialization {
+            let (leftParent, leftSelection) = try inspectSelected(left, expecting: selection.map { .sameObject($0.left) } ?? .listed,
+                checkCancellation: checkCancellation)
+            let (rightParent, rightSelection) = try inspectSelected(right, expecting: selection.map { .sameObject($0.right) } ?? .listed,
+                checkCancellation: checkCancellation)
+            let first = try pinSelected(leftSelection, within: leftParent)
+            let second = try pinSelected(rightSelection, within: rightParent)
+            let before = try read(first, failure: .leftUnsupportedText, checkCancellation: checkCancellation)
+            let after = try read(second, failure: .rightUnsupportedText, checkCancellation: checkCancellation)
+            _ = try inspectSelected(left, expecting: .exact(leftSelection), checkCancellation: checkCancellation)
+            _ = try inspectSelected(right, expecting: .exact(rightSelection), checkCancellation: checkCancellation)
+            try first.validate()
+            try second.validate()
+            try checkCancellation()
+            return (.init(left: before, right: after), .init(left: leftSelection, right: rightSelection))
+        }
+    }
+
+    private static func pinSelected(_ selection: LocalTextComparisonSelection, within parent: DirectoryAnchor) throws -> Pin {
+        let pin = try Pin(selection.url, within: parent)
+        guard pin.observation == selection.file else { throw TextComparisonReadFailure.changed }
+        return pin
+    }
+
+    private enum SelectionExpectation {
+        case listed, exact(LocalTextComparisonSelection), sameObject(LocalTextComparisonSelection)
+
+        func matches(_ entry: FileEntry, in parent: DirectoryAnchor, facts: stat) -> Bool {
+            let current = EntrySnapshot(facts)
+            guard entry.listedIdentity == ListedEntryIdentity(facts) else { return false }
+            switch self {
+            case .listed:
+                let modified = Date(timeIntervalSince1970: Double(current.modifiedSeconds) + Double(current.modifiedNanos) / 1_000_000_000)
+                let created = Date(timeIntervalSince1970: Double(current.birthSeconds) + Double(current.birthNanos) / 1_000_000_000)
+                return entry.byteCount == current.size && entry.modifiedAt == modified && (entry.createdAt.map { $0 == created } ?? true)
+            case .exact(let selected):
+                return sameLocation(selected, entry: entry, parent: parent) && selected.file == current && selected.flags == facts.st_flags
+            case .sameObject(let selected):
+                return sameLocation(selected, entry: entry, parent: parent) && selected.file.sameObject(as: current)
+            }
+        }
+
+        private func sameLocation(_ selection: LocalTextComparisonSelection, entry: FileEntry, parent: DirectoryAnchor) -> Bool {
+            selection.url.path.utf8.elementsEqual(entry.url.path.utf8) && parent.identity.sameObject(as: selection.parent)
+        }
+    }
+
+    /// Inspect native availability before any body read and bracket the path-based
+    /// resource query with an exact directory and leaf observation.
+    private static func inspectSelected(_ entry: FileEntry, expecting selection: SelectionExpectation,
+                                        checkCancellation: () throws -> Void) throws
+        -> (parent: DirectoryAnchor, selection: LocalTextComparisonSelection) {
+        try checkCancellation()
+        let url = entry.url
+        guard entry.kind == .file, !entry.isDataless, url.isFileURL, url.query == nil, url.fragment == nil,
+              url.path.utf8.elementsEqual(url.standardizedFileURL.path.utf8), !AutomaticMetadataPolicy.excludes(url),
+              let parent = try? DirectoryAnchor(url.deletingLastPathComponent(), resolve: false), parent.isOnLocalVolume
+        else { throw TextComparisonReadFailure.selectedFileUnavailable }
+        let name = url.lastPathComponent
+        try validateName(name)
+        func observe() throws -> stat {
+            var value = stat()
+            guard fstatat(parent.fd, name, &value, AT_SYMLINK_NOFOLLOW) == 0, value.st_dev == parent.device,
+                  value.st_mode & S_IFMT == S_IFREG, value.st_flags & UInt32(SF_DATALESS | SF_FIRMLINK) == 0 else {
+                throw TextComparisonReadFailure.selectedFileUnavailable
+            }
+            return value
+        }
+        try parent.validate()
+        let observed = try observe(), current = EntrySnapshot(observed)
+        guard selection.matches(entry, in: parent, facts: observed) else { throw TextComparisonReadFailure.changed }
+        let keys: Set<URLResourceKey> = [.isAliasFileKey, .isPackageKey, .isRegularFileKey,
+            .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
+        guard let values = try? URL(fileURLWithPath: url.path).resourceValues(forKeys: keys),
+              values.isAliasFile == false, values.isPackage != true, values.isRegularFile == true else {
+            throw TextComparisonReadFailure.selectedFileUnavailable
+        }
+        guard values.isUbiquitousItem != true || values.ubiquitousItemDownloadingStatus == .current else {
+            throw TextComparisonReadFailure.selectedFileNeedsLatestVersion
+        }
+        try parent.validate()
+        let after = try observe()
+        guard EntrySnapshot(after) == current, after.st_flags == observed.st_flags else { throw TextComparisonReadFailure.changed }
+        try checkCancellation()
+        return (parent, .init(url: url, parent: parent.identity, file: current, flags: observed.st_flags))
     }
 
     package static func read(_ selection: FolderComparisonReport.TextSelection,
@@ -183,7 +352,7 @@ package enum LocalTextComparisonRead {
         do {
             let bytes = try boundedRegularFileBytes(pin.fd, maximumBytes: TextDocumentValue.maximumBytes,
                                                     checkCancellation: checkCancellation)
-            return try TextDocumentValue.original(bytes)
+            return try TextDocumentValue.originalLocal(bytes)
         } catch FileOperationFailure.sourceChanged {
             throw TextComparisonReadFailure.changed
         } catch is CancellationError {
@@ -197,12 +366,20 @@ package enum LocalTextComparisonRead {
         let parent: DirectoryAnchor
         let name: String
         let observation: EntrySnapshot
+        let listedIdentity: ListedEntryIdentity
         let fd: Int32
 
         init(_ url: URL, within root: DirectoryAnchor? = nil) throws {
             guard url.isFileURL, url.path.hasPrefix("/"), url.host == nil || url.host == "" || url.host == "localhost",
                   !AutomaticMetadataPolicy.excludes(url) else { throw FileOperationFailure.unsupported }
-            let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: root == nil)
+            let parentURL = url.deletingLastPathComponent()
+            let parent: DirectoryAnchor
+            if let root {
+                do { parent = try root.openDescendant(parentURL) }
+                catch { throw TextComparisonReadFailure.changed }
+            } else {
+                parent = try DirectoryAnchor(parentURL)
+            }
             let name = url.lastPathComponent
             try validateName(name)
             guard !AutomaticMetadataPolicy.excludes(parent.url), parent.isOnLocalVolume,
@@ -219,6 +396,7 @@ package enum LocalTextComparisonRead {
                 self.parent = parent
                 self.name = name
                 self.observation = observation
+                self.listedIdentity = .init(item)
                 self.fd = fd
             } catch {
                 close(fd)
@@ -237,5 +415,6 @@ package enum LocalTextComparisonRead {
                 throw TextComparisonReadFailure.changed
             }
         }
+
     }
 }

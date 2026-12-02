@@ -9,8 +9,12 @@ import Testing
         #expect(try BrowserCommandSearch.matches("ＳＰＬＩＴ RIGHT", entries: catalog).first?.command == .splitRight)
         #expect(try BrowserCommandSearch.matches("Ánalyze", entries: catalog).contains { $0.command == .storageAnalysis })
         #expect(try BrowserCommandSearch.matches("unzip", entries: catalog).first?.command == .extractArchive)
+        #expect(try BrowserCommandSearch.matches("compress", entries: catalog).first?.command == .createZIP)
+        #expect(try BrowserCommandSearch.matches("create tar.xz", entries: catalog).first?.title == "Compress…")
         #expect(try BrowserCommandSearch.matches("deleted items", entries: catalog).first?.command == .openTrash)
         #expect(try BrowserCommandSearch.matches("Traverse Trash", entries: catalog).first?.command == .openTrash)
+        #expect(try BrowserCommandSearch.matches("upload icloud drive", entries: catalog).first?.command == .copyLocalFilesToICloud)
+        #expect(try BrowserCommandSearch.matches("upload icloud folder", entries: catalog).first?.command == .copyLocalFolderToICloud)
     }
     @Test func rankingIsStableAndAvailabilityIsPreserved() throws {
         let values: [BrowserCommandSearch.Entry] = [.init(command: .copy, enabled: false), .init(command: .copyToPane), .init(command: .copyPath)]

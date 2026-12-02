@@ -249,8 +249,8 @@ import ExplorerCore
         #if DEBUG
         visibleDraws += 1
         #endif
-        NSColor.controlAccentColor.withAlphaComponent(0.14).setFill(); rectangle.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+        InterfaceAccent.nativeColor.withAlphaComponent(0.14).setFill(); rectangle.fill()
+        InterfaceAccent.nativeColor.withAlphaComponent(0.85).setStroke()
         let outline = NSBezierPath(rect: rectangle.insetBy(dx: 0.5, dy: 0.5)); outline.lineWidth = 1; outline.stroke()
     }
 }

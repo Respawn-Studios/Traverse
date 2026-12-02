@@ -33,14 +33,18 @@ public final class ZIPArchiveReader: @unchecked Sendable {
         let output = try await submit(source, retaining: lifetime, checkingContents: true, progress: progress)
         guard let report = output.report else { throw ZIPArchiveFailure.unavailable }; return report
     }
-    /// Checks the exact source listed by this catalog. A replaced or changed
-    /// archive refuses before any catalog or member bytes are read.
-    public func checkContents(in session: ZIPArchiveSession, retaining lifetime: (any Sendable)? = nil,
+    /// Checks the exact source listed by this catalog. A selection narrows
+    /// payload decoding after the complete local header layout is checked.
+    public func checkContents(in session: ZIPArchiveSession, selected ids: Set<ZIPItemID>? = nil,
+                              retaining lifetime: (any Sendable)? = nil,
                               progress: (@Sendable (ZIPContentProgress) -> Void)? = nil) async throws -> ZIPContentReport {
         let binding = try await session.contentCheckBinding()
+        let selection: ZIPExtractionSelection?
+        if let ids { selection = try await session.selectionForExtraction(ids) }
+        else { selection = nil }
         let output = try await perform(retaining: lifetime) { [self] cancellation in
             try read(binding.source, checkingContents: true, progress: progress,
-                     cancellation: cancellation, matching: binding)
+                     cancellation: cancellation, matching: binding, selecting: selection)
         }
         guard let report = output.report else { throw ZIPArchiveFailure.unavailable }
         return report
@@ -64,17 +68,27 @@ public final class ZIPArchiveReader: @unchecked Sendable {
               left.directoryWitness.bytes == right.directoryWitness.bytes,
               left.recordOffset != right.recordOffset else { throw ZIPTextPreviewFailure.unsupported }
         return try await perform(retaining: lifetime) { [self] cancellation in
-            func checkedText(_ selection: ZIPTextPreviewSelection) throws -> TextDocumentValue {
-                try ZIPTextPreviewReader.readChecked(selection, excluding: excludedRoots, limits: limits,
-                    previewLimits: previewLimits, check: cancellation.check, probe: probe) { bytes, _, check in
-                    try check()
-                    _ = try ZIPTextPreviewReader.validatedText(bytes)
-                    return try .original(bytes)
-                }
-            }
-            return .init(left: try checkedText(left), right: try checkedText(right))
+            .init(left: try comparisonText(left, cancellation: cancellation), right: try comparisonText(right, cancellation: cancellation))
         }
     }
+
+    @_spi(ArchiveProduction)
+    public func readComparisonText(_ selection: ZIPTextPreviewSelection,
+                                   retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
+        try await perform(retaining: lifetime) { [self] cancellation in
+            try withoutMaterialization { try comparisonText(selection, cancellation: cancellation) }
+        }
+    }
+
+    private func comparisonText(_ selection: ZIPTextPreviewSelection, cancellation: Cancellation) throws -> TextDocumentValue {
+        try ZIPTextPreviewReader.readChecked(selection, excluding: excludedRoots, limits: limits,
+            previewLimits: previewLimits, check: cancellation.check, probe: probe) { bytes, _, check in
+            try check()
+            _ = try ZIPTextPreviewReader.validatedText(bytes)
+            return try .original(bytes)
+        }
+    }
+
     /// Explicit selected-member edit admission retains the exact decoded byte
     /// sequence and its source witness. Browsing and Preview do not call this.
     public func openTextForEdit(_ selection: ZIPTextPreviewSelection,
@@ -196,7 +210,8 @@ public final class ZIPArchiveReader: @unchecked Sendable {
     }
     public func drain() async { await withCheckedContinuation { continuation in queue.async { continuation.resume() } } }
     private func read(_ url: URL, checkingContents: Bool, progress: (@Sendable (ZIPContentProgress) -> Void)?,
-                      cancellation: Cancellation, matching binding: ZIPSourceBinding? = nil) throws -> Output {
+                      cancellation: Cancellation, matching binding: ZIPSourceBinding? = nil,
+                      selecting selection: ZIPExtractionSelection? = nil) throws -> Output {
         let started = ProcessInfo.processInfo.systemUptime
         func check() throws {
             try cancellation.check()
@@ -234,7 +249,10 @@ public final class ZIPArchiveReader: @unchecked Sendable {
         var report: ZIPContentReport?
         if checkingContents {
             try probe?(.checking); try check()
-            do { report = try ZIPContentVerifier.verify(records, limits: contentLimits, check: check, read: positionedRead, progress: progress) }
+            do {
+                report = try ZIPContentVerifier.verify(records, selecting: selection, limits: contentLimits,
+                    check: check, read: positionedRead, progress: progress)
+            }
             catch { try check(); try source.validate(); throw error }
         }
         try check()

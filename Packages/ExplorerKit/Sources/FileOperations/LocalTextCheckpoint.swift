@@ -68,13 +68,22 @@ extension RecoverableFileOperations {
     public func prepareLocalTextCheckpointAdoptingExternalBaseline(from token:LocalTextReadToken) async throws -> LocalTextCheckpointPlan {
         try await prepareCheckpoint10(from:token,adoptingExternalBaseline:true)
     }
+    private func checkpointFile(from token: LocalTextReadToken, cancellation: OperationCancellation) throws -> TextPinnedFileV2 {
+        do {
+            let file = try textOpenForEditing(token.url, cancellation: cancellation)
+            guard file.parent.identity.sameObject(as: token.parent), file.witness == token.witness else {
+                throw LocalTextCapacityReason.sourceChanged
+            }
+            return file
+        } catch FileOperationFailure.cloudTextSourceUnsupported {
+            throw LocalTextCapacityReason.requiresLocalFile
+        }
+    }
     private func prepareCheckpoint10(from token:LocalTextReadToken,adoptingExternalBaseline:Bool) async throws -> LocalTextCheckpointPlan {
         guard token.engine == continuationSession else {throw FileOperationFailure.invalidRequest}
         return try await worker {cancellation in
             try withoutMaterialization {
-                try self.textRequireSource(token.url,cancellation:cancellation)
-                let file = try TextPinnedFileV2(token.url,cancellation:cancellation)
-                guard file.parent.identity.sameObject(as:token.parent),file.witness == token.witness else {throw LocalTextCapacityReason.sourceChanged}
+                let file = try self.checkpointFile(from: token, cancellation: cancellation)
                 guard let selected = try OperationHistoryInspector.textRead10(self.directory,cancellation:cancellation,{store in
                     let choice = try store.textSelectedSlotV4(target:token.url,parent:token.parent,witness:token.witness)
                     return (choice,try store.checkpointPreparation10(slot:choice.slot))
@@ -99,9 +108,7 @@ extension RecoverableFileOperations {
             return try await worker {cancellation in
                 try withoutMaterialization {
                     guard plan.engine == self.continuationSession,plan.claim.claim() else {throw LocalTextCapacityReason.stalePlan}
-                    try self.textRequireSource(plan.token.url,cancellation:cancellation)
-                    let file = try TextPinnedFileV2(plan.token.url,cancellation:cancellation)
-                    guard file.parent.identity.sameObject(as:plan.token.parent),file.witness == plan.token.witness else {throw LocalTextCapacityReason.sourceChanged}
+                    let file = try self.checkpointFile(from: plan.token, cancellation: cancellation)
                     let journal = try OperationJournal(self.directory,hooks:self.hooks.journalHooks,cancellation:cancellation)
                     let choice = try journal.textSelectedSlotV4(target:file.url,parent:file.parent.identity,witness:file.witness)
                     guard choice.slot == plan.slot, choice.manifestVersion == plan.manifestVersion else {throw LocalTextCapacityReason.stalePlan}
@@ -110,7 +117,11 @@ extension RecoverableFileOperations {
                         try self.hooks.textEditor.boundary?("beforeCheckpoint",plan.review.checkpointID)
                         // The closure owns transaction entry and reconciliation.
                         // Once called, missing readback is never negative proof.
-                        let cut = try journal.performCheckpoint10(plan,mutationEntry:{mutationEntered=true},validateSource:{try file.validate(cancellation:cancellation)})
+                        let cut = try journal.performCheckpoint10(plan, mutationEntry: { mutationEntered = true }, validateSource: {
+                            try file.validate(cancellation: cancellation)
+                            do { try file.validateEditableLocation() }
+                            catch FileOperationFailure.cloudTextSourceUnsupported { throw LocalTextCapacityReason.requiresLocalFile }
+                        })
                         try self.hooks.textEditor.boundary?("afterCheckpoint",cut.id)
                         let authoritative = try journal.confirmCheckpoint10(cut)
                         try file.validate(cancellation:cancellation.draining())

@@ -23,6 +23,11 @@ public struct GitIndexConflict: Identifiable, Sendable {
     public var id: GitSnapshotPath { path }
 }
 
+public struct GitIndexSummary: Equatable, Sendable {
+    public let stagedPaths: Int
+    public let conflicts: Int
+}
+
 extension GitReadView {
     private enum IndexStage: UInt8 { case staged = 48, base, ours, theirs }
 
@@ -61,19 +66,7 @@ extension GitReadView {
         let index = try installIndex(check: check)
         let (members, conflicts) = try indexedMembers(available, arguments: pathArguments, check: check)
 
-        let base = files.head.map { [$0.hex] } ?? []
-        let changes = try run(["diff", "--cached", "--name-status", "-z", "--ita-invisible-in-index", "--no-renames",
-            "--no-ext-diff", "--no-textconv", "--diff-filter=AMDT", "--ignore-submodules=all"] + base + ["--"] + pathArguments,
-            maximumBytes: 4 << 20)
-        let fields = try records(changes)
-        guard fields.count.isMultiple(of: 2) else { throw GitInspectionFailure.invalidOutput }
-        var staged = Set<GitSnapshotPath>()
-        for offset in stride(from: 0, to: fields.count, by: 2) {
-            try check()
-            guard fields[offset].count == 1, let change = fields[offset].first, [65, 77, 68, 84].contains(change),
-                  let path = GitSnapshotPath(fields[offset + 1]) else { throw GitInspectionFailure.invalidOutput }
-            if available.contains(path), !staged.insert(path).inserted { throw GitInspectionFailure.invalidOutput }
-        }
+        let staged = try stagedPaths(arguments: pathArguments, check: check)
 
         let candidates = paths.filter { members[$0] == nil && !conflicts.contains($0) }
         let ignored = try ignoredPaths(candidates, check: check)
@@ -87,6 +80,35 @@ extension GitReadView {
         }
         try validateIndex(index)
         return result
+    }
+
+    /// Summarize the index using path records and object IDs only. This does
+    /// not read working bytes, run filters, or scan the working folder.
+    func indexSummary(check: () throws -> Void) throws -> GitIndexSummary {
+        let index = try installIndex(check: check)
+        let staged = try stagedPaths(arguments: [], check: check)
+        let conflicts = try readIndexEntries(["--unmerged", "-z", "--"], check: check) { _ in true }
+        guard conflicts.values.allSatisfy({ $0[.staged] == nil }) else { throw GitInspectionFailure.invalidOutput }
+        try validateIndex(index)
+        return .init(stagedPaths: staged.count, conflicts: conflicts.count)
+    }
+
+    private func stagedPaths(arguments: [String], check: () throws -> Void) throws -> Set<GitSnapshotPath> {
+        let base = files.head.map { [$0.hex] } ?? []
+        let changes = try run(["diff", "--cached", "--name-status", "-z", "--ita-invisible-in-index", "--no-renames",
+            "--no-ext-diff", "--no-textconv", "--diff-filter=AMDT", "--ignore-submodules=all"] + base + ["--"] + arguments,
+            maximumBytes: 4 << 20)
+        let fields = try records(changes)
+        guard fields.count.isMultiple(of: 2) else { throw GitInspectionFailure.invalidOutput }
+        var staged = Set<GitSnapshotPath>()
+        for offset in stride(from: 0, to: fields.count, by: 2) {
+            try check()
+            guard fields[offset].count == 1, let change = fields[offset].first, [65, 77, 68, 84].contains(change),
+                  let path = GitSnapshotPath(fields[offset + 1]), staged.insert(path).inserted else {
+                throw GitInspectionFailure.invalidOutput
+            }
+        }
+        return staged
     }
 
     func indexText(_ path: GitSnapshotPath, check: () throws -> Void) throws -> TextDocumentValue {

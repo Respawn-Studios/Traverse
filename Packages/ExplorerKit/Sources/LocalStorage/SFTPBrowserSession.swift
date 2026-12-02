@@ -16,6 +16,8 @@ import Foundation
 
 protocol SFTPDirectoryTransport: Sendable {
     var allowsFolderSizeSummary: Bool { get }
+    var supportsStorageSpace: Bool { get }
+    func checkStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot) async throws -> SFTPServerStorageSpace?
     var allowsRemoteActions: Bool { get }
     var allowsServerCopy: Bool { get }
     func observedActionDirectory(for intent: SFTPRemoteActionIntent) async throws -> SFTPDefaultDirectory
@@ -67,6 +69,8 @@ protocol SFTPDirectoryTransport: Sendable {
 }
 extension SFTPDirectoryTransport {
     var allowsFolderSizeSummary: Bool { false }
+    var supportsStorageSpace: Bool { false }
+    func checkStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot) async throws -> SFTPServerStorageSpace? { nil }
     func summarizeSelectedFolder(_ selection: SFTPFolderSizeSelection) async throws -> RemoteFolderSizeSummary {
         throw RemoteFolderSizeFailure.unavailable
     }
@@ -131,6 +135,7 @@ extension SFTPWorkerSession: SFTPDirectoryTransport {}
     public let allowsTextRead: Bool
     public let allowsRequestedFolderDownloads: Bool
     public let allowsFolderSizeSummary: Bool
+    public let supportsStorageSpace: Bool
     public let allowsFreshUploads: Bool
     public let allowsFreshFolderUploads: Bool
     public let allowsInPlaceEditing: Bool
@@ -160,6 +165,7 @@ extension SFTPWorkerSession: SFTPDirectoryTransport {}
          exposedFolderDownloads: Bool = true, exposedTextReads: Bool = false) {
         self.id = id; allowsFreshUploads = transport.allowsFreshUploads; allowsFreshFolderUploads = transport.allowsFreshFolderUploads
         allowsFolderSizeSummary = transport.allowsFolderSizeSummary
+        supportsStorageSpace = transport.supportsStorageSpace
         // Upload/editor worker modes retain private transfer framing. Browser
         // Download entry points use only the separately exposed capability.
         allowsRequestedDownloads = exposedDownloads && transport.allowsRequestedDownloads
@@ -208,6 +214,24 @@ extension SFTPWorkerSession: SFTPDirectoryTransport {}
         catch is CancellationError { throw CancellationError() }
         catch { throw RemoteFolderSizeFailure.connectionLost }
         try Task.checkCancellation(); return result
+    }
+
+    public func checkStorageSpace(generation: UUID, snapshot: SFTPStoredSnapshot) async throws -> SFTPServerStorageSpace? {
+        guard supportsStorageSpace else { return nil }
+        try Task.checkCancellation()
+        // Retain the serial request through its bounded channel drain. A
+        // departed presentation may drop the result without disconnecting SSH.
+        let request = UUID(), pump = owner
+        return try await withTaskCancellationHandler {
+            do {
+                let space = try await pump.checkStorageSpace(generation, snapshot: snapshot, request: request)
+                try Task.checkCancellation()
+                return space
+            } catch {
+                try Task.checkCancellation()
+                throw error
+            }
+        } onCancel: { Task { await pump.cancel(request) } }
     }
     public func page(offset: UInt64, sort: SFTPStoredSort = .name, descending: Bool = false,
                      find: SFTPDirectoryFindResult? = nil) async throws -> SFTPStoredPage {
@@ -515,6 +539,7 @@ private actor SFTPDirectoryPump {
         case navigation(UUID, String, CheckedContinuation<UUID, Error>)
         case find(UUID, RemoteDirectoryFindQuery, CheckedContinuation<SFTPDirectoryFindResult, Error>)
         case folderSize(SFTPFolderSizeSelection, CheckedContinuation<RemoteFolderSizeSummary, Error>)
+        case storageSpace(UUID, UUID, SFTPStoredSnapshot, CheckedContinuation<SFTPServerStorageSpace?, Error>)
         case page(UUID, UInt64, SFTPStoredSort, Bool, SFTPDirectoryFindResult?, CheckedContinuation<SFTPStoredPage, Error>)
         case remoteAction(SFTPRemoteActionIntent, SFTPRemoteActionStore, CheckedContinuation<SFTPRemoteActionResult, Error>)
         #if !SFTP_PARENT_STANDALONE || SFTP_FOLDER_QUALIFICATION
@@ -540,7 +565,8 @@ private actor SFTPDirectoryPump {
         var id: UUID { switch self {
         case .inPlace(let id, _, _): id
         case .original(let id, _, _): id
-        case let .navigation(id, _, _), let .find(id, _, _), let .page(id, _, _, _, _, _): id
+        case let .navigation(id, _, _), let .find(id, _, _), let .page(id, _, _, _, _, _),
+             let .storageSpace(id, _, _, _): id
         case .folderSize(let selection, _): selection.request
         case let .remoteAction(intent, _, _): intent.request
         #if !SFTP_PARENT_STANDALONE || SFTP_FOLDER_QUALIFICATION
@@ -563,7 +589,7 @@ private actor SFTPDirectoryPump {
         #endif
         } }
         var isCatalogQuery: Bool {
-            switch self { case .find, .page, .folderSize: true; default: false }
+            switch self { case .find, .page, .folderSize, .storageSpace: true; default: false }
         }
         func fail(_ error: Error) {
             switch self {
@@ -572,6 +598,7 @@ private actor SFTPDirectoryPump {
             case let .navigation(_, _, continuation): continuation.resume(throwing: error)
             case let .find(_, _, continuation): continuation.resume(throwing: error)
             case .folderSize(_, let continuation): continuation.resume(throwing: error)
+            case let .storageSpace(_, _, _, continuation): continuation.resume(throwing: error)
             case let .page(_, _, _, _, _, continuation): continuation.resume(throwing: error)
             case let .remoteAction(_, _, continuation): continuation.resume(throwing: error)
             #if !SFTP_PARENT_STANDALONE || SFTP_FOLDER_QUALIFICATION
@@ -892,6 +919,21 @@ private actor SFTPDirectoryPump {
             pages.append(.folderSize(selection, continuation)); start()
         }
     }
+    func checkStorageSpace(_ expectedGeneration: UUID, snapshot expectedSnapshot: SFTPStoredSnapshot, request: UUID)
+        async throws -> SFTPServerStorageSpace? {
+        guard !Task.isCancelled, !closed, !failed else { throw SFTPBrowserFailure.stopped }
+        guard expectedGeneration == generation, expectedSnapshot == snapshot, expectedSnapshot.state == .complete else {
+            throw SFTPBrowserFailure.stale
+        }
+        guard active == nil, pages.isEmpty, !hasFolder, queuedNavigation == nil else { throw SFTPBrowserFailure.busy }
+        #if !SFTP_PARENT_STANDALONE || SFTP_DOWNLOAD_QUALIFICATION
+        guard !hasDownloadBatch else { throw SFTPBrowserFailure.busy }
+        #endif
+        return try await withCheckedThrowingContinuation { continuation in
+            pages.append(.storageSpace(request, expectedGeneration, expectedSnapshot, continuation))
+            start()
+        }
+    }
     func page(offset: UInt64, sort: SFTPStoredSort, descending: Bool, find: SFTPDirectoryFindResult?, request: UUID) async throws -> SFTPStoredPage {
         guard !Task.isCancelled else { throw SFTPBrowserFailure.stopped }
         guard !closed, !failed else { throw SFTPBrowserFailure.stopped }
@@ -919,6 +961,7 @@ private actor SFTPDirectoryPump {
         }
         if let job = queuedNavigation, job.id == id { queuedNavigation = nil; job.fail(SFTPBrowserFailure.stopped); return }
         if let index = pages.firstIndex(where: { $0.id == id }) { let job = pages.remove(at: index); job.fail(SFTPBrowserFailure.stopped); return }
+        if case .storageSpace(let request, _, _, _) = active, request == id { cancelled.insert(id); return }
         #if !SFTP_PARENT_STANDALONE || SFTP_FOLDER_QUALIFICATION
         if let job = queuedFolder, job.id == id { queuedFolder = nil; job.fail(SFTPBrowserFailure.stopped); return }
         if active?.id == id, hasFolder { cancelled.insert(id); closed = true; Task { _ = await close() }; return }
@@ -1073,6 +1116,20 @@ private actor SFTPDirectoryPump {
                         let value = try await transport.summarizeSelectedFolder(selection)
                         if closed { continuation.resume(throwing: RemoteFolderSizeFailure.connectionLost) }
                         else { continuation.resume(returning: value) }
+                    case let .storageSpace(id, expectedGeneration, expectedSnapshot, continuation):
+                        guard expectedGeneration == generation, expectedSnapshot == snapshot, !closed else {
+                            continuation.resume(throwing: SFTPBrowserFailure.stale)
+                            break
+                        }
+                        do {
+                            let space = try await transport.checkStorageSpace(id, generation: expectedGeneration, snapshot: expectedSnapshot)
+                            let stopped = cancelled.remove(id) != nil
+                            if closed || stopped || queuedNavigation != nil { continuation.resume(throwing: SFTPBrowserFailure.stale) }
+                            else { continuation.resume(returning: space) }
+                        } catch SFTPProtocolFailure.stale {
+                            cancelled.remove(id)
+                            continuation.resume(throwing: SFTPBrowserFailure.stale)
+                        }
                     case let .page(id, offset, sort, descending, find, continuation):
                         guard let generation, let snapshot else { throw SFTPBrowserFailure.stale }
                         guard find == nil || find?.snapshot == snapshot && find?.generation == generation else { throw RemoteDirectoryFindFailure.stale }

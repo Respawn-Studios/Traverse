@@ -676,10 +676,10 @@ def run(tag: str, approved_hash: str) -> dict:
     return report
 
 
-def prepare_scope(tag: str, expires_utc: str) -> dict:
+def prepare_scope(tag: str, expires_utc: str, *, frozen_artifact: bool = False) -> dict:
     case, admission = drive_image_qa.admitted_case(tag)
     mode = drive_image_qa.CaseMode.from_admission(admission)
-    inspected = drive_image_qa.inspect(tag)
+    inspected = drive_image_qa.inspect(tag, frozen=frozen_artifact)
     provenance = drive_image_qa.sealed_build_provenance(tag, inspected)
     if (case / 'evidence/runtime-scope.json').exists():
         raise RuntimeError('A drive scope already occupies this case')
@@ -715,7 +715,11 @@ def main() -> None:
     parser.add_argument('--expires-utc')
     parser.add_argument('--approved-scope-sha256')
     parser.add_argument('--record-id')
+    parser.add_argument('--frozen-artifact', action='store_true',
+                        help='Prepare a new scope against the exact previously sealed app after a host-only repair.')
     args = parser.parse_args()
+    if args.frozen_artifact and args.action != 'prepare-scope':
+        parser.error('--frozen-artifact only applies to preparing an execution scope')
     if args.action == 'inspect-attached-schema':
         if args.expires_utc or args.approved_scope_sha256 or args.record_id:
             parser.error('inspect-attached-schema takes no mutation scope arguments')
@@ -762,7 +766,7 @@ def main() -> None:
     if args.action == 'prepare-scope':
         if args.record_id or args.approved_scope_sha256 or not args.expires_utc:
             parser.error('prepare-scope requires --expires-utc only')
-        result = prepare_scope(args.case, args.expires_utc)
+        result = prepare_scope(args.case, args.expires_utc, frozen_artifact=args.frozen_artifact)
     else:
         if args.record_id or args.expires_utc or not args.approved_scope_sha256:
             parser.error('execute requires --approved-scope-sha256 only')

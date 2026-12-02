@@ -1,4 +1,6 @@
 import AppKit
+import ExplorerCore
+import FileOperations
 import LocalStorage
 
 /// One private preparation pool for this running app/profile. Window/tab
@@ -26,8 +28,13 @@ import LocalStorage
         guard CompressedTARFeature.available, !quiescing, let directory else {
             return TARArchiveReader(activity: ApplicationFileActivity.gate, excludedRoots: roots)
         }
-        if pool == nil { pool = TARCompressedPreparationPool(cacheDirectory: directory, activity: ApplicationFileActivity.gate) }
-        return TARArchiveReader(activity: ApplicationFileActivity.gate, excludedRoots: roots + [directory], compressedPool: pool)
+        if pool == nil {
+            pool = TARCompressedPreparationPool(cacheDirectory: directory, activity: ApplicationFileActivity.gate,
+                                                  allowsXZ: CompressedTARFeature.xzAvailable)
+        }
+        return TARArchiveReader(activity: ApplicationFileActivity.gate, excludedRoots: roots + [directory],
+                                compressedPool: pool, allowsXZTextCopy: TARXZCreationFeature.textCopyAvailable,
+                                allowsXZOriginalUpdate: CompressedTARFeature.xzWritable)
     }
     /// Only an explicit preparation request creates cache storage, through the
     /// guarded off-main owner. Passive tab presentation remains inert.
@@ -83,6 +90,28 @@ enum CompressedTARFeature {
         return TARBrowseFeature.available
     }
     @MainActor static var writable: Bool { TARArchiveEditingFeature.available && available }
+    @MainActor static var xzAvailable: Bool {
+        let edition = AppFeatureAvailability.policy.edition
+        return available && (edition == .development || edition == .preview)
+    }
+    @MainActor static var xzWritable: Bool { writable && TARXZCreationFeature.policy == .developmentNativeCreate }
+
+    @MainActor static var xzExtractionPolicy: TARXZExtractionPolicy {
+        guard !GeneratedArchiveDriveReview.requested, !GeneratedSandboxReview.admitted else { return .held }
+        if xzWritable { return .development }
+        guard xzAvailable, AppFeatureAvailability.hasReleasePreviewProfile,
+              ArchiveExtractionActivation.qualifiesPublicTARFile,
+              ArchiveExtractionActivation.qualifiesPublicTARTree else { return .held }
+        return .nativePublicStage
+    }
+
+    @MainActor static func allowsExtraction(of source: URL) -> Bool {
+        ArchiveFilename(source.lastPathComponent)?.kind != .tarXZ || xzExtractionPolicy != .held
+    }
+
+    @MainActor static func allowsFinderExport(of source: URL) -> Bool {
+        ArchiveFilename(source.lastPathComponent)?.kind != .tarXZ || xzWritable
+    }
 }
 
 /// A deliberate Open includes bounded preparation in the qualified workbench.
@@ -92,6 +121,7 @@ enum CompressedTARFeature {
         if GeneratedArchiveDriveReview.requested { return GeneratedArchiveDriveReview.archiveAdmitted }
         let edition = AppFeatureAvailability.policy.edition
         let qualified = edition == .development
+            || edition == .preview
             || (edition == .directPublic && TARArchiveEditingFeature.available)
         return qualified && !GeneratedSandboxReview.admitted && CompressedTARFeature.available
     }

@@ -3,7 +3,7 @@ import ExplorerCore
 import Foundation
 import FileOperations
 
-/// Two immutable text observations. Loading the source and granting access are
+/// Immutable text observations. Loading the source and granting access are
 /// separate from preparing the read-only presentation.
 struct EditorComparisonCapture: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     struct Side: Sendable {
@@ -21,21 +21,29 @@ struct EditorComparisonCapture: Sendable, CustomStringConvertible, CustomDebugSt
     }
     let left: Side
     let right: Side
+    let openedOriginal: TextDocumentValue?
 
-    init(left: Side, right: Side) {
+    init(left: Side, right: Side, openedOriginal: TextDocumentValue? = nil) {
         self.left = left
         self.right = right
+        self.openedOriginal = openedOriginal
     }
 
     init(baseline: String, current: String, format: TextDocumentFormat, language: TextSyntaxLanguage,
          currentEditor: EditorBufferIdentity? = nil) {
-        left = .init(text: baseline, format: format, language: language)
-        right = .init(text: current, format: format, language: language, editor: currentEditor)
+        self.init(left: .init(text: baseline, format: format, language: language),
+            right: .init(text: current, format: format, language: language, editor: currentEditor))
+    }
+
+    init(baseline: TextDocumentValue, current: String, format: TextDocumentFormat, language: TextSyntaxLanguage,
+         currentEditor: EditorBufferIdentity? = nil) {
+        self.init(left: .init(text: baseline.text, format: baseline.format, language: language),
+            right: .init(text: current, format: format, language: language, editor: currentEditor))
     }
 
     init(documents: TextComparisonDocuments, leftLanguage: TextSyntaxLanguage, rightLanguage: TextSyntaxLanguage) {
-        left = .init(text: documents.left.text, format: documents.left.format, language: leftLanguage)
-        right = .init(text: documents.right.text, format: documents.right.format, language: rightLanguage)
+        self.init(left: .init(text: documents.left.text, format: documents.left.format, language: leftLanguage),
+            right: .init(text: documents.right.text, format: documents.right.format, language: rightLanguage))
     }
     var description: String { "<captured editor comparison>" }
     var debugDescription: String { description }
@@ -58,11 +66,14 @@ struct EditorComparisonChange: Equatable, Sendable {
 }
 
 struct EditorComparisonApplication: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    enum Kind: Equatable, Sendable { case selectedChange, originalOnly, originalConflict }
+
     let editor: EditorBufferIdentity
     let expectedTarget: String
     let targetRange: NSRange
     let source: String
     let sourceRange: NSRange
+    var kind: Kind = .selectedChange
 
     var description: String { "<selected comparison change>" }
     var debugDescription: String { description }
@@ -156,9 +167,16 @@ struct EditorComparisonPlan: Sendable, CustomStringConvertible, CustomDebugStrin
     let currentDetails: [NSRange]
     let whitespace: EditorComparisonWhitespace
     let exactTextMatches: Bool
+    let draftChanges: EditorDraftChanges?
+    let openedVersion: TextDocumentValue?
     /// A truthful broad changed region when a fine-grained diff would cost too
     /// much. Equal prefix/suffix lines still remain outside that region.
     let grouped: Bool
+
+    func draftChangeOrigin(for change: EditorComparisonChange) -> EditorDraftChanges.Origin? {
+        guard !grouped, whitespace == .exact else { return nil }
+        return draftChanges?.origin(for: change)
+    }
 
     func application(of index: Int, to side: Side) -> EditorComparisonApplication? {
         guard !grouped, whitespace == .exact, changes.indices.contains(index) else { return nil }
@@ -169,6 +187,55 @@ struct EditorComparisonPlan: Sendable, CustomStringConvertible, CustomDebugStrin
         let donor = side == .before ? (current.text, change.currentRange) : (before.text, change.beforeRange)
         guard target.2.length > 0 || donor.1.length > 0 else { return nil }
         return .init(editor: identity, expectedTarget: target.1, targetRange: target.2, source: donor.0, sourceRange: donor.1)
+    }
+
+    private var applicableOriginalRegions: [EditorDraftChanges.Region] {
+        guard !grouped, whitespace == .exact, sourceEditors.before == nil, sourceEditors.current != nil,
+              case .regions(let regions) = draftChanges else { return [] }
+        return regions
+    }
+
+    var originalChangesForDraft: (count: Int, conflicts: Int)? {
+        let regions = applicableOriginalRegions
+        let count = regions.filter { $0.origin == .originalOnly }.count
+        return count > 0 ? (count, regions.filter { $0.origin == .bothChanged }.count) : nil
+    }
+
+    func conflictRegion(at index: Int) -> EditorDraftChanges.Region? {
+        guard !grouped, whitespace == .exact, openedVersion != nil, sourceEditors.before == nil, sourceEditors.current != nil,
+              changes.indices.contains(index), let region = draftChanges?.region(for: changes[index]),
+              region.origin == .bothChanged else { return nil }
+        return region
+    }
+
+    func useOriginalInConflict(at index: Int) -> EditorComparisonApplication? {
+        guard let region = conflictRegion(at: index), let editor = sourceEditors.current,
+              Range(region.draft, in: current.text) != nil, Range(region.original, in: before.text) != nil,
+              region.draft.length > 0 || region.original.length > 0 else { return nil }
+        return .init(editor: editor, expectedTarget: current.text, targetRange: region.draft,
+            source: before.text, sourceRange: region.original, kind: .originalConflict)
+    }
+
+    func applicationOfOriginalOnlyChanges(cancelled: @Sendable () -> Bool) -> EditorComparisonApplication? {
+        let edits = applicableOriginalRegions.filter { $0.origin == .originalOnly }
+        guard let editor = sourceEditors.current, let first = edits.first, let last = edits.last else { return nil }
+        let start = first.draft.location, end = NSMaxRange(last.draft)
+        guard end >= start else { return nil }
+        let target = NSRange(location: start, length: end - start)
+        guard Range(target, in: current.text) != nil else { return nil }
+        var cursor = start
+        var replacement = ""
+        for region in edits {
+            guard !cancelled(), cursor <= region.draft.location,
+                  let gap = Range(NSRange(location: cursor, length: region.draft.location - cursor), in: current.text),
+                  let donor = Range(region.original, in: before.text) else { return nil }
+            replacement.append(contentsOf: current.text[gap])
+            replacement.append(contentsOf: before.text[donor])
+            cursor = NSMaxRange(region.draft)
+        }
+        guard cursor == NSMaxRange(target), !cancelled() else { return nil }
+        return .init(editor: editor, expectedTarget: current.text, targetRange: target, source: replacement,
+            sourceRange: .init(location: 0, length: replacement.utf16.count), kind: .originalOnly)
     }
 
     /// Finds a matching unchanged logical line without walking preceding hunks
@@ -222,10 +289,15 @@ enum EditorTextComparison {
         let beforeIndex = EditorLineIndex(before.text), currentIndex = EditorLineIndex(current.text)
         let beforeSyntax = TextSyntax.color(before, language: capture.left.language, cancelled: cancelled)
         let currentSyntax = TextSyntax.color(current, language: capture.right.language, cancelled: cancelled)
+        let draftChanges = try capture.openedOriginal.map { opened in
+            try EditorDraftChanges.prepare(opened: opened, original: before, draft: current,
+                originalIndex: beforeIndex, draftIndex: currentIndex, cancelled: cancelled)
+        }
+        let openedVersion = if case .regions = draftChanges { capture.openedOriginal } else { nil as TextDocumentValue? }
         return try compare(before: before, current: current, snapshot: .init(before, current),
             beforeIndex: beforeIndex, currentIndex: currentIndex,
             beforeSyntax: beforeSyntax, currentSyntax: currentSyntax, sourceEditors: (capture.left.editor, capture.right.editor),
-            whitespace: whitespace, cancelled: cancelled)
+            whitespace: whitespace, draftChanges: draftChanges, openedVersion: openedVersion, cancelled: cancelled)
     }
 
     static func realign(_ plan: EditorComparisonPlan, whitespace: EditorComparisonWhitespace,
@@ -233,7 +305,7 @@ enum EditorTextComparison {
         try compare(before: plan.before, current: plan.current, snapshot: plan.snapshot,
             beforeIndex: plan.beforeIndex, currentIndex: plan.currentIndex,
             beforeSyntax: plan.beforeSyntax, currentSyntax: plan.currentSyntax, sourceEditors: plan.sourceEditors,
-            whitespace: whitespace, cancelled: cancelled)
+            whitespace: whitespace, draftChanges: plan.draftChanges, openedVersion: plan.openedVersion, cancelled: cancelled)
     }
 
     static func unsavedLines(from baseline: EditorSavedTextBaseline, to current: String, index: EditorLineIndex,
@@ -298,7 +370,8 @@ enum EditorTextComparison {
                                 beforeIndex: EditorLineIndex, currentIndex: EditorLineIndex,
                                 beforeSyntax: TextSyntaxResult, currentSyntax: TextSyntaxResult,
                                 sourceEditors: EditorComparisonPlan.SourceEditors,
-                                whitespace: EditorComparisonWhitespace, cancelled: @Sendable () -> Bool) throws -> EditorComparisonPlan {
+                                whitespace: EditorComparisonWhitespace, draftChanges: EditorDraftChanges?, openedVersion: TextDocumentValue?,
+                                cancelled: @Sendable () -> Bool) throws -> EditorComparisonPlan {
         try check(cancelled)
         let exactTextMatches = before.text.utf8.elementsEqual(current.text.utf8)
 
@@ -311,7 +384,7 @@ enum EditorTextComparison {
             .init(before: before, current: current, snapshot: snapshot, beforeIndex: beforeIndex, currentIndex: currentIndex,
                 beforeSyntax: beforeSyntax, currentSyntax: currentSyntax, sourceEditors: sourceEditors, changes: changes,
                 beforeDetails: details.before, currentDetails: details.current, whitespace: whitespace,
-                exactTextMatches: exactTextMatches, grouped: grouped)
+                exactTextMatches: exactTextMatches, draftChanges: draftChanges, openedVersion: openedVersion, grouped: grouped)
         }
         if exactTextMatches { return result([]) }
         let alignment = try alignLines(before.text, beforeIndex, current.text, currentIndex,
@@ -411,21 +484,71 @@ enum EditorTextComparison {
 
     private typealias AlignedSpan = TextAlignment.Span
 
+    /// A line added or removed beside an edit makes the hunk uneven. Only
+    /// pair lines with a unique, ordered match on both sides of that hunk.
+    private static func relatedReplacementPairs(_ left: [NSRange], _ right: [NSRange],
+                                                before: NSString, current: NSString, remaining: inout Int,
+                                                cancelled: @Sendable () -> Bool) throws -> [(NSRange, NSRange)] {
+        guard remaining > 0 else { return [] }
+        func signatures(_ ranges: [NSRange], in text: NSString) -> [[UInt8]] {
+            ranges.map { range in
+                guard range.length >= 6, range.length <= 1_024 else { return [] }
+                return Array(text.substring(with: range).trimmingCharacters(in: .whitespaces).utf8)
+            }
+        }
+        let a = signatures(left, in: before), b = signatures(right, in: current)
+        var leftMatches = [[Int]](repeating: [], count: a.count), rightMatches = [[Int]](repeating: [], count: b.count)
+        for i in a.indices {
+            try check(cancelled)
+            for j in b.indices {
+                let shorter = min(a[i].count, b[j].count), longer = max(a[i].count, b[j].count)
+                guard shorter >= 6, shorter * 5 >= longer * 3 else { continue }
+                guard shorter <= remaining else { remaining = 0; return [] }
+                remaining -= shorter
+                let l = a[i], r = b[j]
+                var prefix = 0, suffix = 0
+                while prefix < shorter, l[prefix] == r[prefix] { prefix += 1 }
+                while suffix < shorter - prefix, l[l.count - suffix - 1] == r[r.count - suffix - 1] { suffix += 1 }
+                let matching = prefix + suffix
+                if matching >= 6 && matching * 5 >= longer * 3 {
+                    leftMatches[i].append(j); rightMatches[j].append(i)
+                }
+            }
+        }
+        var pairs: [(NSRange, NSRange)] = [], previous = -1
+        for i in a.indices {
+            guard leftMatches[i].count == 1, let j = leftMatches[i].first, rightMatches[j].count == 1 else { continue }
+            guard j > previous else { return [] }
+            pairs.append((left[i], right[j])); previous = j
+        }
+        return pairs
+    }
+
     private static func inlineDetails(_ spans: [AlignedSpan], left: NSString, right: NSString,
                                       leftIndex: EditorLineIndex, rightIndex: EditorLineIndex,
                                       whitespace: EditorComparisonWhitespace,
                                       cancelled: @Sendable () -> Bool) throws -> (before: [NSRange], current: [NSRange]) {
         var before: [NSRange] = [], current: [NSRange] = []
-        var remainingUnits = 32_768, remainingCells = 262_144
+        var remainingUnits = 32_768, remainingCells = 262_144, remainingMatchWork = 65_536
         func body(_ line: Int, _ text: NSString, _ index: EditorLineIndex) -> NSRange {
             let start = index.starts[line]
             let end = line + 1 < index.starts.count ? index.starts[line + 1] - 1 : text.length
             return .init(location: start, length: end - start)
         }
-        for span in spans where span.left.count == span.right.count {
-            for (first, second) in zip(span.left, span.right) {
+        for span in spans {
+            let pairs: AnySequence<(NSRange, NSRange)>
+            if span.left.count == span.right.count {
+                pairs = AnySequence(zip(span.left, span.right).lazy.map {
+                    (body($0.0, left, leftIndex), body($0.1, right, rightIndex))
+                })
+            } else {
+                guard !span.left.isEmpty, !span.right.isEmpty, span.left.count <= 8, span.right.count <= 8 else { continue }
+                pairs = try AnySequence(relatedReplacementPairs(span.left.map { body($0, left, leftIndex) },
+                    span.right.map { body($0, right, rightIndex) }, before: left, current: right,
+                    remaining: &remainingMatchWork, cancelled: cancelled))
+            }
+            for (a, b) in pairs {
                 try check(cancelled)
-                let a = body(first, left, leftIndex), b = body(second, right, rightIndex)
                 guard a.length <= 1_024, b.length <= 1_024, a.length + b.length > 0 else { continue }
                 guard a.length + b.length <= remainingUnits, remainingCells > 0 else { return (before, current) }
                 remainingUnits -= a.length + b.length

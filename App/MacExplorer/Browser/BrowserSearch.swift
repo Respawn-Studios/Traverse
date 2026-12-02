@@ -1,7 +1,8 @@
 import AppKit
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
 import Search
 import FileMemory
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// One ephemeral search generation per pane. File commands continue through the
 /// browser's existing observed boundary; result rows grant no mutation authority.
@@ -9,7 +10,7 @@ import FileMemory
 final class BrowserSearchController: NSObject {
     weak var browser: BrowserViewController?
     let view: NSView
-    let queryField = NSSearchField()
+    let queryField = BrowserToolbarSearchField()
     let scopePopup = NSPopUpButton()
     let externalToggle = NSButton(checkboxWithTitle: "Include external drives in This Mac", target: nil, action: nil)
     let kindPopup = NSPopUpButton()
@@ -57,6 +58,9 @@ final class BrowserSearchController: NSObject {
     private var effectiveFilters = ""
     private var notice: String?
     private var presentedLocation: BrowserLocation?
+    private var cloudFolderScope: SearchScope?
+    private var chosenCloudSearchFolder: CloudFolderObservation?
+    private var submittedFilenameRequest: SearchRequest?
     private let filtersPopover = NSPopover()
     private let filterFeedback = label("", size: 11, color: .secondaryLabelColor)
     private var filtersContent: NSStackView?
@@ -67,11 +71,12 @@ final class BrowserSearchController: NSObject {
         guard let root = browser?.location.directoryURL else { return false }
         return (try? SearchScope(root: root)) != nil
     }
+    var showsChosenCloudResults: Bool { isShowingResults && chosenCloudSearchFolder != nil }
     #if DEBUG
     /// Controlled native verification can execute an index query only within its
     /// explicitly owned fixture. Ordinary production UI never sets this property.
     var indexedFixtureScope: SearchScope?
-    var resultOpenHandler: ((FileEntry) -> Void)?
+    var resultOpenHandler: ((FileEntry, SearchOpenObservation, FileAccessLifetimes) -> Void)?
     var beforeResultOpenValidation: (() async -> Void)?
     var localForVerification: LocalMetadataSearch?
     var capturedButtonActionForVerification: (() -> Void)? { searchButtonAction }
@@ -198,13 +203,21 @@ final class BrowserSearchController: NSObject {
             guard !browser.isOfflineCurrentFolder else {
                 presentError("This drive is not available", detail: "Mount it in Drives, choose another folder, or use This Mac to search the existing filename index."); return
             }
-            guard let root = browser.location.directoryURL, let scope = try? SearchScope(root: root, showHidden: browser.settings.showsHiddenFiles) else {
+            guard let root = browser.location.directoryURL, let scope = try? SearchScope(root: root,
+                showHidden: browser.settings.showsHiddenFiles, includesKnownCloudMetadata: true) else {
                 presentError("Choose a folder first", detail: "Open a folder, or select This Mac to query the existing filename index."); return
             }
             folderScope = scope
         } else { folderScope = nil }
         if !isShowingResults { browser.saveViewState() }
         invalidateSession()
+        cloudFolderScope = folderScope.flatMap { $0.includesKnownCloudMetadata ? $0 : nil }
+        let chosenFolder: CloudFolderObservation? = if let folderScope,
+            let chosen = browser.cloudAvailabilityFolder, chosen.tab == browser.activeID,
+            chosen.url.path.utf8.elementsEqual(folderScope.root.path.utf8) { chosen.observation }
+            else { nil }
+        chosenCloudSearchFolder = chosenFolder
+        submittedFilenameRequest = filenameRequest
         ApplicationDiagnostics.shared.event(.search, .reading, trace: revision)
         isShowingResults = true
         resultViewState = NavigationState()
@@ -214,7 +227,12 @@ final class BrowserSearchController: NSObject {
         ranFiles = sources != .saved
         fileQueryUnavailable = ranFiles && filenameRequest == nil
         effectiveQuery = text
-        effectiveScope = folderScope == nil ? (externalToggle.state == .on ? "This Mac + external drives · Spotlight" : "This Mac · Spotlight") : "This Folder + subfolders"
+        if folderScope == nil {
+            effectiveScope = externalToggle.state == .on ? "This Mac + external drives · Spotlight" : "This Mac · Spotlight"
+        } else {
+            effectiveScope = cloudFolderScope == nil && chosenFolder == nil
+                ? "This Folder + subfolders" : "Cloud folder + available subfolders"
+        }
         effectiveFilters = filterDescription(request)
         browser.cancelDirectoryObservation()
         browser.listingTask?.cancel()
@@ -270,7 +288,8 @@ final class BrowserSearchController: NSObject {
                 #else
                 let local = self.local
                 #endif
-                session = local.start(request: request, scope: folderScope, retaining: lease)
+                session = local.start(request: request, scope: folderScope, retaining: lease,
+                                      matchingCloudFolder: chosenFolder?.metadataSearchFolder)
             }
             else {
                 #if DEBUG
@@ -378,8 +397,148 @@ final class BrowserSearchController: NSObject {
         isValidatingResultOpen = false
     }
 
+    /// The Preview reader has already checked this file. Keep the search's
+    /// original scope and filters when refreshing its displayed observation.
+    func acceptAvailableCloudResult(_ entry: FileEntry, replacing expected: FileEntry) -> Bool {
+        guard isShowingResults, let browser, browser.isActiveCommandPane,
+              cloudFolderScope?.permits(entry.url) == true, let request = submittedFilenameRequest,
+              savedNames.filenameEntries[entry.url] == expected, savedNames.matches[entry.url] == nil else { return false }
+        guard request.matches(entry) else {
+            notice = "A checked file changed. Run Search again to update the filtered results."
+            browser.refreshStatus()
+            return false
+        }
+        savedNames.rememberFilename([entry])
+        return true
+    }
+
     func openSelection(_ entry: FileEntry, intent: BrowserLocalFileOpenIntent = .ordinary) {
         guard isShowingResults, let browser, browser.orderedSelectedURLs == [entry.url],
+              !browser.isBrowserSuspended, browser.isActiveCommandPane else { return }
+        if let chosen = chosenCloudSearchFolder {
+            guard intent == .ordinary else { return }
+            openInChosenCloudFolder([entry], from: browser, in: chosen, enteringDirectory: entry.kind == .directory)
+            return
+        }
+        if cloudFolderScope?.permits(entry.url) == true, entry.isDataless, entry.kind == .file, intent == .ordinary {
+            openContextWillChange()
+            browser.showDownloadOptions(nil)
+            return
+        }
+        observeResultSelection([entry]) { browser, observations, access in
+            if entry.kind == .directory { browser.navigate(to: .directory(entry.url)) }
+            else { browser.openVerifiedLocalFile(entry, intent: intent, matching: observations.first?.textSelection, retaining: access) }
+        }
+    }
+
+    func editSelection(_ entries: [FileEntry]) {
+        guard !showsChosenCloudResults, (1...4).contains(entries.count),
+              entries.allSatisfy({ $0.kind == .file && !$0.isDataless }) else { return }
+        observeResultSelection(entries) { [weak self] browser, observations, access in
+            let selections = observations.compactMap(\.textSelection)
+            guard selections.count == entries.count else {
+                self?.notice = SearchOpenValidation.unsupported.userMessage
+                browser.refreshStatus()
+                return
+            }
+            ApplicationLocalTextEditors.shared.openCheckedSelection(selections, from: browser, retaining: access) { [weak self, weak browser] message in
+                self?.notice = message
+                browser?.refreshStatus()
+            }
+        }
+    }
+
+    var canOpenChosenContainingFolder: Bool {
+        guard let browser else { return false }
+        return checkedContainingRows(in: browser) != nil
+    }
+
+    func openChosenContainingFolder() {
+        guard let browser, let folder = chosenCloudSearchFolder, let entries = checkedContainingRows(in: browser) else { return }
+        openInChosenCloudFolder(entries, from: browser, in: folder, enteringDirectory: false)
+    }
+
+    private func checkedContainingRows(in browser: BrowserViewController) -> [FileEntry]? {
+        let count = browser.selectedItemCount
+        guard showsChosenCloudResults, !browser.isLoading, !isValidatingResultOpen,
+              (1...CloudFolderObservation.maximumSearchRevealItems).contains(count) else { return nil }
+        let urls = browser.orderedSelectedURLs(upTo: count)
+        guard urls.count == count, LocalPaneFileSelection.commonParent(of: urls) != nil else { return nil }
+        let entries = urls.compactMap { url -> FileEntry? in
+            guard let row = browser.rowsByURL[url], browser.displayedEntries.indices.contains(row) else { return nil }
+            let entry = browser.displayedEntries[row]
+            return checkedChosenCloudResult(entry) == nil ? nil : entry
+        }
+        return entries.count == urls.count ? entries : nil
+    }
+
+    private func openInChosenCloudFolder(_ entries: [FileEntry], from browser: BrowserViewController,
+                                         in folder: CloudFolderObservation, enteringDirectory: Bool) {
+        openContextWillChange()
+        let found = entries.compactMap(checkedChosenCloudResult)
+        guard found.count == entries.count, !found.isEmpty else {
+            notice = "Choose a checked file or folder from the filename results."
+            browser.refreshStatus()
+            return
+        }
+        let token = openRevision, query = revision, tab = browser.activeID, visit = browser.sessionID
+        let presentation = browser.filePresentationID
+        let urls = entries.map(\.url)
+        let existingWriteFolder = browser.chosenICloudTextFolder
+        isValidatingResultOpen = true
+        openTask = Task { [weak self, weak browser] in
+            guard let self, let browser else { return }
+            defer {
+                if self.openRevision == token {
+                    self.isValidatingResultOpen = false
+                    self.openTask = nil
+                    browser.refreshStatus()
+                }
+            }
+            @MainActor func isCurrent() -> Bool {
+                guard !Task.isCancelled, self.openRevision == token, self.revision == query, self.isShowingResults,
+                      self.chosenCloudSearchFolder == folder, browser.cloudAvailabilityFolder?.observation == folder,
+                      browser.filePresentationID == presentation, browser.activeID == tab, browser.sessionID == visit,
+                      browser.selectedItemCount == urls.count, browser.orderedSelectedURLs(upTo: urls.count) == urls,
+                      browser.isActiveCommandPane, !browser.isBrowserSuspended, browser.hasFileCommandFocus else { return false }
+                return zip(entries, found).allSatisfy { entry, match in
+                    guard let row = browser.rowsByURL[entry.url], browser.displayedEntries.indices.contains(row) else { return false }
+                    return browser.displayedEntries[row] == entry && self.savedNames.filenameEntries[match.url] == match
+                }
+            }
+            let access = await browser.accessLifetime(for: [folder.rootURL] + urls)
+            do {
+                guard isCurrent() else { return }
+                let destination = try await browser.fileSystem.observeChosenCloudSearchDestination(for: found,
+                    in: folder, enteringDirectory: enteringDirectory, retaining: access)
+                guard isCurrent() else { return }
+                let writeFolder = destination.url == folder.url && browser.chosenICloudTextFolder?.id == existingWriteFolder?.id
+                    ? existingWriteFolder : nil
+                browser.navigate(to: .directory(destination.url), fromCloudChooser: true, continuingCloudVisit: true,
+                    cloudFolderObservation: destination, iCloudTextFolder: writeFolder,
+                    revealingCloudSearchItems: enteringDirectory ? [] : found)
+            } catch {
+                if isCurrent() {
+                    self.notice = "The file or folder changed. Run Search again, or choose the cloud folder again."
+                    browser.refreshStatus()
+                }
+            }
+        }
+        browser.refreshStatus()
+    }
+
+    private func checkedChosenCloudResult(_ entry: FileEntry) -> FileEntry? {
+        guard let found = savedNames.filenameEntries[entry.url],
+              found.hasListedFileIdentity || found.hasListedDirectoryIdentity,
+              found == entry || found.identifiesSameListedFile(as: entry) else { return nil }
+        return found
+    }
+
+    private func observeResultSelection(_ entries: [FileEntry],
+                                        perform: @escaping @MainActor @Sendable (BrowserViewController, [SearchOpenObservation],
+                                                                                 FileAccessLifetimes) -> Void) {
+        let urls = entries.map(\.url)
+        guard isShowingResults, let browser, browser.orderedSelectedURLs == urls,
               !browser.isBrowserSuspended, browser.isActiveCommandPane else { return }
         openContextWillChange()
         let token = openRevision
@@ -391,41 +550,56 @@ final class BrowserSearchController: NSObject {
         isValidatingResultOpen = true
         openTask = Task { [weak self, weak browser] in
             guard let self, let browser else { return }
-            let lifetime = await browser.accessLifetime(for: [entry.url])
+            let lifetime = await browser.accessLifetime(for: urls)
             defer {
                 withExtendedLifetime(lifetime) {}
                 if self.openRevision == token { self.isValidatingResultOpen = false; self.openTask = nil }
             }
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && self.openRevision == token && self.revision == queryToken
+                    && self.isShowingResults && !browser.isBrowserSuspended && browser.paneID == pane
+                    && browser.activeID == tab && browser.sessionID == visit && browser.filePresentationID == presentation
+                    && browser.orderedSelectedURLs == urls && browser.isActiveCommandPane && browser.hasFileCommandFocus
+            }
+            let deliver: @MainActor @Sendable ([SearchOpenObservation]) -> Void = { checked in
+                guard isCurrent() else { return }
+                #if DEBUG
+                if let handler = self.resultOpenHandler {
+                    for (entry, observation) in zip(entries, checked) { handler(entry, observation, lifetime) }
+                    return
+                }
+                #endif
+                perform(browser, checked, lifetime)
+            }
             #if DEBUG
             if let hook = self.beforeResultOpenValidation { await hook() }
             #endif
-            guard !Task.isCancelled else { return }
-            let rememberedID = self.savedNames.matches[entry.url]?.id
-            let work: @Sendable (URL) async throws -> Void = { url in
-                guard url == entry.url else { throw RememberedReferenceFailure.changed }
-                let result = await self.openReader.validate(entry)
-                await MainActor.run {
-                    guard !Task.isCancelled, self.openRevision == token, self.revision == queryToken,
-                          self.isShowingResults, !browser.isBrowserSuspended, browser.paneID == pane,
-                          browser.activeID == tab, browser.sessionID == visit, browser.filePresentationID == presentation,
-                          browser.orderedSelectedURLs == [entry.url], browser.isActiveCommandPane,
-                          browser.hasFileCommandFocus else { return }
-                    guard result == .ready else {
-                        if result != .cancelled { self.notice = result.userMessage; browser.refreshStatus() }
+            var observations: [SearchOpenObservation] = []
+            do {
+                for (index, entry) in entries.enumerated() {
+                    guard isCurrent() else { return }
+                    let last = index + 1 == entries.count
+                    let isCloudResult = self.cloudFolderScope?.permits(entry.url) == true
+                    let checked: @Sendable (URL) async throws -> SearchOpenObservation = { [openReader = self.openReader, observations] url in
+                        guard url == entry.url else { throw RememberedReferenceFailure.changed }
+                        let result = await openReader.observe(entry, inKnownCloudFolder: isCloudResult)
+                        // Ordinary Open can hand a URL to macOS synchronously.
+                        // Keep that result's remembered access through delivery.
+                        if last && result.validation == .ready { await deliver(observations + [result]) }
+                        return result
+                    }
+                    let observed: SearchOpenObservation = if let id = self.savedNames.matches[entry.url]?.id {
+                        try await browser.privateNames.use(id, perform: checked)
+                    } else { try await checked(entry.url) }
+                    guard isCurrent() else { return }
+                    guard observed.validation == .ready else {
+                        if observed.validation != .cancelled { self.notice = observed.validation.userMessage; browser.refreshStatus() }
                         return
                     }
-                    #if DEBUG
-                    if let handler = self.resultOpenHandler { handler(entry); return }
-                    #endif
-                    if entry.kind == .directory { browser.navigate(to: .directory(entry.url)) }
-                    else { browser.openVerifiedLocalFile(entry, intent: intent) }
+                    observations.append(observed)
                 }
-            }
-            do {
-                if let rememberedID { try await browser.privateNames.use(rememberedID, perform: work) }
-                else { try await work(entry.url) }
             } catch {
-                if self.openRevision == token, !Task.isCancelled { self.notice = ApplicationPrivateNames.message(error); browser.refreshStatus() }
+                if isCurrent() { self.notice = ApplicationPrivateNames.message(error); browser.refreshStatus() }
             }
         }
     }
@@ -445,6 +619,9 @@ final class BrowserSearchController: NSObject {
             case .completed:
                 if coverage.indexedCoverageUnverified { detail = "Index finished; coverage unverified" }
                 else if coverage.isComplete { detail = "Search complete" }
+                else if (cloudFolderScope != nil || chosenCloudSearchFolder != nil) && (coverage.boundaryCounts[.cloudItem] ?? 0) > 0 {
+                    detail = "Finished with cloud locations left unchecked"
+                }
                 else {
                     let problems: [SearchBoundary] = [.denied, .unavailable, .metadataUnavailable, .depthLimit, .changedDuringSearch]
                     detail = problems.contains { (coverage.boundaryCounts[$0] ?? 0) > 0 }
@@ -467,6 +644,7 @@ final class BrowserSearchController: NSObject {
             value.boundaryCounts.map { reason, count in "\(count) \(Self.boundaryName(reason))" }.sorted().joined(separator: ", ")
         } ?? ""
         browser.status.toolTip = "Search: \(effectiveQuery)\n\(effectiveFilters)\n\(laneDetail)" + (boundaries.isEmpty ? "" : "\n" + boundaries)
+        renderChosenCloudStatusContextIfNeeded()
         browser.overlayActions.isHidden = true
         browser.overlay.isHidden = !browser.displayedEntries.isEmpty
         if browser.displayedEntries.isEmpty {
@@ -474,6 +652,34 @@ final class BrowserSearchController: NSObject {
             let explanation = ranFiles ? detail : savedNames.status
             browser.overlayDetail.stringValue = explanation + ". Close search to return to the folder."
         }
+        return true
+    }
+
+    @discardableResult func renderChosenCloudStatusContextIfNeeded() -> Bool {
+        guard showsChosenCloudResults, let browser else { return false }
+        if browser.selectedItemCount > 1, let entries = checkedContainingRows(in: browser) {
+            let action = browser.currentStatusAction(title: "Show in Folder", description: "Open Containing Folder") { [weak self] current in
+                guard let self, self.checkedContainingRows(in: current) == entries else { return }
+                current.focusBrowserContent()
+                self.openChosenContainingFolder()
+            }
+            browser.showStatusContext("\(entries.count.formatted()) selected results", action: action)
+            return true
+        }
+        guard !browser.isLoading, browser.selectedItemCount == 1, let url = browser.orderedSelectedURLs.first,
+              let row = browser.rowsByURL[url], browser.displayedEntries.indices.contains(row),
+              let selected = checkedChosenCloudResult(browser.displayedEntries[row]) else {
+            browser.showStatusContext("")
+            return true
+        }
+        let title = selected.kind == .directory ? "Open Folder" : "Show in Folder"
+        let action = browser.currentStatusAction(title: title, description: title) { [weak self] current in
+            guard let self, let row = current.rowsByURL[selected.url], current.displayedEntries.indices.contains(row),
+                  self.checkedChosenCloudResult(current.displayedEntries[row]) == selected else { return }
+            current.focusBrowserContent()
+            self.openSelection(current.displayedEntries[row])
+        }
+        browser.showStatusContext(selected.name, action: isValidatingResultOpen ? nil : action)
         return true
     }
 
@@ -485,7 +691,7 @@ final class BrowserSearchController: NSObject {
         case .package: "packages not scanned"
         case .nestedVolume: "nested volumes excluded"
         case .cloudItem: "cloud/provider locations not scanned"
-        case .credentialLocation: "credential locations excluded"
+        case .credentialLocation: "protected locations excluded"
         case .denied: "access denied"
         case .unavailable: "unavailable locations"
         case .metadataUnavailable: "unread metadata"
@@ -497,6 +703,9 @@ final class BrowserSearchController: NSObject {
     private func invalidateSession() {
         openContextWillChange()
         revision = UUID()
+        cloudFolderScope = nil
+        chosenCloudSearchFolder = nil
+        submittedFilenameRequest = nil
         session?.cancel()
         session = nil
         task?.cancel()
@@ -617,7 +826,7 @@ final class BrowserSearchController: NSObject {
         case nil: field = extensionField; message = "Use one extension without a dot, such as pdf."
         }
         ApplicationDiagnostics.shared.event(.search, .blocked)
-        filterFeedback.stringValue = message; filterFeedback.textColor = .systemRed
+        filterFeedback.stringValue = message; filterFeedback.textColor = InterfaceStatusTone.error.nativeTextColor
         filterFeedback.setAccessibilityLabel("Search filter error")
         showFilters(nil)
         field.selectText(nil)

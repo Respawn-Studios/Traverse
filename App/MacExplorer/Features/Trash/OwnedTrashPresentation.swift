@@ -7,6 +7,7 @@ struct OwnedTrashItemPresentation: Identifiable {
     let isDirectory: Bool
     let recordedByteCount: UInt64?
     let stateTitle: String
+    let isRetained: Bool
 }
 
 struct OwnedTrashGroupPresentation: Identifiable {
@@ -14,9 +15,14 @@ struct OwnedTrashGroupPresentation: Identifiable {
     let createdAt: Date
     let entries: [OwnedTrashItemPresentation]
     let canRestore: Bool
+    let canRestoreSelected: Bool
+    let canCheckRestore: Bool
     let canDelete: Bool
     let needsReview: Bool
     let explanation: String
+    var canOpenOriginalFolder = false
+
+    var retainedCount: Int { entries.count(where: \.isRetained) }
 
     var title: String {
         if entries.count == 1 { return entries[0].originalURL.lastPathComponent }

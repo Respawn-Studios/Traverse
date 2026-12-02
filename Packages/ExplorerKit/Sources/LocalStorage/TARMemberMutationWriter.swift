@@ -9,6 +9,7 @@ internal final class PreparedTARMemberMutation: TARCreationSourceWitness, Native
     let preview: ArchiveProductionPreview
     let hasMarkedSource: Bool
     let authoredArchiveFormat: AuthoredArchiveFormat
+    let xzCreationSource: TARXZCreationSource
     private struct State: Sendable { let source: TARMutationSource; let layout: TARMutationLayout }
     private let stateLock = NSLock()
     private var state: State?
@@ -24,25 +25,28 @@ internal final class PreparedTARMemberMutation: TARCreationSourceWitness, Native
     }
     init(_ mutation: TARMemberMutation, compression: TARCompression? = nil,
         additionCollisions: ZIPMemberAdditionCollisionPolicy = .keepBoth, check: @Sendable () throws -> Void,
-        hooks: ZIPCreationHooks = .init(), updatesOriginal: Bool = false) throws {
+        hooks: ZIPCreationHooks = .init(), updatesOriginal: Bool = false, chosenCloudRoots: [URL] = []) throws {
         let began = ProcessInfo.processInfo.systemUptime
         @Sendable func checkpoint() throws {
             try check()
             guard ProcessInfo.processInfo.systemUptime - began < 30 else { throw TARMemberEditFailure.limitReached }
         }
         try checkpoint(); let binding = mutation.binding
+        let authoredFormat = binding.authoredFormat
+        try mutation.validateXZAdditionDestination(collisions: additionCollisions, updatesOriginal: updatesOriginal)
         let source = try TARMutationSource(binding, check: checkpoint)
         let encoding: TAROutputStream.Encoding
         if let compression {
-            guard compression.authoredFormat == binding.authoredFormat else { throw TARMemberEditFailure.unsupportedArchive }
+            guard compression.authoredFormat == authoredFormat else { throw TARMemberEditFailure.unsupportedArchive }
             encoding = compression.encoding
-        } else if let block = source.bzip2BlockSize { encoding = .bzip2(block) }
+        } else if authoredFormat == .strictPortableTARXZ { encoding = .xz }
+        else if let block = source.bzip2BlockSize { encoding = .bzip2(block) }
         else { encoding = binding.compressed == nil ? .plain : .gzip(6) }
         let security = source.security
         let parsed = try source.parse(check: checkpoint)
         guard parsed.witness == binding.witness else { throw FileOperationFailure.sourceChanged }
         let layout = try TARMutationLayout(mutation, source: source, parsed: parsed,
-            additionCollisions: additionCollisions, check: checkpoint)
+            additionCollisions: additionCollisions, chosenCloudRoots: chosenCloudRoots, check: checkpoint)
         let encodedBytes = try layout.encodedBytes(sourceLength: source.length)
         let limit: UInt64 = binding.compressed == nil ? 1 << 30 : TARCompressedDecoder.maximumBytes
         guard encodedBytes <= min(hooks.maximumEncodedBytes, limit) else { throw TARMemberEditFailure.limitReached }
@@ -54,7 +58,8 @@ internal final class PreparedTARMemberMutation: TARCreationSourceWitness, Native
         }
         try source.validate()
         self.state = .init(source: source, layout: layout); self.security = security
-        authoredArchiveFormat = binding.authoredFormat
+        authoredArchiveFormat = authoredFormat
+        xzCreationSource = updatesOriginal ? .other : mutation.xzCreationSource
         hasMarkedSource = security.marked || layout.additions?.hasMarkedSource == true
         self.hooks = hooks; self.updatesOriginal = updatesOriginal; self.encodedBytes = encodedBytes
         self.encoding = encoding

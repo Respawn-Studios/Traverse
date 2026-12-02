@@ -22,7 +22,8 @@ final class PortablePreferencesReader: Sendable {
                         beforeRead?()
                     #endif
                     var store = BrowserSnapshotFile(
-                        directory: file.deletingLastPathComponent(), name: file.lastPathComponent, maximumBytes: 131_072
+                        directory: file.deletingLastPathComponent(), name: file.lastPathComponent,
+                        maximumBytes: CopyPreviewPreferencePersistence.maximumEncodedBytes
                     )
                     store.requiresPrivateDurability = true
                     let data = try store.read()

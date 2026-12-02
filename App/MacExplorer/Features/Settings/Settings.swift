@@ -68,8 +68,8 @@ enum BrowserNewTabDestination: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .computer: .computer
         case .home: home.map(BrowserLocation.directory) ?? .computer
-        // New remote tabs need their own explicit connection, never a copied
-        // session or credentials inherited from the foreground tab.
+        // Supported cloud tabs open an independently checked listing in the
+        // browser action. Generic location-only navigation is local.
         case .currentFolder: current.isRemote ? .computer : current
         }
     }
@@ -79,23 +79,37 @@ enum BrowserNewTabDestination: String, CaseIterable, Codable, Identifiable {
 final class BrowserSettings: ObservableObject {
     nonisolated static let preferencesVersion = 22
     @Published private(set) var editorPreferences = EditorPreferences() { didSet { save() } }
-    func updateEditorPreferences(_ value: EditorPreferences) {
-        guard value.isValid else { return }
+    @discardableResult
+    func updateEditorPreferences(_ value: EditorPreferences) -> Bool {
+        guard value.isValid else { return false }
+        if value.openingRules != editorPreferences.openingRules {
+            var proposed = Saved(self)
+            proposed.editorPreferences = value
+            guard let snapshot = try? JSONEncoder().encode(proposed),
+                  (try? CopyPreviewPreferencePersistence.preparedData(snapshot,
+                    receipt: groupedCopyPreview ? copyPreviewReceipt : nil, disclosed: copyPreviewDisclosureAccepted)) != nil else { return false }
+        }
         editorPreferences = value
+        return true
     }
     @Published var interfaceSize = InterfaceSize.standard { didSet { save() } }
-    @Published private(set) var previousFolderApplication: URL?
+    // Preserve the old settings field for profiles shared with earlier builds.
+    private var previousFolderApplication: URL?
     @Published var newTabDestination = BrowserNewTabDestination.computer { didSet { save() } }
     @Published var opensArchivesInTraverse = true { didSet { save() } }
     @Published var quickCompressionFormat = ArchiveCreationFormat.zip { didSet { save() } }
     @Published var alwaysReviewArchiveCopies = false { didSet { save() } }
     @Published var asksBeforeMovingToTrash = false { didSet { save() } }
+    @Published private(set) var trashIndicator = TrashIndicatorPreferences() { didSet { save() } }
+    func updateTrashIndicator(_ value: TrashIndicatorPreferences) {
+        if value.isValid { trashIndicator = value }
+    }
     @Published var diagnosticHistoryEnabled = true { didSet { save() } }
     @Published var crashCaptureEnabled = true { didSet { save() } }
     @Published var automaticUpdateChecks = true { didSet { save() } }
     @Published var publicAutomaticUpdateChecks = false { didSet { save() } }
     @Published var publicLastUpdateCheck: Date? { didSet { save() } }
-    @Published var supportReminders = SupportReminderPreferences() { didSet { save() } }
+    @Published var updateNotices = UpdateNoticePreferences() { didSet { save() } }
     @Published var updateInvitationSaved = false { didSet { save() } }
     @Published var pendingUpdateBuild: UInt64 = 0 { didSet { save() } }
     @Published var privateNamesSources = PrivateNameSources.files { didSet { save() } }
@@ -152,6 +166,7 @@ final class BrowserSettings: ObservableObject {
     @Published var showsPathBar = false { didSet { save() } }
     @Published var showsTerminalButton = true { didSet { save() } }
     @Published var showsGitControls = true { didSet { save() } }
+    @Published var showsGitIndexCounts = false { didSet { save() } }
     @Published var showsGitFileBadges = false { didSet { save() } }
     @Published var externalComparisonTool = ExternalComparisonTool.automatic { didSet { save() } }
     @Published var showsHiddenFiles = false { didSet { save() } }
@@ -232,11 +247,27 @@ final class BrowserSettings: ObservableObject {
     @Published var operationIndicatorPosition = OperationIndicatorPosition.statusBar { didSet { save() } }
     @Published var showsDockProgress = true { didSet { save() } }
     @Published var reviewsRecoveryAtStartup = true { didSet { save() } }
+    @Published private(set) var operationReviewAcknowledgements: [OperationReviewAcknowledgement] = [] { didSet { save() } }
+
+    func setOperationReviewAcknowledged(_ acknowledgement: OperationReviewAcknowledgement, acknowledged: Bool) {
+        _ = setOperationReviewsAcknowledged([acknowledgement], acknowledged: acknowledged)
+    }
+    func setOperationReviewsAcknowledged(_ acknowledgements: Set<OperationReviewAcknowledgement>, acknowledged: Bool,
+                                         discarding obsolete: Set<OperationReviewAcknowledgement> = []) -> Bool {
+        let ids = Set(acknowledgements.map(\.recordID))
+        var next = operationReviewAcknowledgements.filter { !ids.contains($0.recordID) && !obsolete.contains($0) }
+        if acknowledged { next.append(contentsOf: acknowledgements.sorted { $0.recordID.uuidString < $1.recordID.uuidString }) }
+        guard next.count <= OperationReviewAcknowledgement.limit else { return false }
+        operationReviewAcknowledgements = next
+        return true
+    }
     @Published var transferMetadata = TransferMetadataPreference.strict { didSet { save() } }
     @Published var conflictPreferences = TransferConflictPreferences() { didSet { save() } }
     @Published var showsSidebarEject = false { didSet { save() } }
     @Published var renamesSelectedNameOnClick = true { didSet { save() } }
     @Published var showsDriveStatus = false { didSet { save() } }
+    @Published var showsEmptyNetworkStorage = true { didSet { save() } }
+    @Published var expandsNetworkStorage = true { didSet { save() } }
     @Published var hiddenEjectVolumes: [UUID] = [] { didSet { save() } }
     @Published var hiddenEjectSessions: Set<UUID> = []
     @Published var ejectNewWorkPolicy = EjectNewWorkPolicy.requireCancel { didSet { save() } }
@@ -271,6 +302,7 @@ final class BrowserSettings: ObservableObject {
         var quickCompressionFormat = ArchiveCreationFormat.zip
         var alwaysReviewArchiveCopies = false
         var asksBeforeMovingToTrash = false
+        var trashIndicator = TrashIndicatorPreferences()
         var interfaceSize = InterfaceSize.standard
         var previousFolderApplication: URL?
         var motion = BrowserMotionPreferences()
@@ -300,13 +332,14 @@ final class BrowserSettings: ObservableObject {
         var automaticUpdateChecks = true
         var publicAutomaticUpdateChecks = false
         var publicLastUpdateCheck: Date?
-        var supportReminders = SupportReminderPreferences()
+        var supportReminders = UpdateNoticePreferences()
         var updateInvitationSaved = false
         var pendingUpdateBuild: UInt64 = 0
         var showsCommandRow = true
         var showsPathBar = false
         var showsTerminalButton = true
         var showsGitControls = true
+        var showsGitIndexCounts = false
         var showsGitFileBadges = false
         var externalComparisonTool = ExternalComparisonTool.automatic
         var showsHiddenFiles = false
@@ -328,11 +361,14 @@ final class BrowserSettings: ObservableObject {
         var operationIndicatorPosition = OperationIndicatorPosition.statusBar
         var showsDockProgress = true
         var reviewsRecoveryAtStartup = true
+        var operationReviewAcknowledgements: [OperationReviewAcknowledgement] = []
         var transferMetadata = TransferMetadataPreference.strict
         var conflictPreferences = TransferConflictPreferences()
         var showsSidebarEject = false
         var renamesSelectedNameOnClick = true
         var showsDriveStatus = false
+        var showsEmptyNetworkStorage = true
+        var expandsNetworkStorage = true
         var hiddenEjectVolumes: [UUID] = []
         var ejectNewWorkPolicy = EjectNewWorkPolicy.requireCancel
         var groupedCopyPreview = false
@@ -352,7 +388,7 @@ final class BrowserSettings: ObservableObject {
 
         enum CodingKeys: String, CodingKey {
             case newTabDestination, interfaceSize, previousFolderApplication, editorPreferences
-            case opensArchivesInTraverse, quickCompressionFormat, alwaysReviewArchiveCopies, asksBeforeMovingToTrash
+            case opensArchivesInTraverse, quickCompressionFormat, alwaysReviewArchiveCopies, asksBeforeMovingToTrash, trashIndicator
             case privateNamesSources, privateNamesAddressSuggestions, privateNamesAllowFollowing
             case analysisChartStyle
             case analysisIncludesApplicationDataByDefault, analysisLocationChoices, analysisKeepsResults
@@ -362,7 +398,7 @@ final class BrowserSettings: ObservableObject {
             case driveHealthLiveUpdates, driveHealthPrivateBetaLiveOptIn, driveHealthIntervalSeconds
             case addressPresentation, addressSuggestionLimit, ranksAddressVisits, addressVisitEntryLimit, addressVisitDays
             case version, showsCommandRow, showsPathBar, showsHiddenFiles, keyboardProfile, customBehavior, appearance, navigationStyle
-            case showsTerminalButton, showsGitControls, showsGitFileBadges, externalComparisonTool
+            case showsTerminalButton, showsGitControls, showsGitIndexCounts, showsGitFileBadges, externalComparisonTool
             case diagnosticHistoryEnabled, crashCaptureEnabled
             case automaticUpdateChecks, publicAutomaticUpdateChecks, updateInvitationSaved, pendingUpdateBuild
             case publicLastUpdateCheck
@@ -373,8 +409,9 @@ final class BrowserSettings: ObservableObject {
             case glassNavigation, glassSidebar, glassStatusBar, glassFileContent, restoresSession, autoRefreshFolders
             case initialSetupCompleted
             case startupMode, startupProfileID
-            case operationIndicatorPosition, showsDockProgress, reviewsRecoveryAtStartup
+            case operationIndicatorPosition, showsDockProgress, reviewsRecoveryAtStartup, operationReviewAcknowledgements
             case transferMetadata, conflictPreferences, ejectNewWorkPolicy, groupedCopyPreview, showsSidebarEject, showsDriveStatus, renamesSelectedNameOnClick, hiddenEjectVolumes
+            case showsEmptyNetworkStorage, expandsNetworkStorage
             case copyPreviewActivationReceipt, copyPreviewDisclosureAccepted
             case viewMode, rowDensity, showsFileExtensions, showsFileThumbnails, foldersFirst
             case showsModifiedColumn, showsKindColumn, showsSizeColumn
@@ -393,6 +430,9 @@ final class BrowserSettings: ObservableObject {
             quickCompressionFormat = try values.decodeIfPresent(ArchiveCreationFormat.self, forKey: .quickCompressionFormat) ?? .zip
             alwaysReviewArchiveCopies = try values.decodeIfPresent(Bool.self, forKey: .alwaysReviewArchiveCopies) ?? false
             asksBeforeMovingToTrash = try values.decodeIfPresent(Bool.self, forKey: .asksBeforeMovingToTrash) ?? false
+            if let indicator = try? values.decodeIfPresent(TrashIndicatorPreferences.self, forKey: .trashIndicator), indicator.isValid {
+                trashIndicator = indicator
+            }
             interfaceSize = (try? values.decode(InterfaceSize.self, forKey: .interfaceSize)) ?? .standard
             previousFolderApplication = try values.decodeIfPresent(URL.self, forKey: .previousFolderApplication)
             if let url = previousFolderApplication, !Self.validApplicationURL(url) {
@@ -438,13 +478,14 @@ final class BrowserSettings: ObservableObject {
             automaticUpdateChecks = try values.decodeIfPresent(Bool.self, forKey: .automaticUpdateChecks) ?? true
             publicAutomaticUpdateChecks = try values.decodeIfPresent(Bool.self, forKey: .publicAutomaticUpdateChecks) ?? false
             publicLastUpdateCheck = try values.decodeIfPresent(Date.self, forKey: .publicLastUpdateCheck)
-            supportReminders = try values.decodeIfPresent(SupportReminderPreferences.self, forKey: .supportReminders) ?? .init()
+            supportReminders = try values.decodeIfPresent(UpdateNoticePreferences.self, forKey: .supportReminders) ?? .init()
             updateInvitationSaved = try values.decodeIfPresent(Bool.self, forKey: .updateInvitationSaved) ?? false
             pendingUpdateBuild = try values.decodeIfPresent(UInt64.self, forKey: .pendingUpdateBuild) ?? 0
             showsCommandRow = try values.decodeIfPresent(Bool.self, forKey: .showsCommandRow) ?? true
             showsPathBar = try values.decodeIfPresent(Bool.self, forKey: .showsPathBar) ?? false
             showsTerminalButton = try values.decodeIfPresent(Bool.self, forKey: .showsTerminalButton) ?? true
             showsGitControls = try values.decodeIfPresent(Bool.self, forKey: .showsGitControls) ?? true
+            showsGitIndexCounts = try values.decodeIfPresent(Bool.self, forKey: .showsGitIndexCounts) ?? false
             showsGitFileBadges = try values.decodeIfPresent(Bool.self, forKey: .showsGitFileBadges) ?? false
             externalComparisonTool = try values.decodeIfPresent(ExternalComparisonTool.self, forKey: .externalComparisonTool) ?? .automatic
             showsHiddenFiles = try values.decodeIfPresent(Bool.self, forKey: .showsHiddenFiles) ?? false
@@ -480,11 +521,17 @@ final class BrowserSettings: ObservableObject {
             operationIndicatorPosition = try values.decodeIfPresent(OperationIndicatorPosition.self, forKey: .operationIndicatorPosition) ?? .statusBar
             showsDockProgress = try values.decodeIfPresent(Bool.self, forKey: .showsDockProgress) ?? true
             reviewsRecoveryAtStartup = try values.decodeIfPresent(Bool.self, forKey: .reviewsRecoveryAtStartup) ?? true
+            if let stored = try? values.decode([OperationReviewAcknowledgement].self, forKey: .operationReviewAcknowledgements),
+               stored.count <= OperationReviewAcknowledgement.limit {
+                operationReviewAcknowledgements = stored
+            }
             transferMetadata = try values.decodeIfPresent(TransferMetadataPreference.self, forKey: .transferMetadata) ?? .strict
             conflictPreferences = try values.decodeIfPresent(TransferConflictPreferences.self, forKey: .conflictPreferences) ?? .init()
             showsSidebarEject = try values.decodeIfPresent(Bool.self, forKey: .showsSidebarEject) ?? false
             renamesSelectedNameOnClick = try values.decodeIfPresent(Bool.self, forKey: .renamesSelectedNameOnClick) ?? true
             showsDriveStatus = try values.decodeIfPresent(Bool.self, forKey: .showsDriveStatus) ?? false
+            showsEmptyNetworkStorage = try values.decodeIfPresent(Bool.self, forKey: .showsEmptyNetworkStorage) ?? true
+            expandsNetworkStorage = try values.decodeIfPresent(Bool.self, forKey: .expandsNetworkStorage) ?? true
             hiddenEjectVolumes = try values.decodeIfPresent([UUID].self, forKey: .hiddenEjectVolumes) ?? []
             guard hiddenEjectVolumes.count <= 256, Set(hiddenEjectVolumes).count == hiddenEjectVolumes.count else {
                 throw DecodingError.dataCorruptedError(forKey: .hiddenEjectVolumes, in: values, debugDescription: "Invalid hidden drive preferences")
@@ -542,13 +589,14 @@ final class BrowserSettings: ObservableObject {
             automaticUpdateChecks = settings.automaticUpdateChecks
             publicAutomaticUpdateChecks = settings.publicAutomaticUpdateChecks
             publicLastUpdateCheck = settings.publicLastUpdateCheck
-            supportReminders = settings.supportReminders
+            supportReminders = settings.updateNotices
             updateInvitationSaved = settings.updateInvitationSaved
             pendingUpdateBuild = settings.pendingUpdateBuild
             showsCommandRow = settings.showsCommandRow
             showsPathBar = settings.showsPathBar
             showsTerminalButton = settings.showsTerminalButton
             showsGitControls = settings.showsGitControls
+            showsGitIndexCounts = settings.showsGitIndexCounts
             showsGitFileBadges = settings.showsGitFileBadges
             externalComparisonTool = settings.externalComparisonTool
             showsHiddenFiles = settings.showsHiddenFiles
@@ -569,6 +617,7 @@ final class BrowserSettings: ObservableObject {
             quickCompressionFormat = settings.quickCompressionFormat
             alwaysReviewArchiveCopies = settings.alwaysReviewArchiveCopies
             asksBeforeMovingToTrash = settings.asksBeforeMovingToTrash
+            trashIndicator = settings.trashIndicator
             interfaceSize = settings.interfaceSize
             previousFolderApplication = settings.previousFolderApplication
             startupProfileID = settings.startupProfileID
@@ -576,11 +625,14 @@ final class BrowserSettings: ObservableObject {
             operationIndicatorPosition = settings.operationIndicatorPosition
             showsDockProgress = settings.showsDockProgress
             reviewsRecoveryAtStartup = settings.reviewsRecoveryAtStartup
+            operationReviewAcknowledgements = settings.operationReviewAcknowledgements
             transferMetadata = settings.transferMetadata
             conflictPreferences = settings.conflictPreferences
             showsSidebarEject = settings.showsSidebarEject
             renamesSelectedNameOnClick = settings.renamesSelectedNameOnClick
             showsDriveStatus = settings.showsDriveStatus
+            showsEmptyNetworkStorage = settings.showsEmptyNetworkStorage
+            expandsNetworkStorage = settings.expandsNetworkStorage
             hiddenEjectVolumes = settings.hiddenEjectVolumes
             ejectNewWorkPolicy = settings.ejectNewWorkPolicy
             groupedCopyPreview = settings.groupedCopyPreview
@@ -610,7 +662,8 @@ final class BrowserSettings: ObservableObject {
             file = nil
         }
         if let data = restoredData ?? (skipDiskRead ? nil : file.flatMap({ try? Data(contentsOf: $0) })) {
-            guard data.count <= 128 * 1_024, let value = try? JSONDecoder().decode(Saved.self, from: data) else {
+            guard data.count <= CopyPreviewPreferencePersistence.maximumEncodedBytes,
+                  let value = try? JSONDecoder().decode(Saved.self, from: data) else {
                 persistenceBlocked = true
                 preferencesPersistenceStatus = "Saved settings are unavailable or from a newer version. They were preserved; changes apply only for this session."
                 return
@@ -645,13 +698,14 @@ final class BrowserSettings: ObservableObject {
             automaticUpdateChecks = value.automaticUpdateChecks
             publicAutomaticUpdateChecks = value.publicAutomaticUpdateChecks
             publicLastUpdateCheck = value.publicLastUpdateCheck
-            supportReminders = value.supportReminders
+            updateNotices = value.supportReminders
             updateInvitationSaved = value.updateInvitationSaved
             pendingUpdateBuild = value.pendingUpdateBuild
             showsCommandRow = value.showsCommandRow
             showsPathBar = value.showsPathBar
             showsTerminalButton = value.showsTerminalButton
             showsGitControls = value.showsGitControls
+            showsGitIndexCounts = value.showsGitIndexCounts
             showsGitFileBadges = value.showsGitFileBadges
             externalComparisonTool = value.externalComparisonTool
             showsHiddenFiles = value.showsHiddenFiles
@@ -672,6 +726,7 @@ final class BrowserSettings: ObservableObject {
             quickCompressionFormat = value.quickCompressionFormat
             alwaysReviewArchiveCopies = value.alwaysReviewArchiveCopies
             asksBeforeMovingToTrash = value.asksBeforeMovingToTrash
+            trashIndicator = value.trashIndicator
             interfaceSize = value.interfaceSize
             previousFolderApplication = value.previousFolderApplication
             startupProfileID = value.startupProfileID
@@ -679,11 +734,14 @@ final class BrowserSettings: ObservableObject {
             operationIndicatorPosition = value.operationIndicatorPosition
             showsDockProgress = value.showsDockProgress
             reviewsRecoveryAtStartup = value.reviewsRecoveryAtStartup
+            operationReviewAcknowledgements = value.operationReviewAcknowledgements
             transferMetadata = value.transferMetadata
             conflictPreferences = value.conflictPreferences
             showsSidebarEject = value.showsSidebarEject
             renamesSelectedNameOnClick = value.renamesSelectedNameOnClick
             showsDriveStatus = value.showsDriveStatus
+            showsEmptyNetworkStorage = value.showsEmptyNetworkStorage
+            expandsNetworkStorage = value.expandsNetworkStorage
             hiddenEjectVolumes = value.hiddenEjectVolumes
             ejectNewWorkPolicy = value.ejectNewWorkPolicy
             groupedCopyPreview = value.groupedCopyPreview
@@ -732,17 +790,6 @@ final class BrowserSettings: ObservableObject {
     }
 
     func encodedSnapshot() throws -> Data { try JSONEncoder().encode(Saved(self)) }
-
-    func rememberPreviousFolderApplication(_ url: URL?) async throws {
-        guard !persistenceBlocked, url.map(Saved.validApplicationURL) ?? true else { throw FileOperationFailure.unavailable }
-        let previous = previousFolderApplication
-        previousFolderApplication = url
-        guard let persistence else { return }
-        do {
-            try await persistence.prepareDirectory()
-            try await persistence.commit(encodedSnapshot(), receipt: copyPreviewReceipt)
-        } catch { previousFolderApplication = previous; throw error }
-    }
 
     /// Completing setup persists through the existing guarded background
     /// writer. A failed save must not falsely suppress setup on the next run.
@@ -1023,7 +1070,7 @@ struct BrowserSettingsView: View {
                 }
             } footer: { EmptyView() }
             Divider()
-            NativeSettingsPageHost(page: page, content: AnyView(ScrollViewReader { reader in
+            NativeToolPageHost(page: page, content: AnyView(ScrollViewReader { reader in
                 VStack(alignment: .leading, spacing: 0) {
                     Text(page.title).interfaceFont(.title2.bold())
                         .padding(.horizontal, 24).padding(.top, 18).padding(.bottom, 4)
@@ -1069,7 +1116,7 @@ struct BrowserSettingsView: View {
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 6).padding(.vertical, 4)
-                                .background(searchSelection == result.id ? Color.accentColor.opacity(0.16) : .clear,
+                                .background(searchSelection == result.id ? InterfaceAccent.color.opacity(0.16) : .clear,
                                             in: RoundedRectangle(cornerRadius: 5))
                                 .contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityLabel("Show " + result.title)
@@ -1118,10 +1165,8 @@ struct BrowserSettingsView: View {
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingButton("Crash Reports & Feedback…") { ApplicationCrashReports.shared.show(settings: settings) }
                 }
-                Section("Community") {
-                    settingToggle("Show support message after updates", isOn: $settings.supportReminders.enabled)
-                    Text("One optional message per released update. Support Traverse is always available in Help; no features require payment.")
-                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                Section("Updates") {
+                    settingToggle("Show What’s New after updates", isOn: $settings.updateNotices.enabled)
                 }
                 Section("Window") {
                     settingToggle("Open supported archives in Traverse", isOn: $settings.opensArchivesInTraverse)
@@ -1138,6 +1183,9 @@ struct BrowserSettingsView: View {
                     settingToggle("Show Open Terminal in the navigation bar", isOn: $settings.showsTerminalButton)
                         .help("Open Terminal at the current local folder.")
                     settingToggle("Show Git tools in local repositories", isOn: $settings.showsGitControls)
+                    settingToggle("Show Git index counts in the footer", isOn: $settings.showsGitIndexCounts)
+                        .help("Check staged changes and conflicts for the active pane's local checkout.")
+                        .disabled(!settings.showsGitControls)
                     settingToggle("Show Git badges in file lists and icons", isOn: $settings.showsGitFileBadges)
                         .help("Mark visible staged, untracked and conflicted files in the browser. Traverse reads local Git metadata for this.")
                         .disabled(!settings.showsGitControls)
@@ -1315,10 +1363,10 @@ struct BrowserSettingsView: View {
                         settingToggle("Glass navigation", isOn: $settings.glassNavigation)
                         settingToggle("Glass sidebar", isOn: $settings.glassSidebar)
                         settingToggle("Glass status bar", isOn: $settings.glassStatusBar)
-                        settingToggle("Translucent file content (Experimental)", isOn: $settings.glassFileContent)
+                        settingToggle("Glass file background", isOn: $settings.glassFileContent)
                     }
                     .disabled(settings.navigationStyle == .solid)
-                    Text("Solid, Reduce Transparency and Increase Contrast take priority. File content stays opaque unless its experimental option is enabled.")
+                    Text("Reduce Transparency and Increase Contrast use solid surfaces.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                 }
                 Section("Interface size") { InterfaceSizePicker(settings: settings).settingsSearchAnchor("Interface size") }
@@ -1407,7 +1455,7 @@ struct BrowserSettingsView: View {
                     Text("Command shortcuts remain available. Text fields, rename and input methods retain native editing keys and text Undo. These choices apply only inside Traverse.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     if !settings.keyboardConfigurationStatus.isEmpty {
-                        Text(settings.keyboardConfigurationStatus).interfaceFont(.caption).foregroundStyle(.red)
+                        Text(settings.keyboardConfigurationStatus).interfaceFont(.caption).foregroundStyle(InterfaceStatusTone.error.textColor)
                     }
                     if !settings.preferencesPersistenceStatus.isEmpty {
                         Text(settings.preferencesPersistenceStatus).interfaceFont(.caption).foregroundStyle(.secondary)
@@ -1426,30 +1474,32 @@ struct BrowserSettingsView: View {
                     settingToggle("Ask before moving items to Trash", isOn: $settings.asksBeforeMovingToTrash)
                     Text("When off, selected local items move to Trash immediately. Supported moves can be undone.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
+                    if TrashIndicator.isAvailable {
+                        TrashIndicatorSettings(value: settings.trashIndicator, apply: settings.updateTrashIndicator)
+                    }
                 }
                 Section("Copy and cross-volume Move") {
-                    settingToggle("Preview faster Copy", isOn: Binding(get: { settings.groupedCopyPreview }, set: { onCopyPreviewChange($0) }))
-                        .disabled(!canSelectCopyPreview || !settings.canPersistCopyPreview
-                            || operationCoordinator.copyPreviewOwner != nil || operationCoordinator.copyPreviewTask != nil)
-                        .accessibilityIdentifier("copy-execution-preview")
-                    Text(canSelectCopyPreview
-                         ? "Applies to later eligible Copy jobs. Each job captures this choice; turning it off keeps Undo and recovery available."
-                         : "Preview is unavailable while qualification is being completed. Copies use the standard path; Undo and recovery remain available.")
-                        .interfaceFont(.caption).foregroundStyle(.secondary)
-                    if !settings.copyPreviewStatus.isEmpty {
-                        Text(settings.copyPreviewStatus).interfaceFont(.caption).foregroundStyle(.secondary)
-                    }
-                    if operationCoordinator.copyPreviewOwner != nil && operationCoordinator.copyPreviewTask != nil {
-                        Button(operationCoordinator.copyPreviewStopRequested ? "Stopping Setup…" : "Cancel Setup") {
-                            operationCoordinator.cancelCopyPreviewSetup(settings: settings)
-                        }
-                        .disabled(operationCoordinator.copyPreviewStopRequested)
-                    }
-                    if canSelectCopyPreview && !settings.canPersistCopyPreview {
-                        Text("Preview needs writable saved preferences. Existing saved settings were preserved.")
-                            .interfaceFont(.caption).foregroundStyle(.secondary)
-                    }
                     if canSelectCopyPreview {
+                        settingToggle("Preview faster Copy", isOn: Binding(get: { settings.groupedCopyPreview }, set: { onCopyPreviewChange($0) }))
+                            .disabled(!settings.canPersistCopyPreview
+                                || operationCoordinator.copyPreviewOwner != nil || operationCoordinator.copyPreviewTask != nil)
+                            .accessibilityIdentifier("copy-execution-preview")
+                        Text("Applies to later eligible Copy jobs. Each job captures this choice; turning it off keeps Undo and recovery available.")
+                            .interfaceFont(.caption).foregroundStyle(.secondary)
+                        if !settings.copyPreviewStatus.isEmpty {
+                            Text(settings.copyPreviewStatus).interfaceFont(.caption).foregroundStyle(.secondary)
+                        }
+                        if operationCoordinator.copyPreviewOwner != nil, operationCoordinator.copyPreviewTask != nil,
+                           !operationCoordinator.isPreparingOperationHistory {
+                            Button(operationCoordinator.copyPreviewStopRequested ? "Stopping Setup…" : "Cancel Setup") {
+                                operationCoordinator.cancelCopyPreviewSetup(settings: settings)
+                            }
+                            .disabled(operationCoordinator.copyPreviewStopRequested)
+                        }
+                        if !settings.canPersistCopyPreview {
+                            Text("Preview needs writable saved preferences. Existing saved settings were preserved.")
+                                .interfaceFont(.caption).foregroundStyle(.secondary)
+                        }
                         Text("Preview eligibility: 16–1,024 regular files with unused names on the two qualified local APFS volumes, up to 64 MiB per file and 128 MiB per job. Other jobs use standard Copy.")
                             .interfaceFont(.caption).foregroundStyle(.secondary)
                     }
@@ -1466,7 +1516,9 @@ struct BrowserSettingsView: View {
                 Section("Archives") {
                     if showsQuickCompressFormat {
                         settingPicker("Quick Compress format", selection: $settings.quickCompressionFormat) {
-                            ForEach(ArchiveCreationFormat.allCases, id: \.self) { format in
+                            ForEach(ArchiveCreationFormat.allCases.filter {
+                                $0 != .tarXZ || $0.availableForQuickAction || $0 == settings.quickCompressionFormat
+                            }, id: \.self) { format in
                                 Text(format.displayName).tag(format).disabled(!format.availableForQuickAction)
                             }
                         }
@@ -1510,8 +1562,6 @@ struct BrowserSettingsView: View {
                     settingToggle("Show in-window recovery attention", isOn: $settings.reviewsRecoveryAtStartup)
                     Text("Interrupted work stays available in Operation Recovery. Startup never opens a review dialog or resumes operations automatically.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
-                    Text("Development default: keep all recovery backups. Automatic expiry is off. Interrupted operations never resume automatically.")
-                        .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingButton("Review Recovery Backups…", action: onReviewRecovery)
                     settingButton("Prepare History for Review…", action: onPrepareHistory)
                         .disabled(operationCoordinator.copyPreviewOwner != nil)
@@ -1525,6 +1575,11 @@ struct BrowserSettingsView: View {
                     if !settings.recoveryMaintenanceStatus.isEmpty {
                         Text(settings.recoveryMaintenanceStatus).interfaceFont(.caption).foregroundStyle(.secondary)
                     }
+                    if operationCoordinator.isPreparingOperationHistory {
+                        Button(operationCoordinator.copyPreviewStopRequested ? "Stopping…" : "Cancel History Preparation") {
+                            operationCoordinator.cancelCopyPreviewSetup(settings: settings)
+                        }.disabled(operationCoordinator.copyPreviewStopRequested)
+                    }
                 }
             }
             .formStyle(.grouped), page: .operations)
@@ -1534,6 +1589,9 @@ struct BrowserSettingsView: View {
         case .permissions:
 
             observedPage(Form {
+                if TraverseAccessPolicy.current == .localUser {
+                    Section("Standard folders") { StandardFolderAccessView() }
+                }
                 if let folderAccess {
                     Section("Folders and drives") {
                         FolderAccessManagementView(access: folderAccess, drives: accessDrives, changed: onAccessChanged)

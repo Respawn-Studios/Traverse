@@ -89,7 +89,8 @@ import AppKit
         panel.close()
     }
 
-    static func row(title: String, category: String, shortcut: String, enabled: Bool, emphasis: NSRange? = nil) -> NSTableCellView {
+    static func row(title: String, category: String, shortcut: String, enabled: Bool, emphasis: NSRange? = nil,
+                    icon: NSImage? = nil) -> NSTableCellView {
         let cell = NSTableCellView()
         let heading = label(title, size: 13, color: enabled ? .labelColor : .secondaryLabelColor)
         if let emphasis, let font = heading.font, NSMaxRange(emphasis) <= title.utf16.count {
@@ -108,7 +109,16 @@ import AppKit
         let key = label(shortcut, size: 12, color: .secondaryLabelColor)
         key.setContentHuggingPriority(.required, for: .horizontal)
         key.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let row = NSStackView(views: [titles, NSView(), key]); row.spacing = 12; row.alignment = .centerY
+        var parts: [NSView] = [titles, NSView(), key]
+        if let icon {
+            let image = NSImageView(image: icon)
+            image.imageScaling = .scaleProportionallyUpOrDown
+            image.setAccessibilityElement(false)
+            image.widthAnchor.constraint(equalToConstant: 20).interfaceScaled.isActive = true
+            image.heightAnchor.constraint(equalToConstant: 20).interfaceScaled.isActive = true
+            parts.insert(image, at: 0)
+        }
+        let row = NSStackView(views: parts); row.spacing = 12; row.alignment = .centerY
         row.edgeInsets = .init(top: 3, left: 10, bottom: 3, right: 10); pin(row, inside: cell)
         cell.textField = heading
         cell.setAccessibilityLabel(title + ", " + category + (enabled ? "" : ", unavailable") + (shortcut.isEmpty ? "" : ", " + shortcut))

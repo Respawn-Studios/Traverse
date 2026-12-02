@@ -37,6 +37,7 @@ import SwiftUI
         rows.onEditText = nil; rows.canEditText = nil
         rows.onPreviewBytes = nil
         rows.onProperties = nil; rows.canShowProperties = nil
+        rows.onCheckContents = nil; rows.canCheckContents = nil
         rows.onExtract = nil
         rows.onRenameCopy = nil
         rows.onRemoveCopy = nil
@@ -92,9 +93,11 @@ import SwiftUI
     var onPreviewBytes: ((Set<ZIPItemID>) -> Void)?
     var onProperties: ((Set<ZIPItemID>) -> Void)?
     var canShowProperties: ((Set<ZIPItemID>) -> Bool)?
+    var onCheckContents: ((Set<ZIPItemID>) -> Void)?
+    var canCheckContents: ((Set<ZIPItemID>) -> Bool)?
     var onCompareText: (() -> Void)?
     var canCompareText: (() -> Bool)?
-    var onExtract: ((Set<ZIPItemID>) -> Void)?
+    var onExtract: ((Set<ZIPItemID>, ArchiveExtractionModel.Presentation) -> Void)?
     var onRenameCopy: ((Set<ZIPItemID>) -> Void)?
     var onRemoveCopy: ((Set<ZIPItemID>) -> Void)?
     var onDuplicate: ((Set<ZIPItemID>) -> Void)?
@@ -118,7 +121,7 @@ import SwiftUI
     var canAddFiles: ((ZIPFolderID?) -> Bool)?
     private var acceptedFileDrop: LocalFileDropKey?
     var canPreview: ((Set<ZIPItemID>) -> Bool)?
-    var canExtract: ((Set<ZIPItemID>) -> Bool)?
+    var canExtract: ((Set<ZIPItemID>, ArchiveExtractionModel.Presentation) -> Bool)?
     var canRenameCopy: ((Set<ZIPItemID>) -> Bool)?
     var canRemoveCopy: ((Set<ZIPItemID>) -> Bool)?
     var canDuplicate: ((Set<ZIPItemID>) -> Bool)?
@@ -159,7 +162,9 @@ import SwiftUI
         self.onPreviewBytes = { [weak model] in model?.previewSelection($0, mode: .hexadecimal) }
         self.onProperties = { [weak model, weak self] in model?.showMemberProperties($0, relativeTo: self?.window) }
         self.canShowProperties = { [weak model] in model?.observedMember($0) != nil }
-        self.onExtract = { [weak model] in model?.reviewExtraction($0) }
+        self.onCheckContents = { [weak model] in model?.checkSelectedContents($0) }
+        self.canCheckContents = { [weak model] in model?.canCheckSelection($0) == true }
+        self.onExtract = { [weak model] in model?.reviewExtraction($0, presentation: $1) }
         self.onRenameCopy = { [weak model] in model?.renameMemberInCopy($0) }
         self.onRemoveCopy = { [weak model] in model?.removeMembersInCopy($0) }
         self.onDuplicate = { [weak model] in
@@ -179,7 +184,7 @@ import SwiftUI
         self.canAddFiles = { [weak model] in model?.canAddLocalFiles(to: $0) == true }
         self.canPreview = { [weak model] in model?.canPreviewSelection($0) == true }
         self.canEditText = { [weak model] in model?.canEditTextSelection($0) == true }
-        self.canExtract = { [weak model] in model?.canExtractSelection($0) == true }
+        self.canExtract = { [weak model] in model?.canExtractSelection($0, presentation: $1) == true }
         self.canRenameCopy = { [weak model] in model?.canRenameMemberInCopy($0) == true }
         self.canRemoveCopy = { [weak model] in model?.canRemoveMembersInCopy($0) == true }
         self.canDuplicate = { [weak model] in model?.canDuplicateMembers($0) == true }
@@ -245,6 +250,8 @@ import SwiftUI
             menu.addItem(withTitle: "Preview as Hex", action: #selector(previewBytesSelected(_:)), keyEquivalent: "").target = self
         }
         if SelectedArchiveExtractionActivation.available {
+            menu.addItem(withTitle: ArchiveActionNames.quickMemberExtraction, action: #selector(extractBesideArchive(_:)), keyEquivalent: "")
+                .target = self
             menu.addItem(withTitle: "Extract Selected…", action: #selector(extractSelected(_:)), keyEquivalent: "")
                 .target = self
         }
@@ -255,6 +262,10 @@ import SwiftUI
             menu.addItem(withTitle: "New Folder with Selection…", action: #selector(groupZIPSelection(_:)), keyEquivalent: "").target = self
         }
         menu.addItem(withTitle: "Properties…", action: #selector(showMemberProperties(_:)), keyEquivalent: "").target = self
+        if ArchiveContentCheckActivation.available {
+            menu.addItem(withTitle: ArchiveActionNames.selectedZIPContentCheck,
+                action: #selector(checkMemberContents(_:)), keyEquivalent: "").target = self
+        }
         menu.addItem(withTitle: "Cut", action: #selector(cutMembers(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Copy", action: #selector(copyMembers(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Paste", action: #selector(pasteItems(_:)), keyEquivalent: "").target = self
@@ -518,8 +529,11 @@ import SwiftUI
     @objc private func previewBytesSelected(_ sender: Any?) {
         if ZIPBytePreviewFeature.available, canPreview?(selectedIDs) == true { onPreviewBytes?(selectedIDs) }
     }
-    @objc private func extractSelected(_ sender: Any?) {
-        if canExtract?(selectedIDs) == true { onExtract?(selectedIDs) }
+    @objc private func extractBesideArchive(_ sender: Any?) { extract(.direct) }
+    @objc private func extractSelected(_ sender: Any?) { extract(.extract) }
+    private func extract(_ presentation: ArchiveExtractionModel.Presentation) {
+        let ids = selectedIDs
+        if canExtract?(ids, presentation) == true { onExtract?(ids, presentation) }
     }
     @objc private func showMemberProperties(_ sender: Any?) {
         if canShowProperties?(selectedIDs) == true { onProperties?(selectedIDs) }
@@ -556,12 +570,17 @@ import SwiftUI
         if canDuplicate?(selectedIDs) == true { onDuplicate?(selectedIDs) }
     }
     @objc private func addCopy(_ sender: Any?) { if canAddCopy?() == true { onAddCopy?() } }
+    @objc private func checkMemberContents(_ sender: Any?) {
+        let ids = selectedIDs
+        if canCheckContents?(ids) == true { onCheckContents?(ids) }
+    }
     private func contextMenu() -> NSMenu {
         let selected = !selectedIDs.isEmpty
         let groups: [[Selector]] = selected ? [
             [#selector(openFolder(_:)), #selector(editTextSelected(_:)), #selector(compareTextSelected(_:)),
              #selector(previewSelected(_:)), #selector(previewBytesSelected(_:))],
-            [#selector(extractSelected(_:)), #selector(showMemberProperties(_:))],
+            [#selector(extractBesideArchive(_:)), #selector(extractSelected(_:)), #selector(checkMemberContents(_:)),
+             #selector(showMemberProperties(_:))],
             [#selector(groupZIPSelection(_:))],
             [#selector(cutMembers(_:)), #selector(copyMembers(_:)), #selector(duplicateMembers(_:)), #selector(renameOriginal(_:)), #selector(removeOriginal(_:))],
             [#selector(showInArchive(_:))]
@@ -596,8 +615,10 @@ import SwiftUI
         case #selector(editTextSelected(_:)): return canEditText?(selectedIDs) == true
         case #selector(compareTextSelected(_:)): return canCompareText?() == true
         case #selector(previewBytesSelected(_:)): return ZIPBytePreviewFeature.available && canPreview?(selectedIDs) == true
-        case #selector(extractSelected(_:)): return canExtract?(selectedIDs) == true
+        case #selector(extractBesideArchive(_:)): return canExtract?(selectedIDs, .direct) == true
+        case #selector(extractSelected(_:)): return canExtract?(selectedIDs, .extract) == true
         case #selector(showMemberProperties(_:)): return onProperties != nil && canShowProperties?(selectedIDs) == true
+        case #selector(checkMemberContents(_:)): return onCheckContents != nil && canCheckContents?(selectedIDs) == true
         case #selector(showInArchive(_:)): return canShowInArchive?() == true
         case #selector(renameCopy(_:)): return canRenameCopy?(selectedIDs) == true
         case #selector(renameOriginal(_:)): return ZIPOriginalUpdateFeature.available && onRenameOriginal != nil && canRenameCopy?(selectedIDs) == true

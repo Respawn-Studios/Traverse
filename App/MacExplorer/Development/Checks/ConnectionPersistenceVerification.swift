@@ -856,7 +856,7 @@ private final class ConnectionVerificationGate: @unchecked Sendable {
         let earlierService = browser.connectionService
         browser.connectionService = reviewer
         defer { browser.connectionService = earlierService }
-        let activity = BrowserMenus.menu(.go, target: browser).items.first { $0.title == "Connection Activity" }
+        let activity = BrowserMenus.menu(.go, target: browser).item(withTitle: "Connections")?.submenu?.item(withTitle: "Connection Activity")
         try check(activity?.submenu?.items.contains { $0.action == #selector(BrowserViewController.showSFTPConnectionActivity(_:)) } == true,
             "activity-go-menu-missing")
         browser.showSFTPConnectionActivity(nil); await reviewer.gateAWaitForSetup()

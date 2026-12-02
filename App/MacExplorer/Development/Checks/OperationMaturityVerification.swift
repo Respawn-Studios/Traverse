@@ -59,7 +59,7 @@ extension UIVerification {
         browser.view.layoutSubtreeIfNeeded()
         try require(!browser.footerOperationButton.isHidden && browser.navigationOperationButton.isHidden
             && browser.operationFooterHeight?.constant == 40, "Footer progress did not reserve readable space")
-        let contentBeforeInspection = browser.splitController.view.frame
+        let contentBeforeInspection = browser.paneContentView.frame
         var hoverQualified = false
         if interactive, let window = browser.view.window {
             let responder = window.firstResponder
@@ -82,7 +82,7 @@ extension UIVerification {
         try require(!browser.operationDetailsContainer.isHidden, "Progress activation did not pin details inside the browser")
         browser.view.layoutSubtreeIfNeeded()
         try require(browser.operationDetailsContainer.frame.size == OperationProgressDetailsView.cardSize
-            && browser.splitController.view.frame == contentBeforeInspection,
+            && browser.paneContentView.frame == contentBeforeInspection,
                     "Pinned inspection consumed browser content or lost its compact size")
         browser.operationDetails.cancelOperation(nil)
         try require(browser.operationDetailsContainer.isHidden && browser.view.window?.firstResponder === browser.footerOperationButton,
@@ -107,7 +107,7 @@ extension UIVerification {
                     throw Failure(message: "Compact inspection has no workspace host")
                 }
                 let card = browser.operationDetailsContainer.convert(browser.operationDetailsContainer.bounds, to: host)
-                let contentView = browser.workspace?.paneTreeHost ?? browser.splitController.view
+                let contentView = browser.workspace?.paneTreeHost ?? browser.paneContentView!
                 let content = contentView.convert(contentView.bounds, to: host)
                 try require(content.contains(card), "Compact inspection escaped content at minimum window size")
                 let footerView: NSView = browser.workspace?.footerHost ?? browser.statusSurface!
@@ -165,7 +165,7 @@ extension UIVerification {
             guard let card = browser.navigationOperationButton.hoverInspectionFrameInHost else {
                 throw Failure(message: "Navigation hover frame missing")
             }
-            let content = browser.splitController.view.convert(browser.splitController.view.bounds, to: browser.view)
+            let content = browser.paneContentView.convert(browser.paneContentView.bounds, to: browser.view)
             try require(abs(card.maxY - content.maxY) <= 10,
                         "Navigation hover was placed too far from its indicator")
             if let details = browser.navigationOperationButton.hoverInspectionView {

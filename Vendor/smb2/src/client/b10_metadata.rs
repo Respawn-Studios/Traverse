@@ -30,6 +30,7 @@ pub fn permitted_frame(data: &[u8]) -> bool {
             let requested = u32::from_le_bytes(data[92..96].try_into().unwrap());
             requested > 0 && requested <= QUERY_CAP
         }
+        16 => crate::client::tree::permits_share_capacity_query(data),
         _ => false, // No file-body READ/WRITE, IOCTL, locks or metadata mutation.
     }
 }

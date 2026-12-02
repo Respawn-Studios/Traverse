@@ -124,6 +124,27 @@ public struct FolderComparisonReport: Sendable {
         public let observation: FileOperationSelection
     }
 
+    @_spi(ApplicationOwnership)
+    public enum RelatedMissingFiles: Equatable, Sendable {
+        case rows(Set<Int>)
+        case limitExceeded
+    }
+
+    /// Finds regular files that could be reviewed together with the selected file.
+    @_spi(ApplicationOwnership)
+    public func relatedMissingFiles(to selectedID: Int, in visibleRows: [Row]) -> RelatedMissingFiles? {
+        guard rows.indices.contains(selectedID), rows[selectedID].id == selectedID,
+              let parents = rows[selectedID].copyParents,
+              visibleRows.contains(where: { $0.id == selectedID && $0.copyParents === parents }) else { return nil }
+        let difference = rows[selectedID].difference
+        var related: Set<Int> = []
+        for row in visibleRows where row.copyParents === parents && row.difference == difference {
+            related.insert(row.id)
+            if related.count > OperationJournal.maximumInputs { return .limitExceeded }
+        }
+        return .rows(related)
+    }
+
     public func missingFileCopy(for rowIDs: Set<Int>) -> MissingFileCopy? {
         guard !rowIDs.isEmpty, rowIDs.count <= OperationJournal.maximumInputs,
               rowIDs.allSatisfy({ rows.indices.contains($0) && rows[$0].id == $0 }),

@@ -74,13 +74,33 @@ impl Statement {
     fn reset(&self)->Result<()> {check(unsafe{sqlite3_reset(self.raw)})?;check(unsafe{sqlite3_clear_bindings(self.raw)})}
     fn done(&self)->Result<()> {if self.row()? {return Err("store_query");}self.reset()}
     fn integer(&self,index:i32)->Result<u64> {let value=unsafe{sqlite3_column_int64(self.raw,index)};u64::try_from(value).map_err(|_|"store_row")}
-    fn bytes(&self,index:i32,max:usize)->Result<Option<Vec<u8>>> {
-        if unsafe{sqlite3_column_type(self.raw,index)}==5 {return Ok(None);}
-        let count=unsafe{sqlite3_column_bytes(self.raw,index)};
-        if unsafe{sqlite3_column_type(self.raw,index)}!=4 || count<0 || count as usize>max {return Err("store_row");}
-        if count==0 {return Ok(Some(vec![]));}
-        let p=unsafe{sqlite3_column_blob(self.raw,index)};if p.is_null(){return Err("store_row");}
-        Ok(Some(unsafe{std::slice::from_raw_parts(p.cast::<u8>(),count as usize)}.to_vec()))
+    fn checked_blob(&self, index: i32, maximum: usize) -> Result<Option<(std::ptr::NonNull<u8>, usize)>> {
+        match unsafe { sqlite3_column_type(self.raw, index) } {
+            5 => return Ok(None),
+            4 => (),
+            _ => return Err("store_row"),
+        }
+        let count = usize::try_from(unsafe { sqlite3_column_bytes(self.raw, index) }).map_err(|_| "store_row")?;
+        if count > maximum { return Err("store_row"); }
+        if count == 0 { return Ok(Some((std::ptr::NonNull::dangling(), 0))); }
+        let bytes = unsafe { sqlite3_column_blob(self.raw, index) }.cast::<u8>().cast_mut();
+        let bytes = std::ptr::NonNull::new(bytes).ok_or("store_row")?;
+        Ok(Some((bytes, count)))
+    }
+    fn bytes(&self, index: i32, maximum: usize) -> Result<Option<Vec<u8>>> {
+        Ok(self.checked_blob(index, maximum)?.map(|(bytes, count)| {
+            // SQLite retains the blob through this copy. No row is stepped or
+            // reset and no column type is converted between checkout and copy.
+            unsafe { std::slice::from_raw_parts(bytes.as_ptr(), count) }.to_vec()
+        }))
+    }
+    #[cfg(all(b06_sorted_pages,b06_largest_files))]
+    fn copy_blob(&self, index: i32, into: &mut [u8]) -> Result<Option<usize>> {
+        let Some((bytes, count)) = self.checked_blob(index, into.len())? else { return Ok(None); };
+        // The destination is caller-owned. The borrowed SQLite bytes never
+        // outlive the copy and cannot escape in a result or a callback.
+        into[..count].copy_from_slice(unsafe { std::slice::from_raw_parts(bytes.as_ptr(), count) });
+        Ok(Some(count))
     }
 }
 impl Drop for Statement {fn drop(&mut self){unsafe{sqlite3_finalize(self.raw);}}}
@@ -140,12 +160,16 @@ impl RankedValues {
         a.1.0[offset+24].cmp(&b.1.0[offset+24]).then_with(||b.1.0[offset..offset+8].cmp(&a.1.0[offset..offset+8])).then_with(||a.0.cmp(&b.0)).is_lt()
     }
     fn push(&mut self,key:u64,value:Value)->Result<()> {
-        if value.entries()?==0{return Ok(());}
-        self.total=self.total.checked_add(1).ok_or("store_overflow")?;
-        let row=(key,value);let position=self.best.iter().position(|old|self.before(&row,old)).unwrap_or(self.best.len());
-        if position>=12 {return self.remainder.merge(&value);}
-        self.best.insert(position,row);
-        if self.best.len()>12 {self.remainder.merge(&self.best.pop().ok_or("store_row")?.1)?;}
+        self.push_with_limit(key, value, 12)
+    }
+    fn push_with_limit(&mut self, key: u64, value: Value, limit: usize) -> Result<()> {
+        if value.entries()? == 0 { return Ok(()); }
+        self.total = self.total.checked_add(1).ok_or("store_overflow")?;
+        let row = (key, value);
+        let position = self.best.partition_point(|old| !self.before(&row, old));
+        if position >= limit { return self.remainder.merge(&value); }
+        self.best.insert(position, row);
+        if self.best.len() > limit { self.remainder.merge(&self.best.pop().ok_or("store_row")?.1)?; }
         Ok(())
     }
 }
@@ -180,9 +204,9 @@ fn encode_payload(bytes:&[u8])->Result<Vec<u8>> {
     #[cfg(b06_compact_values)] {compact_payload(bytes)}
     #[cfg(not(b06_compact_values))] {Ok(bytes.to_vec())}
 }
-fn decode_payload(bytes:&[u8])->Result<Vec<u8>> {
+fn decode_payload(bytes:&[u8])->Result<[u8;52]> {
     #[cfg(b06_compact_values)] {expand_payload(bytes)}
-    #[cfg(not(b06_compact_values))] {if bytes.len()!=52 {Err("store_row")}else{Ok(bytes.to_vec())}}
+    #[cfg(not(b06_compact_values))] {bytes.try_into().map_err(|_|"store_row")}
 }
 fn schema()->String {
     let mut schema=SCHEMA.replace("PRAGMA user_version=1;",&format!("PRAGMA user_version={PROFILE};")).replace("revision IN(1,2)",&format!("revision IN({},{})",PROFILE,PROFILE+1));
@@ -576,6 +600,10 @@ include!("result_locations.rs");
 include!("result_sorted_page.rs");
 #[cfg(all(b06_sorted_pages,b06_largest_files))]
 include!("result_largest_files.rs");
+#[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+include!("result_extension_breakdown.rs");
+#[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+include!("result_largest_folders.rs");
 #[cfg(b06_classification_audit)]
 include!("result_audit.rs");
 #[cfg(all(b06_qualification,b06_classification_v3))]
@@ -674,9 +702,61 @@ fn chart_groups(owner:Rc<Connection>,facet:u64,project_count:u64)->Result<String
     Ok(json_map(vec![("kind",quote("groups")),("groups",format!("[{}]",page.join(","))),("remainder",quote(&base64(&ranking.remainder.0))),("total_groups",quote(&ranking.total.to_string())),("project_count",quote(&project_count.to_string()))]))
 }
 
-pub fn query(path:&str,quota:u64,session:&str,mode:&str,parent:u64,cursor:u64,facet:u64,metadata_policy:super::policy::Profile,filter_key:Option<u64>)->Result<()> {
+enum QueryFilter<'a> {
+    Key(u64),
+    Extension(&'a str),
+}
+
+fn query(path:&str,quota:u64,session:&str,mode:&str,parent:u64,cursor:u64,facet:u64,metadata_policy:super::policy::Profile,
+         filter:Option<QueryFilter<'_>>, minimum_bytes:Option<u64>, size_band:Option<FileSizeBand>)->Result<()> {
+    let (filter_key, extension) = match filter {
+        Some(QueryFilter::Key(key)) => (Some(key), None),
+        Some(QueryFilter::Extension(suffix)) => (None, Some(suffix)),
+        None => (None, None),
+    };
     let maximum_filter=if cfg!(b06_application_layouts){6}else{5};
-    if filter_key.is_some() && (!matches!(mode,"breakdown"|"explain-other"|"project-composition-v1"|"purpose-projects-v1"|"purpose-locations-v1") && !(cfg!(all(b06_qualification,b06_purpose_journey)) && mode=="purpose-stop-control-v1") || !(3..=maximum_filter).contains(&facet)) || filter_key.is_none() && facet>=3 && mode!="sorted-page" {return Err("store_filter");}
+    let file_ranking = matches!(mode, "largest-files" | "largest-files-direct-v1");
+    let combined_ranking = matches!(mode, "largest-files-with-name-v1" | "largest-files-direct-with-name-v1");
+    let filename_ranking = combined_ranking || matches!(mode, "largest-files-by-name-v1" | "largest-files-direct-by-name-v1");
+    let is_size_breakdown = matches!(mode, "size-breakdown-v1" | "size-breakdown-direct-v1"
+        | "size-breakdown-by-name-v1" | "size-breakdown-direct-by-name-v1");
+    let folder_extension_breakdown = mode == "folder-breakdown-by-extension-v1";
+    if minimum_bytes.is_some_and(|minimum| !((1..=i64::MAX as u64).contains(&minimum)
+        && cfg!(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))
+        && (filename_ranking || is_size_breakdown || file_ranking && filter.is_some()))) {
+        return Err("store_filter");
+    }
+    let minimum_size_ranking = cfg!(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))
+        && matches!(mode, "largest-files-minimum-size-v1" | "largest-files-direct-minimum-size-v1")
+        && matches!(facet, 0 | 1) && filter_key.is_some_and(|minimum| (1..=i64::MAX as u64).contains(&minimum));
+    if size_band.is_some() && (!cfg!(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))
+        || !(file_ranking || filename_ranking || minimum_size_ranking)) {
+        return Err("store_filter");
+    }
+    let largest_filter = cfg!(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))
+        && (file_ranking || combined_ranking || is_size_breakdown) && matches!(facet, 0 | 1)
+        && filter_key.is_some_and(|key| key < FILE_TYPE_COUNT as u64);
+    let grouping_query = matches!(mode, "breakdown" | "explain-other" | "project-composition-v1"
+        | "purpose-projects-v1" | "purpose-locations-v1")
+        || cfg!(all(b06_qualification, b06_purpose_journey)) && mode == "purpose-stop-control-v1";
+    let folder_type_ranking = cfg!(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))
+        && mode == "largest-direct-folders-by-type-v1"
+        && matches!(facet, 0 | 1) && filter_key.is_some_and(|key| key < FILE_TYPE_COUNT as u64);
+    let accepts_key = largest_filter || minimum_size_ranking || folder_type_ranking
+        || grouping_query && (3..=maximum_filter).contains(&facet);
+    if filter_key.is_some() && !accepts_key || filter_key.is_none() && facet >= 3 && mode != "sorted-page" {
+        return Err("store_filter");
+    }
+    if extension.is_some() && (!cfg!(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))
+        || !(file_ranking || combined_ranking || is_size_breakdown || mode == "largest-direct-folders-by-extension-v1" || folder_extension_breakdown)
+        || !matches!(facet, 0 | 1)) {
+        return Err("store_filter");
+    }
+    let classification = match (filter_key, extension) {
+        (Some(key), None) if largest_filter => Some(LargestFileFilter::FileType(key as usize)),
+        (None, Some(suffix)) => Some(LargestFileFilter::Extension(suffix)),
+        _ => None,
+    };
     if unsafe{super::b06_set_utility_qos()}!=0 {return Err("worker_qos");}
     let authority=Authority::new(path,quota,true)?;
     let owner=Connection::open_read_only(c"result.sqlite").map_err(|_|"store_open")?;
@@ -722,9 +802,60 @@ pub fn query(path:&str,quota:u64,session:&str,mode:&str,parent:u64,cursor:u64,fa
                 ("projected",projected.to_string()),("file_types",types),("storage_roles",roles),("projects",projects)]))?;
         },
         #[cfg(all(b06_sorted_pages,b06_largest_files))]
-        "largest-files"=>{
-            if parent!=0 || cursor!=0 || filter_key.is_some() || !matches!(facet,0|1){return Err("store_filter");}
-            largest_files(Rc::clone(&owner),if facet==0{0}else{3},revision==PROFILE+1)?;
+        "largest-files"|"largest-files-direct-v1"=>{
+            if !matches!(facet,0|1) || filter_key.is_some() && !largest_filter {return Err("store_filter");}
+            let criteria = LargestFileCriteria { filter: classification, minimum_bytes, size_band, ..LargestFileCriteria::default() };
+            largest_files(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, revision == PROFILE + 1, criteria, parent,
+                mode == "largest-files-direct-v1", cursor)?;
+        },
+        #[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+        "largest-files-minimum-size-v1" | "largest-files-direct-minimum-size-v1" => {
+            if !minimum_size_ranking || extension.is_some() { return Err("store_filter"); }
+            let criteria = LargestFileCriteria { minimum_bytes: Some(filter_key.ok_or("store_filter")?), size_band, ..LargestFileCriteria::default() };
+            largest_files(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, revision == PROFILE + 1,
+                criteria, parent, mode == "largest-files-direct-minimum-size-v1", cursor)?;
+        },
+        #[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+        "largest-files-by-name-v1" | "largest-files-direct-by-name-v1" | "largest-files-with-name-v1" | "largest-files-direct-with-name-v1" => {
+            if !matches!(facet, 0 | 1) || combined_ranking != classification.is_some() { return Err("store_filter"); }
+            let name = FilenameQuery::from_descriptor()?;
+            let criteria = LargestFileCriteria { filter: classification, filename: Some(&name), minimum_bytes, size_band };
+            largest_files(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, revision == PROFILE + 1,
+                criteria, parent, matches!(mode, "largest-files-direct-by-name-v1" | "largest-files-direct-with-name-v1"), cursor)?;
+        },
+        #[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+        "extension-breakdown-v1"|"extension-breakdown-direct-v1"=>{
+            if cursor != 0 || !matches!(facet, 0 | 1) || filter_key.is_some() { return Err("store_filter"); }
+            let direct = mode == "extension-breakdown-direct-v1";
+            if direct && revision == PROFILE + 1 && parent == 0 { return Err("store_source"); }
+            extension_breakdown(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, parent, direct)?;
+        },
+        #[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+        "folder-file-types-v1"|"folder-file-types-direct-v1"=>{
+            if cursor != 0 || !matches!(facet, 0 | 1) || filter_key.is_some() { return Err("store_filter"); }
+            let direct = mode == "folder-file-types-direct-v1";
+            if direct && revision == PROFILE + 1 && parent == 0 { return Err("store_source"); }
+            folder_file_types(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, parent, direct)?;
+        },
+        #[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+        "size-breakdown-v1" | "size-breakdown-direct-v1" | "size-breakdown-by-name-v1" | "size-breakdown-direct-by-name-v1" => {
+            if cursor != 0 || !matches!(facet, 0 | 1) || filter.is_some() && classification.is_none() { return Err("store_filter"); }
+            let direct = matches!(mode, "size-breakdown-direct-v1" | "size-breakdown-direct-by-name-v1");
+            if direct && revision == PROFILE + 1 && parent == 0 { return Err("store_source"); }
+            let name = if matches!(mode, "size-breakdown-by-name-v1" | "size-breakdown-direct-by-name-v1") {
+                Some(FilenameQuery::from_descriptor()?)
+            } else { None };
+            let criteria = LargestFileCriteria { filter: classification, filename: name.as_ref(), minimum_bytes, size_band: None };
+            size_breakdown(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, parent, direct, criteria)?;
+        },
+        #[cfg(all(b06_sorted_pages,b06_largest_files,b06_classification_v4))]
+        "largest-direct-folders-v1" | "largest-direct-folders-by-type-v1" | "largest-direct-folders-by-extension-v1" => {
+            if !matches!(cursor, 0 | 48) || !matches!(facet, 0 | 1)
+                || (mode == "largest-direct-folders-by-type-v1") != filter_key.is_some()
+                || (mode == "largest-direct-folders-by-extension-v1") != extension.is_some() { return Err("store_filter"); }
+            let folder_filter = filter_key.map(|key| LargestFileFilter::FileType(key as usize)).or(classification);
+            largest_direct_folders(Rc::clone(&owner), if facet == 0 { 0 } else { 3 }, revision == PROFILE + 1, parent,
+                folder_filter, if cursor == 0 { 12 } else { 48 })?;
         },
         #[cfg(b06_sorted_pages)]
         "sorted-page"=>{
@@ -753,6 +884,13 @@ pub fn query(path:&str,quota:u64,session:&str,mode:&str,parent:u64,cursor:u64,fa
         },
         "breakdown"=>if let Some(key)=filter_key {filtered_breakdown(Rc::clone(&owner),parent,facet,key,cursor,projected)?}
             else{breakdown(Rc::clone(&owner),parent,facet,cursor,projected)?},
+        #[cfg(all(b06_sorted_pages, b06_largest_files, b06_classification_v4))]
+        "folder-breakdown-by-extension-v1" => {
+            if facet != 0 || filter_key.is_some() { return Err("store_filter"); }
+            let suffix = extension.ok_or("store_filter")?;
+            let value = extension_breakdown_rows(Rc::clone(&owner), parent, cursor, suffix)?;
+            send_filtered_breakdown(Rc::clone(&owner), parent, cursor, value, [("file_extension", quote(suffix))])?;
+        },
         #[cfg(b06_classification_v3)]
         "project-composition-v1"=>{
             if facet!=5 || cursor>3 {return Err("store_filter");}
@@ -841,15 +979,42 @@ pub fn generated_stream(args:&[String])->Result<()> {
 
 pub fn query_arguments(args:&[String])->Result<()> {
     let (metadata_policy,args)=super::policy::Profile::arguments(args)?;
-    if args.len()!=14 && args.len()!=16 {return Err("query_arguments");}
+    if !matches!(args.len(),14|16|18|20) {return Err("query_arguments");}
     let names=["--read-result","--result-quota","--session","--query","--parent","--after","--facet"];
     for (pair,name) in args.chunks_exact(2).zip(names){if pair[0]!=name{return Err("query_arguments");}}
     let value=|i:usize|super::Options::unsigned(args[i].as_str());
     // Reuse the normal session parser's exact UUID contract, without opening
-    // or inheriting a source. Query children receive only store descriptors.
+    // or inheriting a source. A filename search also reads its private pipe.
     super::Options::parse(&["--root-fd".into(),"3".into(),"--expected-dev".into(),"1".into(),"--expected-ino".into(),"1".into(),"--session".into(),args[5].clone()])?;
-    let key=if args.len()==16 {if args[14]!="--filter-key"{return Err("query_arguments");}Some(value(15)?)}else{None};
-    query(&args[1],value(3)?,&args[5],&args[7],value(9)?,value(11)?,value(13)?,metadata_policy,key)
+    let mut filters = &args[14..];
+    let mut size_band = None;
+    if let [earlier @ .., flag, band] = filters {
+        if flag == "--rank-size-band" {
+            size_band = Some(FileSizeBand::from_wire(super::Options::unsigned(band.as_str())?)?);
+            filters = earlier;
+        }
+    }
+    let mut minimum_bytes = None;
+    if let [earlier @ .., flag, minimum] = filters {
+        if flag == "--rank-minimum" {
+            minimum_bytes = Some(super::Options::unsigned(minimum.as_str())?);
+            filters = earlier;
+        }
+    }
+    let filter = match filters {
+        [] => None,
+        [flag, key] if flag == "--filter-key" => Some(QueryFilter::Key(super::Options::unsigned(key.as_str())?)),
+        [flag, suffix] if flag == "--file-extension" => {
+            let suffix = suffix.as_str();
+            if !(1..=16).contains(&suffix.len()) || !suffix.bytes().all(|byte|
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')) {
+                return Err("query_arguments");
+            }
+            Some(QueryFilter::Extension(suffix))
+        }
+        _ => return Err("query_arguments"),
+    };
+    query(&args[1],value(3)?,&args[5],&args[7],value(9)?,value(11)?,value(13)?,metadata_policy,filter,minimum_bytes,size_band)
 }
 fn send(line:String)->Result<()> {
     let line=line+"\n";if line.len()>65536{return Err("query_frame");}

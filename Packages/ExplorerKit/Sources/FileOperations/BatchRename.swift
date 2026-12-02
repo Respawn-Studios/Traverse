@@ -59,13 +59,16 @@ extension RecoverableFileOperations {
     /// Entirely observational. No journal/state directory is created here.
     public func prepareBatchRename(sources: [URL], rule: BatchRenameRule,
                                    observing selection: FileOperationSelection) async throws -> BatchRenamePlan {
-        try await worker { cancellation in
+        try await worker(preventingMaterialization: true) { cancellation in
             if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
             guard (2...512).contains(sources.count), selection.urls.count == sources.count,
                   selection.identities.count == sources.count,
                   Set(sources.map { Data($0.path.utf8) }).count == sources.count,
                   let first = sources.first else { throw FileOperationFailure.invalidRequest }
-            let parent = try DirectoryAnchor(first.deletingLastPathComponent())
+            let requestedParent = first.deletingLastPathComponent()
+            try OrdinaryRenameAccess.requireLocalParentPath(requestedParent)
+            let parent = try DirectoryAnchor(requestedParent)
+            try OrdinaryRenameAccess.requireLocalParentPath(parent.url)
             guard sources.allSatisfy({ Data($0.deletingLastPathComponent().path.utf8) == Data(parent.url.path.utf8) }),
                   try NativeRenameVolume.qualified(in: parent) != nil else { throw FileOperationFailure.unsupported }
             let protection = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
@@ -95,7 +98,7 @@ extension RecoverableFileOperations {
         let reporter = OperationProgressReporter(callback: progress)
         let result: BatchRenameResult
         do {
-            result = try await worker(progress: reporter) { cancellation in
+            result = try await worker(progress: reporter, preventingMaterialization: true) { cancellation in
                 if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
                 guard plan.consume(by: self.continuationSession) else { throw FileOperationFailure.invalidRequest }
                 try self.validateCopyExecutionSession(locations: plan.items.flatMap { [$0.source, $0.destination] }, directories: [plan.parent])
@@ -151,6 +154,7 @@ extension RecoverableFileOperations {
             cancellationRequested: cancelled), recordID: nil))
     }
     private func validateBatchRename(_ plan: BatchRenamePlan, cancellation: OperationCancellation) throws {
+        try OrdinaryRenameAccess.requireLocalParentPath(plan.parent)
         let parent = try DirectoryAnchor(plan.parent, resolve: false)
         guard parent.identity.sameObject(as: plan.parentIdentity), try NativeRenameVolume.qualified(in: parent) != nil else { throw FileOperationFailure.destinationChanged }
         let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
@@ -158,6 +162,7 @@ extension RecoverableFileOperations {
             try cancellation.check()
             let entry = try NativeRenameEntry.observe(parent: parent, name: item.originalName)
             guard entry.identity == item.observation, entry.nameBytes == Data(item.originalName.utf8) else { throw FileOperationFailure.sourceChanged }
+            try OrdinaryRenameAccess.requireLocalItem(in: parent, name: item.originalName, matching: item.observation)
             try protection.requireEntry(parent: parent, name: item.originalName, snapshot: item.observation)
             try protection.requireEntry(parent: parent, name: item.newName)
             if let target = try NativeRenameEntry.optional(parent: parent, name: item.newName) {

@@ -1,17 +1,36 @@
 import AppKit
 import Combine
+import CryptoKit
 import Darwin
-import ExplorerCore
-import LocalStorage
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// This diagnosis describes evidence from an error, never a TCC authorization query.
 struct FolderAccessDiagnostic: Sendable, Equatable {
     enum Kind: String, Sendable {
         case permissionOrACL, policyOrOtherRestriction, deniedCauseUnknown
-        case missing, notFolder, unavailable, staleBookmark, cancelled, other
+        case missing, notFolder, unavailable, onlineOnly, staleBookmark, cancelled, other
     }
     let kind: Kind
     let message: String
+
+    enum SettingsAction: Equatable {
+        case privacySettings, fullDiskAccess
+        var title: String {
+            switch self {
+            case .privacySettings: "Privacy Settings…"
+            case .fullDiskAccess: "Full Disk Access…"
+            }
+        }
+    }
+
+    func settingsAction(requiresFolderSelection: Bool) -> SettingsAction? {
+        switch kind {
+        case .permissionOrACL: .privacySettings
+        case .policyOrOtherRestriction, .deniedCauseUnknown: requiresFolderSelection ? .privacySettings : .fullDiskAccess
+        default: nil
+        }
+    }
 
     static func describe(_ error: Error) -> Self {
         if error is CancellationError {
@@ -26,6 +45,7 @@ struct FolderAccessDiagnostic: Sendable, Equatable {
             case .notFound: return missing
             case .notDirectory: return notFolder
             case .unavailable: return unavailable
+            case .onlineOnly: return Self(kind: .onlineOnly, message: local.userMessage)
             case .busy: return Self(kind: .other, message: local.userMessage)
             case .other: return Self(kind: .other, message: "The folder could not be read.")
             }
@@ -119,6 +139,22 @@ final class FolderAccessLease: @unchecked Sendable {
         securityScopeStarted = backend.startAccess(to: url)
     }
 
+    static func acquireWithoutMaterializing(_ url: URL) async throws -> FolderAccessLease {
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try LocalFileSystem.withoutMaterializingDatalessFiles {
+                FolderAccessLease(url: url, backend: SystemFolderAccessBackend())
+            }
+        }
+        return try await withTaskCancellationHandler {
+            let lease = try await worker.value
+            try Task.checkCancellation()
+            return lease
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
     /// Call only once all work using this lease has completed. Usually let the
     /// final worker reference deinitialize it instead of closing from the UI.
     func close() {
@@ -144,6 +180,7 @@ struct FolderAccessChoice: Sendable {
     let selection: FolderAccessSelection
     let lease: FolderAccessLease
     let remembering: Remembering
+    var cloudFolderNickname: String? = nil
 }
 
 struct FolderAccessRestoreResult: Identifiable, Sendable {
@@ -155,6 +192,26 @@ struct FolderAccessRestoreResult: Identifiable, Sendable {
     let id: UUID
     let url: URL?
     let state: State
+    var syncedDrive: SyncedDriveShortcut?
+}
+
+struct SyncedDriveShortcut: Codable, Equatable, Sendable {
+    let drive: MacSyncedCloudDrive
+    let name: String
+    let root: CloudFolderObservation.RememberedRoot
+
+    static func workspaceReference(_ id: UUID, root: CloudFolderObservation.RememberedRoot) -> WorkspaceSyncedDriveReference? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let bytes = try? encoder.encode(root) else { return nil }
+        return .init(bookmarkID: id, rootDigest: Data(SHA256.hash(data: bytes)))
+    }
+
+    var displayName: String {
+        guard !name.isEmpty, name.unicodeScalars.prefix(97).count <= 96,
+              !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else { return drive.name }
+        return name
+    }
 }
 
 struct FolderAccessLocation: Identifiable, Sendable {
@@ -162,8 +219,9 @@ struct FolderAccessLocation: Identifiable, Sendable {
     let id: UUID
     let url: URL?
     let state: State
+    var syncedDriveName: String?
     var isRemembered: Bool { if case .session = state { return false }; return true }
-    var title: String { url.map { $0.path == "/" ? "Macintosh HD" : $0.lastPathComponent } ?? "Unavailable saved location" }
+    var title: String { syncedDriveName ?? url.map { $0.path == "/" ? "Macintosh HD" : $0.lastPathComponent } ?? "Unavailable saved location" }
     var status: String {
         switch state {
         case .session: "This session"
@@ -191,9 +249,12 @@ struct FolderAccessPreparation: Sendable {
     fileprivate let backend: any FolderAccessBackend
 
     func acquire() throws -> [FolderAccessLease] {
-        try roots.map { url in
-            try Task.checkCancellation()
-            return FolderAccessLease(url: url, backend: backend)
+        guard !roots.isEmpty else { return [] }
+        return try LocalFileSystem.withoutMaterializingDatalessFiles {
+            try roots.map { url in
+                try Task.checkCancellation()
+                return FolderAccessLease(url: url, backend: backend)
+            }
         }
     }
 }
@@ -202,7 +263,29 @@ struct FolderAccessPreparation: Sendable {
 /// through a serial worker; no protected folder is probed automatically.
 @MainActor
 final class FolderAccessController: ObservableObject {
-    enum Purpose { case browsing, setup, analysis, fileOperation, undoFileOperation, archiveExport }
+    enum Purpose { case browsing, cloudBrowsing, iCloudCopy, setup, analysis, fileOperation, undoFileOperation, archiveExport }
+
+    private final class SyncedDriveValidation: NSObject, NSOpenSavePanelDelegate {
+        let drive: MacSyncedCloudDrive
+        let home: URL
+
+        init(drive: MacSyncedCloudDrive, home: URL) {
+            self.drive = drive
+            self.home = home
+        }
+
+        func panel(_ sender: Any, validate url: URL) throws {
+            guard drive.acceptsRoot(url, in: home) else {
+                let message = drive == .googleDriveMirror
+                    ? "Choose the local folder where Google Drive mirrors My Drive."
+                    : "Select the top-level \(drive.name) location, or use Open Cloud Folder for a different folder."
+                throw NSError(domain: "Traverse.SyncedDrive", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: message
+                ])
+            }
+        }
+    }
+
     static var requiresAnalysisSelection: Bool {
         TraverseAccessPolicy.requiresFolderSelection
     }
@@ -248,6 +331,51 @@ final class FolderAccessController: ObservableObject {
     func diagnostic(for error: Error) -> FolderAccessDiagnostic { .describe(error) }
     var canRememberFolders: Bool { store != nil }
 
+    var savedSyncedDriveReferences: [FolderAccessRestoreResult] {
+        restored.values.filter { $0.syncedDrive != nil }
+    }
+
+    func rememberSyncedDrive(_ shortcut: SyncedDriveShortcut, choice: FolderAccessChoice) async throws {
+        guard case .saved = choice.remembering, hasGrantedSelection(choice.selection) else { throw CancellationError() }
+        try await updateSyncedDrive(shortcut, reference: choice.selection.id, retaining: choice.lease)
+    }
+
+    func removeSyncedDriveShortcut(_ id: UUID) async throws {
+        guard restored[id]?.syncedDrive != nil else { return }
+        try await updateSyncedDrive(nil, reference: id, retaining: nil)
+    }
+
+    func renameSyncedDriveShortcut(_ selection: FolderAccessSelection, expecting shortcut: SyncedDriveShortcut,
+                                   to name: String, retaining lease: FolderAccessLease) async throws {
+        guard hasGrantedSelection(selection), restored[selection.id]?.syncedDrive == shortcut else {
+            throw FolderBookmarkStoreError.invalidStore
+        }
+        try await updateSyncedDrive(.init(drive: shortcut.drive, name: name, root: shortcut.root),
+            reference: selection.id, retaining: lease)
+    }
+
+    private func updateSyncedDrive(_ shortcut: SyncedDriveShortcut?, reference id: UUID,
+                                   retaining lease: FolderAccessLease?) async throws {
+        guard let store, let reference = restored[id] else { throw FolderBookmarkStoreError.invalidStore }
+        let token = generation, backend = backend
+        try await worker.run {
+            try LocalFileSystem.withoutMaterializingDatalessFiles {
+                try store.setSyncedDrive(shortcut, on: id, expecting: reference.syncedDrive) { bookmark in
+                    if shortcut != nil {
+                        let current = try backend.resolve(bookmark)
+                        guard let lease, !current.isStale, current.url.isFileURL,
+                              current.url.path.utf8.elementsEqual(lease.url.path.utf8)
+                        else { throw FolderBookmarkStoreError.invalidStore }
+                    }
+                }
+            }
+            withExtendedLifetime(lease) {}
+        }
+        guard generation == token, !Task.isCancelled, restored[id]?.syncedDrive == reference.syncedDrive else { throw CancellationError() }
+        restored[id]?.syncedDrive = shortcut
+        publishLocations()
+    }
+
     /// Explicit OS-delivered folder URL, already freshly checked by the
     /// incoming worker. Keep its original grant; never save a bookmark here.
     func acceptOpenedFolder(_ url:URL, retaining lease:FolderAccessLease) -> Bool {
@@ -265,38 +393,39 @@ final class FolderAccessController: ObservableObject {
         panel?.cancel(nil)
     }
 
-    /// Only call from an explicit Choose Folder action. `remember` must reflect
-    /// the user's explicit choice; it is false by default.
-    func chooseFolder(in window: NSWindow, initialDirectory: URL? = nil,
-                      remember: Bool = false, replacingReference: UUID? = nil,
-                      purpose: Purpose = .browsing, requiredDirectory: URL? = nil) async -> FolderAccessChoice? {
-        let token = UUID(), trace = ApplicationDiagnostics.shared.workflow(.folderAccess, context: .init(.folderPicker))
-        guard panel == nil, !Task.isCancelled else {
-            trace.event(Task.isCancelled ? .cancelled : .blocked, context: .init(.folderPicker, flags: panel == nil ? [] : [.waitingForOS]))
-            return nil
-        }
-        if let replacingReference {
-            guard remember && referenceIDs.contains(replacingReference) else { trace.event(.blocked, context: .init(.folderPicker)); return nil }
-        }
-        generation = token
+    func folderPicker(initialDirectory: URL?, remember: Bool, replacingReference: UUID? = nil,
+                      purpose: Purpose, networkSetup: NetworkConnectionSetup? = nil,
+                      syncedDrive: MacSyncedCloudDrive? = nil) -> (NSOpenPanel, NSButton?) {
         let picker = NSOpenPanel()
         picker.title = "Choose a Folder"
         picker.prompt = "Choose Folder"
         picker.message = "Choose a folder to browse. Press Shift-Command-G to enter a folder path."
-        if purpose != .browsing {
+        let opensForBrowsing = purpose == .browsing || purpose == .cloudBrowsing
+        let isCloudPicker = purpose == .cloudBrowsing || purpose == .iCloudCopy
+        if isCloudPicker {
+            let copying = purpose == .iCloudCopy
+            picker.title = copying ? "Choose an iCloud Folder" : "Open Cloud Folder"
+            picker.prompt = copying ? "Choose Folder" : "Open Folder"
+            picker.message = copying
+                ? "Choose a folder from iCloud Drive. You’ll enter a new name before creating the copy."
+                : "Choose iCloud Drive or a sync app under Locations in the sidebar, or navigate to your sync folder."
+            picker.canDownloadUbiquitousContents = false
+            picker.canResolveUbiquitousConflicts = false
+        } else if !opensForBrowsing {
             picker.title = "Grant Folder Access"; picker.prompt = "Grant Folder Access"
             picker.message = purpose == .analysis
                 ? "Choose the folder or drive you want to analyze. Traverse checks file names and sizes without changing your files. macOS may restrict some protected folders."
                 : "Select a folder or drive to use in Traverse. Nothing will be scanned or changed here; macOS can still restrict protected items."
         }
         var rememberControl: NSButton?
-        if purpose == .browsing && replacingReference == nil {
+        if opensForBrowsing && replacingReference == nil {
             let control = NSButton(checkboxWithTitle: "Remember folder access on this Mac", target: nil, action: nil)
             control.state = remember && store != nil ? .on : .off
             control.isEnabled = store != nil
             control.toolTip = "Reopen this folder and finish its file operations after restarting Traverse without choosing it again. Manage or forget remembered access in Settings."
             control.setAccessibilityIdentifier("remember-folder-access")
             picker.accessoryView = control; rememberControl = control
+            if purpose == .cloudBrowsing { picker.isAccessoryViewDisclosed = true }
         }
         if purpose == .fileOperation || purpose == .undoFileOperation {
             picker.title = "Allow Folder Access"; picker.prompt = "Allow Folder Access"
@@ -317,8 +446,37 @@ final class FolderAccessController: ObservableObject {
         picker.canChooseDirectories = true
         picker.allowsMultipleSelection = false
         picker.canCreateDirectories = false
-        picker.resolvesAliases = true
+        picker.resolvesAliases = !isCloudPicker
         picker.directoryURL = initialDirectory
+        if let syncedDrive, purpose == .cloudBrowsing {
+            picker.title = "Open \(syncedDrive.name)"
+            picker.prompt = "Open Drive"
+            picker.message = syncedDrive.detail
+        }
+        if purpose == .cloudBrowsing { networkSetup?.configureFolderPicker(picker, remember: rememberControl) }
+        return (picker, rememberControl)
+    }
+
+    /// Only call from an explicit Choose Folder action. `remember` must reflect
+    /// the user's explicit choice; it is false by default.
+    func chooseFolder(in window: NSWindow, initialDirectory: URL? = nil,
+                      remember: Bool = false, replacingReference: UUID? = nil,
+                      purpose: Purpose = .browsing, requiredDirectory: URL? = nil,
+                      networkSetup: NetworkConnectionSetup? = nil,
+                      syncedDrive: (drive: MacSyncedCloudDrive, home: URL)? = nil) async -> FolderAccessChoice? {
+        let token = UUID(), trace = ApplicationDiagnostics.shared.workflow(.folderAccess, context: .init(.folderPicker))
+        guard panel == nil, !Task.isCancelled else {
+            trace.event(Task.isCancelled ? .cancelled : .blocked, context: .init(.folderPicker, flags: panel == nil ? [] : [.waitingForOS]))
+            return nil
+        }
+        if let replacingReference {
+            guard remember && referenceIDs.contains(replacingReference) else { trace.event(.blocked, context: .init(.folderPicker)); return nil }
+        }
+        generation = token
+        let (picker, rememberControl) = folderPicker(initialDirectory: initialDirectory, remember: remember,
+            replacingReference: replacingReference, purpose: purpose, networkSetup: networkSetup, syncedDrive: syncedDrive?.drive)
+        let driveValidation = syncedDrive.map { SyncedDriveValidation(drive: $0.drive, home: $0.home) }
+        picker.delegate = driveValidation
         panel = picker
         #if TRAVERSE_SFTP_EDITOR_QA
         if case .undoFileOperation = purpose {
@@ -342,6 +500,9 @@ final class FolderAccessController: ObservableObject {
             return nil
         }
         guard let url = picker.url, url.isFileURL else { trace.event(.blocked, context: .init(.folderPicker)); return nil }
+        if let driveValidation, (try? driveValidation.panel(picker, validate: url)) == nil {
+            trace.event(.blocked, context: .init(.folderPicker)); return nil
+        }
         // A path match only constrains this explicit selection. The operation
         // worker still verifies the recorded parent and file identities. Check
         // before accepting or remembering the URL, preserving its native scope.
@@ -350,7 +511,11 @@ final class FolderAccessController: ObservableObject {
             trace.event(.blocked, context: .init(.folderPicker)); return nil
         }
         let save = rememberControl.map { $0.state == .on } ?? remember
-        return await acceptChosenFolder(url, remember: save, replacingReference: replacingReference, token: token, trace: trace)
+        let nickname = purpose == .cloudBrowsing ? networkSetup?.enteredNickname : nil
+        var choice = await acceptChosenFolder(url, remember: save, replacingReference: replacingReference, token: token,
+            trace: trace, temporary: purpose == .iCloudCopy)
+        choice?.cloudFolderNickname = nickname
+        return choice
     }
 
     /// Separate from panel presentation so a controlled backend can exercise
@@ -368,18 +533,24 @@ final class FolderAccessController: ObservableObject {
         return await acceptChosenFolder(url, remember: remember, replacingReference: replacingReference, token: token, trace: trace)
     }
 
-    private func acceptChosenFolder(_ url: URL, remember: Bool, replacingReference: UUID?, token: UUID, trace: DiagnosticWorkflowBinding) async -> FolderAccessChoice? {
+    private func acceptChosenFolder(_ url: URL, remember: Bool, replacingReference: UUID?, token: UUID,
+                                    trace: DiagnosticWorkflowBinding, temporary: Bool = false) async -> FolderAccessChoice? {
         let backend = backend
         trace.event(.admitted, context: .init(.folderScope, flags: [.selectedScope]))
         do {
             let lease = try await worker.run {
                 trace.event(.resolving, context: .init(.folderScope, flags: [.selectedScope]))
-                return FolderAccessLease(url: url, backend: backend)
+                return try LocalFileSystem.withoutMaterializingDatalessFiles {
+                    FolderAccessLease(url: url, backend: backend)
+                }
             }
             guard generation == token, !Task.isCancelled else {
                 lease.close(); trace.event(.cancelled, context: .init(.folderScope, flags: [.cancellationRequested])); return nil
             }
             trace.event(.retaining, context: .init(.folderScope, flags: lease.securityScopeStarted ? [.retainedScope] : [.selectedScope]))
+            if temporary {
+                return .init(selection: .init(id: UUID(), url: url), lease: lease, remembering: .notRequested)
+            }
             // Do not normalize, resolve symlinks, or use path-prefix matching:
             // renewal applies only to the exact resolved reference URL the
             // user explicitly selected. This does not prove object identity.
@@ -393,28 +564,32 @@ final class FolderAccessController: ObservableObject {
             }
             var remembering: FolderAccessChoice.Remembering = .notRequested
             var rememberingError: DiagnosticErrorCode?, rememberingCauses: [DiagnosticErrorCode]?
+            var rememberedDrive: SyncedDriveShortcut?
             if remember {
                 if let store {
                     #if DEBUG
                     let commitHook = rememberedCommitHookForQualification
                     #endif
                     do {
-                        try await worker.run {
+                        rememberedDrive = try await worker.run {
                             // The lease remains alive while bookmark creation is
                             // using its original, scope-bearing URL.
                             trace.event(.committing, context: .init(.folderBookmark))
                             do {
-                                let bookmark = try backend.bookmark(for: lease.url)
-                                try store.upsert(FolderBookmarkRecord(id: selection.id, bookmark: bookmark))
+                                let bookmark = try LocalFileSystem.withoutMaterializingDatalessFiles {
+                                    try backend.bookmark(for: lease.url)
+                                }
+                                let retainedDrive = try store.upsert(FolderBookmarkRecord(id: selection.id, bookmark: bookmark),
+                                    retainingDrive: replacingReference == nil && rememberedID == selection.id)
                                 trace.event(.completed, context: .init(.folderBookmark))
                                 #if DEBUG
                                 commitHook?()
                                 #endif
+                                return withExtendedLifetime(lease) { retainedDrive }
                             } catch {
                                 trace.event(.failed, context: .init(.folderBookmark), error: DiagnosticErrors.project(error), causes: DiagnosticErrors.causes(error))
                                 throw error
                             }
-                            withExtendedLifetime(lease) {}
                         }
                         remembering = .saved
                     } catch {
@@ -433,7 +608,8 @@ final class FolderAccessController: ObservableObject {
             if case .saved = remembering {
                 referenceURLs[selection.id] = url
                 referenceIDs.insert(selection.id)
-                restored[selection.id] = FolderAccessRestoreResult(id: selection.id, url: url, state: .resolvedUnverified)
+                restored[selection.id] = FolderAccessRestoreResult(id: selection.id, url: url, state: .resolvedUnverified,
+                    syncedDrive: rememberedDrive)
                 storageIssue = nil
             }
             publishLocations()
@@ -458,14 +634,16 @@ final class FolderAccessController: ObservableObject {
             let results = try await worker.run {
                 try store.load().map { record -> FolderAccessRestoreResult in
                     do {
-                        let resolution = try backend.resolve(record.bookmark)
+                        let resolution = try LocalFileSystem.withoutMaterializingDatalessFiles {
+                            try backend.resolve(record.bookmark)
+                        }
                         guard resolution.url.isFileURL else {
-                            return FolderAccessRestoreResult(id: record.id, url: nil, state: .unavailable(.unavailable))
+                            return FolderAccessRestoreResult(id: record.id, url: nil, state: .unavailable(.unavailable), syncedDrive: record.syncedDrive)
                         }
                         return FolderAccessRestoreResult(id: record.id, url: resolution.url,
-                            state: resolution.isStale ? .needsRenewal : .resolvedUnverified)
+                            state: resolution.isStale ? .needsRenewal : .resolvedUnverified, syncedDrive: record.syncedDrive)
                     } catch {
-                        return FolderAccessRestoreResult(id: record.id, url: nil, state: .unavailable(.describe(error)))
+                        return FolderAccessRestoreResult(id: record.id, url: nil, state: .unavailable(.describe(error)), syncedDrive: record.syncedDrive)
                     }
                 }
             }
@@ -506,7 +684,11 @@ final class FolderAccessController: ObservableObject {
         guard let grant else { return nil }
         let token = generation
         let backend = backend
-        guard let lease = try? await worker.run({ FolderAccessLease(url: grant.url, backend: backend) }) else { return nil }
+        guard let lease = try? await worker.run({
+            try LocalFileSystem.withoutMaterializingDatalessFiles {
+                FolderAccessLease(url: grant.url, backend: backend)
+            }
+        }) else { return nil }
         guard generation == token, grants[grant.id] != nil, !Task.isCancelled else {
             lease.close()
             return nil
@@ -537,6 +719,11 @@ final class FolderAccessController: ObservableObject {
     func hasSelectedAccess(to target: URL) -> Bool {
         selectedRootCovering(target) != nil
     }
+
+    func hasGrantedSelection(_ selection: FolderAccessSelection) -> Bool {
+        grants[selection.id]?.url == selection.url
+    }
+
     func selectedRootCovering(_ target: URL) -> URL? {
         guard target.isFileURL else { return nil }
         return grants.values.filter {
@@ -583,7 +770,8 @@ final class FolderAccessController: ObservableObject {
                 case .unavailable: state = .unavailable
                 }
             } else { state = .session }
-            return FolderAccessLocation(id: id, url: reference?.url ?? grants[id]?.url, state: state)
+            return FolderAccessLocation(id: id, url: reference?.url ?? grants[id]?.url, state: state,
+                syncedDriveName: reference?.syncedDrive?.displayName)
         }.sorted { lhs, rhs in
             let comparison = lhs.title.localizedStandardCompare(rhs.title)
             return comparison == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : comparison == .orderedAscending
@@ -630,6 +818,21 @@ final class FolderAccessController: ObservableObject {
 private struct FolderBookmarkRecord: Codable, Sendable {
     let id: UUID
     let bookmark: Data
+    var syncedDrive: SyncedDriveShortcut?
+
+    private enum CodingKeys: String, CodingKey { case id, bookmark, syncedDrive }
+
+    init(id: UUID, bookmark: Data) {
+        self.id = id
+        self.bookmark = bookmark
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        bookmark = try values.decode(Data.self, forKey: .bookmark)
+        syncedDrive = try? values.decode(SyncedDriveShortcut.self, forKey: .syncedDrive)
+    }
 }
 
 private enum FolderBookmarkStoreError: Error {
@@ -638,6 +841,7 @@ private enum FolderBookmarkStoreError: Error {
 
 /// Used only on FolderAccessWorker's serial queue. Never cleans up user paths.
 private struct FolderBookmarkStore: Sendable {
+    private static let storeLock = NSLock()
     let directory: URL
     let policy: FileAccessPolicy
     init(_ directory: URL, policy: FileAccessPolicy) { self.directory = directory; self.policy = policy }
@@ -645,6 +849,10 @@ private struct FolderBookmarkStore: Sendable {
     private struct Document: Codable { let version: Int; let accessPolicy: String?; var records: [FolderBookmarkRecord] }
 
     func load() throws -> [FolderBookmarkRecord] {
+        try Self.storeLock.withLock { try readRecords() }
+    }
+
+    private func readRecords() throws -> [FolderBookmarkRecord] {
         try validateLocation()
         let manager = FileManager()
         guard manager.fileExists(atPath: file.path) else { return [] }
@@ -662,18 +870,39 @@ private struct FolderBookmarkStore: Sendable {
         return document.records
     }
 
-    func upsert(_ record: FolderBookmarkRecord) throws {
-        var records = try load()
-        records.removeAll { $0.id == record.id }
-        records.append(record)
-        try save(records)
+    func upsert(_ newRecord: FolderBookmarkRecord, retainingDrive: Bool) throws -> SyncedDriveShortcut? {
+        try Self.storeLock.withLock {
+            var records = try readRecords(), record = newRecord
+            if retainingDrive { record.syncedDrive = records.first { $0.id == record.id }?.syncedDrive }
+            records.removeAll { $0.id == record.id }
+            records.append(record)
+            try save(records)
+            return record.syncedDrive
+        }
+    }
+
+    func setSyncedDrive(_ shortcut: SyncedDriveShortcut?, on id: UUID, expecting previous: SyncedDriveShortcut?,
+                        checkingBookmark: (Data) throws -> Void) throws {
+        guard let checked = try load().first(where: { $0.id == id }), checked.syncedDrive == previous else {
+            throw FolderBookmarkStoreError.invalidStore
+        }
+        try checkingBookmark(checked.bookmark)
+        try Self.storeLock.withLock {
+            var records = try readRecords()
+            guard let index = records.firstIndex(where: { $0.id == id }), records[index].syncedDrive == previous,
+                  records[index].bookmark == checked.bookmark else { throw FolderBookmarkStoreError.invalidStore }
+            records[index].syncedDrive = shortcut
+            try save(records)
+        }
     }
 
     func remove(id: UUID) throws {
-        var records = try load()
-        guard records.contains(where: { $0.id == id }) else { return }
-        records.removeAll { $0.id == id }
-        try save(records)
+        try Self.storeLock.withLock {
+            var records = try readRecords()
+            guard records.contains(where: { $0.id == id }) else { return }
+            records.removeAll { $0.id == id }
+            try save(records)
+        }
     }
 
     private func save(_ records: [FolderBookmarkRecord]) throws {
@@ -735,9 +964,11 @@ private final class FolderAccessWorker: @unchecked Sendable {
                         try cancellation.check()
                         let activity = try ApplicationFileActivity.gate.begin()
                         defer { withExtendedLifetime(activity) {} }
-                        let value = try work()
-                        try cancellation.check()
-                        return value
+                        return try LocalFileSystem.withoutMaterializingDatalessFiles {
+                            let value = try work()
+                            try cancellation.check()
+                            return value
+                        }
                     }
                     continuation.resume(with: result)
                 }

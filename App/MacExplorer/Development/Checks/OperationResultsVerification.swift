@@ -21,6 +21,20 @@ extension UIVerification {
             && !OperationResultDescription(result: report).offersFolderAccess
             && !OperationResultDescription.folderAccessExplanation.contains("sandbox"),
             "Folder access advice must follow an actual denial and stay user-facing")
+        let fatFailure = FileOperationOutcome(source: nil, destination: fixture,
+            status: .failed(.fatTransferDestinationUnsupported), recoveryURLs: [], role: .job)
+        let fatReport = FileOperationResult(items: [pending, fatFailure], cancellationRequested: false)
+        var fatDetails: String?, fatDestination: URL?
+        let fatView = OperationResultsView(result: fatReport, reveal: { fatDestination = $0 }) { fatDetails = $0 }
+        button("Copy Selected Details", in: fatView)?.performClick(nil)
+        button("Reveal Destination", in: fatView)?.performClick(nil)
+        try require(fatView.resultDescription.summary == FileOperationFailure.fatTransferDestinationUnsupported.userMessage
+            && fatView.resultDescription.itemTitle(fatFailure) == "FAT destination"
+            && fatDetails?.contains("Use Finder") == true && fatDestination == fixture,
+            "A preflight refusal must select its cause and reveal the exact drive folder")
+        let partialFAT = FileOperationResult(items: [moved, pending, fatFailure], cancellationRequested: false)
+        try require(OperationResultDescription(result: partialFAT).summary.contains("1 of 2 items completed"),
+            "A later FAT refusal must retain the completed prefix")
         try require(summary.contains("1 of 3 items completed") && summary.contains("1 source folder retained"),
                     "Partial merge report counted a container as an untouched file")
         let folderDetail = OperationResultDescription.details(for: retained)

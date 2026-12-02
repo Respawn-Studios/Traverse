@@ -39,14 +39,16 @@ import FileOperations
         let entries = browser.displayedEntries
         browser.displayedEntries = []; browser.isLoading = true
         browser.beginFolderLoadingFeedback(); browser.refreshStatus()
-        try UIVerification.require(browser.overlay.isHidden, "Loading announcement was not delayed")
+        try UIVerification.require(browser.overlay.isHidden && !browser.status.stringValue.contains("Loading"),
+            "Canvas or footer displayed loading feedback before the delay")
         try await wait { !browser.overlay.isHidden }
-        try UIVerification.require(browser.overlayTitle.stringValue == "Loading folder…", "Long load lost its progress announcement")
+        try UIVerification.require(browser.overlayTitle.stringValue == "Loading folder…"
+            && browser.status.stringValue.hasPrefix("Loading…"), "Long load lost its progress announcement")
         browser.beginFolderLoadingFeedback(); browser.loadError = "Generated access error"; browser.refreshStatus()
         try UIVerification.require(!browser.overlay.isHidden && browser.overlayTitle.stringValue == "Unable to load this folder",
             "Access error was delayed with loading feedback")
         browser.loadError = nil; browser.isLoading = false; browser.displayedEntries = entries; browser.refreshStatus()
-        checks.append("Short tab loads avoid the full loading flash; long loads and immediate access errors remain visible")
+        checks.append("Short folder loads keep canvas and footer quiet. Long loads and immediate access errors remain visible.")
         browser.closeTab(id: newID)
         try await wait { !browser.isLoading && browser.orderingTask == nil }
         try UIVerification.require(browser.tabs.count == 1, "Tab closure did not revoke the closed tab")

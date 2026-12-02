@@ -8,10 +8,26 @@ enum EditorSyntaxPalette: String, Codable, CaseIterable, Sendable, Identifiable 
     }
 }
 
+enum EditorFontFamily: String, Codable, CaseIterable, Sendable, Identifiable {
+    case system, menlo, monaco
+    var id: Self { self }
+    var title: String {
+        switch self { case .system: "System Monospace"; case .menlo: "Menlo"; case .monaco: "Monaco" }
+    }
+}
+
 enum EditorTheme: String, Codable, CaseIterable, Sendable, Identifiable {
     case followApp, light, dark
     var id: Self { self }
     var title: String { switch self { case .followApp: "Follow App"; case .light: "Light"; case .dark: "Dark" } }
+
+    var appearance: BrowserAppearance {
+        switch self {
+        case .followApp: .system
+        case .light: .light
+        case .dark: .dark
+        }
+    }
 }
 
 enum EditorWindowArrangement: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -58,16 +74,18 @@ enum EditorOpeningCommand: Sendable { case ordinaryOpen, editInTraverse, openInD
 enum EditorPreferenceFailure: Error { case invalid, tooManyRules }
 
 struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible, CustomDebugStringConvertible {
-    static let maximumOpeningRules = 64
+    static let maximumOpeningRules = 256
     var wrapsLines = true
     var showsLineNumbers = true
+    var highlightsCurrentLine = true
     var showsUnsavedLineChanges = true
     var showsScrollContext = true
     var showsIndentGuides = true
     var showsMatchingBrackets = true
-    var showsLiveJSONIssues = true
+    var showsLiveSyntaxIssues = true
     var showsWhitespaceMarks = false
     var basePointSize = 13
+    var fontFamily = EditorFontFamily.system
     var palette = EditorSyntaxPalette.adaptive
     var theme = EditorTheme.followApp
     var windowArrangement = EditorWindowArrangement.tabs
@@ -76,9 +94,11 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
     var showsWorkingGitChanges = false
     var linksComparisonScrolling = true
     var indentation = EditorIndentationPreferences.fresh
+    var matchesFileIndentation = true
     var indentsJSONBlocks = true
     var indentsCodeBlocks = true
     var completesJSONBrackets = true
+    var completesJSONQuotes = false
     var completesCodeBrackets = false
     var showsInlineNames = false
     var backspaceUnindents = true
@@ -95,16 +115,16 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
             && Set(openingRules.map(\.fileExtension)).count == openingRules.count
             && openingRules.allSatisfy { Self.extensionKey($0.fileExtension) == $0.fileExtension && Self.validTarget($0.target) }
     }
-    func language(forExtension value: String) -> TextSyntaxLanguage {
-        defaultLanguage ?? .inferred(extension: value)
-    }
     func language(forFilename name: String) -> TextSyntaxLanguage {
-        defaultLanguage ?? EditorOpeningSupport.syntax(for: EditorOpeningSupport.key(forFilename: name))
+        defaultLanguage ?? EditorOpeningSupport.syntax(forFilename: name)
     }
     func canDetectLanguage(forFilename name: String) -> Bool {
-        detectsLanguageWithoutExtension && defaultLanguage == nil
-            && (name as NSString).pathExtension.isEmpty
+        guard defaultLanguage == nil else { return false }
+        // A .vcf suffix is shared by unrelated formats. Identify the card in the opened draft.
+        if EditorOpeningSupport.key(forFilename: name) == "vcf" { return true }
+        return detectsLanguageWithoutExtension && (name as NSString).pathExtension.isEmpty
             && EditorOpeningSupport.key(forFilename: name) == nil
+            && EditorOpeningSupport.syntax(forFilename: name) == .plain
     }
     func explicitTarget(forExtension value: String) -> EditorOpeningTarget? {
         guard let key = Self.extensionKey(value) else { return nil }
@@ -156,8 +176,10 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
     }
     static func extensionKey(_ value: String) -> String? {
         // Extension only: no path, filename, query, wildcard or shell grammar.
-        guard !value.isEmpty, value.utf8.count <= 24,
-              value.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }) else { return nil }
+        let bytes = value.utf8
+        guard let first = bytes.first, first != 45, bytes.last != 45, bytes.count <= 24,
+              bytes.allSatisfy({ $0 == 45 || (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) })
+        else { return nil }
         return value.lowercased()
     }
     static func validTarget(_ target: EditorOpeningTarget) -> Bool {
@@ -170,11 +192,13 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
     }
 
     enum CodingKeys: String, CodingKey {
-        case wrapsLines, showsLineNumbers, showsUnsavedLineChanges, showsScrollContext, showsIndentGuides, showsWhitespaceMarks
-        case showsMatchingBrackets, showsLiveJSONIssues
-        case basePointSize, palette, theme, windowArrangement, opensFileSidebar, includesGeneratedProjectFolders
-        case showsWorkingGitChanges, linksComparisonScrolling, indentation, indentsJSONBlocks, indentsCodeBlocks
-        case completesJSONBrackets, completesCodeBrackets, showsInlineNames, backspaceUnindents, detectsLanguageWithoutExtension, openingIndicator
+        case wrapsLines, showsLineNumbers, highlightsCurrentLine, showsUnsavedLineChanges, showsScrollContext, showsIndentGuides, showsWhitespaceMarks
+        case showsMatchingBrackets
+        case showsLiveSyntaxIssues = "showsLiveJSONIssues"
+        case basePointSize, fontFamily, palette, theme, windowArrangement, opensFileSidebar, includesGeneratedProjectFolders
+        case showsWorkingGitChanges, linksComparisonScrolling, indentation, matchesFileIndentation, indentsJSONBlocks, indentsCodeBlocks
+        case completesJSONBrackets, completesJSONQuotes, completesCodeBrackets, showsInlineNames, backspaceUnindents
+        case detectsLanguageWithoutExtension, openingIndicator
         case findHighlightColor, defaultLanguage, openingRules
     }
     init() {}
@@ -182,13 +206,15 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
         let values = try decoder.container(keyedBy: CodingKeys.self)
         wrapsLines = try values.decodeIfPresent(Bool.self, forKey: .wrapsLines) ?? true
         showsLineNumbers = try values.decodeIfPresent(Bool.self, forKey: .showsLineNumbers) ?? true
+        highlightsCurrentLine = try values.decodeIfPresent(Bool.self, forKey: .highlightsCurrentLine) ?? true
         showsUnsavedLineChanges = try values.decodeIfPresent(Bool.self, forKey: .showsUnsavedLineChanges) ?? true
         showsScrollContext = try values.decodeIfPresent(Bool.self, forKey: .showsScrollContext) ?? true
         showsIndentGuides = try values.decodeIfPresent(Bool.self, forKey: .showsIndentGuides) ?? true
         showsMatchingBrackets = try values.decodeIfPresent(Bool.self, forKey: .showsMatchingBrackets) ?? true
-        showsLiveJSONIssues = try values.decodeIfPresent(Bool.self, forKey: .showsLiveJSONIssues) ?? true
+        showsLiveSyntaxIssues = try values.decodeIfPresent(Bool.self, forKey: .showsLiveSyntaxIssues) ?? true
         showsWhitespaceMarks = try values.decodeIfPresent(Bool.self, forKey: .showsWhitespaceMarks) ?? false
         basePointSize = try values.decodeIfPresent(Int.self, forKey: .basePointSize) ?? 13
+        fontFamily = (try? values.decode(EditorFontFamily.self, forKey: .fontFamily)) ?? .system
         palette = try values.decodeIfPresent(EditorSyntaxPalette.self, forKey: .palette) ?? .adaptive
         theme = try values.decodeIfPresent(EditorTheme.self, forKey: .theme) ?? .followApp
         windowArrangement = try values.decodeIfPresent(EditorWindowArrangement.self, forKey: .windowArrangement) ?? .tabs
@@ -197,9 +223,11 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
         showsWorkingGitChanges = try values.decodeIfPresent(Bool.self, forKey: .showsWorkingGitChanges) ?? false
         linksComparisonScrolling = try values.decodeIfPresent(Bool.self, forKey: .linksComparisonScrolling) ?? true
         indentation = try values.decodeIfPresent(EditorIndentationPreferences.self, forKey: .indentation) ?? .legacy
+        matchesFileIndentation = try values.decodeIfPresent(Bool.self, forKey: .matchesFileIndentation) ?? false
         indentsJSONBlocks = try values.decodeIfPresent(Bool.self, forKey: .indentsJSONBlocks) ?? true
         indentsCodeBlocks = try values.decodeIfPresent(Bool.self, forKey: .indentsCodeBlocks) ?? true
         completesJSONBrackets = try values.decodeIfPresent(Bool.self, forKey: .completesJSONBrackets) ?? true
+        completesJSONQuotes = try values.decodeIfPresent(Bool.self, forKey: .completesJSONQuotes) ?? false
         completesCodeBrackets = try values.decodeIfPresent(Bool.self, forKey: .completesCodeBrackets) ?? false
         showsInlineNames = try values.decodeIfPresent(Bool.self, forKey: .showsInlineNames) ?? false
         backspaceUnindents = try values.decodeIfPresent(Bool.self, forKey: .backspaceUnindents) ?? true

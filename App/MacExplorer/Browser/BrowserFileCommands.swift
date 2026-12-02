@@ -1,5 +1,6 @@
 import AppKit
-import FileOperations
+import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
 @_spi(Qualification) import LocalStorage
 
 /// Only the exact, fully consumed move clipboard may be cleared on completion.
@@ -20,13 +21,24 @@ extension BrowserViewController {
             && hasFileCommandFocus
     }
 
+    var ordinaryRenameRequiresFinder: Bool {
+        guard let folder = location.directoryURL else { return false }
+        if KnownCloudLocation.contains(folder, including: chosenCloudRoots) { return true }
+        guard selectedItemCount == 1, let item = orderedSelectedURLs.first,
+              let row = rowsByURL[item], displayedEntries.indices.contains(row) else { return false }
+        return displayedEntries[row].isDataless
+    }
+
+    var canRenameLocalSelection: Bool {
+        canModifyCurrentFolder && selectedItemCount == 1 && !ordinaryRenameRequiresFinder
+    }
+
     var canTrashCurrentSelection: Bool {
         if isArchiveLocation {
-            // The Delete command here rewrites the checked ZIP. It never
-            // submits a system Trash request or uses that feature's policy.
+            // In an archive, Delete uses only a checked original update.
             return ZIPOriginalUpdateFeature.available && hasFileCommandFocus && !isBrowserSuspended
                 && view.window?.attachedSheet == nil && !(view.window?.firstResponder is NSTextView)
-                && currentArchive?.canRemoveFromCopy == true
+                && currentArchive?.canRemoveOriginal == true
         }
         return canModifyCurrentFolder && currentTrashSelectionSupported
     }
@@ -34,22 +46,40 @@ extension BrowserViewController {
     /// The kind/policy check is also used after our own preparation has reserved
     /// the command. Requiring an idle browser again would reject that reservation.
     private var currentTrashSelectionSupported: Bool {
-        guard !orderedSelectedURLs.isEmpty else { return false }
+        let items = selectedURLs
+        guard !items.isEmpty, !ordinaryOperationRequiresFinder(items) else { return false }
         switch NativeLocalProtectionPolicy.trashPolicy {
         case .held: return false
         case .existingVerifiedPaths: return true
         case .regularFilesOnly:
-            return orderedSelectedURLs.allSatisfy { url in
+            return items.allSatisfy { url in
                 guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return false }
                 return displayedEntries[row].kind == .file
             }
         case .regularFilesAndDirectories:
-            return orderedSelectedURLs.allSatisfy { url in
+            return items.allSatisfy { url in
                 guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return false }
                 let kind = displayedEntries[row].kind
                 return kind == .file || kind == .directory
             }
         }
+    }
+
+    func ordinaryOperationRequiresFinder(_ urls: some Sequence<URL>) -> Bool {
+        let roots = chosenCloudRoots
+        return urls.contains { url in
+            guard let index = rowsByURL[url], displayedEntries.indices.contains(index) else {
+                return KnownCloudLocation.contains(url, including: roots)
+            }
+            let entry = displayedEntries[index]
+            let location = entry.kind == .directory || entry.kind == .package ? url : url.deletingLastPathComponent()
+            return entry.isDataless || KnownCloudLocation.contains(location, including: roots)
+        }
+    }
+
+    var canTransferIntoCurrentLocalFolder: Bool {
+        guard canAdmitTransfer, let directory = location.directoryURL else { return false }
+        return !ordinaryOperationRequiresFinder([directory])
     }
 
     var hasFileCommandFocus: Bool {
@@ -81,6 +111,10 @@ extension BrowserViewController {
         if isRemoteLocation { cutRemoteSelection(); return }
         guard canPrepareTransferClipboard, !orderedSelectedURLs.isEmpty else { return }
         let urls = orderedSelectedURLs
+        guard !ordinaryOperationRequiresFinder(urls) else {
+            status.stringValue = FileOperationFailure.cloudOperationUnsupported.userMessage
+            return
+        }
         clearCutSelection()
         let revision = clipboardRevision
         let tab = activeID, visit = sessionID
@@ -96,7 +130,7 @@ extension BrowserViewController {
                 if self.clipboardState === state, self.clipboardRevision == revision { self.cutPreparationTask = nil }
             }
             do {
-                let selection = try await fileOperations.observeSelection(urls)
+                let selection = try await fileOperations.observeSelection(urls, preventingMaterialization: true)
                 let stillCurrent = {
                     !Task.isCancelled && !self.isBrowserSuspended && self.activeID == tab && self.sessionID == visit
                         && self.clipboardState === state && self.transferPasteboard === board
@@ -145,8 +179,15 @@ extension BrowserViewController {
     @objc func pasteFileURLs(_ sender: Any?) {
         if pasteScopedItem() { return }
         if isArchiveLocation { pasteLocalCopiesIntoArchive(); return }
+        if isGoogleDriveLocation { currentGoogleDriveTab?.pasteLocalCopies(); return }
+        if isDropboxLocation { currentDropboxTab?.pasteLocalCopy(); return }
+        if isOneDriveLocation { currentOneDriveTab?.pasteLocalCopy(); return }
+        if isSeafileLocation { currentSeafileTab?.pasteLocalCopy(); return }
+        if isS3BucketLocation { currentS3BucketTab?.pasteLocalCopies(); return }
+        if isWebDAVLocation { currentWebDAVTab?.pasteLocalCopy(); return }
         if isSFTPLocation, let owner = sftpTabs[activeID] { _ = sftpDropUpload.pasteClipboard(to: owner); return }
         if isSMBLocation, let owner = smbTabs[activeID] { _ = smbUpload.pasteClipboard(to: owner); return }
+        if let folder = chosenICloudTextFolder { pasteLocalCopiesIntoICloud(folder); return }
         guard canAdmitTransfer, let destination = location.directoryURL else { return }
         pasteFiles(into: destination)
     }
@@ -189,6 +230,12 @@ extension BrowserViewController {
                 queueDepth: state?.queueDepth.map(Int.init)))
             return
         }
+        guard !ordinaryOperationRequiresFinder([destination]) else {
+            let error = FileOperationFailure.cloudOperationUnsupported
+            status.stringValue = error.userMessage
+            diagnostic.event(.blocked, context: .init(.clipboardCapture), error: DiagnosticErrors.project(error))
+            return
+        }
         synchronizeTransferClipboard()
         guard let capture = clipboardState.readFiles(allowOwnedCopy: !forceMove && pendingCut == nil) else {
             status.stringValue = "The clipboard changed. Choose Paste or Move Copied Items again."
@@ -199,6 +246,13 @@ extension BrowserViewController {
         guard !urls.isEmpty else {
             status.stringValue = "Copy files or folders before pasting here."
             diagnostic.event(.blocked, context: .init(.clipboardCapture, flags: [.clipboardEmpty]), count: 0)
+            return
+        }
+        guard !clipboardState.copyRequiresFinder(changeCount: capture.changeCount),
+              !ordinaryOperationRequiresFinder(urls) else {
+            let error = FileOperationFailure.cloudOperationUnsupported
+            status.stringValue = error.userMessage
+            diagnostic.event(.blocked, context: .init(.clipboardCapture), error: DiagnosticErrors.project(error))
             return
         }
         diagnostic.event(.completed, context: .init(.clipboardCapture), count: UInt64(urls.count))
@@ -228,7 +282,7 @@ extension BrowserViewController {
                     queueDepth: operationCoordinator.transfers.state.waiting.count), count: UInt64(urls.count))
             return
         }
-        prepareOperation(observing: [destination], directory: true) { browser, observation, preparedAccess in
+        prepareOperation(observing: [destination], directory: true, preventingMaterialization: true) { browser, observation, preparedAccess in
             guard capture.isCurrent(on: browser.transferPasteboard) else {
                 browser.status.stringValue = "The clipboard changed. Choose Paste or Move Copied Items again."
                 diagnostic.event(.blocked, context: .init(.clipboardCapture, flags: [.clipboardChanged]))
@@ -244,7 +298,7 @@ extension BrowserViewController {
                 do {
                     let lifetime = await browser.accessLifetime(for: urls)
                     defer { withExtendedLifetime(lifetime) {} }
-                    moveSelection = try await browser.fileOperations.observeSelection(urls)
+                    moveSelection = try await browser.fileOperations.observeSelection(urls, preventingMaterialization: true)
                 } catch { browser.showOperationError(error); return }
             } else { moveSelection = cut }
             guard !Task.isCancelled, !browser.isBrowserSuspended, browser.activeID == tab, browser.sessionID == visit,
@@ -260,32 +314,67 @@ extension BrowserViewController {
         }
     }
 
+    var canOpenSelectionInNewTab: Bool {
+        !isMetadataAccessQualification && canOpenBrowserTab && selectedFolderURL != nil
+            && (!metadataSearch.isShowingResults || currentSyncedDrive == nil)
+    }
+
     @objc func openSelectionInNewTab(_ sender: Any?) {
-        guard !isMetadataAccessQualification else { return }
-        guard let url = selectedFolderURL else { return }
-        newTab(nil)
-        navigate(to: .directory(url))
-        focusBrowserContent()
+        guard canOpenSelectionInNewTab, let url = selectedFolderURL else { return }
+        if currentSyncedDrive != nil {
+            guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return }
+            _ = openChosenCloudNeighbor(url, fromSelectedRow: displayedEntries[row], inNewTab: true)
+            return
+        }
+        _ = openNewTab(at: .directory(url))
     }
 
     @objc func revealInFinder(_ sender: Any?) {
-        guard !isMetadataAccessQualification else { return }
         let urls = orderedSelectedURLs.isEmpty ? location.directoryURL.map { [$0] } ?? [] : orderedSelectedURLs
-        if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+        revealInFinder(urls: urls)
+    }
+
+    func revealInFinder(urls: [URL]) {
+        guard !isMetadataAccessQualification, !urls.isEmpty else { return }
+        #if DEBUG
+        if isVerificationSession, let finderRevealForVerification {
+            finderRevealForVerification(urls)
+            return
+        }
+        #endif
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    var canOpenContainingFolder: Bool {
+        metadataSearch.showsChosenCloudResults ? metadataSearch.canOpenChosenContainingFolder : searchResultParentSelection != nil
+    }
+
+    private var searchResultParentSelection: (parent: URL, urls: [URL])? {
+        guard metadataSearch.isShowingResults else { return nil }
+        let urls = orderedSelectedURLs
+        guard let parent = LocalPaneFileSelection.commonParent(of: urls) else { return nil }
+        return (parent, urls)
     }
 
     @objc func openContainingFolder(_ sender: Any?) {
-        guard metadataSearch.isShowingResults, orderedSelectedURLs.count == 1,
-              let selected = orderedSelectedURLs.first else { return }
+        if metadataSearch.showsChosenCloudResults { metadataSearch.openChosenContainingFolder(); return }
+        guard let selection = searchResultParentSelection else { return }
         // Opening the parent is an ordinary fresh navigation; the search hint
-        // grants no access, mutation or launch authority over the old result.
-        navigate(to: .directory(selected.deletingLastPathComponent()))
-        tabs[activeIndex].state.selection = [selected]
+        // grants no access, mutation or launch authority over the old results.
+        navigate(to: .directory(selection.parent))
+        tabs[activeIndex].state.selection = Set(selection.urls)
         focusBrowserContent()
     }
 
     var canCreateTextFile: Bool {
         if isArchiveLocation { return currentArchive?.canCreateFile == true }
+        if isGoogleDriveLocation { return currentGoogleDriveTab?.canCreateTextFile == true }
+        if isDropboxLocation { return currentDropboxTab?.canAddFiles == true }
+        if isOneDriveLocation { return currentOneDriveTab?.canCreateTextFile == true }
+        if isWebDAVLocation { return currentWebDAVTab?.canCreateEmptyTextFile == true }
+        if isSeafileLocation { return currentSeafileTab?.canCreateTextFile == true }
+        if isS3BucketLocation { return currentS3BucketTab?.canCreateTextFile == true }
+        if chosenICloudTextFolder != nil { return canRunICloudFolderAction(.createItem) }
         return LocalTextEditorFeature.ordinaryEnabled && canModifyCurrentFolder && recoverableFileOperations != nil
             && ApplicationLocalTextEditors.shared.documentReservationCount
                 + ApplicationRemoteTextEditors.shared.allTextReservationCount < 4
@@ -293,21 +382,39 @@ extension BrowserViewController {
 
     @objc func createTextFile(_ sender: Any?) {
         if isArchiveLocation { currentArchive?.createFile(); return }
+        if isGoogleDriveLocation { currentGoogleDriveTab?.createTextFile(); return }
+        if isDropboxLocation { currentDropboxTab?.createTextFile(); return }
+        if isOneDriveLocation { currentOneDriveTab?.createTextFile(); return }
+        if isSeafileLocation { currentSeafileTab?.createTextFile(); return }
+        if isWebDAVLocation { currentWebDAVTab?.createTextFile(); return }
+        if isS3BucketLocation { currentS3BucketTab?.createTextFile(); return }
         if isSFTPLocation, let owner = sftpTabs[activeID] { sftpNewFile.request(from: owner); return }
         if isSMBLocation, let owner = smbTabs[activeID] { smbNewItems.request(.textFile, from: owner); return }
+        if let cloud = chosenICloudTextFolder { ApplicationLocalTextEditors.shared.createICloudItem(in: cloud, from: self, asFolder: false); return }
         guard canCreateTextFile else { return }
         ApplicationLocalTextEditors.shared.createTextFile(from: self)
     }
 
     @objc func createFolder(_ sender: Any?) {
         if isArchiveLocation { currentArchive?.createFolder(); return }
+        if isGoogleDriveLocation { currentGoogleDriveTab?.createFolder(); return }
+        if isWebDAVLocation { currentWebDAVTab?.createFolder(); return }
+        if isDropboxLocation { currentDropboxTab?.createFolder(); return }
+        if isOneDriveLocation { currentOneDriveTab?.createFolder(); return }
+        if isSeafileLocation { currentSeafileTab?.createFolder(); return }
+        if isS3BucketLocation { currentS3BucketTab?.createFolder(); return }
         if isSFTPLocation, let owner = sftpTabs[activeID] { sftpFileActions.request(.newFolder, from: owner); return }
         if isSMBLocation, let owner = smbTabs[activeID] { smbNewItems.request(.folder, from: owner); return }
+        if let cloud = chosenICloudTextFolder { ApplicationLocalTextEditors.shared.createICloudItem(in: cloud, from: self, asFolder: true); return }
         guard canModifyCurrentFolder, let parent = location.directoryURL else { return }
+        guard !ordinaryOperationRequiresFinder([parent]) else {
+            status.stringValue = FileOperationFailure.cloudOperationUnsupported.userMessage
+            return
+        }
         let named = (sender as? NSMenuItem)?.representedObject as? String == "named-local-folder"
         let tab = activeID, visit = sessionID, presentation = filePresentationID
         let rename = named ? nil : inlineRename.reserveCreatedFolder(in: parent)
-        prepareOperation(observing: [parent], directory: true, onFinish: { [weak self] in
+        prepareOperation(observing: [parent], directory: true, preventingMaterialization: true, onFinish: { [weak self] in
             self?.inlineRename.creationPreparationFinished(rename)
         }) { browser, observation, preparedAccess in
             let name: String
@@ -336,10 +443,18 @@ extension BrowserViewController {
     }
 
     private func renameCurrentSelection(requiringContentFocus: Bool) {
+        if isGoogleDriveLocation { currentGoogleDriveTab?.renameSelectedItem(); return }
+        if isDropboxLocation { currentDropboxTab?.renameSelectedItem(); return }
+        if isOneDriveLocation { currentOneDriveTab?.renameSelectedItem(); return }
+        if isWebDAVLocation { currentWebDAVTab?.renameSelection(); return }
         if isSMBLocation, let owner = smbTabs[activeID] { smbFileActions.request(.rename, from: owner); return }
         if isArchiveLocation { currentArchive?.renameSelection(); return }
         if isSFTPLocation, let owner = sftpTabs[activeID] { sftpFileActions.requestRename(from: owner); return }
-        guard canModifyCurrentFolder, orderedSelectedURLs.count == 1, let source = orderedSelectedURLs.first else { return }
+        if let cloud = iCloudRenameItemSelection {
+            ApplicationLocalTextEditors.shared.renameICloudItem(cloud.row, in: cloud.folder, from: self)
+            return
+        }
+        guard canRenameLocalSelection, let source = orderedSelectedURLs.first else { return }
         let entry = rowsByURL[source].flatMap { row in displayedEntries.indices.contains(row) ? displayedEntries[row] : nil }
         // Foundation may normalize URL path components. The listing retains the
         // stored filename bytes, including intentional Unicode spelling changes.
@@ -347,7 +462,8 @@ extension BrowserViewController {
         let ordinaryFile = entry?.kind == .file
         let tab = activeID, visit = sessionID, presentation = filePresentationID
         let requestID = inlineRename.reserve(source: source, requiresContentFocus: requiringContentFocus)
-        prepareOperation(observing: [source], onFinish: { [weak self] in self?.inlineRename.cancel(requestID: requestID) }) { browser, observation, preparedAccess in
+        prepareOperation(observing: [source], preventingMaterialization: true,
+                         onFinish: { [weak self] in self?.inlineRename.cancel(requestID: requestID) }) { browser, observation, preparedAccess in
             let answer: String?
             if let prompt = browser.operationNamePrompt { answer = await prompt("Rename", name) }
             else { answer = await browser.inlineRename.begin(source: source, name: name, ordinaryFile: ordinaryFile, requestID: requestID) }
@@ -355,6 +471,7 @@ extension BrowserViewController {
                   !Task.isCancelled, !browser.isBrowserSuspended, browser.isActiveCommandPane,
                   browser.activeID == tab, browser.sessionID == visit, browser.filePresentationID == presentation,
                   browser.selectedURLs == [source], !browser.metadataSearch.isShowingResults,
+                  !browser.ordinaryRenameRequiresFinder,
                   browser.inlineRename.consume(requestID: requestID, source: source) else { return }
             browser.beginFileOperation(.rename(source: source, name: name), title: "Renaming item…", roots: [source],
                                        observing: observation, retaining: preparedAccess)
@@ -362,30 +479,49 @@ extension BrowserViewController {
     }
 
     var trashCommandTitle: String {
+        if isGoogleDriveLocation { return "Move to Google Drive Trash…" }
+        if isDropboxLocation { return "Move to Dropbox Deleted Files…" }
+        if isOneDriveLocation { return "Move to OneDrive Recycle Bin…" }
         if isArchiveLocation && ZIPOriginalUpdateFeature.available { return "Remove from ZIP…" }
         if isArchiveLocation || isRemoteLocation { return "Move to Trash…" }
         return settings.asksBeforeMovingToTrash ? "Move to Trash…" : "Move to Trash"
     }
 
     @objc func trashSelection(_ sender: Any?) {
+        if isGoogleDriveLocation { currentGoogleDriveTab?.moveSelectedItemToTrash(); return }
+        if isDropboxLocation { currentDropboxTab?.moveSelectedFileToTrash(); return }
+        if isOneDriveLocation { currentOneDriveTab?.moveSelectedItemToTrash(); return }
         if isArchiveLocation {
             if canTrashCurrentSelection { currentArchive?.removeSelection() }
             return
         }
-        guard canTrashCurrentSelection else {
-            status.stringValue = OrdinaryNativeTrashFeature.moveHoldMessage
-            return
+        moveLocalSelectionToTrash()
+    }
+
+    @discardableResult
+    func moveLocalSelectionToTrash(matching dragChoice: FileOperationSelection? = nil,
+                                   retaining dragAccess: FileAccessLifetimes? = nil) -> Bool {
+        guard canModifyCurrentFolder, currentTrashSelectionSupported else {
+            status.stringValue = ordinaryOperationRequiresFinder(orderedSelectedURLs) ? FileOperationFailure.cloudOperationUnsupported.userMessage
+                : OrdinaryNativeTrashFeature.moveHoldMessage
+            return false
         }
         if GeneratedSandboxReview.ownedTrashRequested,
-           !GeneratedSandboxReview.ownedTrashSourceAllowed(orderedSelectedURLs) { return }
+           !GeneratedSandboxReview.ownedTrashSourceAllowed(orderedSelectedURLs) { return false }
         let urls = orderedSelectedURLs
+        guard dragChoice == nil || dragChoice?.urls == urls else { return false }
         let tab = activeID, visit = sessionID, originalLocation = location
+        let presentation = filePresentationID
         // The gesture captures its confirmation policy. A controlled caller's
         // explicit override remains authoritative even when the default is direct.
         let asksBeforeMoving = settings.asksBeforeMovingToTrash
         let injectedPrompt = operationTrashPrompt
-        prepareOperation(observing: urls) { browser, observation, preparedAccess in
+        prepareOperation(observing: urls, preventingMaterialization: true, retaining: dragAccess) { browser, observation, preparedAccess in
             guard let preparation = browser.operationPreparationID else { return }
+            if let dragChoice, !dragChoice.matchesSelection(observation) || browser.filePresentationID != presentation {
+                browser.status.stringValue = "The dragged items changed. Drag the current items to Trash again."
+                return
+            }
             let confirmed: Bool
             if let injectedPrompt { confirmed = await injectedPrompt(urls.count) }
             else if !asksBeforeMoving { confirmed = true }
@@ -404,6 +540,7 @@ extension BrowserViewController {
                   browser.location == originalLocation, browser.isActiveCommandPane,
                   browser.operationPreparationID == preparation,
                   browser.operationCoordinator.preparationOwner == preparation,
+                  dragChoice == nil || browser.filePresentationID == presentation,
                   browser.orderedSelectedURLs == urls, browser.currentTrashSelectionSupported else {
                 browser.status.stringValue = "The selection changed. Nothing was moved to Trash."
                 return
@@ -411,11 +548,13 @@ extension BrowserViewController {
             browser.beginFileOperation(.trash(sources: urls), title: "Moving items to Trash…", roots: urls,
                                        observing: observation, retaining: preparedAccess)
         }
+        return operationPreparationTask != nil
     }
 
     /// Observe before asking the user, and retain access through both the prompt
     /// and execution. A replacement occupant must never inherit that consent.
-    func prepareOperation(observing urls: [URL], directory: Bool = false,
+    func prepareOperation(observing urls: [URL], directory: Bool = false, preventingMaterialization: Bool = false,
+                          retaining retainedAccess: FileAccessLifetimes? = nil,
                           onFinish: (@MainActor () -> Void)? = nil,
                           action: @escaping @MainActor (BrowserViewController, FileOperationSelection, FileAccessLifetimes) async -> Void) {
         guard !isBrowserSuspended, !isReadOnlyFileSession, operationPreparationTask == nil, operationTask == nil else { return }
@@ -426,7 +565,9 @@ extension BrowserViewController {
         let visit = sessionID
         operationPreparationTask = Task { [weak self, fileOperations] in
             guard let self else { return }
-            let lifetime = await self.accessLifetime(for: urls)
+            let retained = retainedAccess ?? .init(leases: [])
+            let fresh = await self.accessLifetime(for: urls.filter { !retained.covers($0) })
+            let lifetime = FileAccessLifetimes(leases: retained.leases + fresh.leases)
             defer {
                 withExtendedLifetime(lifetime) {}
                 self.operationPreparationTask = nil
@@ -437,8 +578,10 @@ extension BrowserViewController {
             }
             do {
                 let observation: FileOperationSelection
-                if directory { observation = try await fileOperations.observeDirectory(urls[0]) }
-                else { observation = try await fileOperations.observeSelection(urls) }
+                if directory {
+                    observation = try await fileOperations.observeDirectory(urls[0], preventingMaterialization: preventingMaterialization)
+                }
+                else { observation = try await fileOperations.observeSelection(urls, preventingMaterialization: preventingMaterialization) }
                 guard !Task.isCancelled, !self.isBrowserSuspended, self.activeID == tab, self.sessionID == visit else { return }
                 await action(self, observation, lifetime)
             } catch {
@@ -490,7 +633,8 @@ extension BrowserViewController {
         guard metadataPolicy == .strict else { showOperationError(FileOperationFailure.unsupported); return }
         let initiatingTab = activeID
         let initiatingVisit = sessionID
-        guard startOperationPresentation(title) else { return }
+        let initialCloudRoots = chosenCloudRoots
+        guard startOperationPresentation(title, for: request) else { return }
         lastOperationResult = nil
         operationTask = Task { [weak self, fileOperations] in
             guard let self else { return }
@@ -499,7 +643,8 @@ extension BrowserViewController {
             defer { withExtendedLifetime(lifetime) {}; withExtendedLifetime(retainedAccess) {} }
             var effective = request
             do {
-                let conflicts = try await fileOperations.conflicts(for: request, observing: observation)
+                let conflicts = try await fileOperations.conflicts(for: request, observing: observation,
+                    chosenCloudRoots: Array(Set(initialCloudRoots + self.chosenCloudRoots)))
                 if !conflicts.isEmpty {
                     guard !Task.isCancelled, await self.confirmSkipping(conflicts) else {
                         self.finishOperationPresentation()
@@ -513,7 +658,8 @@ extension BrowserViewController {
                     }
                     effective = filtered
                 }
-                let result = await fileOperations.perform(effective, observing: observation)
+                let result = await fileOperations.perform(effective, observing: observation,
+                    chosenCloudRoots: Array(Set(initialCloudRoots + self.chosenCloudRoots)))
                 self.lastOperationResult = result
                 self.lastTransferContinuation = nil
                 self.continuationMoveClipboard = nil
@@ -539,7 +685,15 @@ extension BrowserViewController {
         let destinations = result.items.compactMap { $0.status == .succeeded ? $0.destination : nil }
         let rename = inlineRename.prepareCreatedFolderRefresh(createdFolderRename, result: result)
         if createdFolderRename == nil || rename != nil {
-            tabs[activeIndex].state.selection = Set(destinations.filter { $0.deletingLastPathComponent().path == parent.path })
+            let keepsSelection = result.items.allSatisfy { item in
+                guard item.recoveryURLs.isEmpty else { return false }
+                switch item.status {
+                case .cancelled, .notStarted, .skipped, .failed(.conflict): return true
+                default: return false
+                }
+            }
+            tabs[activeIndex].state.selection = keepsSelection ? selectedURLs
+                : Set(destinations.filter { $0.deletingLastPathComponent().path == parent.path })
         }
         tabs[activeIndex].state.scrollOffset = currentScrollOffset
         loadLocation(preservingVisibleRows: true, createdFolderRename: rename)
@@ -593,20 +747,23 @@ extension BrowserViewController {
         }
     }
 
-    func presentOperationResult(_ result: FileOperationResult, recoveryAction: CopyRecoveryAction? = nil) {
+    func presentOperationResult(_ result: FileOperationResult, recoveryAction: CopyRecoveryAction? = nil,
+                                transferIsSettled: Bool = false) {
         let trace = completedOperationDiagnosticTrace ?? operationDiagnosticTrace
         ApplicationDiagnostics.shared.recordOperationResult(result, trace: trace)
         completedOperationDiagnosticTrace = nil
         lastOperationResult = result
+        operationHistory.transferIsSettled = transferIsSettled
         operationHistory.diagnosticTrace = trace
         lastRecoveryAction = recoveryAction
         workspace?.browsers.values.forEach { $0.validateNavigationButtons() }
         operationResultsButton.isHidden = false
         operationResultsButton.isEnabled = canInspectLastOperationResult
-        status.stringValue = OperationResultDescription(result: result, recoveryAction: recoveryAction).summary
+        let description = OperationResultDescription(result: result, recoveryAction: recoveryAction, transferIsSettled: transferIsSettled)
+        status.stringValue = description.summary
         if let presenter = operationResultPresenter { presenter(result); return }
-        guard result.disposition != .succeeded else { return }
-        showOperationResultSheet(result, recoveryAction: recoveryAction)
+        guard result.disposition != .succeeded, !description.canStayInFooter else { return }
+        showOperationResultSheet(result, recoveryAction: recoveryAction, transferIsSettled: transferIsSettled)
     }
 
     func showOperationError(_ error: Error) {

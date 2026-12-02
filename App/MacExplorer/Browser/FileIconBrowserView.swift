@@ -32,6 +32,13 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
     private var thumbnailDemandScheduled = false
     private var boundsObservation: BrowserNotificationObservation?
     private var focusObservations: [BrowserNotificationObservation] = []
+    private var positionsBeforeReflow: [IndexPath: NSPoint]?
+    private var reflowQueued = false
+    var motion = BrowserMotionPreferences() {
+        didSet {
+            if motion != oldValue { finishReflow() }
+        }
+    }
     private static let itemIdentifier = NSUserInterfaceItemIdentifier("FileIconItem")
     #if DEBUG
     private(set) var snapshotReplacementCount = 0
@@ -143,7 +150,7 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
         collectionView.onAcceptFileDrop = { [weak self] info in self?.acceptDrop(info) ?? false }
         collectionView.onFileDragExited = { [weak self] in self?.setDropTarget(nil); self?.onDragExited?() }
         scrollView.contentView = clipView
-        clipView.onWillResize = { [weak self] width in self?.flow.prepareForClipWidth(width) }
+        clipView.onWillResize = { [weak self] width in self?.prepareForClipWidth(width) }
         scrollView.documentView = collectionView
         scrollView.hasVerticalScroller = true; scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true; scrollView.backgroundColor = .controlBackgroundColor
@@ -153,7 +160,11 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
                 MainActor.assumeIsolated { self?.visibleEntriesDidChange() }
             }
         thumbnails.onImage = { [weak self] entry, image in
-            for item in self?.visibleItems ?? [] where item.entry == entry { item.displayThumbnail(image) }
+            guard let self else { return }
+            for item in visibleItems where item.entry == entry {
+                if let image { item.displayThumbnail(image) }
+                else { configure(item, entry: entry) }
+            }
         }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
             focusObservations.append(BrowserNotificationObservation(name: name) { [weak self] _ in
@@ -179,6 +190,35 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
 
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); visibleEntriesDidChange() }
 
+    private func prepareForClipWidth(_ width: CGFloat) {
+        let previous = flow.columns(forClipWidth: clipView.bounds.width)
+        let next = flow.columns(forClipWidth: width)
+        if positionsBeforeReflow == nil, previous > 0, next > 0, previous != next,
+           WorkspaceReflowAnimation.isEnabled(in: collectionView, motion: motion) {
+            positionsBeforeReflow = WorkspaceReflowAnimation.positions(in: collectionView)
+            if !reflowQueued {
+                reflowQueued = true
+                DispatchQueue.main.async { [weak self] in self?.presentReflow() }
+            }
+        }
+        flow.prepareForClipWidth(width)
+    }
+
+    private func presentReflow() {
+        reflowQueued = false
+        guard let positionsBeforeReflow else { return }
+        self.positionsBeforeReflow = nil
+        guard WorkspaceReflowAnimation.isEnabled(in: collectionView, motion: motion) else { return }
+        layoutSubtreeIfNeeded()
+        collectionView.layoutSubtreeIfNeeded()
+        WorkspaceReflowAnimation.moveItems(in: collectionView, from: positionsBeforeReflow, motion: motion)
+    }
+
+    private func finishReflow() {
+        positionsBeforeReflow = nil
+        collectionView.visibleItems().forEach { WorkspaceReflowAnimation.finish($0.view) }
+    }
+
     private func visibleEntriesDidChange() {
         refreshThumbnailDemand()
         onVisibleEntriesChanged?()
@@ -188,8 +228,8 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
         thumbnails.update(visible: isHiddenOrHasHiddenAncestor || window == nil ? [] : visibleEntries)
     }
 
-    func updateThumbnailScope(_ scope: FileIconThumbnails.Scope?) {
-        guard thumbnails.use(scope) else { return }
+    func updateThumbnailScope(_ scope: FileIconThumbnails.Scope?, retainingImages: Bool = false) {
+        guard thumbnails.use(scope, retainingImages: retainingImages) else { return }
         for item in visibleItems { if let entry = item.entry { configure(item, entry: entry) } }
         visibleEntriesDidChange()
     }
@@ -197,6 +237,7 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
     /// The ordering actor already builds this paired entry/index snapshot. Reuse
     /// its copy-on-write values; do not rebuild a second full index on the UI actor.
     func update(_ rows: OrderedRows, selected: Set<URL>, cut: Set<URL>, showsExtensions: Bool) {
+        finishReflow()
         entries = rows.entries
         indexes = rows.rowsByURL
         self.cut = cut; self.showsExtensions = showsExtensions
@@ -344,6 +385,7 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
 
     private func destination(_ info: NSDraggingInfo) -> (valid: Bool, url: URL?) {
         let point = collectionView.convert(info.draggingLocation, from: nil)
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: point, in: collectionView) else { return (false, nil) }
         guard collectionView.visibleRect.contains(point) else { return (false, nil) }
         guard let path = collectionView.indexPathForItem(at: point) else { return (true, nil) }
         guard entries.indices.contains(path.item), entries[path.item].kind == .directory else { return (false, nil) }
@@ -388,7 +430,10 @@ private final class FileIconFlowLayout: NSCollectionViewFlowLayout {
         return collectionView.enclosingScrollView?.contentView.bounds.width ?? collectionView.bounds.width
     }
     private var availableWidth: CGFloat {
-        var width = min(viewportWidth, collectionView?.bounds.width ?? 0)
+        adjustedClipWidth(min(viewportWidth, collectionView?.bounds.width ?? 0))
+    }
+    private func adjustedClipWidth(_ proposed: CGFloat) -> CGFloat {
+        var width = proposed
         if let scroll = collectionView?.enclosingScrollView, scroll.hasVerticalScroller,
            scroll.scrollerStyle == .legacy {
             // The first admitted rows can reveal a legacy scroller during
@@ -399,6 +444,12 @@ private final class FileIconFlowLayout: NSCollectionViewFlowLayout {
         }
         return width
     }
+    func columns(forClipWidth proposed: CGFloat) -> Int {
+        let width = adjustedClipWidth(proposed) - sectionInset.left - sectionInset.right
+        guard width.isFinite, width >= 16 else { return 0 }
+        let spacing = minimumInteritemSpacing
+        return max(1, Int((width + spacing) / (InterfaceMetrics.points(136) + spacing)))
+    }
     private var canPrepareItems: Bool {
         let minimum = 16 + sectionInset.left + sectionInset.right
         return availableWidth.isFinite && availableWidth >= minimum
@@ -406,11 +457,7 @@ private final class FileIconFlowLayout: NSCollectionViewFlowLayout {
     /// Run before NSClipView posts its frame change. NSCollectionView handles
     /// that notification by preparing immediately, before the parent's layout.
     func prepareForClipWidth(_ proposed: CGFloat) {
-        var width = proposed
-        if let scroll = collectionView?.enclosingScrollView, scroll.hasVerticalScroller,
-           scroll.scrollerStyle == .legacy {
-            width = min(width, scroll.bounds.width - NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy))
-        }
+        let width = adjustedClipWidth(proposed)
         if width >= 16 + sectionInset.left + sectionInset.right {
             itemSize.width = min(InterfaceMetrics.points(136), max(16, width - sectionInset.left - sectionInset.right))
         }
@@ -477,6 +524,10 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
     private let pointerSelection = BrowserPointerSelection()
     var behavior = BrowserBehaviorPreferences.explorer { didSet { if behavior != oldValue { pointerSelection.cancel() } } }
     override func mouseDown(with event: NSEvent) {
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(event.locationInWindow, from: nil), in: self) else {
+            nameClick.cancel()
+            return
+        }
         nameClick.begin(event, collection: self, enabled: nameClickRenameEnabled?() == true, action: { [weak self] in
             guard let self, commandValidation?(#selector(BrowserViewController.renameSelection(_:))) != false else { return }; onRename?()
         })
@@ -542,6 +593,7 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
         super.keyDown(with: event)
     }
     override func menu(for event: NSEvent) -> NSMenu? {
+        guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(event.locationInWindow, from: nil), in: self) else { return nil }
         if BrowserPointerSelection.isSelectionAlias(event, in: self, behavior: behavior,
             isEditingText: BrowserPointerSelection.isEditingText(in: self)) { return nil }
         if let window, window.isVisible {
@@ -637,6 +689,11 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
             NSAccessibilityCustomAction(name: "Open", target: self, selector: #selector(accessibleOpen(_:)))
         ])
     }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        WorkspaceReflowAnimation.finish(view)
+    }
     func configure(_ entry: FileEntry, showsExtensions: Bool, cut: Bool, emphasized: Bool,
                    openingAppearance: FileOpeningAppearance = .ordinary, git: GitStatusBadge? = nil, thumbnail: NSImage? = nil) {
         _ = view
@@ -701,6 +758,8 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
     }
     @objc private func openFromDoubleClick(_ gesture: NSClickGestureRecognizer) {
         guard gesture.state == .ended, let entry else { return }
+        if let collection = view.enclosingScrollView?.documentView as? NSCollectionView,
+           !WorkspaceReflowAnimation.matchesVisibleItems(at: gesture.location(in: collection), in: collection) { return }
         _ = onAccessibleOpen?(entry.url)
     }
     func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
@@ -718,6 +777,6 @@ private final class FileIconBackground: NSView {
         if selected {
             (emphasized ? NSColor.selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor).setFill(); path.fill()
         }
-        if dropTarget { NSColor.controlAccentColor.setStroke(); path.lineWidth = 2; path.stroke() }
+        if dropTarget { FileDropAppearance.draw(path) }
     }
 }

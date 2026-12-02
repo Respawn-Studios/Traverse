@@ -9,7 +9,11 @@ import LocalStorage
         case otherPane(URL, [LocalPaneDestination])
     }
 
-    var canCompareFolders: Bool { folderComparisonChoice != nil }
+    var folderComparisonTitle: String { isArchiveLocation ? "Compare Archive Listings…" : "Compare Folders…" }
+    var canCompareFolders: Bool {
+        if isArchiveLocation { return hasFileCommandFocus && workspace?.canPerformDividerAction(.compareArchiveListings) == true }
+        return folderComparisonChoice != nil
+    }
 
     private var localComparisonDirectory: URL? {
         guard isViewLoaded, view.window?.attachedSheet == nil, !isBrowserSuspended, !isReadOnlyFileSession,
@@ -38,6 +42,10 @@ import LocalStorage
     }
 
     @objc func compareFolders(_ sender: Any?) {
+        if isArchiveLocation {
+            if canCompareFolders { workspace?.performDividerAction(.compareArchiveListings) }
+            return
+        }
         guard let choice = folderComparisonChoice else { return }
         let left: URL, right: URL
         let rightAccess: FolderAccessController
@@ -141,7 +149,7 @@ import LocalStorage
             [weak workspace, fileSystem, settings] review, window in
             @MainActor func entry(_ selection: FolderComparisonReport.TextSelection) -> EditorComparisonWindow.Source {
                 let name = selection.relativePath.split(separator: "/").last.map(String.init) ?? selection.relativePath
-                let language = TextSyntaxLanguage.inferred(extension: EditorOpeningSupport.key(forFilename: name) ?? "")
+                let language = EditorOpeningSupport.syntax(forFilename: name)
                 let labels = EditorComparisonWindow.Labels(title: "Folder Text Diff", source: selection.relativePath,
                     left: left.lastPathComponent + (selection.hasLeftFile ? " · " + name : " · Absent"),
                     right: right.lastPathComponent + (selection.hasRightFile ? " · " + name : " · Absent"),

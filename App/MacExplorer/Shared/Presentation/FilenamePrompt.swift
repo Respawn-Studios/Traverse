@@ -5,7 +5,12 @@ import AppKit
 @MainActor final class FilenamePrompt {
     static let newFileTitle = "New File"
     static let newFileDefaultName = "Untitled"
-    static let newFileInstructions = "Enter a name and an optional extension, such as .json, .py or .txt. No extension creates plain text. Existing files are kept."
+    static let newFileInstructions = "Enter a name and an optional extension, such as .json, .py or .txt. A name without an extension stays plain text. Existing files are kept."
+
+    static func addingSuggestedExtension(_ suffix: String?, to name: String) -> String {
+        guard let suffix, (name as NSString).pathExtension.isEmpty, !name.hasSuffix(".") else { return name }
+        return name + "." + suffix
+    }
     enum LengthLimit {
         case utf8Bytes(Int), utf16Units(Int)
         func allows(_ name: String) -> Bool {

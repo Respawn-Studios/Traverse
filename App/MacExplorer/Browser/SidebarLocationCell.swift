@@ -25,10 +25,19 @@ final class SidebarCategoryDisclosureButton: NSButton {
         setAccessibilityLabel(native.accessibilityLabel())
     }
     required init?(coder: NSCoder) { nil }
-    override func draw(_ dirtyRect: NSRect) {
+    private var outline: BrowserSidebarOutlineView? {
         var ancestor = superview
         while let view = ancestor, !(view is NSOutlineView) { ancestor = view.superview }
-        if let outline = ancestor as? NSOutlineView {
+        return ancestor as? BrowserSidebarOutlineView
+    }
+
+    override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+        guard let outline else { return super.sendAction(action, to: target) }
+        return outline.withDisclosureMotion { super.sendAction(action, to: target) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let outline {
             let row = outline.row(for: self)
             if row >= 0, let item = outline.item(atRow: row) {
                 let expanded = outline.isItemExpanded(item)
@@ -47,10 +56,11 @@ final class SidebarCategoryDisclosureButton: NSButton {
 final class SidebarLocationCell: NSTableCellView {
     let eject = SidebarEjectButton(frame: .zero)
     private let activity = NSProgressIndicator()
-    private var trailing: NSLayoutConstraint!
+    private var nameToEject: NSLayoutConstraint?
     override init(frame: NSRect) {
         super.init(frame: frame)
         let icon = NSImageView(), text = label("")
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for child in [icon, text, eject, activity] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
         activity.style = .spinning; activity.controlSize = .small; activity.isDisplayedWhenStopped = false
         activity.setAccessibilityElement(false)
@@ -58,7 +68,9 @@ final class SidebarLocationCell: NSTableCellView {
         eject.image = symbol("eject", "Eject drive")
         eject.isBordered = false; eject.bezelStyle = .recessed; eject.refusesFirstResponder = true
         eject.setAccessibilityLabel("Eject drive")
-        trailing = text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        let trailing = text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        trailing.priority = .defaultHigh
+        nameToEject = text.trailingAnchor.constraint(equalTo: eject.leadingAnchor, constant: -4).interfaceScaled
         NSLayoutConstraint.activate([
             icon.leadingAnchor.constraint(equalTo: leadingAnchor), icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 17).interfaceScaled, icon.heightAnchor.constraint(equalToConstant: 17).interfaceScaled,
@@ -73,7 +85,9 @@ final class SidebarLocationCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func configureEject(visible: Bool, enabled: Bool, action: (() -> Void)?) {
         eject.isHidden = !visible; eject.isEnabled = enabled; eject.handler = action
-        trailing.constant = visible ? -28 : -4
+        if let nameToEject, nameToEject.isActive != visible {
+            nameToEject.interfaceScaled.isActive = visible
+        }
     }
     func configureConnecting(_ connecting: Bool, animated: Bool) {
         let spin = connecting && animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

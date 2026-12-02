@@ -273,7 +273,7 @@ extension UIVerification {
         }
         browser.focusBrowserContent()
         var checks = ["Native recoverable New Folder/Copy and file-list Undo route through journaled operation engine",
-                      "Metadata options preserve defaults, explicit cancellation pause and captured queued sources across newer clipboard data; generated quarantined copy supports Undo",
+                      "Metadata options preserve defaults and captured sources. Cancelling before changes keeps the queue available; quarantined Copy supports Undo",
                 "Finder Move Copied Items and guarded Undo; consumed clipboard clears, skipped Cut and newer clipboard are preserved",
                 "Cut/Paste and Finder Move from an explicitly browsed symlink-root alias retain physical move semantics and consume only their owned clipboard",
                 "Identity-bound native Replace consent retains displaced fixture; Undo restores it",
@@ -283,8 +283,8 @@ extension UIVerification {
         checks.append("Recovery inspection rejects an obsolete engine and detached window before publishing captured history")
         if interactive {
             browser.transferConflictPrompt = nil
-            // Exercise the real operation sheet and the window delegate's close
-            // guard while that actual operation is awaiting a decision.
+            // Exercise Cancel in the real conflict sheet. The queue check
+            // separately closes an originating window during confirmation.
             browser.navigate(to: .directory(source)); try await settled(browser); browser.focusBrowserContent()
             try choose("Conflict.txt"); browser.table.copy(nil)
             browser.navigate(to: .directory(destination)); try await settled(browser); browser.focusBrowserContent()
@@ -292,14 +292,11 @@ extension UIVerification {
             try await waitUntil("Native observed-conflict sheet") { browser.view.window?.attachedSheet != nil }
             let sheet = browser.view.window!.attachedSheet!
             try await snapshot(sheet, to: output.appendingPathComponent("transfer-conflicts.png"))
-            browser.view.window?.performClose(nil)
-            try require(browser.view.window?.isVisible == true && !browser.isBrowserSuspended && browser.hasPendingFileOperation,
-                        "Browser closed while an actual conflict operation was pending")
             guard let cancel = recoveryButton("Cancel", in: sheet.contentView) else { throw Failure(message: "Conflict Cancel is unavailable") }
             cancel.performClick(nil)
             try await waitRecoveryOperation(browser)
             try require(try String(contentsOf: conflict, encoding: .utf8) == "old generated body", "Native conflict cancellation changed its target")
-            try resumeReviewedTransferQueue(browser, after: "native conflict Cancel")
+            try requireSettledTransferCancellation(browser, after: "native conflict Cancel")
 
             let defaultsSource = owned.appendingPathComponent("Defaults Source", isDirectory: true)
             let defaultsDestination = owned.appendingPathComponent("Defaults Destination", isDirectory: true)
@@ -480,7 +477,7 @@ extension UIVerification {
         try require(offered == .destinationOwnership && browser.settings.transferMetadata == .destinationOwnership
                     && !FileManager().fileExists(atPath: destination.appendingPathComponent("Copy.txt").path),
                     "Cancelling Paste with Options changed files or the default metadata mode")
-        try resumeReviewedTransferQueue(browser, after: "metadata options Cancel")
+        try requireSettledTransferCancellation(browser, after: "metadata options Cancel")
         if interactive {
             browser.transferMetadataPrompt = nil
             browser.pasteWithOptions(nil)
@@ -497,7 +494,7 @@ extension UIVerification {
             try await waitRecoveryOperation(browser)
             try require(!FileManager().fileExists(atPath: destination.appendingPathComponent("Copy.txt").path),
                         "Native options Cancel copied a file")
-            try resumeReviewedTransferQueue(browser, after: "native metadata options Cancel")
+            try requireSettledTransferCancellation(browser, after: "native metadata options Cancel")
         }
         browser.transferMetadataPrompt = { _ in
             BrowserClipboard.write("Newer generated clipboard text", urls: [], to: browser.transferPasteboard)
@@ -590,11 +587,13 @@ extension UIVerification {
         await browser.recoveryInspectionTask?.value
         try await settled(browser)
     }
-    private static func resumeReviewedTransferQueue(_ browser: BrowserViewController, after context: String) throws {
+    private static func requireSettledTransferCancellation(_ browser: BrowserViewController, after context: String) throws {
         let queue = browser.operationCoordinator.transfers
-        try require(queue.state.isPaused && queue.state.active == nil,
-                    "Queue failed to retain its explicit pause after \(context)")
-        try require(queue.resume(), "Reviewed queue could not resume after \(context)")
+        let outcome = queue.results.last?.outcome
+        try require(!queue.state.isPaused && queue.state.active == nil && queue.reviewResult == nil
+                    && outcome?.result.disposition == .cancelled && outcome?.transferIsSettled == true
+                    && outcome?.recordID == nil,
+                    "A cancelled confirmation interrupted the queue or created Recovery after \(context)")
     }
     private static func recoveryButton(_ title: String, in view: NSView?) -> NSButton? {
         guard let view else { return nil }

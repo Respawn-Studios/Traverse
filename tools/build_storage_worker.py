@@ -65,9 +65,13 @@ RUSTC = ROOT / ".build/b06-toolchain/rust-1.99.1/bin/rustc"
 # Exact partitions, bounded100k-directory replay/Stop and native guarded
 # Trash/Results/Undo pass before bundled development activation. No source-body
 # access or user-file operation format is added by this optional capability.
-RESULT_CONFIG = ("b06_compact_values", "b06_reference_index", "b06_app_data", "b06_live_totals", "b06_checkpoint4096", "b06_classification_v3", "b06_layout_explanations", "b06_application_layouts", "b06_stored_locations", "b06_sorted_pages", "b06_largest_files", "b06_deep128", "b06_adaptive_checkpoint", "b06_classification_v4", "b06_purpose_journey")
+# The serial walker reuses its verified open snapshot and completed sibling
+# buffers. Result encoding, metadata policy and final revalidation are shared.
+RESULT_CONFIG = ("b06_compact_values", "b06_reference_index", "b06_app_data", "b06_live_totals", "b06_checkpoint4096", "b06_classification_v3", "b06_layout_explanations", "b06_application_layouts", "b06_stored_locations", "b06_sorted_pages", "b06_largest_files", "b06_deep128", "b06_adaptive_checkpoint", "b06_classification_v4", "b06_purpose_journey", "b06_verified_open_identity", "b06_reuse_buffers")
 EDITOR_RELEASE_PREFIX = 'local.macexplorer.sandbox.editor.'
 EMBED_RECEIPT_FORMAT = 'storage-scanner-embed-v1'
+EMBED_RECEIPT_LIMIT = 8
+BUILD_RECEIPT_MAX_BYTES = 65536
 
 
 def sandbox_editor_release_case(env):
@@ -274,7 +278,7 @@ def embed_signing_input(identity: str, arguments: list[str], *, symbols: bool,
 def _build_receipt() -> dict:
     path = OUTPUT / "build.json"
     regular(path)
-    if path.stat().st_size > 65536:
+    if path.stat().st_size >= BUILD_RECEIPT_MAX_BYTES:
         raise ValueError("Scanner build receipt exceeds bound")
     value = json.loads(path.read_bytes())
     if not isinstance(value, dict):
@@ -282,19 +286,36 @@ def _build_receipt() -> dict:
     return value
 
 
+def _embed_records(value: dict) -> list[dict]:
+    if "embeds" not in value:
+        legacy = value.get("embed")
+        return [legacy] if isinstance(legacy, dict) else []
+    records = value["embeds"]
+    if not isinstance(records, list) or len(records) > EMBED_RECEIPT_LIMIT:
+        return []
+    return [record for record in records if isinstance(record, dict)]
+
+
 def _record_embed(binary: Path, helper: Path, signing: dict, facts: dict) -> None:
     value = _build_receipt()
     if value.get("binary_sha256") != sha(binary):
         raise ValueError("Scanner binary changed before embedding receipt")
-    value["embed"] = dict(format=EMBED_RECEIPT_FORMAT, destination=str(helper),
-                          binary_sha256=value["binary_sha256"], signing=signing,
-                          facts=facts, helper_sha256=sha(helper))
+    destination = str(helper)
+    records = [record for record in _embed_records(value) if record.get("destination") != destination]
+    records.append(dict(format=EMBED_RECEIPT_FORMAT, destination=destination,
+                        binary_sha256=value["binary_sha256"], signing=signing,
+                        facts=facts, helper_sha256=sha(helper)))
+    value["embeds"] = records[-EMBED_RECEIPT_LIMIT:]
+    value.pop("embed", None)
+    data = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
+    if len(data) >= BUILD_RECEIPT_MAX_BYTES:
+        raise ValueError("Scanner build receipt exceeds bound")
     path = OUTPUT / "build.json"
     stage = OUTPUT / ("build." + str(uuid.uuid4()).upper() + ".stage")
     try:
         with stage.open("xb") as output:
             os.fchmod(output.fileno(), 0o600)
-            output.write((json.dumps(value, sort_keys=True, indent=2) + "\n").encode())
+            output.write(data)
             output.flush(); os.fsync(output.fileno())
         os.replace(stage, path)
     finally:
@@ -306,15 +327,18 @@ def embedded_provenance(helper: Path, *, signing: dict | None = None,
     """A missing/stale receipt requires signing; it never grants reuse."""
     try:
         value = _build_receipt()
-        embedded = value.get("embed")
-        if not isinstance(embedded, dict) or embedded.get("format") != EMBED_RECEIPT_FORMAT:
+        matches = [record for record in _embed_records(value) if record.get("destination") == str(helper)]
+        if len(matches) != 1:
+            return None
+        embedded = matches[0]
+        if embedded.get("format") != EMBED_RECEIPT_FORMAT:
             return None
         binary = OUTPUT / "storage-scanner-worker"
         if value.get("binary_sha256") != sha(binary) or embedded.get("binary_sha256") != value["binary_sha256"]:
             return None
         if current and value.get("input") != current_input(symbols=False)[0]:
             return None
-        if embedded.get("destination") != str(helper) or embedded.get("helper_sha256") != sha(helper):
+        if embedded.get("helper_sha256") != sha(helper):
             return None
         if signing is not None and embedded.get("signing") != signing:
             return None
@@ -351,7 +375,7 @@ def _build_locked() -> Path:
     for path in (binary, OUTPUT / "ScannerNative.o", receipt):
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
             raise ValueError("Refusing a redirected scanner build output")
-    if receipt.exists() and not receipt.is_symlink() and receipt.stat().st_size < 65536:
+    if receipt.exists() and not receipt.is_symlink() and receipt.stat().st_size < BUILD_RECEIPT_MAX_BYTES:
         cached = json.loads(receipt.read_text())
         if cached.get("input") == fingerprint and binary.exists() and sha(binary) == cached.get("binary_sha256"):
             if symbols:

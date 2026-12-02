@@ -4,9 +4,9 @@ Settings.swift owns preferences and the settings form. BrowserSettingsNavigation
 
 These are folders within the same App module, not additional packages. Consult App/README.md and docs/engineering/README.md from the repository root.
 
-General's Community preference controls optional update support messages.
-SupportReminderPreferences is an additive, local Codable preference; do not put
-payment history, account identifiers or support entitlements in browser settings.
+General's update notice preference controls the optional What’s New notice.
+UpdateNoticePreferences stores the local build acknowledgement and preserves
+existing opt-outs.
 
 Public update checks use the separate default-off `publicAutomaticUpdateChecks`
 preference. They never inherit the private beta's existing automatic-check or

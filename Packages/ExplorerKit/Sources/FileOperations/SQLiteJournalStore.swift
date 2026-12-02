@@ -101,6 +101,7 @@ internal final class SQLiteJournalStore {
         let persistentVolumes: PersistentVolumeBindings?
         let ownedTrash: JournalOwnedTrashHead?
         let producedTreeV16: PublicProducedTreePurposeV16?
+        let selectedTrashRestore: Int?
         init(_ record: JournalRecord, allTrashKnown known: Bool? = nil) {
             version = record.version; revision = record.revision; owner = record.owner; id = record.id; operation = record.operation
             createdAt = record.createdAt; state = record.state; failureStage = record.failureStage
@@ -109,6 +110,7 @@ internal final class SQLiteJournalStore {
             persistentVolumes = record.persistentVolumes
             ownedTrash = record.ownedTrash
             producedTreeV16 = record.producedTreeV16
+            selectedTrashRestore = record.selectedTrashRestore
             counts = [record.steps.count, record.areas.count, record.locations.count, record.trashIntents.count]
             if let known { allTrashKnown = known }
             else {
@@ -373,8 +375,7 @@ internal final class SQLiteJournalStore {
     }
 
     func beginArchiveUpdateEdit(protocolKind: OperationCatalogProtocol) throws -> JournalEditSession {
-        guard [.archiveUpdateV5, .archiveStrictCloneV6, .archiveNativeUpdateV13, .tarNativeUpdateV18, .tarGzipNativeUpdateV19, .tarBzip2NativeUpdateV20].contains(protocolKind),
-              let title = ArchiveUpdateProfile.title(version: protocolKind.version) else {
+        guard let title = ArchiveUpdateProfile.title(version: protocolKind.version) else {
             throw FileOperationFailure.recoveryUncertain
         }
         return try beginEdit(operation: title, nameRename: nil, reservedID: nil,
@@ -457,7 +458,7 @@ internal final class SQLiteJournalStore {
             if record.version == 16 { try OperationJournal.validateProducedTreeV16(record) }
             if record.version == 17 { try OperationJournal.validatePublicTARExtraction(record) }
             try OperationJournal.validateTrashRootAddition(record)
-            if [9, 11, 12].contains(record.version) && record.state == "committed" { try OwnedTrashPolicy.committed(record) }
+            try OwnedTrashPolicy.validateRestoreState(record)
             if [8, 10].contains(record.version) { try OwnedTrashPolicy.validate(record) }
         }
         let id = record.id.uuidString
@@ -554,7 +555,7 @@ internal final class SQLiteJournalStore {
             if record.version == 16 { try OperationJournal.validateProducedTreeV16(record) }
             if record.version == 17 { try OperationJournal.validatePublicTARExtraction(record) }
             try OperationJournal.validateTrashRootAddition(record)
-            if [9, 11, 12].contains(record.version) && record.state == "committed" { try OwnedTrashPolicy.committed(record) }
+            try OwnedTrashPolicy.validateRestoreState(record)
             if [8, 10].contains(record.version) { try OwnedTrashPolicy.validate(record) }
         }
         let id = record.id.uuidString
@@ -661,19 +662,116 @@ internal final class SQLiteJournalStore {
                     if try !loadSelectionGroup(id).project().isTerminal { count += 1 }
                 } else if try catalogProtocol(id) == .groupedCopyV1 {
                     if try !readGroupedHead(id).head.state.isTerminal { count += 1 }
-                } else if try !["committed", "undone", "cleaned", "trashDeleted"].contains(readHead(id).head.state) { count += 1 }
+                } else {
+                    let head = try readHead(id).head
+                    if !["committed", "undone", "cleaned", "trashDeleted"].contains(head.state),
+                       try unsubmittedOperation(head) == nil { count += 1 }
+                }
             }
             return count
         }
-        return Int(try integer("SELECT count(*) FROM jobs WHERE state NOT IN ('committed','undone','cleaned','trashDeleted')"))
+        let unfinished = Int(try integer("SELECT count(*) FROM jobs WHERE state NOT IN ('committed','undone','cleaned','trashDeleted')"))
+        guard unfinished > 0 else { return 0 }
+        var unpublished = 0
+        for id in try texts("""
+            SELECT id FROM jobs WHERE state='preparing'
+              AND (revision=0 OR json_extract(CAST(head AS TEXT),'$.failureStage')=?)
+            """, [.text(JournalRecord.singlePrivateCopyStage)]) {
+            try cancellation.check()
+            guard let head = try? readHead(id).head, (try? unsubmittedOperation(head)) != nil else { continue }
+            unpublished += 1
+        }
+        return unfinished - unpublished
     }
 
-    func summaries(after: UUID?, limit: Int, excluding: Set<UUID>,
+    private enum UnsubmittedOperation { case transferBeforeStaging, checkedPrivateStage, preparedRename }
+
+    private func unsubmittedOperation(_ head: Head) throws -> UnsubmittedOperation? {
+        guard head.state == "preparing" else { return nil }
+        if head.version == 4, head.operation == "Rename", head.revision == 0, head.failureStage == nil,
+           head.counts == [0, 0, 2, 0], let rename = head.nameRename, rename.phase == .prepared {
+            let saved = try loadedRecord(head.id.uuidString).record
+            guard OperationJournal.sameURLRepresentation(saved.locations[0], rename.source),
+                  OperationJournal.sameURLRepresentation(saved.locations[1], rename.destination) else { return nil }
+            return .preparedRename
+        }
+        guard head.version == 3, head.operation == "Copy" || head.operation == "Move" else { return nil }
+        if head.revision == 0, head.failureStage == nil, head.counts.allSatisfy({ $0 == 0 }),
+           head.persistentVolumes?.entries.isEmpty == true {
+            _ = try loadedRecord(head.id.uuidString)
+            return .transferBeforeStaging
+        }
+        // The single-file writer has saved a full private stage proof, and
+        // it still has no forward intent. Any recorded rename stays in Review.
+        guard head.operation == "Copy", head.failureStage == JournalRecord.singlePrivateCopyStage,
+              head.counts == [0, 1, 1, 0] else { return nil }
+        let saved = try loadedRecord(head.id.uuidString).record
+        guard let area = saved.areas.first, let location = saved.locations.first,
+              OperationJournal.sameURLRepresentation(location, area.url),
+              recoveryAreaID(for: area.url.lastPathComponent) != nil,
+              let proof = area.stagingProof, proof.version == 2, proof.stepCount == 0, proof.nodeCount == 1,
+              proof.payload.identity.type == S_IFREG, proof.payload.identity.device == area.identity.device,
+              let volume = saved.persistentVolumes?.binding(for: area.identity.device), volume.uuid == proof.volumeUUID
+        else { return nil }
+        guard OperationJournal.sameURLRepresentation(area.url.deletingLastPathComponent(), PrivateTransferStorage.url(for: anchor.url))
+            || ExternalCopyStorage.registeredAreaLocation(area, owner: owner, volume: volume, journalDirectory: anchor.url)
+        else { return nil }
+        return .checkedPrivateStage
+    }
+
+    func currentAcknowledgements(_ acknowledgements: Set<OperationReviewAcknowledgement>, cancellation: OperationCancellation)
+        throws -> Set<OperationReviewAcknowledgement> {
+        var current: Set<OperationReviewAcknowledgement> = []
+        // This also matches records outside the browsed page. It reads heads
+        // only, and never opens a retained file or changes a journal state.
+        for acknowledgement in acknowledgements where acknowledgement.catalogOwner == owner {
+            try cancellation.check()
+            guard let head = try? readHead(acknowledgement.recordID.uuidString).head,
+                  reviewAcknowledgement(for: head) == acknowledgement else { continue }
+            current.insert(acknowledgement)
+        }
+        return current
+    }
+
+    func dismissibleReminders(acknowledging saved: Set<OperationReviewAcknowledgement>,
+                              current: Set<OperationReviewAcknowledgement>, cancellation: OperationCancellation)
+        throws -> OperationRecoveryReminderBatch {
+        let obsolete = saved.filter { $0.catalogOwner == owner && !current.contains($0) }
+        let capacity = OperationReviewAcknowledgement.limit - (saved.count - obsolete.count)
+        guard capacity >= 0 else { throw FileOperationFailure.invalidRequest }
+        let ignored = current.map { Value.text($0.recordID.uuidString) }
+        let excludeCurrent = ignored.isEmpty ? "" : " AND id NOT IN (\(ignored.map { _ in "?" }.joined(separator: ",")))"
+        let states = Self.dismissibleStates.map { _ in "?" }.joined(separator: ",")
+        let usesProtocols = [4, 7, 9, 10].contains(catalogVersion)
+        let ordinary = usesProtocols ? " AND id NOT IN (SELECT job FROM job_protocols WHERE kind IN (?,?,?))" : ""
+        let otherProtocols: [OperationCatalogProtocol] = [.groupedCopyV1, .selectionGroupV2, .textRevisionV3]
+        let bindings = Self.dismissibleStates.map(Value.text) + (usesProtocols ? otherProtocols.map { .text($0.rawValue) } : [])
+            + ignored + [.int(Int64(capacity + 1))]
+        let ids = try texts("SELECT id FROM jobs WHERE state IN (\(states))\(ordinary)\(excludeCurrent) ORDER BY created_at DESC,id DESC LIMIT ?", bindings)
+        guard ids.count <= capacity else { return .init(records: [], obsolete: obsolete, exceedsCapacity: true) }
+        var records = Set<OperationReviewAcknowledgement>()
+        for id in ids {
+            try cancellation.check()
+            guard let token = try reviewAcknowledgement(for: readHead(id).head) else { throw FileOperationFailure.recoveryUncertain }
+            records.insert(token)
+        }
+        return .init(records: records, obsolete: obsolete, exceedsCapacity: false)
+    }
+
+    private static let dismissibleStates = ["needsReview", "cleanupReview", "mutating", "undoing"]
+
+    private func reviewAcknowledgement(for head: Head) -> OperationReviewAcknowledgement? {
+        // The passive inspector only returns these heads after acquiring the
+        // catalog lease. An interrupted forward or inverse can have stopped
+        // before it recorded a separate transition to review.
+        guard Self.dismissibleStates.contains(head.state) else { return nil }
+        return .init(recordID: head.id, catalogOwner: owner, revision: head.revision)
+    }
+
+    func summaries(after: UUID?, limit: Int, excluding: Set<UUID>, ownedTrashOnly: Bool = false, attentionOnly: Bool = false,
+        recordID: UUID? = nil,
         allowDownloadAdoptionUndoHint: Bool = false,
-        allowNativeOriginalUpdateUndoHint: Bool = false,
-        allowNativeTARUpdateUndoHint: Bool = false,
-        allowNativeTARGzipUpdateUndoHint: Bool = false,
-        allowNativeTARBzip2UpdateUndoHint: Bool = false,
+        nativeArchiveUpdateVersions: Set<Int> = [],
         allowPublicDownloadUndoHint: Bool = false,
         allowPublicZIPExtractionUndoHint: Bool = false,
         allowPublicTARExtractionUndoHint: Bool = false,
@@ -682,17 +780,45 @@ internal final class SQLiteJournalStore {
         allowTARTreeUndoHint: Bool = false) throws -> (records: [OperationRecoveryRecord], next: UUID?) {
         try validateFiles()
         guard (1...128).contains(limit) else { throw FileOperationFailure.invalidRequest }
+        // Filter before pagination, so a run of unrelated jobs cannot hide the
+        // newest Trash group. Selected rows still pass the decoded head checks.
+        let scope: String
+        let scopeBindings: [Value]
+        if ownedTrashOnly {
+            scope = " AND state IN ('committed','trashDeleteReview','trashDeleted','\(JournalRecord.trashRestoreReviewState)') AND json_extract(CAST(head AS TEXT),'$.operation')='Move to Trash'"
+            scopeBindings = []
+        } else if attentionOnly {
+            // Scope before LIMIT so finished work or acknowledged revisions
+            // cannot hide an older unresolved item. Every returned head is
+            // still decoded and validated using the ordinary summary path.
+            let settled = OperationRecoveryRecord.settledStates.map { _ in "?" }.joined(separator: ",")
+            let skip = excluding.isEmpty ? "" : " AND id NOT IN (\(excluding.map { _ in "?" }.joined(separator: ",")))"
+            scope = """
+                 AND (state NOT IN (\(settled))
+                      OR (json_extract(CAST(head AS TEXT),'$.operation')='Move to Trash'
+                          AND json_extract(CAST(head AS TEXT),'$.counts[3]') > 0
+                          AND json_extract(CAST(head AS TEXT),'$.allTrashKnown') = 0))\(skip)
+                """
+            scopeBindings = OperationRecoveryRecord.settledStates.map { .text($0) }
+                + excluding.map { .text($0.uuidString) }
+        } else {
+            scope = ""; scopeBindings = []
+        }
         let ids: [String]
-        if let after {
+        if let recordID {
+            guard after == nil, !ownedTrashOnly, !attentionOnly else { throw FileOperationFailure.invalidRequest }
+            ids = try texts("SELECT id FROM jobs WHERE id=?", [.text(recordID.uuidString)])
+        } else if let after {
             let date: Double
             if try catalogProtocol(after.uuidString) == .textRevisionV3 { date = try textRecordV2(after).manifest.createdAt.timeIntervalSinceReferenceDate }
             else if try catalogProtocol(after.uuidString) == .selectionGroupV2 { date = try loadSelectionGroup(after.uuidString).manifest.createdAt.timeIntervalSinceReferenceDate }
             else if try catalogProtocol(after.uuidString) == .groupedCopyV1 { date = try readGroupedHead(after.uuidString).head.createdAt.timeIntervalSinceReferenceDate }
             else { date = try readHead(after.uuidString).head.createdAt.timeIntervalSinceReferenceDate }
-            ids = try texts("SELECT id FROM jobs WHERE created_at < ? OR (created_at = ? AND id < ?) ORDER BY created_at DESC,id DESC LIMIT ?",
-                            [.double(date), .double(date), .text(after.uuidString), .int(Int64(limit + 1))])
+            ids = try texts("SELECT id FROM jobs WHERE (created_at < ? OR (created_at = ? AND id < ?))\(scope) ORDER BY created_at DESC,id DESC LIMIT ?",
+                            [.double(date), .double(date), .text(after.uuidString)] + scopeBindings + [.int(Int64(limit + 1))])
         } else {
-            ids = try texts("SELECT id FROM jobs ORDER BY created_at DESC,id DESC LIMIT ?", [.int(Int64(limit + 1))])
+            ids = try texts("SELECT id FROM jobs WHERE 1=1\(scope) ORDER BY created_at DESC,id DESC LIMIT ?",
+                            scopeBindings + [.int(Int64(limit + 1))])
         }
         var result: [OperationRecoveryRecord] = []
         var scanned = 0
@@ -723,7 +849,7 @@ internal final class SQLiteJournalStore {
                 // selected job. The legacy Restore action never applies to grouped Copy.
                 let hasPublication = try integers("SELECT EXISTS(SELECT 1 FROM grouped_members WHERE job=? AND phase='published')", [.text(id)]).first == 1
                 let canUndo = !head.undoInvalidated && [.completed, .stoppedSettled].contains(head.state) && hasPublication
-                result.append(OperationRecoveryRecord(id: head.id, operation: "Copy (grouped preview)", createdAt: head.createdAt,
+                result.append(OperationRecoveryRecord(id: head.id, operation: "Copy", createdAt: head.createdAt,
                     state: head.state.rawValue, locations: [], canUndo: canUndo, canRecover: false, kind: .groupedCopy))
                 scanned += 1
                 continue
@@ -740,24 +866,34 @@ internal final class SQLiteJournalStore {
             let locations = try encoded.map { try JSONDecoder().decode(URL.self, from: $0) }
             var validation = JournalRecord(version: head.version, owner: head.owner, id: head.id, operation: head.operation)
             validation.state = head.state; validation.locations = locations
+            validation.failureStage = head.failureStage
             validation.nameRename = head.nameRename
             validation.downloadAdoption = head.downloadAdoption
             validation.persistentVolumes = head.persistentVolumes
             validation.ownedTrash = head.ownedTrash
             validation.producedTreeV16 = head.producedTreeV16
+            validation.selectedTrashRestore = head.selectedTrashRestore
             try OperationJournal.validateHeader(validation)
             for location in validation.locations { try OperationJournal.validateLocation(location) }
             let operation = head.operation == "Rename" ? (head.nameRename == nil ? "Rename (unchanged contents required)" : "Rename (keeps edits)") : head.operation
-            let hasAction = head.counts[0] > 0 || head.nameRename != nil
+            let creationDidNotPublish = JournalRecord.isCreationEndingBeforePublication(head.failureStage)
+                ? try loadedRecord(id).record.creationDidNotPublish : false
+            let settledTransfer = validation.hasSettledTransferBeforePublication
+            let hasAction: Bool
+            if settledTransfer && head.counts[0] > 0 {
+                hasAction = try loadedRecord(id).record.steps.contains { $0.after != nil && !$0.undone }
+            } else { hasAction = !creationDidNotPublish && (head.counts[0] > 0 || head.nameRename != nil) }
             let requiresManualTrashReview = head.operation == "Move to Trash" && head.counts[3] > 0 && !head.allTrashKnown
             // The durable rename intent precedes the actual namespace call.
             // Load/validate the complete zero-step record before offering this
             // historical hint; a summary count or disabled Restore is not proof.
             let zipReplacementNotStarted: Bool
-            if ArchiveUpdateProfile.isUpdate(head.version), head.operation == ArchiveUpdateProfile.title(version: head.version), head.state == "needsReview",
+            if ArchiveUpdateProfile.isUpdate(head.version), head.operation == ArchiveUpdateProfile.title(version: head.version),
+               head.state == "needsReview" || head.failureStage == JournalRecord.archivePreparationStoppedStage,
                head.counts[0] == 0, head.counts[3] == 0 {
                 let record = try loadedRecord(id).record
-                zipReplacementNotStarted = record.steps.isEmpty && record.trashIntents.isEmpty
+                zipReplacementNotStarted = record.archivePreparationStopped
+                    || record.state == "needsReview" && record.steps.isEmpty && record.trashIntents.isEmpty
             } else { zipReplacementNotStarted = false }
             // An engine-qualified UI hint only. Load the one v7 journal record
             // to validate topology; no body or destination is opened here.
@@ -818,34 +954,51 @@ internal final class SQLiteJournalStore {
                     && record.steps[0].after?.publicTreeQuarantineV16 != nil
                     && !record.steps[0].undone
             } else { publicTreeUndoHint = false }
-            let nativeZIPRestoreHint: Bool
-            if (head.version == 13 && allowNativeOriginalUpdateUndoHint) || (head.version == 18 && allowNativeTARUpdateUndoHint)
-                || (head.version == 19 && allowNativeTARGzipUpdateUndoHint)
-                || (head.version == 20 && allowNativeTARBzip2UpdateUndoHint),
+            let nativeUpdate = ArchiveUpdateProfile.isNativeUpdate(head.version)
+            let admitsNativeInverse = nativeUpdate && nativeArchiveUpdateVersions.contains(head.version)
+            let nativeArchiveRestoreHint: Bool
+            if admitsNativeInverse,
                head.counts[0] == 1, head.counts[1] == 1,
                ["mutating", "needsReview"].contains(head.state) {
-                nativeZIPRestoreHint = OperationJournal.hasRecordedNativeArchiveOriginalOnly(
+                nativeArchiveRestoreHint = OperationJournal.hasRecordedNativeArchiveOriginalOnly(
                     try loadedRecord(id).record)
-            } else { nativeZIPRestoreHint = false }
+            } else { nativeArchiveRestoreHint = false }
+            let unsubmitted = try unsubmittedOperation(head)
             result.append(OperationRecoveryRecord(id: head.id, operation: operation, createdAt: head.createdAt, state: head.state,
                 locations: locations, canUndo: adoptionUndoHint || publicDownloadUndoHint || publicZIPExtractionUndoHint
                     || publicTARExtractionUndoHint || publicTreeUndoHint ||
                     ![7, 8, 10, 14, 15, 16, 17].contains(head.version) && head.state == "committed" && hasAction && head.allTrashKnown
-                    && (head.version != 13 || allowNativeOriginalUpdateUndoHint)
-                    && (head.version != 18 || allowNativeTARUpdateUndoHint)
-                    && (head.version != 19 || allowNativeTARGzipUpdateUndoHint)
-                    && (head.version != 20 || allowNativeTARBzip2UpdateUndoHint),
-                canRecover: ![7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20].contains(head.version) && ["preparing", "mutating", "needsReview", "undoing"].contains(head.state) && hasAction && head.allTrashKnown,
-                canRestoreOriginalZIP: nativeZIPRestoreHint,
+                    && (!nativeUpdate || admitsNativeInverse),
+                canRecover: !nativeUpdate && ![7, 8, 10, 12, 14, 15, 16, 17].contains(head.version)
+                    && ["preparing", "mutating", "needsReview", "undoing"].contains(head.state) && hasAction && head.allTrashKnown
+                    && unsubmitted == nil,
+                canRestoreOriginalZIP: nativeArchiveRestoreHint,
                 requiresManualTrashReview: requiresManualTrashReview,
                 zipReplacementNotStarted: zipReplacementNotStarted,
+                transferRefusedBeforePublication: settledTransfer && head.failureStage == JournalRecord.transferRefusedStage,
+                transferStoppedBeforePublication: validation.transferStoppedBeforePublication,
+                transferPreparationInterrupted: unsubmitted == .transferBeforeStaging,
+                stagedCopyInterruptedBeforePublication: unsubmitted == .checkedPrivateStage,
+                creationRefusedBeforePublication: creationDidNotPublish && head.failureStage == JournalRecord.creationRefusedStage,
+                creationStoppedBeforePublication: creationDidNotPublish && head.failureStage == JournalRecord.creationStoppedStage,
+                creationInputsChangedBeforePublication: creationDidNotPublish && head.failureStage == JournalRecord.creationInputsChangedStage,
+                renameRefusedBeforePublication: validation.renameWasRefused,
+                renameStoppedBeforePublication: validation.renameWasStopped,
+                renamePreparationInterrupted: unsubmitted == .preparedRename,
+                renameOriginalNameVerified: validation.renameOriginalNameVerified,
                 nativeTrashMarkChanged: nativeTrashRecord?.steps.contains(where: { $0.nativeTrashMarkChanged == true }) == true,
                 nativeRegularFileTrashContract: head.operation == "Move to Trash" && head.version == 11 && nativeTrashRecord != nil,
-                nativeDirectoryTrashContract: head.operation == "Move to Trash" && head.version == 12 && nativeTrashRecord != nil))
+                nativeDirectoryTrashContract: head.operation == "Move to Trash" && head.version == 12 && nativeTrashRecord != nil,
+                selectedTrashRestoreEntryID: head.selectedTrashRestore,
+                acknowledgement: reviewAcknowledgement(for: head),
+                locationCheck: JournalRecord.canCheckLocations(version: head.version, operation: head.operation,
+                    state: head.state, stepCount: head.counts[0])
+                    ? .init(recordID: head.id, owner: owner, revision: head.revision) : nil))
             scanned += 1; bytes += size
         }
         let more = scanned < ids.count
-        return (result, more && scanned > 0 ? UUID(uuidString: ids[scanned - 1]) : nil)
+        return (attentionOnly ? result.filter(\.requiresReviewAttention) : result,
+                more && scanned > 0 ? UUID(uuidString: ids[scanned - 1]) : nil)
     }
 
     private func readHead(_ id: String) throws -> (head: Head, data: Data, revision: Int64) {
@@ -880,7 +1033,11 @@ internal final class SQLiteJournalStore {
         header.persistentVolumes = head.persistentVolumes
         header.ownedTrash = head.ownedTrash
         header.producedTreeV16 = head.producedTreeV16
+        header.selectedTrashRestore = head.selectedTrashRestore
         try OperationJournal.validateHeader(header)
+        if let ordinal = head.selectedTrashRestore, ordinal >= head.counts[0] {
+            throw FileOperationFailure.recoveryUncertain
+        }
         if head.version == 2 || head.version == 4 {
             guard head.counts[0] == 0, head.counts[1] == 0, head.counts[3] == 0,
                   head.nameRename != nil else { throw FileOperationFailure.recoveryUncertain }
@@ -892,7 +1049,12 @@ internal final class SQLiteJournalStore {
                   (head.counts[0] == 0 || head.counts[1] == 1) else {
                 throw FileOperationFailure.recoveryUncertain
             }
-            if head.state == "committed" {
+            if head.failureStage == JournalRecord.archivePreparationStoppedStage {
+                guard ArchiveUpdateProfile.isNativeUpdate(head.version), head.state == "committed",
+                      head.counts[0] == 0, head.counts[1] == 1, head.counts[3] == 0 else {
+                    throw FileOperationFailure.recoveryUncertain
+                }
+            } else if head.state == "committed" {
                 guard head.counts[0] == 2, head.counts[1] == 1, head.counts[3] == 0 else {
                     throw FileOperationFailure.recoveryUncertain
                 }
@@ -906,7 +1068,7 @@ internal final class SQLiteJournalStore {
                     throw FileOperationFailure.recoveryUncertain
                 }
             }
-        } else if [14, 15, 16, 17].contains(head.version) {
+        } else if JournalRecord.isPublicProduction(head.version) {
             let expectedOperation = head.version == 14 ? "Download" : head.version == 15 ? "Extract ZIP"
                 : head.version == 17 ? "Extract TAR" : head.producedTreeV16?.historyTitle
             guard head.operation == expectedOperation, head.nameRename == nil,
@@ -960,6 +1122,7 @@ internal final class SQLiteJournalStore {
         record.persistentVolumes = head.persistentVolumes
         record.ownedTrash = head.ownedTrash
         record.producedTreeV16 = head.producedTreeV16
+        record.selectedTrashRestore = head.selectedTrashRestore
         record.steps = try rows[0].map { try decoder.decode(JournalStep.self, from: $0) }
         record.areas = try rows[1].map { try decoder.decode(JournalArea.self, from: $0) }
         record.locations = try rows[2].map { try decoder.decode(URL.self, from: $0) }
@@ -1260,6 +1423,7 @@ internal final class SQLiteJournalStore {
         }
         if try catalogProtocol(id.uuidString) == .groupedCopyV1 { return .groupedCopyV1(try loadedGroupedRecord(id.uuidString).record) }
         let record = try loadedRecord(id.uuidString).record
+        if ArchiveUpdateProfile.isNativeUpdate(record.version) { return .nativeArchiveUpdate(record) }
         switch record.version {
         case 1: return .treeV1(record)
         case 2: return .nameRenameV2(record)
@@ -1273,27 +1437,23 @@ internal final class SQLiteJournalStore {
         case 10: return .ownedTrashRootAddDeleteV10(record)
         case 11: return .treeNativeTrashV11(record)
         case 12: return .treeNativeTrashV12(record)
-        case 13: return .archiveNativeUpdateV13(record)
         case 14: return .receivedPublicDownloadV14(record)
         case 15: return .publicZIPExtractionFileV15(record)
         case 16: return .publicProducedTreeV16(record)
         case 17: return .publicTARExtractionFileV17(record)
-        case 18: return .tarNativeUpdateV18(record)
-        case 19: return .tarGzipNativeUpdateV19(record)
-        case 20: return .tarBzip2NativeUpdateV20(record)
         default: throw FileOperationFailure.recoveryUncertain
         }
     }
 
     func beginGroupedEdit(members: [GroupedCopyManifestMember], groupSize: Int,
-                          metadataPolicy: TransferMetadataPolicy) throws -> GroupedCopyEditSession {
+                          metadataPolicy: TransferMetadataPolicy, privateStage: GroupedCopyPrivateStage?) throws -> GroupedCopyEditSession {
         try validateFiles()
         guard [4, 7, 9, 10].contains(catalogVersion) else { throw FileOperationFailure.unsupported }
         guard sqlite3_get_autocommit(db) != 0 else { throw FileOperationFailure.recoveryUncertain }
         let id = UUID()
-        let head = GroupedCopyHead(protocolKind: .groupedCopyV1, protocolVersion: 1, owner: owner, id: id,
+        let head = GroupedCopyHead(protocolKind: .groupedCopyV1, protocolVersion: privateStage == nil ? 1 : 2, owner: owner, id: id,
             createdAt: Date(), metadataPolicy: metadataPolicy, groupSize: groupSize, admittedCount: members.count,
-            groupCount: 0, revision: 0, state: .preparing, undoInvalidated: false, reviewIntent: nil)
+            groupCount: 0, revision: 0, state: .preparing, undoInvalidated: false, reviewIntent: nil, privateStage: privateStage)
         let record = GroupedCopyRecord(head: head, groups: [], members: members.enumerated().map {
             GroupedCopyMember(owner: owner, job: id, ordinal: $0.offset, manifest: $0.element, progress: .notDeclared)
         })
@@ -1487,7 +1647,8 @@ extension SQLiteJournalStore {
     private func selectionHead(_ record: SelectionGroupRecord) throws -> Data {
         let m = record.manifest
         let thin = SelectionGroupManifest(owner: m.owner, id: m.id, createdAt: m.createdAt, parent: m.parent,
-            parentIdentity: m.parentIdentity, volume: m.volume, folderName: m.folderName, areaName: m.areaName, members: [])
+            parentIdentity: m.parentIdentity, volume: m.volume, folderName: m.folderName, areaName: m.areaName,
+            members: [], privateStorage: m.privateStorage)
         return try encode(SelectionHead(protocolKind: .selectionGroupV2, version: 2, manifest: thin,
             members: m.members.count, events: record.events.count, state: record.project().state))
     }
@@ -1517,7 +1678,8 @@ extension SQLiteJournalStore {
         let record = SelectionGroupRecord(manifest: SelectionGroupManifest(owner: m.owner, id: m.id,
             createdAt: m.createdAt, parent: m.parent, parentIdentity: m.parentIdentity, volume: m.volume,
             folderName: m.folderName, areaName: m.areaName,
-            members: try members.map { try JSONDecoder().decode(NativeRenameEntry.self, from: $0) }),
+            members: try members.map { try JSONDecoder().decode(NativeRenameEntry.self, from: $0) },
+            privateStorage: m.privateStorage),
             events: try events.map { try JSONDecoder().decode(SelectionGroupEvent.self, from: $0) })
         guard try record.project().state == head.state, try selectionHead(record) == headBytes else { throw FileOperationFailure.recoveryUncertain }
         for (value, bytes) in zip(record.manifest.members, members) { guard try encode(value) == bytes else { throw FileOperationFailure.recoveryUncertain } }

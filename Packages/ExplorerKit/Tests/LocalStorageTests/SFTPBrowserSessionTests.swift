@@ -15,8 +15,11 @@ private actor BrowseTransport: SFTPDirectoryTransport {
     nonisolated let allowsRemoteActions: Bool
     nonisolated let allowsServerCopy: Bool
     nonisolated let allowsFolderSizeSummary: Bool
+    nonisolated let supportsStorageSpace: Bool
     private var sizeRequests = 0, sizeHold: CheckedContinuation<Void, Never>?
+    private var spaceRequests = 0, spaceHold: CheckedContinuation<Void, Never>?
     var sizeCount: Int { sizeRequests }
+    var spaceCount: Int { spaceRequests }
     var actionCount: Int { remoteActionCalls }
     var observedDirectoryCount: Int { observedActionDirectoryCalls }
     func observedActionDirectory(for intent: SFTPRemoteActionIntent) async throws -> SFTPDefaultDirectory {
@@ -29,10 +32,11 @@ private actor BrowseTransport: SFTPDirectoryTransport {
         throw SFTPBrowserFailure.unavailable
     }
     private var generation = UUID(), snapshot = SFTPStoredSnapshot(read: 0, revision: 0, count: 0, folders: 0, state: .loading)
-    init(holdAt: Int = 1, failAt: Int = 0, failure: SFTPSessionFailure = .remote, failIdle: Bool = false, holdIdle: Bool = false, uncertainClose: Bool = false, rejectedPath: String? = nil, remoteActions: Bool = false, serverCopy: Bool = false, folderSizes: Bool = false) {
+    init(holdAt: Int = 1, failAt: Int = 0, failure: SFTPSessionFailure = .remote, failIdle: Bool = false, holdIdle: Bool = false, uncertainClose: Bool = false, rejectedPath: String? = nil, remoteActions: Bool = false, serverCopy: Bool = false, folderSizes: Bool = false, storageSpace: Bool = false) {
         self.holdAt = holdAt; self.failAt = failAt; self.failure = failure; self.failIdle = failIdle; self.holdIdle = holdIdle; self.uncertainClose = uncertainClose
         self.rejectedPath = rejectedPath; self.allowsRemoteActions = remoteActions; self.allowsServerCopy = serverCopy
         self.allowsFolderSizeSummary = folderSizes
+        self.supportsStorageSpace = storageSpace
     }
     var idleCount: Int { idleChecks }
     func checkIdle() async throws {
@@ -77,9 +81,18 @@ private actor BrowseTransport: SFTPDirectoryTransport {
         return try .init(logicalBytes: 8 << 30, files: 1, folders: 0, excludedLinks: 0)
     }
     func releaseSize() { let held = sizeHold; sizeHold = nil; held?.resume() }
+    func checkStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot) async throws -> SFTPServerStorageSpace? {
+        begin(); defer { active -= 1 }
+        spaceRequests += 1
+        guard generation == self.generation, snapshot == self.snapshot else { throw SFTPProtocolFailure.stale }
+        if spaceRequests == 1 { return nil }
+        if spaceRequests == 2 { await withCheckedContinuation { spaceHold = $0 } }
+        return try .init(availableBytes: 3 << 30, totalBytes: 10 << 30, isReadOnly: false)
+    }
+    func releaseSpace() { let held = spaceHold; spaceHold = nil; held?.resume() }
     func release() { let pending = hold; hold = nil; pending?.resume() }
     func close() async -> SFTPWorkerClose {
-        closes += 1; ended = true; release(); releaseIdle(); releaseSize()
+        closes += 1; ended = true; release(); releaseIdle(); releaseSize(); releaseSpace()
         if uncertainClose && closes == 1 { return .init(actualExit: false, exitStatus: nil, ipcEOF: false, contained: false, protocolValid: true, terminal: nil, temporaryStoreRemoved: false) }
         return .init(actualExit: true, exitStatus: 0, ipcEOF: true, contained: false, protocolValid: true, terminal: nil, temporaryStoreRemoved: true)
     }
@@ -87,6 +100,37 @@ private actor BrowseTransport: SFTPDirectoryTransport {
 }
 
 final class SFTPBrowserSessionTests: XCTestCase, @unchecked Sendable {
+    func testStorageSpaceRefusalAndCancelledVisitKeepBrowsingAvailable() async throws {
+        let transport = BrowseTransport(holdAt: 0, storageSpace: true)
+        let session = SFTPBrowserSession(id: UUID(), transport: transport)
+        let generation = try await session.navigate(pathUTF8: Data(".".utf8))
+        try await eventually { session.latest.snapshot?.state == .complete }
+        let snapshot = try XCTUnwrap(session.latest.snapshot)
+        let unavailable = try await session.checkStorageSpace(generation: generation, snapshot: snapshot)
+        XCTAssertNil(unavailable)
+        XCTAssertNil(session.latest.failure)
+        let measuring = Task { try await session.checkStorageSpace(generation: generation, snapshot: snapshot) }
+        try await eventually { await transport.spaceCount == 2 }
+        measuring.cancel()
+        let navigation = Task { try await session.navigate(pathUTF8: Data("/next".utf8)) }
+        await transport.releaseSpace()
+        do { _ = try await measuring.value; XCTFail("A cancelled report was published") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        let next = try await navigation.value
+        try await eventually { session.latest.generation == next && session.latest.snapshot?.state == .complete }
+        do { _ = try await session.checkStorageSpace(generation: generation, snapshot: snapshot); XCTFail("An old visit was reused") }
+        catch { XCTAssertEqual(error as? SFTPBrowserFailure, .stale) }
+        let current = try XCTUnwrap(session.latest.snapshot)
+        let reported = try await session.checkStorageSpace(generation: next, snapshot: current)
+        XCTAssertEqual(reported?.availableBytes, 3 << 30)
+        let counts = await transport.facts
+        let requests = await transport.spaceCount
+        XCTAssertEqual(requests, 3)
+        XCTAssertEqual(counts.closes, 0)
+        XCTAssertEqual(counts.maximum, 1)
+        let closed = await session.close()
+        XCTAssertTrue(closed.localResourcesEnded)
+    }
     func testObservedActionDirectoryPreservesCanonicalBytesAndRejectsStaleProbe() async throws {
         let transport = BrowseTransport(holdAt: 0, remoteActions: true, serverCopy: true)
         let session = SFTPBrowserSession(id: UUID(), transport: transport)

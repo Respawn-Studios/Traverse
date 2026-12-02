@@ -36,3 +36,20 @@ use it as confusing product branding. A [commercial agreement](COMMERCIAL-LICENS
 also needs to address branding explicitly if you want to use the official marks.
 
 For branding permission, contact [Respawn Studios](mailto:hello@respawn-studios.com).
+
+## Storage provider marks
+
+Traverse uses original Google Drive, Dropbox and Koofr artwork to identify
+their connections. The full white ownCloud wordmark appears on dark blue in
+the “Works with ownCloud” setup panel. The mark is the unchanged white PNG
+from the [ownCloud brand archive](https://owncloud.com/corporate-resources.zip).
+The complete Synology wordmark is shown with its credit in the Synology NAS
+compatibility panel. It uses the provider's unmodified black PNG.
+The official Sign in with Microsoft artwork identifies the Microsoft sign-in
+action. Each mark belongs to its respective owner.
+[Google Drive brand guide](https://developers.google.com/workspace/drive/api/guides/branding) ·
+[Dropbox developer branding guide](https://docs.dropboxapi.com/dropbox-api/docs/developer-resources/branding-guide) ·
+[Koofr brand guide](https://k00.fr/brandguidelines) ·
+[ownCloud trademark guidelines](https://owncloud.com/trademark/) ·
+[Synology logo guide](https://www.synology.com/en-ca/company/branding) ·
+[Microsoft sign-in brand guide](https://learn.microsoft.com/entra/identity-platform/howto-add-branding-in-apps).

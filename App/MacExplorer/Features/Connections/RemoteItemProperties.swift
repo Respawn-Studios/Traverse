@@ -1,8 +1,23 @@
 import AppKit
 import Combine
 import ExplorerCore
-@_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
 import SwiftUI
+
+enum GoogleDriveMediaPresentation {
+    static func pixels(_ media: GoogleDriveItemProperties.Media) -> String? {
+        media.dimensions.map { "\($0.width.formatted(.number.grouping(.never))) × \($0.height.formatted(.number.grouping(.never)))" }
+    }
+
+    static func duration(_ media: GoogleDriveItemProperties.Media) -> String? {
+        guard let milliseconds = media.durationMilliseconds else { return nil }
+        let value = Duration.milliseconds(milliseconds)
+        if milliseconds < 1_000 {
+            return milliseconds.formatted() + " ms"
+        }
+        return value.formatted(.time(pattern: milliseconds >= 3_600_000 ? .hourMinuteSecond : .minuteSecond))
+    }
+}
 
 /// Concrete selected-folder work. The retained session owns its request until
 /// cleanup; the window owns only whether a result still belongs on screen.
@@ -26,21 +41,31 @@ enum RemoteFolderSizeCacheKey: Equatable {
     enum Selection {
         case remote(RemoteItemObservation)
         case archive(ArchiveMemberObservation)
+        case drive(GoogleDriveItemProperties)
 
         var name: String {
-            switch self { case .remote(let value): value.name; case .archive(let value): value.name }
+            switch self {
+            case .remote(let value): value.name
+            case .archive(let value): value.name
+            case .drive(let value): GoogleDriveFolderLocation.visibleName(value.item.name)
+            }
         }
         var copyName: String? {
-            switch self { case .remote(let value): value.copyName; case .archive(let value): value.name }
+            if case .remote(let value) = self { return value.copyName }
+            return name
         }
         var copyPath: String? {
-            switch self { case .remote(let value): value.copyPath; case .archive(let value): value.path }
+            switch self {
+            case .remote(let value): value.copyPath
+            case .archive(let value): value.path
+            case .drive(let value): (value.containingFolder.map(GoogleDriveFolderLocation.visibleName) + [name]).joined(separator: " › ")
+            }
         }
         var pathNoun: String {
-            switch self { case .remote: "server path"; case .archive: "path in archive" }
+            switch self { case .remote: "server path"; case .archive: "path in archive"; case .drive: "Google Drive path" }
         }
         var pathButtonTitle: String {
-            switch self { case .remote: "Copy Server Path"; case .archive: "Copy Path in Archive" }
+            switch self { case .remote: "Copy Server Path"; case .archive: "Copy Path in Archive"; case .drive: "Copy Drive Path" }
         }
     }
 
@@ -69,7 +94,7 @@ enum RemoteFolderSizeCacheKey: Equatable {
     func show(_ value: RemoteItemObservation, relativeTo parent: NSWindow?, folderSizeAction: RemoteFolderSizeAction? = nil) {
         show(.remote(value), relativeTo: parent, folderSizeAction: folderSizeAction)
     }
-    func show(_ value: Selection, relativeTo parent: NSWindow?, folderSizeAction: RemoteFolderSizeAction? = nil) {
+    func show(_ value: Selection, relativeTo parent: NSWindow?, folderSizeAction: RemoteFolderSizeAction? = nil, visible: Bool = true) {
         selection = value; notice = ""; revision = UUID(); folderSize = nil
         sizeFailure = nil; isCalculatingSize = false; sizeAction = item == nil ? nil : folderSizeAction; sizeTask = nil
         refreshFolderSizeAvailability()
@@ -88,8 +113,8 @@ enum RemoteFolderSizeCacheKey: Equatable {
         window.title = "Properties · " + String(value.name.prefix(80))
         if !window.isVisible {
             ToolWindowChrome.position(window, relativeTo: parent)
-            window.makeKeyAndOrderFront(nil); ToolContentMotion.reveal(window.contentView!,effect:.windows)
-        } else { window.makeKeyAndOrderFront(nil) }
+        }
+        if visible { window.makeKeyAndOrderFront(nil) }
     }
     var canCalculateSize: Bool {
         item?.kind == .folder && sizeAction != nil && !isCalculatingSize && !isWaitingForConnection
@@ -167,6 +192,7 @@ private struct ListedItemPropertiesView: View {
                         switch selection {
                         case .remote(let item): remoteRows(item)
                         case .archive(let item): archiveRows(item)
+                        case .drive(let item): driveRows(item)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -221,12 +247,55 @@ private struct ListedItemPropertiesView: View {
         }
         if let compression = item.compression { row("Compression", compression) }
         if item.isEncrypted { row("Encryption", "Encrypted member") }
+        if let target = item.linkTarget {
+            row("Link Target", target)
+                .help("The target is recorded as text in the archive.")
+        }
         row("Path in Archive", item.path)
+    }
+    @ViewBuilder private func driveRows(_ properties: GoogleDriveItemProperties) -> some View {
+        let item = properties.item
+        row("Kind", item.browserKind.label)
+        if let color = item.folderColor { row("Folder Color", color.hex.uppercased()) }
+        row("Size", item.isFolder ? "Not measured" : item.browserSize ?? "Not reported")
+        if let bytes = item.driveQuotaBytes {
+            row("Drive Storage", FileSizeText.unsigned(bytes))
+                .help("Google Drive includes the current file and earlier versions kept forever.")
+        }
+        if item.hasReadOnlyContent { row("Content", "Locked by a Google Drive restriction") }
+        row("Created", properties.createdAt?.formatted(date: .abbreviated, time: .standard) ?? "Not reported")
+        row("Modified", item.modifiedAt?.formatted(date: .abbreviated, time: .standard) ?? "Not reported")
+        if let viewed = item.lastViewedAt { row("Viewed", viewed.formatted(date: .abbreviated, time: .standard)) }
+        if let shared = item.sharedWithMeAt { row("Shared with Me", shared.formatted(date: .abbreviated, time: .standard)) }
+        row(properties.isAccountCollection ? "Collection" : "Folder",
+            properties.containingFolder.map(GoogleDriveFolderLocation.visibleName).joined(separator: " › "))
+        if let sharedDrive = properties.sharedDriveName {
+            row("Shared Drive", GoogleDriveFolderLocation.visibleName(sharedDrive))
+        }
+        if let type = properties.mediaType { row("Media Type", type) }
+        if let media = properties.media {
+            if let pixels = GoogleDriveMediaPresentation.pixels(media) { row("Dimensions", pixels + " px") }
+            if let duration = GoogleDriveMediaPresentation.duration(media) { row("Duration", duration) }
+            if let turns = media.clockwiseQuarterTurns { row("Rotation", "\(turns * 90)° clockwise") }
+            if let make = media.cameraMake { row("Camera Make", make) }
+            if let camera = media.cameraModel { row("Camera Model", camera) }
+        }
+        if let digest = properties.reportedSHA256 { row("Drive SHA-256", digest) }
+        if let starred = item.starred { row("Starred", starred ? "Yes" : "No") }
+        if let owned = properties.ownedByAccount {
+            row("Ownership", owned ? "Owned by this account" : "Owned by another account")
+        }
+        if item.isFolder, let add = properties.canAddChildren {
+            row("Adding Items", add ? "Allowed by Google Drive" : "Restricted by Google Drive")
+        } else if !item.isFolder, let download = properties.canDownload {
+            row("Downloading", download ? "Allowed by Google Drive" : "Restricted by Google Drive")
+        }
     }
     private func subtitle(_ selection: ListedItemPropertiesController.Selection) -> String {
         switch selection {
         case .remote: "Details from your server"
         case .archive(let item): "Inside \(item.archiveName)"
+        case .drive: "Details from Google Drive"
         }
     }
     private func remoteExplanation(_ item: RemoteItemObservation) -> String {
@@ -301,6 +370,7 @@ private struct ListedItemPropertiesView: View {
         case .archive(let item): item.kind.symbol
         case .remote(let item):
             switch item.kind { case .folder: "folder"; case .link: "link"; case .file, .other, .unknown: "doc" }
+        case .drive(let properties): properties.item.isFolder ? "folder" : properties.item.workspaceKind == .shortcut ? "link" : "doc"
         }
     }
     private func size(_ item: RemoteItemObservation) -> String {
@@ -324,13 +394,13 @@ private struct ListedItemPropertiesView: View {
         showItemProperties(.remote(item), relativeTo: view.window, folderSizeAction: sizeAction)
     }
     func showItemProperties(_ item: ListedItemPropertiesController.Selection, relativeTo parent: NSWindow?,
-                            folderSizeAction: RemoteFolderSizeAction? = nil) {
+                            folderSizeAction: RemoteFolderSizeAction? = nil, visible: Bool = true) {
         if listedItemPropertiesController == nil {
             listedItemPropertiesController = .init(settings:settings) { [weak self] text in
                 self?.publishObservedMetadataText(text,noun:"text") ?? false
             }
         }
-        listedItemPropertiesController?.show(item, relativeTo: parent, folderSizeAction: folderSizeAction)
+        listedItemPropertiesController?.show(item, relativeTo: parent, folderSizeAction: folderSizeAction, visible: visible)
     }
     func copyObservedRemoteMetadata(name: Bool) {
         guard let item = observedRemoteItem, let text = name ? item.copyName : item.copyPath else { return }

@@ -8,31 +8,36 @@ struct LocalPaneDestination: Identifiable, Equatable, Sendable {
     let pane: UUID
     let tab: UUID
     let visit: UUID
+    let directoryVisit: UUID
     let directory: URL
     let title: String
     var id: UUID { pane }
 
     @MainActor static func available(from source: BrowserViewController, excluding directory: URL? = nil,
-                                     for purpose: Purpose = .transfer) -> [Self] {
+                                     for purpose: Purpose = .transfer, refreshingPane: UUID? = nil) -> [Self] {
         guard let workspace = source.workspace, !workspace.isClosing,
               workspace.browsers[source.paneID] === source else { return [] }
         return workspace.layout.paneIDs.enumerated().compactMap { index, id in
             guard id != source.paneID, let peer = workspace.browsers[id],
                   !peer.isBrowserSuspended, !peer.isOfflineCurrentFolder, !peer.isReadOnlyFileSession,
-                  !peer.metadataSearch.isShowingResults, !peer.isLoading,
+                  !peer.metadataSearch.isShowingResults, !peer.isLoading || id == refreshingPane,
                   let target = peer.location.directoryURL, target.isFileURL,
                   directory.map({ BrowserLocation.directory(target) != .directory($0) }) ?? true else { return nil }
             if purpose == .transfer,
                peer.operationTask != nil || peer.operationPreparationTask != nil || peer.cutPreparationTask != nil { return nil }
-            return .init(pane: id, tab: peer.activeID, visit: peer.sessionID, directory: target,
-                title: "Pane \(index + 1) — \(peer.location.displayName)")
+            return .init(pane: id, tab: peer.activeID, visit: peer.sessionID, directoryVisit: peer.locationVisitID,
+                directory: target, title: "Pane \(index + 1) — \(peer.location.displayName)")
         }
     }
 
     @MainActor func currentBrowser(from source: BrowserViewController, excluding directory: URL? = nil,
-                                   for purpose: Purpose = .transfer) -> BrowserViewController? {
-        guard Self.available(from: source, excluding: directory, for: purpose).contains(where: {
-            $0.pane == pane && $0.tab == tab && $0.visit == visit && $0.directory == self.directory
+                                   for purpose: Purpose = .transfer, acceptingDirectoryRefresh: Bool = false) -> BrowserViewController? {
+        // Callers that carry a native directory witness can keep a reviewed
+        // target across a same-directory listing refresh.
+        let refreshing = acceptingDirectoryRefresh ? pane : nil
+        guard Self.available(from: source, excluding: directory, for: purpose, refreshingPane: refreshing).contains(where: {
+            $0.pane == pane && $0.tab == tab && $0.directory == self.directory
+                && (acceptingDirectoryRefresh ? $0.directoryVisit == directoryVisit : $0.visit == visit)
         }) else { return nil }
         return source.workspace?.browsers[pane]
     }

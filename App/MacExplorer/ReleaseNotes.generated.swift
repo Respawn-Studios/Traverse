@@ -4,250 +4,584 @@ import Foundation
 
 struct TraverseReleaseNote: Identifiable, Sendable {
     enum State: String, Sendable { case published, preview, unreleased }
+    enum Era: Sendable { case current, beforePublicLaunch }
+    struct Section: Identifiable, Sendable {
+        let title: String
+        let changes: [String]
+        var id: String { title }
+    }
     let version: String
     let build: Int
     let state: State
+    let era: Era
     let date: String
     let title: String
     let summary: String
-    let changes: [String]
+    let sections: [Section]
     var id: Int { build }
 }
 
 enum TraverseReleaseNotes {
     static let all: [TraverseReleaseNote] = [
-        .init(version: "0.4.1", build: 106, state: .published,
+        .init(version: "0.5.0", build: 133, state: .published, era: .current,
+              date: "2026-12-02", title: "A clearer workspace and broader file previews",
+              summary: "Find network connections in one place, recognize more files without extensions, and see what changed in a more readable release history.", sections: [
+                .init(title: "Workspace and connections", changes: [
+                    "Add a network connection from the grouped catalog on This Mac. Open a synced drive using the access already available on your Mac, or choose a folder explicitly.",
+                    "Drive cards move as the sidebar and panes resize. The Git footer shows the current staged count, and search controls reserve space for the text and scope picker.",
+                    "The Git branch comparison opens a visible, searchable chooser. Escape returns you to the browser, and revision actions stay readable at larger interface sizes."
+                ]),
+                .init(title: "Editor and Preview", changes: [
+                    "The editor can recognize more extensionless source, data, configuration and subtitle files. A new copy can use the suggested extension or any name you choose.",
+                    "Preview can identify the headers of common extensionless documents, images, archives and media without changing their names.",
+                    "Document previews stack beneath the editor when there is too little room for readable side-by-side columns.",
+                    "Find in Project works with the full list of supported text formats.",
+                    "The Edit menu groups selection commands and shows JSON tools when they apply to the current document."
+                ]),
+                .init(title: "Recovery and storage", changes: [
+                    "Select and dismiss multiple eligible recovery reminders while keeping the underlying records and retained copies.",
+                    "Compare saved storage analyses without rescanning. Filter by minimum size or copy the checked changes and size breakdown for review."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 131, state: .preview, era: .current,
+              date: "2026-12-02", title: "Saved cloud accounts and native file names",
+              summary: "Keep multiple Google Drive accounts within reach, create files with the names you choose, and browse synced folders in Traverse.", sections: [
+                .init(title: "Cloud and connections", changes: [
+                    "Keep more than one Google Drive account signed in and reopen either from Locations or This Mac after closing its tab. Manage Connection lets you rename, switch or forget a saved Google account.",
+                    "Copy an eligible stored file between two My Drive accounts in separate panes. Review the receiving account, folder and name before uploading the copy.",
+                    "Browse supported synced folders with the Traverse folder picker. The system picker is still available when you need to grant a folder access."
+                ]),
+                .init(title: "Files and workspace", changes: [
+                    "New File accepts your full name, including an optional extension. The editor treats extensionless files as plain text and can suggest an editable extension for a new copy when it recognizes the language.",
+                    "Cloud file lists follow the optional file-content Glass appearance. Toolbar Search keeps the text, scope control and clear button in their own space."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 130, state: .preview, era: .current,
+              date: "2026-12-02", title: "Direct cloud browsing and quieter file recovery",
+              summary: "Browse Google Drive directly in Traverse, see more of what each provider reports, and keep eligible copy staging in private storage.", sections: [
+                .init(title: "Cloud and connections", changes: [
+                    "Sign in to Google Drive in your browser, then browse My Drive inside Traverse. Reopen a saved connection by name from Locations or This Mac. Provider icons distinguish tabs, and the footer shows the connected account and reported quota.",
+                    "Open iCloud Drive from This Mac. Drag eligible files between local and supported cloud panes to review a copy or upload. Direct OneDrive sign-in requires a configured Microsoft client.",
+                    "Read more reported version history, including editors and available version counts. Google Drive adds comments, access requests and links to export a selected Workspace version as PDF. Check reported sharing expiry in OneDrive and compare local file checksums with OneDrive or Dropbox."
+                ]),
+                .init(title: "File operations and recovery", changes: [
+                    "Set up Private Copy Storage in Drives. Eligible copies, including folders, can stage in one private location on a supported external APFS volume. Verified no-change outcomes stay out of Needs Attention.",
+                    "Select several recovery reminders or clear eligible items in one action while preserving their records and retained copies."
+                ]),
+                .init(title: "Workspace", changes: [
+                    "This Mac keeps drive cards stable when tabs change and moves them as panes resize. Local and remote file lists show their horizontal scrollbar when the fitted columns need it. The Git footer shows the staged count, and SMART refresh labels stay steadier.",
+                    "The update notice opens What’s New and offers optional ways to support or share Traverse. Older testing builds are grouped under Before the public launch.",
+                    "Longer cloud metrics get a second footer line when the account, quota and actions need more room."
+                ]),
+                .init(title: "Drives and Analyzer", changes: [
+                    "See which APFS volumes share container space. Rename an eligible attached APFS disk-image volume, check and copy detached layouts, or resize, format and relabel more detached images in separate copies.",
+                    "Compare saved analyses without rescanning. Copy checked changes, file rankings and size breakdowns, or use a minimum-size preset to narrow the results."
+                ]),
+                .init(title: "Editor", changes: [
+                    "Navigate Hurl requests, notebook cells, and Visual Studio solution and MSBuild declarations. The editor recognizes TypeScript, JavaScript and Babel JSON configuration names.",
+                    "Insert checked arguments for more local calls. In Show Call Parameters, copy a signature or jump to its declaration."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 125, state: .preview, era: .current,
+              date: "2026-12-01", title: "Private copy storage and a clearer workspace",
+              summary: "Keep common staging in one private location, find the actions you need, and work with more cloud files, disk images and source formats.", sections: [
+                .init(title: "File operations and recovery", changes: [
+                    "Choose Private Copy Storage in Drives to set up one private location on a supported external APFS volume. Eligible copies of one or several regular files to unused names can stage there. Existing backups stay at their recorded locations.",
+                    "Operation Recovery keeps verified no-change cases out of Needs Attention. Filter the list, select several reminders, or dismiss all eligible reminders while keeping their records in History. Clear Finished in the queue clears settled cards while keeping ongoing work."
+                ]),
+                .init(title: "Workspace", changes: [
+                    "Right-click Locations for cloud setup. Go groups its connection commands in a submenu, and the Add button sits next to Network Storage. Drive cards and the Icons view animate when rows reflow. The collapsed sidebar has a resize grip, and Search follows the Glass appearance.",
+                    "Setup shows when Traverse last checked Desktop, Documents and Downloads. Open Full Disk Access in System Settings or review the Preview’s default-folder-app choice. Diagnostic Details includes the completed access report. About links to bundled licenses, and the update notice offers What’s New and an option to turn future notices off."
+                ]),
+                .init(title: "Cloud and connections", changes: [
+                    "Browse named iCloud Drive, Google Drive for desktop, OneDrive, Dropbox and Box sync locations in tabs. Open child folders in the same drive, preview available text, supported images and PDFs, or review a copy of an eligible file into a local pane."
+                ]),
+                .init(title: "Drives and storage", changes: [
+                    "Open Storage Analysis directly from a local location’s sidebar menu. Rank files by name, type or size, switch between logical and allocated size, and expand recorded changes below a folder without rescanning.",
+                    "Find partition, format, resize, conversion and repair tools under File → Disk Image. Use a checked blank virtual disk or an eligible uncompressed read-only DMG to size a separate formatted image. Review Format still opens Disk Utility for a mounted drive."
+                ]),
+                .init(title: "Editor", changes: [
+                    "Edit more project and lockfile formats, including Xcode JSON projects, Xcode test plans and Visual Studio solution files. Browse named packages in TOML lockfiles, insert parameters in checked local calls, and open and save BOM-marked UTF-32 drafts."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 124, state: .preview, era: .current,
+              date: "2026-11-30", title: "Quieter file operations and a clearer view of storage",
+              summary: "Keep common staging out of working folders, browse and restore from Trash, and see what uses the most space.", sections: [
+                .init(title: "Changes", changes: [
+                    "Eligible local operations keep staging in Traverse’s private storage when it is on the same APFS volume. Independent file copies and same-volume moves continue after a checked refusal. Use Results for definite failures and Operation Recovery for outcomes that still need checking.",
+                    "Open the exact record from an older retained recovery folder. Recovery distinguishes empty staging from retained copies, keeps older selections during refresh, and lets you dismiss a reminder while keeping the record in History.",
+                    "Open Trash in the sidebar to browse Home Trash, check the original folder and restore items that Traverse recorded. Settings lets you choose how the icon fills based on item count, enclosed file count, or logical size.",
+                    "Full Disk Access in setup and under Settings → Permissions opens macOS System Settings. macOS applies the access you choose there.",
+                    "Use Storage Analysis to compare saved scans and rank the largest files or folders. Switch between logical and allocated size, filter by type, name, extension or minimum size, and expand Largest Files to show up to 128 matches.",
+                    "See the exact unallocated ranges of a checked GUID or primary MBR disk image. More detached raw, VHD, VHDX and QCOW2 images support partition changes or repair in a separate copy. Review Format opens Disk Utility for a connected drive.",
+                    "Open an eligible ownCloud Server Trash file’s former folder in a read-only tab. Open earlier versions in ownCloud Server and Seafile as local drafts, and view reported grant types in OpenCloud Sharing Details.",
+                    "Follow literal Docker stage references, inspect systemd relationships and PowerShell call parameters, or jump to declared Protobuf and Prisma types in the current draft."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 123, state: .preview, era: .current,
+              date: "2026-11-29", title: "Set up network storage and work with more disk images",
+              summary: "Find connections from This Mac, check more cloud files and folders, and use new code and disk image tools.", sections: [
+                .init(title: "Changes", changes: [
+                    "Click + in Network Storage on This Mac to find a provider or enter a server address. Setup shows the Basic, Advanced, and Extra pages that apply to the connection. Test supported connections, name open cloud tabs, or hide the empty section.",
+                    "Find recently modified files in Nextcloud or search by name in classic ownCloud and eligible OpenCloud and ownCloud Infinite Scale spaces. Open eligible direct Nextcloud and classic ownCloud shares in a separate read-only tab.",
+                    "In a chosen iCloud folder, check the availability and sync status macOS reports. Use a synced-folder preset to browse a folder made available by an installed provider app.",
+                    "Navigate Python classes and methods, insert a docstring, or check the current draft with Python. Use folds and editable snippets in Lua and GDScript. Apply EditorConfig whitespace to the current draft or format selected Swift and C-family lines.",
+                    "Create detached APFS images or format an eligible 512-byte or 4 KiB partition in a new image. Resize supported raw, VHD, VHDX, and QCOW2 images in separate copies. Local Undo removes the new copy and keeps the source.",
+                    "Open the full commit from Git File History to see its other changed files."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 122, state: .preview, era: .current,
+              date: "2026-11-27", title: "Review cloud drafts and work with more disk images",
+              summary: "Work with saved cloud versions, check and change detached disk images, and navigate more text formats in the Editor.", sections: [
+                .init(title: "Changes", changes: [
+                    "Open an earlier Nextcloud file version as a local draft and compare it with the original and your edits. Save eligible unshared text up to 64 KiB back to its original under a Nextcloud file lock, or publish a separate copy.",
+                    "Copy an eligible Nextcloud Trash file to its former folder while keeping the Trash entry. Browse classic ownCloud file versions and Trash, and create empty folders where the server supports that action.",
+                    "Check storage reported by the current WebDAV collection. Download one eligible file up to 256 MiB from Nextcloud, classic ownCloud, standard WebDAV, or a supported OpenCloud or Infinite Scale space. Project Space browsing stays read-only.",
+                    "Create and inspect detached FAT32 and exFAT images with 512-byte or 4 KiB sectors, and create supported HFS+, case-sensitive HFS+, and ext4 images. Save a checked partition as a separate image or repair and resize supported volumes in a copy.",
+                    "Convert eligible data-only disk images between GUID and MBR in a new copy while preserving the checked partition contents. See shared APFS space and volume limits in Drive Details. Review Format opens Disk Utility for a connected drive.",
+                    "Preserve UTF-16 byte order when saving local text. Follow XML IDs and literal XPath expressions. In JSON Lines, jump to a value, follow a fragment pointer or find its references within one record. Find repeated YAML keys and change columns in CSV and TSV.",
+                    "Use the Editor with more source and configuration formats, including Clojure, Meson, Scala and Gherkin. Follow literal local Bazel labels and nginx upstream names within the current draft."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 120, state: .preview, era: .current,
+              date: "2026-11-26", title: "Connect cloud storage, create disk images, and edit more file types",
+              summary: "Browse more cloud providers in Traverse, review transfers between panes, and create and inspect detached disk images.", sections: [
+                .init(title: "Changes", changes: [
+                    "Use Go → Connect to Cloud Storage… to sign in to Nextcloud, ownCloud, OpenCloud, Pydio Cells, Seafile, or supported WebDAV and S3 services. Return to a connected tab or reconnect it in place.",
+                    "Eligible cloud connections can save selected files and folders up to 64 MiB per review. Check selected sizes in the footer and open matching Nextcloud or Amazon S3 search results in a separate containing-folder tab.",
+                    "In Nextcloud, review uploads, create new copies from drafts and earlier versions, and rename eligible files. Eligible Amazon S3 and Nextcloud panes can exchange new file copies. In a chosen iCloud folder, review new files and copies or rename eligible files. macOS manages iCloud sync.",
+                    "Choose File → New → New Disk Image… to create a detached .img or fixed .vhd. Choose FAT16, FAT32, exFAT, or two named exFAT and FAT32 volumes and review their capacities before creating the image.",
+                    "Use Check Layout in Properties to select exact partition ranges, inspect supported filesystem records, and see why a GUID table or FAT free-space count could not be verified. Review Format shows the selected storage before opening Disk Utility.",
+                    "Navigate iCalendar and vCard components, inspect Jupyter notebook source, and edit R, Julia, Typst, CUE, fish, and more configuration formats. Java Properties folds continued lines and jumps to malformed Unicode escapes.",
+                    "Jump to a SubRip or WebVTT cue by playback time, shift cue timings, or copy plain cues in the other format. The editor footer shows document and selection statistics."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 118, state: .preview, era: .current,
+              date: "2026-11-23", title: "Smoother browsing and a stronger native editor",
+              summary: "Folder actions settle in place, cloud files stay in view, and Preview gives you more ways to work inside TAR archives.", sections: [
+                .init(title: "Changes", changes: [
+                    "New Folder appears in place. Rename holds the typed name until the item reaches its sorted position. Quick folder changes keep the footer steady, and longer ones still offer Stop.",
+                    "The sidebar itself animates when you collapse or reopen it. Settings, What's New and other tool windows share open and close motion. The editor can follow the app's appearance or use its own Light or Dark appearance.",
+                    "Preview unsaved Markdown and HTML alongside the source, and jump between them. Use Markdown Text Style for code blocks, checklists and tables. CSV and TSV rows can be sorted with one Undo.",
+                    "Navigate build settings in .xcconfig and fold CMake functions and macros. Jump to warnings in logs, and to files and hunks in saved patches. JSON and JSONC have syntax checks, formatting and local schema suggestions.",
+                    "Use Go → Open Cloud Folder… to browse native sync folders. Check a selected item's availability, see the iCloud details macOS reports, or open eligible downloaded text as a separate local copy.",
+                    "Create plain, gzip and bzip2 TAR archives, edit supported members, and review or undo the recorded changes.",
+                    "Browse, extract or create TAR.xz. To change one regular member, use Rename in Copy, Remove from TAR.xz Copy or Edit Text in TAR.xz Copy. Each publishes a separate archive with its own Undo.",
+                    "Use All Workloads in Drive Benchmark for sequential, random 4 KiB and random 16 KiB tests. Analyzer keeps its chart and scroll position steady as you group, drill down and go back."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 117, state: .preview, era: .current,
+              date: "2026-11-23", title: "Steadier folder names and richer editor previews",
+              summary: "Create and name folders without a brief footer jump, navigate CMake files, and see syntax colors in Markdown code blocks.", sections: [
+                .init(title: "Changes", changes: [
+                    "New Folder and Rename show progress only when they take longer. The typed name stays visible until the confirmed item moves to its sorted position.",
+                    "Open CMakeLists.txt or a .cmake file to jump to a project, function or macro and fold its body.",
+                    "Markdown code blocks use the editor palette when their fence names a known language. Explicit name completion ranks nearby declarations and can match word initials.",
+                    "This repository review adds Remove from TAR.xz Copy for one regular member. The reviewed copy gets its own name and Undo entry."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 116, state: .preview, era: .current,
+              date: "2026-11-23", title: "Review saved patches and edit archive copies",
+              summary: "Jump to files and hunks in Unified Diff, and work on a small text file inside its own TAR.xz copy.", sections: [
+                .init(title: "Changes", changes: [
+                    "Open a .diff or .patch file in the editor. Added and removed lines have distinct colors, and the outline jumps to file headers and hunks.",
+                    "Select a supported text member and choose More → Edit Text in TAR.xz Copy in the repository review build. Save writes a separate archive beside the original and reopens the checked result.",
+                    "Choose Rename in Copy to rename one TAR.xz file in a new archive. Find a Command now uses the same Compress name as the File menu.",
+                    "Saved analyses and stored-chart controls hold their positions while brief refreshes settle."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 115, state: .preview, era: .current,
+              date: "2026-11-23", title: "See cloud status and follow the current line",
+              summary: "Read the cloud status macOS reports, follow the caret through wrapped lines, and create a fresh TAR.xz in Preview.", sections: [
+                .init(title: "Changes", changes: [
+                    "Open Properties on one item to see available iCloud upload, download and version status. Other recognized sync folders show whether file data is present locally.",
+                    "A subtle highlight follows the caret across wrapped lines and clears when focus leaves the editor. Turn it off in Settings under Editor Defaults.",
+                    "The source editor, Preview and text comparisons share colors adapted to the current Light or Dark appearance.",
+                    "Choose TAR.xz in Compress to create a new archive. Traverse keeps the original items, refuses occupied names and offers Undo for the new archive."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 114, state: .preview, era: .current,
+              date: "2026-11-23", title: "Find warnings and keep Preview in place",
+              summary: "Jump to warnings in text logs, align Markdown tables and refresh the selected file without losing Preview.", sections: [
+                .init(title: "Changes", changes: [
+                    "Text Log highlights familiar severity prefixes and lists warnings and errors in the document outline.",
+                    "Place the caret in a Markdown table cell and use Align Table Column in Text Style. One Undo restores the draft.",
+                    "Refresh checks the same file again and restores Preview keyboard focus when the new result is ready.",
+                    "Open a TAR.xz and extract the whole archive, a file or a folder through the protected local extraction flow.",
+                    "Drive names keep clear of the scaled Eject button. Small status text is easier to read in Light mode."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 113, state: .preview, era: .current,
+              date: "2026-11-23", title: "Keep your place as cloud files become available",
+              summary: "A checked cloud file updates in its folder, and HTML link insertion keeps your text selected.", sections: [
+                .init(title: "Changes", changes: [
+                    "Check Availability and the Finder handoff update the same selected file and its size in the open folder. The Online-Only Items filter removes the row once the file is ready.",
+                    "Use Command-K or HTML Tags to insert a link in an HTML draft. Preview shows its text, and one Undo restores the draft.",
+                    "Completed archive and batch rename operations refresh the open folder while keeping its current view and any draft address."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 112, state: .preview, era: .current,
+              date: "2026-11-23", title: "Work directly inside TAR archives",
+              summary: "Create and edit plain, gzip and bzip2 TAR archives in Preview, with a separate copy or Undo for supported changes.", sections: [
+                .init(title: "Changes", changes: [
+                    "Use Compress to choose TAR, TAR.gz or TAR.bz2. In the archive, rename members, edit eligible text or save an updated copy beside the original.",
+                    "Closing an archive review or text editor frees its temporary decoded copy after active work finishes. If Traverse has to defer Quit, it explains why.",
+                    "Open a TAR.xz to browse, preview and check it in read-only mode."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 111, state: .preview, era: .current,
+              date: "2026-11-23", title: "Work through tables, archives and drives",
+              summary: "Sort CSV or TSV drafts, preview binary property lists, and compare all three drive benchmark workloads with one run.", sections: [
+                .init(title: "Changes", changes: [
+                    "Use Sort Rows in the editor to sort a CSV or TSV by a column. Keep the header in place if the file has one. The sort has one Undo.",
+                    "Preview eligible binary property lists as readable XML. If a supported archive member cannot open as UTF-8, choose Preview as Hex in the same window.",
+                    "Choose All Workloads in Drive Benchmark for sequential, random 4 KiB and random 16 KiB results. Repeat uses the same workloads and sizes.",
+                    "In a recognized cloud folder, Go → Cloud Folders starts the chooser in the folder you are browsing. Existing saved locations show a cloud icon when Traverse recognizes the path.",
+                    "Use Tab to move through compact editor choices and Space to operate the selected control. Connection forms and file drop targets share the new motion and appearance."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 110, state: .preview, era: .current,
+              date: "2026-11-22", title: "Clearer file reviews and steadier panes",
+              summary: "Preview TAR.xz and downloaded cloud text, check CSV and TSV while editing, and keep neighbouring panes steady during a split.", sections: [
+                .init(title: "Changes", changes: [
+                    "Open a TAR.xz to prepare it. Browse its folders, preview members and Check Contents in read-only mode.",
+                    "Use Open or File → Preview Cloud Text for eligible downloaded text. Edit a Local Copy appears once the preview is ready and can start in the checked local pane beside you.",
+                    "See malformed CSV quotes or inconsistent column counts as you edit. The preview and Check use the same results. Turn off live issues in Editor Defaults if you prefer to check manually.",
+                    "Review inserted and deleted lines with clearer colors in Light and Dark. Keep the branch label while browsing folders in the same Git checkout.",
+                    "Existing panes stay in place during a split and the drop highlight clears as the new pane opens. Brief archive and remote folder refreshes stay quiet.",
+                    "Drives refreshes its device list when you return from Disk Utility. In Markdown, Text Style can turn a standalone line into a checklist item."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 109, state: .preview, era: .current,
+              date: "2026-11-22", title: "Keep your place from browsing to editing",
+              summary: "Move between the editor and preview from the keyboard, format HTML or Markdown, and keep file lists steady during refresh.", sections: [
+                .init(title: "Changes", changes: [
+                    "Press F6 or Shift-F6 to move among the editor source, rendered preview and visible file sidebar. Use Go to Source to return directly to the draft.",
+                    "Use HTML Tags to insert headings and inline formatting. In Markdown, Toggle Checklist Item changes a task and shows the result in Preview. Both use ordinary editor Undo.",
+                    "Quick archive operations keep their controls in place. Extract and Paste reviews keep the action buttons visible while their details scroll. Opening a supported gzip or bzip2 TAR starts preparation.",
+                    "Folder Refresh keeps the visible list, selection and eligible thumbnails until the new listing is ready. Previously saved analyses stay in view while their list is refreshed.",
+                    "Use File → Edit a Local Copy while the selected-file Preview has focus to save eligible downloaded text into a local folder."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 108, state: .preview, era: .current,
+              date: "2026-11-22", title: "More ways to work in the editor",
+              summary: "Style Markdown, check structured drafts, and keep your reading position while switching views or refreshing a folder.", sections: [
+                .init(title: "Changes", changes: [
+                    "Text Style offers Markdown headings, lists, quotes and inline formatting, even in a narrow window. Use Command-K to link selected text. Each change has one Undo.",
+                    "Markdown and HTML Preview can follow your source scroll position. Use Show in Preview and Go to Source to jump between the two views. HTML headings also appear in Outline.",
+                    "Format or check JSON and JSONC in the editor. Check JSON Lines, XML and property lists from the toolbar. Edit in Traverse opens KML, GPX, RSS and Atom with XML syntax while ordinary Open follows your macOS setting.",
+                    "If folder access is interrupted, Traverse keeps the items it has read and offers Retry Listing or Open in Finder. Open an online folder in Finder and Traverse checks the same folder again when you return.",
+                    "Settings, Help and Drives keep their controls steady as pages and materials change. Brief folder, archive and drive detail refreshes keep their current content in view."
+                ])
+              ]),
+        .init(version: "0.5.0", build: 107, state: .preview, era: .current,
+              date: "2026-11-22", title: "Richer editor previews and steadier file actions",
+              summary: "Review HTML and Markdown in the editor, make an editable copy of downloaded cloud text, and keep your place while Traverse finishes a file action.", sections: [
+                .init(title: "Changes", changes: [
+                    "Use Shift-Command-V in an HTML or Markdown document to preview the draft, including unsaved edits. Go to Source returns to the selected section. HTML Preview shows structure without running scripts or loading resources.",
+                    "Format a Markdown selection with Bold, Italic or Inline Code in the toolbar. Command-B and Command-I use the same commands and each edit has one Undo.",
+                    "Choose a Light or Dark editor theme for the source and preview together, or follow the app’s appearance.",
+                    "Press Space to open or dismiss Preview for a cloud file. Edit a Local Copy saves eligible downloaded text into a local folder and opens the copy, keeping the original untouched.",
+                    "A new folder appears in place while you name it. Return keeps the typed name visible as the folder settles into its sorted position.",
+                    "Quick SMART reads keep the current readings steady. A longer manual read offers Stop while the hardware check is pending."
+                ])
+              ]),
+        .init(version: "0.4.1", build: 106, state: .published, era: .current,
               date: "2026-11-21", title: "Clearer pane controls",
-              summary: "Pane controls are easier to read, and the sidebar separator stays at the current edge.", changes: [
-                "Pane controls center directly on the divider between the two panes. A solid background and matching outline keep the buttons readable. Drag the exposed divider to resize.",
-                "The sidebar separator draws at the live sidebar edge during resize and layout changes, keeping it out of the file panes."
+              summary: "Pane controls are easier to read, and the sidebar separator stays at the current edge.", sections: [
+                .init(title: "Fixes", changes: [
+                    "Pane controls center directly on the divider between the two panes. A solid background and matching outline keep the buttons readable. Drag the exposed divider to resize.",
+                    "The sidebar separator draws at the live sidebar edge during resize and layout changes, keeping it out of the file panes."
+                ])
               ]),
-        .init(version: "0.4.0", build: 105, state: .published,
+        .init(version: "0.4.0", build: 105, state: .published, era: .current,
               date: "2026-11-21", title: "Git, diffs, and a smarter editor",
-              summary: "Review local Git changes, navigate and check source files, and work between panes without losing your place.", changes: [
-                "Swap, stack, balance or link panes from the divider or keyboard. Compare folders, review a copy or reveal a match. Divider controls follow the two panes under the pointer and leave the resize line clear.",
-                "Browse local Git worktrees. Compare the working folder or index with a revision, compare two revisions, and review the sides of a conflict. Follow file history across renames and find the commit behind a line.",
-                "Review and stage a saved file or an eligible block, or unstage its changes. Traverse checks the file and index again when you confirm.",
-                "Compare local files, archive members, clipboard text and open drafts. Switch between side-by-side and unified views, keep Find in sync, or search the visible files in a folder or Git review.",
-                "Quick Open, project text search, a searchable outline, bookmarks and local name completion help you move around a project. New navigation and comparison commands preserve the active draft.",
-                "Check live JSON and JSONC, validate JSON Lines by record, and walk reported issues with F8 or Shift-F8. Indent an unfinished draft without changing its tokens. Repair one missing colon or comma when it makes the whole draft parse.",
-                "Choose a local JSON schema to check types, exact numeric bounds and other supported draft 2020-12 rules. F5 suggests property names and scalar values with descriptions, declared types and valid defaults when available.",
-                "Fold code or collapse its top-level blocks together. Find opens a folded match. Use the header to return to a visible scope or choose a parent. Fold recognized Python, YAML, Markdown, TOML and INI sections. Go gets type and function navigation, line comments and smart indentation.",
-                "Opt in to inline name suggestions from the current file. Press Tab to accept a visible suggestion or Escape to dismiss it. Editing the replacement field during Replace All leaves the draft and the updated field ready for another attempt.",
-                "Smart Return and opt-in bracket completion share the editor’s syntax scanner. Search and compare with clearer inserted and deleted lines, and apply a chosen change to a live editor with one Undo.",
-                "Browse Python wheels as read-only ZIP packages. Copy supported members using the archive browser.",
-                "Icons view shows real thumbnails for supported images and PDFs and can display embedded thumbnails in Office and OpenDocument files. Online-only items keep their type icons and show a cloud badge.",
-                "Reopen saved folder analyses from Drives and repeat a benchmark with its original settings. Cards, charts and comparisons use MB/s for sequential tests and IOPS for random 4 KiB tests. Copy phase tables or an existing SMART result.",
-                "Settings search opens the matching control and highlights it. The address bar shows more parent folders while keeping room to click and edit the path.",
-                "New Folder and inline Rename keep the listing in place. Archive shortcuts follow the active pane or window, and open archive views refresh together after a change or Undo.",
-                "The sidebar slides at its saved width, existing panes stay in place during a split, and Analyzer and Properties preserve the storage chart and scroll position when grouping or drilling down.",
-                "Operation Results preserves a selected visible item and marks unconfirmed Trash outcomes for review. Late SFTP shutdown can finish after the worker has drained.",
-                "On macOS 15, history, Trash and storage tools accept existing folders when macOS adds a directory marker to their URLs. Filesystem identity and access checks still apply.",
-                "New and relinked Remembered Items in the direct edition use current filesystem permissions. Move and Undo preserve each item's stored access method.",
-                "Open a selected Finder folder through the Open in Traverse service. The Permissions page links to macOS Full Disk Access for protected locations.",
-                "Updated the SSH and RSA dependencies used for SFTP and the constant-time primitives used for SMB signature verification.",
-                "Copy and cross-volume Move to FAT-formatted destinations remain unavailable. Traverse explains this before creating staging data."
+              summary: "Review local Git changes, navigate and check source files, and work between panes without losing your place.", sections: [
+                .init(title: "Workspace", changes: [
+                    "Swap, stack, balance or link panes from the divider or keyboard. Compare folders, review a copy or reveal a match. Divider controls follow the two panes under the pointer and leave the resize line clear.",
+                    "Icons view shows real thumbnails for supported images and PDFs and can display embedded thumbnails in Office and OpenDocument files. Online-only items keep their type icons and show a cloud badge.",
+                    "Settings search opens the matching control and highlights it. The address bar shows more parent folders while keeping room to click and edit the path.",
+                    "New Folder and inline Rename keep the listing in place. Archive shortcuts follow the active pane or window, and open archive views refresh together after a change or Undo.",
+                    "The sidebar slides at its saved width, existing panes stay in place during a split, and Analyzer and Properties preserve the storage chart and scroll position when grouping or drilling down.",
+                    "Open a selected Finder folder through the Open in Traverse service. The Permissions page links to macOS Full Disk Access for protected locations."
+                ]),
+                .init(title: "Git", changes: [
+                    "Browse local Git worktrees. Compare the working folder or index with a revision, compare two revisions, and review the sides of a conflict. Follow file history across renames and find the commit behind a line.",
+                    "Review and stage a saved file or an eligible block, or unstage its changes. Traverse checks the file and index again when you confirm."
+                ]),
+                .init(title: "Editor and comparison", changes: [
+                    "Compare local files, archive members, clipboard text and open drafts. Switch between side-by-side and unified views, keep Find in sync, or search the visible files in a folder or Git review.",
+                    "Quick Open, project text search, a searchable outline, bookmarks and local name completion help you move around a project. New navigation and comparison commands preserve the active draft.",
+                    "Check live JSON and JSONC, validate JSON Lines by record, and walk reported issues with F8 or Shift-F8. Indent an unfinished draft without changing its tokens. Repair one missing colon or comma when it makes the whole draft parse.",
+                    "Choose a local JSON schema to check types, exact numeric bounds and other supported draft 2020-12 rules. F5 suggests property names and scalar values with descriptions, declared types and valid defaults when available.",
+                    "Fold code or collapse its top-level blocks together. Find opens a folded match. Use the header to return to a visible scope or choose a parent. Fold recognized Python, YAML, Markdown, TOML and INI sections. Go gets type and function navigation, line comments and smart indentation.",
+                    "Opt in to inline name suggestions from the current file. Press Tab to accept a visible suggestion or Escape to dismiss it. Editing the replacement field during Replace All leaves the draft and the updated field ready for another attempt.",
+                    "Smart Return and opt-in bracket completion share the editor’s syntax scanner. Search and compare with clearer inserted and deleted lines, and apply a chosen change to a live editor with one Undo."
+                ]),
+                .init(title: "Archives", changes: [
+                    "Browse Python wheels as read-only ZIP packages. Copy supported members using the archive browser."
+                ]),
+                .init(title: "Drives and storage", changes: [
+                    "Reopen saved folder analyses from Drives and repeat a benchmark with its original settings. Cards, charts and comparisons use MB/s for sequential tests and IOPS for random 4 KiB tests. Copy phase tables or an existing SMART result."
+                ]),
+                .init(title: "Reliability and security", changes: [
+                    "Operation Results preserves a selected visible item and marks unconfirmed Trash outcomes for review. Late SFTP shutdown can finish after the worker has drained.",
+                    "On macOS 15, history, Trash and storage tools accept existing folders when macOS adds a directory marker to their URLs. Filesystem identity and access checks still apply.",
+                    "New and relinked Remembered Items in the direct edition use current filesystem permissions. Move and Undo preserve each item's stored access method.",
+                    "Updated the SSH and RSA dependencies used for SFTP and the constant-time primitives used for SMB signature verification.",
+                    "Copy and cross-volume Move to FAT-formatted destinations remain unavailable. Traverse explains this before creating staging data."
+                ])
               ]),
-        .init(version: "0.3.0", build: 99, state: .published,
+        .init(version: "0.3.0", build: 99, state: .published, era: .current,
               date: "2026-11-17", title: "More archives, a steadier workspace",
-              summary: "Edit more archive formats, keep panes and controls in place, and reach local tools from the keyboard.", changes: [
-                "Plain, gzip and bzip2 TAR archives share the workbench and text editor for Rename, Add, Remove, Duplicate, Move, grouping, file/folder creation and internal Cut/Copy/Paste. Original updates retain the earlier archive for guarded Undo, including after restart.",
-                "Create TAR.gz and TAR.bz2 archives with compression controls. Gzip edits preserve supported optional headers, bzip2 keeps its compression setting by default, and common .tgz, .tbz2 and .tbz names keep their wrapper identity.",
-                "Drag files and folders from ZIP or supported TAR archives into Finder through the common export owner. Completed deliveries support guarded Undo after restart; unchanged selections remain ready for another drag.",
-                "Quick Compress can use ZIP, TAR, TAR.gz or TAR.bz2 from Operations settings. The one-click command keeps existing names and compound extensions; Compress… retains the full creation options.",
-                "TAR additions offer an explicit Replace Files choice for eligible files. The review binds the selected inputs, leaves local originals unchanged and keeps Undo. Keep Both remains the default; folder replacement and merging are not offered.",
-                "Saving a copy of an edited, marked ZIP preserves the fresh archive’s macOS protection instead of copying the source’s security attributes. The original stays intact and the new copy supports guarded Undo.",
-                "Benchmarks add block-size and file-cache choices, a bounded Quick Mix suite, matched comparisons and completed-call latency distributions. Results and exports distinguish requested cache settings from actual behavior.",
-                "Open Terminal at the current local folder or a selected folder. Its navigation button is on by default, with a preference in General and setup. Server and archive locations retain their own commands.",
-                "Compare two local files in Kaleidoscope, Beyond Compare, Visual Studio Code or FileMerge from the active Xcode installation. Automatic finds an installed supported app; General lets you choose your preference. Display order determines the left and right files.",
-                "F6 and Shift-F6 move between browser controls in both keyboard presets. Control-Tab and Control-Shift-Tab change tabs; Shift-F10 opens the selection’s shared context menu without changing the selection. Existing custom bindings, native text editing and marked input retain priority. Separate ZIP/TAR windows use the same configured context-menu keys, and header menus no longer retain a removed shortcut.",
-                "Crash-report review includes available capture-device model/core details and a separately labelled current CPU/memory snapshot by default. The report stays editable, private-detail hiding remains available, and nothing is sent automatically.",
-                "The sidebar and its restore button follow one live layout transition, including reversing direction midway. Pane transitions reuse foreground-only snapshots while native Glass stays live, and unchanged split branches remain attached.",
-                "This Mac, sidebar rows, file icons and drive tiles share responder-based active/inactive emphasis. Moving into the file area no longer leaves the sidebar with active blue keyboard emphasis.",
-                "Creating a folder and finishing Rename keep the listing visible while its replacement loads. Responsive columns reserve usable name space in narrow panes and enlarged layouts.",
-                "Returning from an archive restored at startup keeps the current local file view selected in the footer; availability and selection now refresh together.",
-                "Properties keeps chart grouping and scroll position steady while drilling into storage totals or going Back. Settings, Help, Properties, Analyzer, archive browsers and editor windows follow shared opening/closing preferences without discarding pending work.",
-                "USB and other filesystems still use the current copy-integrity checks. A destination that cannot preserve the required file details may refuse a copy and retain its original and staging data; this candidate does not silently relax that protection. Optional App Logs distinguish the failed copy-metadata validation boundary without recording paths or attribute values."
+              summary: "Edit more archive formats, keep panes and controls in place, and reach local tools from the keyboard.", sections: [
+                .init(title: "Archives", changes: [
+                    "Plain, gzip and bzip2 TAR archives share the workbench and text editor for Rename, Add, Remove, Duplicate, Move, grouping, file/folder creation and internal Cut/Copy/Paste. Original updates retain the earlier archive for guarded Undo, including after restart.",
+                    "Create TAR.gz and TAR.bz2 archives with compression controls. Gzip edits preserve supported optional headers, bzip2 keeps its compression setting by default, and common .tgz, .tbz2 and .tbz names keep their wrapper identity.",
+                    "Drag files and folders from ZIP or supported TAR archives into Finder through the common export owner. Completed deliveries support guarded Undo after restart; unchanged selections remain ready for another drag.",
+                    "Quick Compress can use ZIP, TAR, TAR.gz or TAR.bz2 from Operations settings. The one-click command keeps existing names and compound extensions; Compress… retains the full creation options.",
+                    "TAR additions offer an explicit Replace Files choice for eligible files. The review binds the selected inputs, leaves local originals unchanged and keeps Undo. Keep Both remains the default; folder replacement and merging are not offered.",
+                    "Saving a copy of an edited, marked ZIP preserves the fresh archive’s macOS protection instead of copying the source’s security attributes. The original stays intact and the new copy supports guarded Undo."
+                ]),
+                .init(title: "Workspace", changes: [
+                    "Open Terminal at the current local folder or a selected folder. Its navigation button is on by default, with a preference in General and setup. Server and archive locations retain their own commands.",
+                    "F6 and Shift-F6 move between browser controls in both keyboard presets. Control-Tab and Control-Shift-Tab change tabs; Shift-F10 opens the selection’s shared context menu without changing the selection. Existing custom bindings, native text editing and marked input retain priority. Separate ZIP/TAR windows use the same configured context-menu keys, and header menus no longer retain a removed shortcut.",
+                    "The sidebar and its restore button follow one live layout transition, including reversing direction midway. Pane transitions reuse foreground-only snapshots while native Glass stays live, and unchanged split branches remain attached.",
+                    "This Mac, sidebar rows, file icons and drive tiles share responder-based active/inactive emphasis. Moving into the file area no longer leaves the sidebar with active blue keyboard emphasis.",
+                    "Creating a folder and finishing Rename keep the listing visible while its replacement loads. Responsive columns reserve usable name space in narrow panes and enlarged layouts.",
+                    "Returning from an archive restored at startup keeps the current local file view selected in the footer; availability and selection now refresh together."
+                ]),
+                .init(title: "Editor and comparison", changes: [
+                    "Compare two local files in Kaleidoscope, Beyond Compare, Visual Studio Code or FileMerge from the active Xcode installation. Automatic finds an installed supported app; General lets you choose your preference. Display order determines the left and right files."
+                ]),
+                .init(title: "Drives and storage", changes: [
+                    "Benchmarks add block-size and file-cache choices, a bounded Quick Mix suite, matched comparisons and completed-call latency distributions. Results and exports distinguish requested cache settings from actual behavior.",
+                    "Properties keeps chart grouping and scroll position steady while drilling into storage totals or going Back. Settings, Help, Properties, Analyzer, archive browsers and editor windows follow shared opening/closing preferences without discarding pending work."
+                ]),
+                .init(title: "Reliability and privacy", changes: [
+                    "Crash-report review includes available capture-device model/core details and a separately labelled current CPU/memory snapshot by default. The report stays editable, private-detail hiding remains available, and nothing is sent automatically.",
+                    "USB and other filesystems still use the current copy-integrity checks. A destination that cannot preserve the required file details may refuse a copy and retain its original and staging data; this candidate does not silently relax that protection. Optional App Logs distinguish the failed copy-metadata validation boundary without recording paths or attribute values."
+                ])
               ]),
-        .init(version: "0.3.0", build: 98, state: .unreleased,
+        .init(version: "0.3.0", build: 98, state: .unreleased, era: .current,
               date: "2026-11-17", title: "More archives, a steadier workspace",
-              summary: "Edit more archive formats, keep panes and controls in place, and reach local tools from the keyboard.", changes: [
-                "Plain, gzip and bzip2 TAR archives share the workbench and text editor for Rename, Add, Remove, Duplicate, Move, grouping, file/folder creation and internal Cut/Copy/Paste. Original updates retain the earlier archive for guarded Undo, including after restart.",
-                "Create TAR.gz and TAR.bz2 archives with compression controls. Gzip edits preserve supported optional headers, bzip2 keeps its compression setting by default, and common .tgz, .tbz2 and .tbz names keep their wrapper identity.",
-                "Drag files and folders from ZIP or supported TAR archives into Finder through the common export owner. Completed deliveries support guarded Undo after restart; unchanged selections remain ready for another drag.",
-                "Quick Compress can use ZIP, TAR, TAR.gz or TAR.bz2 from Operations settings. The one-click command keeps existing names and compound extensions; Compress… retains the full creation options.",
-                "TAR additions offer an explicit Replace Files choice for eligible files. The review binds the selected inputs, leaves local originals unchanged and keeps Undo. Keep Both remains the default; folder replacement and merging are not offered.",
-                "Saving a copy of an edited, marked ZIP preserves the fresh archive’s macOS protection instead of copying the source’s security attributes. The original stays intact and the new copy supports guarded Undo.",
-                "Benchmarks add block-size and file-cache choices, a bounded Quick Mix suite, matched comparisons and completed-call latency distributions. Results and exports distinguish requested cache settings from actual behavior.",
-                "Open Terminal at the current local folder or a selected folder. Its navigation button is on by default, with a preference in General and setup. Server and archive locations retain their own commands.",
-                "Compare two local files in Kaleidoscope, Beyond Compare, Visual Studio Code or FileMerge from the active Xcode installation. Automatic finds an installed supported app; General lets you choose your preference. Display order determines the left and right files.",
-                "F6 and Shift-F6 move between browser controls in both keyboard presets. Control-Tab and Control-Shift-Tab change tabs; Shift-F10 opens the selection’s shared context menu without changing the selection. Existing custom bindings, native text editing and marked input retain priority. Separate ZIP/TAR windows use the same configured context-menu keys, and header menus no longer retain a removed shortcut.",
-                "Crash-report review includes available capture-device model/core details and a separately labelled current CPU/memory snapshot by default. The report stays editable, private-detail hiding remains available, and nothing is sent automatically.",
-                "The sidebar and its restore button follow one live layout transition, including reversing direction midway. Pane transitions reuse foreground-only snapshots while native Glass stays live, and unchanged split branches remain attached.",
-                "This Mac, sidebar rows, file icons and drive tiles share responder-based active/inactive emphasis. Moving into the file area no longer leaves the sidebar with active blue keyboard emphasis.",
-                "Creating a folder and finishing Rename keep the listing visible while its replacement loads. Responsive columns reserve usable name space in narrow panes and enlarged layouts.",
-                "Properties keeps chart grouping and scroll position steady while drilling into storage totals or going Back. Settings, Help, Properties, Analyzer, archive browsers and editor windows follow shared opening/closing preferences without discarding pending work.",
-                "USB and other filesystems still use the current copy-integrity checks. A destination that cannot preserve the required file details may refuse a copy and retain its original and staging data; this candidate does not silently relax that protection. Optional App Logs distinguish the failed copy-metadata validation boundary without recording paths or attribute values."
+              summary: "Edit more archive formats, keep panes and controls in place, and reach local tools from the keyboard.", sections: [
+                .init(title: "Changes", changes: [
+                    "Plain, gzip and bzip2 TAR archives share the workbench and text editor for Rename, Add, Remove, Duplicate, Move, grouping, file/folder creation and internal Cut/Copy/Paste. Original updates retain the earlier archive for guarded Undo, including after restart.",
+                    "Create TAR.gz and TAR.bz2 archives with compression controls. Gzip edits preserve supported optional headers, bzip2 keeps its compression setting by default, and common .tgz, .tbz2 and .tbz names keep their wrapper identity.",
+                    "Drag files and folders from ZIP or supported TAR archives into Finder through the common export owner. Completed deliveries support guarded Undo after restart; unchanged selections remain ready for another drag.",
+                    "Quick Compress can use ZIP, TAR, TAR.gz or TAR.bz2 from Operations settings. The one-click command keeps existing names and compound extensions; Compress… retains the full creation options.",
+                    "TAR additions offer an explicit Replace Files choice for eligible files. The review binds the selected inputs, leaves local originals unchanged and keeps Undo. Keep Both remains the default; folder replacement and merging are not offered.",
+                    "Saving a copy of an edited, marked ZIP preserves the fresh archive’s macOS protection instead of copying the source’s security attributes. The original stays intact and the new copy supports guarded Undo.",
+                    "Benchmarks add block-size and file-cache choices, a bounded Quick Mix suite, matched comparisons and completed-call latency distributions. Results and exports distinguish requested cache settings from actual behavior.",
+                    "Open Terminal at the current local folder or a selected folder. Its navigation button is on by default, with a preference in General and setup. Server and archive locations retain their own commands.",
+                    "Compare two local files in Kaleidoscope, Beyond Compare, Visual Studio Code or FileMerge from the active Xcode installation. Automatic finds an installed supported app; General lets you choose your preference. Display order determines the left and right files.",
+                    "F6 and Shift-F6 move between browser controls in both keyboard presets. Control-Tab and Control-Shift-Tab change tabs; Shift-F10 opens the selection’s shared context menu without changing the selection. Existing custom bindings, native text editing and marked input retain priority. Separate ZIP/TAR windows use the same configured context-menu keys, and header menus no longer retain a removed shortcut.",
+                    "Crash-report review includes available capture-device model/core details and a separately labelled current CPU/memory snapshot by default. The report stays editable, private-detail hiding remains available, and nothing is sent automatically.",
+                    "The sidebar and its restore button follow one live layout transition, including reversing direction midway. Pane transitions reuse foreground-only snapshots while native Glass stays live, and unchanged split branches remain attached.",
+                    "This Mac, sidebar rows, file icons and drive tiles share responder-based active/inactive emphasis. Moving into the file area no longer leaves the sidebar with active blue keyboard emphasis.",
+                    "Creating a folder and finishing Rename keep the listing visible while its replacement loads. Responsive columns reserve usable name space in narrow panes and enlarged layouts.",
+                    "Properties keeps chart grouping and scroll position steady while drilling into storage totals or going Back. Settings, Help, Properties, Analyzer, archive browsers and editor windows follow shared opening/closing preferences without discarding pending work.",
+                    "USB and other filesystems still use the current copy-integrity checks. A destination that cannot preserve the required file details may refuse a copy and retain its original and staging data; this candidate does not silently relax that protection. Optional App Logs distinguish the failed copy-metadata validation boundary without recording paths or attribute values."
+                ])
               ]),
-        .init(version: "0.2.0", build: 95, state: .published,
+        .init(version: "0.2.0", build: 95, state: .published, era: .current,
               date: "2026-11-15", title: "Intel Macs join the workspace",
-              summary: "The same Traverse workspace for Apple Silicon and Intel, with refreshed SSH dependencies and clearer community guides.", changes: [
-                "Separate Apple Silicon and Intel downloads use the same source and features, with macOS 15 or later required. The Intel app and its scanner, server and drive-health helpers are built for x86_64; Homebrew chooses the matching package.",
-                "Each architecture has its own signed update feed. Existing Apple Silicon installations keep their established update path, while the Intel app checks its own compatible packages.",
-                "Updated russh, Tokio and the Windows-only transitive Pageant dependency to their patched releases. Existing host-key verification, authentication limits, transfer protections and saved-version checks remain in place.",
-                "A root changelog records public releases. The Wiki expands everyday workflows and links back to the contributor build, privacy and recovery documentation."
+              summary: "The same Traverse workspace for Apple Silicon and Intel, with refreshed SSH dependencies and clearer community guides.", sections: [
+                .init(title: "Compatibility", changes: [
+                    "Separate Apple Silicon and Intel downloads use the same source and features, with macOS 15 or later required. The Intel app and its scanner, server and drive-health helpers are built for x86_64; Homebrew chooses the matching package.",
+                    "Each architecture has its own signed update feed. Existing Apple Silicon installations keep their established update path, while the Intel app checks its own compatible packages."
+                ]),
+                .init(title: "Security", changes: [
+                    "Updated russh, Tokio and the Windows-only transitive Pageant dependency to their patched releases. Existing host-key verification, authentication limits, transfer protections and saved-version checks remain in place."
+                ]),
+                .init(title: "Documentation", changes: [
+                    "A root changelog records public releases. The Wiki expands everyday workflows and links back to the contributor build, privacy and recovery documentation."
+                ])
               ]),
-        .init(version: "0.1.1", build: 94, state: .published,
+        .init(version: "0.1.1", build: 94, state: .published, era: .current,
               date: "2026-11-15", title: "A clearer first launch",
-              summary: "A small follow-up to the first public release, with clearer update results and the optional support invitation.", changes: [
-                "Checking for updates keeps the correct up-to-date or compatibility result after Sparkle's normal no-update alert closes. A completed check no longer becomes a misleading failure in Help or App Logs.",
-                "About uses release-neutral wording beneath the exact version and build. The first public 0.1.0 remains available unchanged.",
-                "The optional Support Traverse invitation now uses the existing direct-shipping edition identity. It waits until the second launch, stays out of setup and active work, remembers each released update and respects the reminder preference. Support remains available in Help; every feature stays free."
+              summary: "A small follow-up to the first public release, with clearer update results and the optional support invitation.", sections: [
+                .init(title: "Fixes", changes: [
+                    "Checking for updates keeps the correct up-to-date or compatibility result after Sparkle's normal no-update alert closes. A completed check no longer becomes a misleading failure in Help or App Logs.",
+                    "About uses release-neutral wording beneath the exact version and build. The first public 0.1.0 remains available unchanged."
+                ]),
+                .init(title: "First launch", changes: [
+                    "The optional Support Traverse invitation now uses the existing direct-shipping edition identity. It waits until the second launch, stays out of setup and active work, remembers each released update and respects the reminder preference. Support remains available in Help; every feature stays free."
+                ])
               ]),
-        .init(version: "0.1.0", build: 93, state: .published,
+        .init(version: "0.1.0", build: 93, state: .published, era: .current,
               date: "2026-11-15", title: "Meet Traverse",
-              summary: "Your files, side by side. The first public release brings local folders, servers, archives, editing and storage tools into one native Mac workspace.", changes: [
-                "The direct Developer ID edition uses normal macOS user access instead of App Sandbox grants. Privacy prompts, file permissions, protected system locations and existing operation integrity checks still apply. It keeps its own data and update feed; unfinished work in an earlier edition must be completed there.",
-                "Crash reports stay on this Mac. Help offers an editable report, optional current CPU and memory details, private-detail hiding and a prefilled GitHub issue draft. You decide whether to share or publish it. Original native captures stay local; nothing is submitted automatically.",
-                "Hide the sidebar from View or its native divider, and reopen it from the footer. Its width, expanded branches and position are preserved. Source, Discord and voluntary support links live in Help, with a second-launch invitation and an update-reminder opt-out.",
-                "Traverse is free and open source under GNU GPLv3. Help includes the complete license and a voluntary Support Traverse page; development support never unlocks or limits application features.",
-                "Compress to ZIP immediately or extract an archive into its own named folder. Compress… and Extract… keep the full options available. Existing names are preserved and successful operations support Undo.",
-                "New Folder creates immediately and lets you rename in place. Move to Trash also starts directly, with an optional confirmation in Operations settings. Open Folder offers remembered access so supported later operations need fewer repeated folder choices.",
-                "Move files and folders to the Mac’s Trash, Undo after reopening Traverse, or restore a recorded group from Traverse Trash. Existing names and changed items are checked before restoration; earlier unresolved attempts remain protected.",
-                "Create ZIP and TAR archives from local files and folders while keeping originals unchanged. ZIPs also support file and folder creation, Add and Paste, Rename, Remove, Duplicate, grouping and supported text editing with recoverable original updates or a separate copy.",
-                "Browse ZIP, TAR and prepared compressed TAR folders with editable addresses, Back and Forward, member Properties, Copy Path and inline previews. Supported archive copies, extraction and ZIP drag-out retain checked delivery and Undo after reopening Traverse.",
-                "Download files, selected groups and folders from SFTP and SMB to a chosen Mac folder or another Traverse pane. Existing names stay protected and completed copies support Undo after reopening Traverse.",
-                "Server Rename, Move, Cut/Paste and Upload share the ordinary browser flows. File and folder uploads support drag and Paste; regular-file Copy and Duplicate stay within the same connection or share. SMB selections allow up to 64 roots within 1 GiB.",
-                "Edit supported text on SFTP and encrypted SMB connections. Changed server files are protected from stale Saves, with direct Before Save and Edited Text review for a changed-file refusal, plus offline saved versions. OpenSSH user certificates can refresh before a remembered reconnect.",
-                "Traverse Editor adds richer syntax colours and per-type opening choices, JSON with Comments formatting, smarter indentation and Backspace, and adjustable Find colours. Editor Defaults keeps optional behaviour controls together. Redo preserves the caret inside the indentation it restores, so the next keystroke stays in the expected place.",
-                "Saved Versions can remove fresh local editor copies through macOS Trash after confirmation, keeping the original document unchanged. Removing those saved copies ends their Undo; older unresolved records stay protected.",
-                "Supported drive-health readings use a dedicated read-only service in the direct-distribution app. Optional Live monitoring is explicitly enabled for internal drives; older saved preferences do not enable it automatically. Unsupported devices remain clearly labelled, and dated readings stay distinct from current results.",
-                "Open Benchmark directly from the selected device in Drives. Benchmarks stay tied to that drive and expose dated summaries or JSON reports without private folder paths or drive identifiers. Stop, device changes and closing retain active-work cleanup.",
-                "Storage Analysis reuses recorded results across sessions and can refresh changed folders. Selected cleanup reuses the guarded file/folder Trash and Undo flow. Properties shows the analyzed location and timing, and startup-drive analysis offers a separate Data-volume choice when needed.",
-                "Server Find includes names beyond the visible row cache, with clearer incomplete-listing feedback. Server Properties can calculate a dated folder total without downloading file contents, and reuse a matching observed measurement.",
-                "Improved responsive columns, shared window presentation and drive transitions, readable enlarged settings, saved-server feedback and clearer operation results keep common flows consistent. Confirmed archive actions now say Completed in Recovery, just like other successful operations. The Open in Traverse folder Service opens selected Finder folders without changing the default folder app.",
-                "Properties keeps a dated storage summary after Full Analysis closes and reopens that result in one click. Drives shows actions relevant to the current page, with an explicit Off state when live health readings are unavailable.",
-                "Connection details use clearer native headings, the current folder and dated observations. Short footers stay compact, with the detailed context available on hover.",
-                "File is easier to scan: tab controls, archive actions, transfer tools and operation details have compact native submenus. Everyday actions and their keyboard shortcuts remain available, including direct sharing and Copy Path in file context menus.",
-                "Changing interface size crossfades the real layout without replacing controls or losing keyboard focus. Shared tool windows use a gentler closing fade, with Reduced, Off and system Reduce Motion preferences respected."
+              summary: "Your files, side by side. The first public release brings local folders, servers, archives, editing and storage tools into one native Mac workspace.", sections: [
+                .init(title: "Workspace", changes: [
+                    "Hide the sidebar from View or its native divider, and reopen it from the footer. Its width, expanded branches and position are preserved. Source, Discord and voluntary support links live in Help, with a second-launch invitation and an update-reminder opt-out.",
+                    "Improved responsive columns, shared window presentation and drive transitions, readable enlarged settings, saved-server feedback and clearer operation results keep common flows consistent. Confirmed archive actions now say Completed in Recovery, just like other successful operations. The Open in Traverse folder Service opens selected Finder folders without changing the default folder app.",
+                    "File is easier to scan: tab controls, archive actions, transfer tools and operation details have compact native submenus. Everyday actions and their keyboard shortcuts remain available, including direct sharing and Copy Path in file context menus.",
+                    "Changing interface size crossfades the real layout without replacing controls or losing keyboard focus. Shared tool windows use a gentler closing fade, with Reduced, Off and system Reduce Motion preferences respected."
+                ]),
+                .init(title: "File operations and recovery", changes: [
+                    "New Folder creates immediately and lets you rename in place. Move to Trash also starts directly, with an optional confirmation in Operations settings. Open Folder offers remembered access so supported later operations need fewer repeated folder choices.",
+                    "Move files and folders to the Mac’s Trash, Undo after reopening Traverse, or restore a recorded group from Traverse Trash. Existing names and changed items are checked before restoration; earlier unresolved attempts remain protected."
+                ]),
+                .init(title: "Archives", changes: [
+                    "Compress to ZIP immediately or extract an archive into its own named folder. Compress… and Extract… keep the full options available. Existing names are preserved and successful operations support Undo.",
+                    "Create ZIP and TAR archives from local files and folders while keeping originals unchanged. ZIPs also support file and folder creation, Add and Paste, Rename, Remove, Duplicate, grouping and supported text editing with recoverable original updates or a separate copy.",
+                    "Browse ZIP, TAR and prepared compressed TAR folders with editable addresses, Back and Forward, member Properties, Copy Path and inline previews. Supported archive copies, extraction and ZIP drag-out retain checked delivery and Undo after reopening Traverse."
+                ]),
+                .init(title: "Cloud and connections", changes: [
+                    "Download files, selected groups and folders from SFTP and SMB to a chosen Mac folder or another Traverse pane. Existing names stay protected and completed copies support Undo after reopening Traverse.",
+                    "Server Rename, Move, Cut/Paste and Upload share the ordinary browser flows. File and folder uploads support drag and Paste; regular-file Copy and Duplicate stay within the same connection or share. SMB selections allow up to 64 roots within 1 GiB.",
+                    "Edit supported text on SFTP and encrypted SMB connections. Changed server files are protected from stale Saves, with direct Before Save and Edited Text review for a changed-file refusal, plus offline saved versions. OpenSSH user certificates can refresh before a remembered reconnect.",
+                    "Server Find includes names beyond the visible row cache, with clearer incomplete-listing feedback. Server Properties can calculate a dated folder total without downloading file contents, and reuse a matching observed measurement.",
+                    "Connection details use clearer native headings, the current folder and dated observations. Short footers stay compact, with the detailed context available on hover."
+                ]),
+                .init(title: "Editor", changes: [
+                    "Traverse Editor adds richer syntax colours and per-type opening choices, JSON with Comments formatting, smarter indentation and Backspace, and adjustable Find colours. Editor Defaults keeps optional behaviour controls together. Redo preserves the caret inside the indentation it restores, so the next keystroke stays in the expected place.",
+                    "Saved Versions can remove fresh local editor copies through macOS Trash after confirmation, keeping the original document unchanged. Removing those saved copies ends their Undo; older unresolved records stay protected."
+                ]),
+                .init(title: "Drives and storage", changes: [
+                    "Supported drive-health readings use a dedicated read-only service in the direct-distribution app. Optional Live monitoring is explicitly enabled for internal drives; older saved preferences do not enable it automatically. Unsupported devices remain clearly labelled, and dated readings stay distinct from current results.",
+                    "Open Benchmark directly from the selected device in Drives. Benchmarks stay tied to that drive and expose dated summaries or JSON reports without private folder paths or drive identifiers. Stop, device changes and closing retain active-work cleanup.",
+                    "Storage Analysis reuses recorded results across sessions and can refresh changed folders. Selected cleanup reuses the guarded file/folder Trash and Undo flow. Properties shows the analyzed location and timing, and startup-drive analysis offers a separate Data-volume choice when needed.",
+                    "Properties keeps a dated storage summary after Full Analysis closes and reopens that result in one click. Drives shows actions relevant to the current page, with an explicit Off state when live health readings are unavailable."
+                ]),
+                .init(title: "Privacy and community", changes: [
+                    "The direct Developer ID edition uses normal macOS user access instead of App Sandbox grants. Privacy prompts, file permissions, protected system locations and existing operation integrity checks still apply. It keeps its own data and update feed; unfinished work in an earlier edition must be completed there.",
+                    "Crash reports stay on this Mac. Help offers an editable report, optional current CPU and memory details, private-detail hiding and a prefilled GitHub issue draft. You decide whether to share or publish it. Original native captures stay local; nothing is submitted automatically.",
+                    "Traverse is free and open source under GNU GPLv3. Help includes the complete license and a voluntary Support Traverse page; development support never unlocks or limits application features."
+                ])
               ]),
-        .init(version: "0.1.6", build: 91, state: .preview,
+        .init(version: "0.1.6", build: 91, state: .preview, era: .beforePublicLaunch,
               date: "2026-11-14", title: "Your files, fewer detours",
-              summary: "An open-source native workspace with direct file access, servers, archives, editing, drive tools and local crash recovery.", changes: [
-                "The direct Developer ID edition uses normal macOS user access instead of App Sandbox grants. Privacy prompts, file permissions, protected system locations and existing operation integrity checks still apply. It keeps its own data and update feed; unfinished work in an earlier edition must be completed there.",
-                "Crash reports stay on this Mac. Help offers an editable report, optional current CPU and memory details, private-detail hiding and a prefilled GitHub issue draft. You decide whether to share or publish it. Original native captures stay local; nothing is submitted automatically.",
-                "Hide the sidebar from View or its native divider, and reopen it from the footer. Its width, expanded branches and position are preserved. Source, Discord and voluntary support links live in Help, with a second-launch invitation and an update-reminder opt-out.",
-                "Traverse is free and open source under GNU GPLv3. Help includes the complete license and a voluntary Support Traverse page; development support never unlocks or limits application features.",
-                "Compress to ZIP immediately or extract an archive into its own named folder. Compress… and Extract… keep the full options available. Existing names are preserved and successful operations support Undo.",
-                "New Folder creates immediately and lets you rename in place. Move to Trash also starts directly, with an optional confirmation in Operations settings. Open Folder offers remembered access so supported later operations need fewer repeated folder choices.",
-                "Move files and folders to the Mac’s Trash, Undo after reopening Traverse, or restore a recorded group from Traverse Trash. Existing names and changed items are checked before restoration; earlier unresolved attempts remain protected.",
-                "Create ZIP and TAR archives from local files and folders while keeping originals unchanged. ZIPs also support file and folder creation, Add and Paste, Rename, Remove, Duplicate, grouping and supported text editing with recoverable original updates or a separate copy.",
-                "Browse ZIP, TAR and prepared compressed TAR folders with editable addresses, Back and Forward, member Properties, Copy Path and inline previews. Supported archive copies, extraction and ZIP drag-out retain checked delivery and Undo after reopening Traverse.",
-                "Download files, selected groups and folders from SFTP and SMB to a chosen Mac folder or another Traverse pane. Existing names stay protected and completed copies support Undo after reopening Traverse.",
-                "Server Rename, Move, Cut/Paste and Upload share the ordinary browser flows. File and folder uploads support drag and Paste; regular-file Copy and Duplicate stay within the same connection or share. SMB selections allow up to 64 roots within 1 GiB.",
-                "Edit supported text on SFTP and encrypted SMB connections. Changed server files are protected from stale Saves, with direct Before Save and Edited Text review for a changed-file refusal, plus offline saved versions. OpenSSH user certificates can refresh before a remembered reconnect.",
-                "Traverse Editor adds richer syntax colours and per-type opening choices, JSON with Comments formatting, smarter indentation and Backspace, and adjustable Find colours. Editor Defaults keeps optional behaviour controls together.",
-                "Saved Versions can remove fresh local editor copies through macOS Trash after confirmation, keeping the original document unchanged. Removing those saved copies ends their Undo; older unresolved records stay protected.",
-                "Supported drive-health readings use a dedicated read-only service in the direct-distribution app. Optional Live monitoring is explicitly enabled for internal drives; older saved preferences do not enable it automatically. Unsupported devices remain clearly labelled, and dated readings stay distinct from current results.",
-                "Open Benchmark directly from the selected device in Drives. Benchmarks stay tied to that drive and expose dated summaries or JSON reports without private folder paths or drive identifiers. Stop, device changes and closing retain active-work cleanup.",
-                "Storage Analysis reuses recorded results across sessions and can refresh changed folders. Selected cleanup reuses the guarded file/folder Trash and Undo flow. Properties shows the analyzed location and timing, and startup-drive analysis offers a separate Data-volume choice when needed.",
-                "Server Find includes names beyond the visible row cache, with clearer incomplete-listing feedback. Server Properties can calculate a dated folder total without downloading file contents, and reuse a matching observed measurement.",
-                "Improved responsive columns, shared window presentation and drive transitions, readable enlarged settings, saved-server feedback and clearer operation results keep common flows consistent. Confirmed archive actions now say Completed in Recovery, just like other successful operations. The Open in Traverse folder Service opens selected Finder folders without changing the default folder app.",
-                "Properties keeps a dated storage summary after Full Analysis closes and reopens that result in one click. Drives shows actions relevant to the current page, with an explicit Off state when live health readings are unavailable.",
-                "Connection details use clearer native headings, the current folder and dated observations. Short footers stay compact, with the detailed context available on hover.",
-                "File is easier to scan: tab controls, archive actions, transfer tools and operation details have compact native submenus. Everyday actions and their keyboard shortcuts remain available, including direct sharing and Copy Path in file context menus.",
-                "Changing interface size crossfades the real layout without replacing controls or losing keyboard focus. Shared tool windows use a gentler closing fade, with Reduced, Off and system Reduce Motion preferences respected."
+              summary: "An open-source native workspace with direct file access, servers, archives, editing, drive tools and local crash recovery.", sections: [
+                .init(title: "Changes", changes: [
+                    "The direct Developer ID edition uses normal macOS user access instead of App Sandbox grants. Privacy prompts, file permissions, protected system locations and existing operation integrity checks still apply. It keeps its own data and update feed; unfinished work in an earlier edition must be completed there.",
+                    "Crash reports stay on this Mac. Help offers an editable report, optional current CPU and memory details, private-detail hiding and a prefilled GitHub issue draft. You decide whether to share or publish it. Original native captures stay local; nothing is submitted automatically.",
+                    "Hide the sidebar from View or its native divider, and reopen it from the footer. Its width, expanded branches and position are preserved. Source, Discord and voluntary support links live in Help, with a second-launch invitation and an update-reminder opt-out.",
+                    "Traverse is free and open source under GNU GPLv3. Help includes the complete license and a voluntary Support Traverse page; development support never unlocks or limits application features.",
+                    "Compress to ZIP immediately or extract an archive into its own named folder. Compress… and Extract… keep the full options available. Existing names are preserved and successful operations support Undo.",
+                    "New Folder creates immediately and lets you rename in place. Move to Trash also starts directly, with an optional confirmation in Operations settings. Open Folder offers remembered access so supported later operations need fewer repeated folder choices.",
+                    "Move files and folders to the Mac’s Trash, Undo after reopening Traverse, or restore a recorded group from Traverse Trash. Existing names and changed items are checked before restoration; earlier unresolved attempts remain protected.",
+                    "Create ZIP and TAR archives from local files and folders while keeping originals unchanged. ZIPs also support file and folder creation, Add and Paste, Rename, Remove, Duplicate, grouping and supported text editing with recoverable original updates or a separate copy.",
+                    "Browse ZIP, TAR and prepared compressed TAR folders with editable addresses, Back and Forward, member Properties, Copy Path and inline previews. Supported archive copies, extraction and ZIP drag-out retain checked delivery and Undo after reopening Traverse.",
+                    "Download files, selected groups and folders from SFTP and SMB to a chosen Mac folder or another Traverse pane. Existing names stay protected and completed copies support Undo after reopening Traverse.",
+                    "Server Rename, Move, Cut/Paste and Upload share the ordinary browser flows. File and folder uploads support drag and Paste; regular-file Copy and Duplicate stay within the same connection or share. SMB selections allow up to 64 roots within 1 GiB.",
+                    "Edit supported text on SFTP and encrypted SMB connections. Changed server files are protected from stale Saves, with direct Before Save and Edited Text review for a changed-file refusal, plus offline saved versions. OpenSSH user certificates can refresh before a remembered reconnect.",
+                    "Traverse Editor adds richer syntax colours and per-type opening choices, JSON with Comments formatting, smarter indentation and Backspace, and adjustable Find colours. Editor Defaults keeps optional behaviour controls together.",
+                    "Saved Versions can remove fresh local editor copies through macOS Trash after confirmation, keeping the original document unchanged. Removing those saved copies ends their Undo; older unresolved records stay protected.",
+                    "Supported drive-health readings use a dedicated read-only service in the direct-distribution app. Optional Live monitoring is explicitly enabled for internal drives; older saved preferences do not enable it automatically. Unsupported devices remain clearly labelled, and dated readings stay distinct from current results.",
+                    "Open Benchmark directly from the selected device in Drives. Benchmarks stay tied to that drive and expose dated summaries or JSON reports without private folder paths or drive identifiers. Stop, device changes and closing retain active-work cleanup.",
+                    "Storage Analysis reuses recorded results across sessions and can refresh changed folders. Selected cleanup reuses the guarded file/folder Trash and Undo flow. Properties shows the analyzed location and timing, and startup-drive analysis offers a separate Data-volume choice when needed.",
+                    "Server Find includes names beyond the visible row cache, with clearer incomplete-listing feedback. Server Properties can calculate a dated folder total without downloading file contents, and reuse a matching observed measurement.",
+                    "Improved responsive columns, shared window presentation and drive transitions, readable enlarged settings, saved-server feedback and clearer operation results keep common flows consistent. Confirmed archive actions now say Completed in Recovery, just like other successful operations. The Open in Traverse folder Service opens selected Finder folders without changing the default folder app.",
+                    "Properties keeps a dated storage summary after Full Analysis closes and reopens that result in one click. Drives shows actions relevant to the current page, with an explicit Off state when live health readings are unavailable.",
+                    "Connection details use clearer native headings, the current folder and dated observations. Short footers stay compact, with the detailed context available on hover.",
+                    "File is easier to scan: tab controls, archive actions, transfer tools and operation details have compact native submenus. Everyday actions and their keyboard shortcuts remain available, including direct sharing and Copy Path in file context menus.",
+                    "Changing interface size crossfades the real layout without replacing controls or losing keyboard focus. Shared tool windows use a gentler closing fade, with Reduced, Off and system Reduce Motion preferences respected."
+                ])
               ]),
-        .init(version: "0.1.5", build: 90, state: .unreleased,
+        .init(version: "0.1.5", build: 90, state: .unreleased, era: .beforePublicLaunch,
               date: "2026-11-14", title: "Direct access, local reports, and a flexible workspace",
-              summary: "Preparing the open-source direct edition with fewer folder grants, local crash review and a collapsible workspace sidebar.", changes: [
-                "The direct Developer ID edition uses normal macOS user access instead of App Sandbox grants. Privacy prompts, file permissions, protected system locations and existing operation integrity checks still apply. It keeps its own data and update feed; unfinished work in an earlier edition must be completed there.",
-                "Crash reports stay on this Mac. Help offers an editable report, a private-detail hiding aid and explicit Copy, Export or GitHub handoff. Nothing is submitted automatically; native crash bytes are excluded from the shareable text.",
-                "Hide the sidebar from View or its native divider, and reopen it from the footer. Its width, expanded branches and position are preserved. Source, Discord and voluntary support links live in Help, with a second-launch invitation and an update-reminder opt-out.",
-                "Traverse is free and open source under GNU GPLv3. Help includes the complete license and a voluntary Support Traverse page; development support never unlocks or limits application features.",
-                "Compress to ZIP immediately or extract an archive into its own named folder. Compress… and Extract… keep the full options available. Existing names are preserved and successful operations support Undo.",
-                "New Folder creates immediately and lets you rename in place. Move to Trash also starts directly, with an optional confirmation in Operations settings. Open Folder offers remembered access so supported later operations need fewer repeated folder choices.",
-                "Move files and folders to the Mac’s Trash, Undo after reopening Traverse, or restore a recorded group from Traverse Trash. Existing names and changed items are checked before restoration; earlier unresolved attempts remain protected.",
-                "Create ZIP and TAR archives from local files and folders while keeping originals unchanged. ZIPs also support file and folder creation, Add and Paste, Rename, Remove, Duplicate, grouping and supported text editing with recoverable original updates or a separate copy.",
-                "Browse ZIP, TAR and prepared compressed TAR folders with editable addresses, Back and Forward, member Properties, Copy Path and inline previews. Supported archive copies, extraction and ZIP drag-out retain checked delivery and Undo after reopening Traverse.",
-                "Download files, selected groups and folders from SFTP and SMB to a chosen Mac folder or another Traverse pane. Existing names stay protected and completed copies support Undo after reopening Traverse.",
-                "Server Rename, Move, Cut/Paste and Upload share the ordinary browser flows. File and folder uploads support drag and Paste; regular-file Copy and Duplicate stay within the same connection or share. SMB selections allow up to 64 roots within 1 GiB.",
-                "Edit supported text on SFTP and encrypted SMB connections. Changed server files are protected from stale Saves, with direct Before Save and Edited Text review for a changed-file refusal, plus offline saved versions. OpenSSH user certificates can refresh before a remembered reconnect.",
-                "Traverse Editor adds richer syntax colours and per-type opening choices, JSON with Comments formatting, smarter indentation and Backspace, and adjustable Find colours. Editor Defaults keeps optional behaviour controls together.",
-                "Saved Versions can remove fresh local editor copies through macOS Trash after confirmation, keeping the original document unchanged. Removing those saved copies ends their Undo; older unresolved records stay protected.",
-                "Supported drive-health readings use a dedicated read-only service in the direct-distribution app. Optional Live monitoring is explicitly enabled for internal drives; older saved preferences do not enable it automatically. Unsupported devices remain clearly labelled, and dated readings stay distinct from current results.",
-                "Open Benchmark directly from the selected device in Drives. Benchmarks stay tied to that drive and expose dated summaries or JSON reports without private folder paths or drive identifiers. Stop, device changes and closing retain active-work cleanup.",
-                "Storage Analysis reuses recorded results across sessions and can refresh changed folders. Selected cleanup reuses the guarded file/folder Trash and Undo flow. Properties shows the analyzed location and timing, and startup-drive analysis offers a separate Data-volume choice when needed.",
-                "Server Find includes names beyond the visible row cache, with clearer incomplete-listing feedback. Server Properties can calculate a dated folder total without downloading file contents, and reuse a matching observed measurement.",
-                "Improved responsive columns, shared window presentation and drive transitions, readable enlarged settings, saved-server feedback and clearer operation results keep common flows consistent. Confirmed archive actions now say Completed in Recovery, just like other successful operations. The Open in Traverse folder Service opens selected Finder folders without changing the default folder app.",
-                "Properties keeps a dated storage summary after Full Analysis closes and reopens that result in one click. Drives shows actions relevant to the current page, with an explicit Off state when live health readings are unavailable.",
-                "Connection details use clearer native headings, the current folder and dated observations. Short footers stay compact, with the detailed context available on hover.",
-                "This candidate is not published. Broader installed acceptance remains separate, and the published Build 69 stays unchanged."
+              summary: "Preparing the open-source direct edition with fewer folder grants, local crash review and a collapsible workspace sidebar.", sections: [
+                .init(title: "Changes", changes: [
+                    "The direct Developer ID edition uses normal macOS user access instead of App Sandbox grants. Privacy prompts, file permissions, protected system locations and existing operation integrity checks still apply. It keeps its own data and update feed; unfinished work in an earlier edition must be completed there.",
+                    "Crash reports stay on this Mac. Help offers an editable report, a private-detail hiding aid and explicit Copy, Export or GitHub handoff. Nothing is submitted automatically; native crash bytes are excluded from the shareable text.",
+                    "Hide the sidebar from View or its native divider, and reopen it from the footer. Its width, expanded branches and position are preserved. Source, Discord and voluntary support links live in Help, with a second-launch invitation and an update-reminder opt-out.",
+                    "Traverse is free and open source under GNU GPLv3. Help includes the complete license and a voluntary Support Traverse page; development support never unlocks or limits application features.",
+                    "Compress to ZIP immediately or extract an archive into its own named folder. Compress… and Extract… keep the full options available. Existing names are preserved and successful operations support Undo.",
+                    "New Folder creates immediately and lets you rename in place. Move to Trash also starts directly, with an optional confirmation in Operations settings. Open Folder offers remembered access so supported later operations need fewer repeated folder choices.",
+                    "Move files and folders to the Mac’s Trash, Undo after reopening Traverse, or restore a recorded group from Traverse Trash. Existing names and changed items are checked before restoration; earlier unresolved attempts remain protected.",
+                    "Create ZIP and TAR archives from local files and folders while keeping originals unchanged. ZIPs also support file and folder creation, Add and Paste, Rename, Remove, Duplicate, grouping and supported text editing with recoverable original updates or a separate copy.",
+                    "Browse ZIP, TAR and prepared compressed TAR folders with editable addresses, Back and Forward, member Properties, Copy Path and inline previews. Supported archive copies, extraction and ZIP drag-out retain checked delivery and Undo after reopening Traverse.",
+                    "Download files, selected groups and folders from SFTP and SMB to a chosen Mac folder or another Traverse pane. Existing names stay protected and completed copies support Undo after reopening Traverse.",
+                    "Server Rename, Move, Cut/Paste and Upload share the ordinary browser flows. File and folder uploads support drag and Paste; regular-file Copy and Duplicate stay within the same connection or share. SMB selections allow up to 64 roots within 1 GiB.",
+                    "Edit supported text on SFTP and encrypted SMB connections. Changed server files are protected from stale Saves, with direct Before Save and Edited Text review for a changed-file refusal, plus offline saved versions. OpenSSH user certificates can refresh before a remembered reconnect.",
+                    "Traverse Editor adds richer syntax colours and per-type opening choices, JSON with Comments formatting, smarter indentation and Backspace, and adjustable Find colours. Editor Defaults keeps optional behaviour controls together.",
+                    "Saved Versions can remove fresh local editor copies through macOS Trash after confirmation, keeping the original document unchanged. Removing those saved copies ends their Undo; older unresolved records stay protected.",
+                    "Supported drive-health readings use a dedicated read-only service in the direct-distribution app. Optional Live monitoring is explicitly enabled for internal drives; older saved preferences do not enable it automatically. Unsupported devices remain clearly labelled, and dated readings stay distinct from current results.",
+                    "Open Benchmark directly from the selected device in Drives. Benchmarks stay tied to that drive and expose dated summaries or JSON reports without private folder paths or drive identifiers. Stop, device changes and closing retain active-work cleanup.",
+                    "Storage Analysis reuses recorded results across sessions and can refresh changed folders. Selected cleanup reuses the guarded file/folder Trash and Undo flow. Properties shows the analyzed location and timing, and startup-drive analysis offers a separate Data-volume choice when needed.",
+                    "Server Find includes names beyond the visible row cache, with clearer incomplete-listing feedback. Server Properties can calculate a dated folder total without downloading file contents, and reuse a matching observed measurement.",
+                    "Improved responsive columns, shared window presentation and drive transitions, readable enlarged settings, saved-server feedback and clearer operation results keep common flows consistent. Confirmed archive actions now say Completed in Recovery, just like other successful operations. The Open in Traverse folder Service opens selected Finder folders without changing the default folder app.",
+                    "Properties keeps a dated storage summary after Full Analysis closes and reopens that result in one click. Drives shows actions relevant to the current page, with an explicit Off state when live health readings are unavailable.",
+                    "Connection details use clearer native headings, the current folder and dated observations. Short footers stay compact, with the detailed context available on hover.",
+                    "This candidate is not published. Broader installed acceptance remains separate, and the published Build 69 stays unchanged."
+                ])
               ]),
-        .init(version: "0.1.4", build: 69, state: .published,
+        .init(version: "0.1.4", build: 69, state: .published, era: .beforePublicLaunch,
               date: "2026-11-08", title: "Everyday work, made smoother",
-              summary: "A private beta update for more dependable file operations, native text editing and clearer storage insight.", changes: [
-                "Copy, Duplicate, Move and Rename retain clearer Results and guarded Undo. Traverse’s Move to Trash and earlier Trash Undo or recovery actions are temporarily unavailable in this restricted beta while macOS file protection is qualified. Existing history remains visible; use Finder for Trash.",
-                "Supported text files open in Traverse Editor by default. Choose Traverse, the macOS default or another app separately for each supported file type in Settings.",
-                "The native editor adds document tabs, richer syntax colours, blue Find highlights, Replace and Undo, Go to Line, JSON formatting, comments and line tools. JSON brackets can complete automatically and Return indents a new block; separate preferences control these conveniences.",
-                "Clear extensionless JSON, HTML, XML and script headers can select the editor language automatically. Manual language choices and opt-out take priority, and filenames stay as chosen.",
-                "Edit supported text directly on a normal SFTP connection. Save checks for external changes and retains before/edited versions for local review after disconnecting.",
-                "Upload a new file, folder or a small selection of up to three items to an SMB share through Upload or drag and drop. Existing destination names stay protected. SMB Paste, server actions and server-to-Mac copies remain unavailable in this beta.",
-                "Improved server connection compatibility when private beta updates are enabled.",
-                "Saved servers remain visible offline in the sidebar and This Mac. Reconnect uses available saved sign-in details and verified identity, while missing information still opens its normal review.",
-                "Saved storage analyses reopen across sessions. Refresh can check changed folders and reuse dated observations; Scan Every Folder always checks everything, and uncertain change history falls back to a complete scan.",
-                "Properties and Storage Analysis show File size and Size on disk together when available, alongside the scanned location, observation dates and scan duration. Size on disk can differ for sparse, compressed and shared storage.",
-                "Refresh automatically waits for earlier analysis readers to finish. The latest request runs, while Stop or closing the window can cancel a waiting request.",
-                "Filenames keep priority as split panes get narrower. Explicitly resized columns are respected, and enlarged interface sizes retain readable Name columns.",
-                "Settings, Help and tool windows share more consistent navigation, spacing, glass surfaces and optional closing motion. Chart hover and keyboard transitions are more subtle, with Full, Reduced and Off choices.",
-                "Operation Results can open the matching App Logs trace, even after another command has run. Logs stay on this Mac and exclude filenames, paths, document contents, search text and passwords.",
-                "Explorer Control-key selection and shortcuts, consistent rectangle selection, clearer sharing commands and per-file opening indicators improve everyday browsing.",
-                "This restricted beta keeps binary server Downloads, in-app archive extraction, ZIP member changes and Traverse Trash actions unavailable while their protection checks are completed. ZIP browsing, text previews and creating ZIPs from eligible local files remain available. Additional server actions and the Trash manager remain in local Preview."
+              summary: "A private beta update for more dependable file operations, native text editing and clearer storage insight.", sections: [
+                .init(title: "Changes", changes: [
+                    "Copy, Duplicate, Move and Rename retain clearer Results and guarded Undo. Traverse’s Move to Trash and earlier Trash Undo or recovery actions are temporarily unavailable in this restricted beta while macOS file protection is qualified. Existing history remains visible; use Finder for Trash.",
+                    "Supported text files open in Traverse Editor by default. Choose Traverse, the macOS default or another app separately for each supported file type in Settings.",
+                    "The native editor adds document tabs, richer syntax colours, blue Find highlights, Replace and Undo, Go to Line, JSON formatting, comments and line tools. JSON brackets can complete automatically and Return indents a new block; separate preferences control these conveniences.",
+                    "Clear extensionless JSON, HTML, XML and script headers can select the editor language automatically. Manual language choices and opt-out take priority, and filenames stay as chosen.",
+                    "Edit supported text directly on a normal SFTP connection. Save checks for external changes and retains before/edited versions for local review after disconnecting.",
+                    "Upload a new file, folder or a small selection of up to three items to an SMB share through Upload or drag and drop. Existing destination names stay protected. SMB Paste, server actions and server-to-Mac copies remain unavailable in this beta.",
+                    "Improved server connection compatibility when private beta updates are enabled.",
+                    "Saved servers remain visible offline in the sidebar and This Mac. Reconnect uses available saved sign-in details and verified identity, while missing information still opens its normal review.",
+                    "Saved storage analyses reopen across sessions. Refresh can check changed folders and reuse dated observations; Scan Every Folder always checks everything, and uncertain change history falls back to a complete scan.",
+                    "Properties and Storage Analysis show File size and Size on disk together when available, alongside the scanned location, observation dates and scan duration. Size on disk can differ for sparse, compressed and shared storage.",
+                    "Refresh automatically waits for earlier analysis readers to finish. The latest request runs, while Stop or closing the window can cancel a waiting request.",
+                    "Filenames keep priority as split panes get narrower. Explicitly resized columns are respected, and enlarged interface sizes retain readable Name columns.",
+                    "Settings, Help and tool windows share more consistent navigation, spacing, glass surfaces and optional closing motion. Chart hover and keyboard transitions are more subtle, with Full, Reduced and Off choices.",
+                    "Operation Results can open the matching App Logs trace, even after another command has run. Logs stay on this Mac and exclude filenames, paths, document contents, search text and passwords.",
+                    "Explorer Control-key selection and shortcuts, consistent rectangle selection, clearer sharing commands and per-file opening indicators improve everyday browsing.",
+                    "This restricted beta keeps binary server Downloads, in-app archive extraction, ZIP member changes and Traverse Trash actions unavailable while their protection checks are completed. ZIP browsing, text previews and creating ZIPs from eligible local files remain available. Additional server actions and the Trash manager remain in local Preview."
+                ])
               ]),
-        .init(version: "0.1.3", build: 13, state: .published,
+        .init(version: "0.1.3", build: 13, state: .published, era: .beforePublicLaunch,
               date: "2026-10-24", title: "A clearer, more comfortable Traverse",
-              summary: "Improved everyday browsing, setup, storage insights and beta support tools.", changes: [
-                "Improved Copy, Move and Undo handling for downloaded files and macOS security metadata.",
-                "Choose Folder Access is available when a file operation is denied, without retrying a change automatically.",
-                "Help brings together detailed App Logs, version history, About and direct links to support and feedback.",
-                "Inspect correlated commands, queue/access state, worker stages and native error codes; pause, clear or export local logs without file names, paths, passwords or file contents.",
-                "Private beta update checks use your invitation password, with optional Keychain saving; review the changes before downloading and installing.",
-                "More memory-efficient recursive filename search, with clear incomplete and unavailable results.",
-                "Largest Files and clearer storage details help explain recorded analysis.",
-                "App Logs keeps export and navigation controls visible in a compact Help window.",
-                "New tabs start at This Mac; choose Home or the current folder in Settings. Duplicate Tab keeps its separate purpose.",
-                "Choose and remember access for each drive from a clearer setup checklist. Apple’s folder picker confirms each selection.",
-                "Enlarge text and controls from 100% to 150%, with a live preview in Settings and setup that adapts to the available width.",
-                "Subtler folder and This Mac transitions, consistent Glass tool-window headers and clearer Places and Pinned Folders.",
-                "Accordion headings expand or collapse when you click their names, as well as their chevrons.",
-                "Storage charts use richer colors, reflected lighting and dimensional edges. Projects open a category breakdown with recorded folders available separately.",
-                "Update restarts can restore local tabs, panes and supported tool windows without changing your normal startup choice.",
-                "More tool windows support resizing, with scrolling to keep controls reachable at larger text sizes.",
-                "Setup groups startup, familiar navigation, search, access and private beta updates into clear steps. New users reopen their last tabs and panes by default; existing startup choices stay unchanged.",
-                "Permissions has its own Settings page, with remembered drives, a draggable Traverse icon for Full Disk Access and an explicit local-network request. macOS remains in control of permission approval."
+              summary: "Improved everyday browsing, setup, storage insights and beta support tools.", sections: [
+                .init(title: "Changes", changes: [
+                    "Improved Copy, Move and Undo handling for downloaded files and macOS security metadata.",
+                    "Choose Folder Access is available when a file operation is denied, without retrying a change automatically.",
+                    "Help brings together detailed App Logs, version history, About and direct links to support and feedback.",
+                    "Inspect correlated commands, queue/access state, worker stages and native error codes; pause, clear or export local logs without file names, paths, passwords or file contents.",
+                    "Private beta update checks use your invitation password, with optional Keychain saving; review the changes before downloading and installing.",
+                    "More memory-efficient recursive filename search, with clear incomplete and unavailable results.",
+                    "Largest Files and clearer storage details help explain recorded analysis.",
+                    "App Logs keeps export and navigation controls visible in a compact Help window.",
+                    "New tabs start at This Mac; choose Home or the current folder in Settings. Duplicate Tab keeps its separate purpose.",
+                    "Choose and remember access for each drive from a clearer setup checklist. Apple’s folder picker confirms each selection.",
+                    "Enlarge text and controls from 100% to 150%, with a live preview in Settings and setup that adapts to the available width.",
+                    "Subtler folder and This Mac transitions, consistent Glass tool-window headers and clearer Places and Pinned Folders.",
+                    "Accordion headings expand or collapse when you click their names, as well as their chevrons.",
+                    "Storage charts use richer colors, reflected lighting and dimensional edges. Projects open a category breakdown with recorded folders available separately.",
+                    "Update restarts can restore local tabs, panes and supported tool windows without changing your normal startup choice.",
+                    "More tool windows support resizing, with scrolling to keep controls reachable at larger text sizes.",
+                    "Setup groups startup, familiar navigation, search, access and private beta updates into clear steps. New users reopen their last tabs and panes by default; existing startup choices stay unchanged.",
+                    "Permissions has its own Settings page, with remembered drives, a draggable Traverse icon for Full Disk Access and an explicit local-network request. macOS remains in control of permission approval."
+                ])
               ]),
-        .init(version: "0.1.2", build: 3, state: .published,
+        .init(version: "0.1.2", build: 3, state: .published, era: .beforePublicLaunch,
               date: "2026-10-22", title: "Remember your places",
-              summary: "Simpler setup and remembered folder or drive access.", changes: [
-                "Setup remembers selected folder access by default; you can change that choice.",
-                "Review remembered locations, choose them again or forget them from Settings.",
-                "An optional short tour introduces navigation, file work and storage analysis.",
-                "A clearer drag-to-Applications installer and improved access explanations."
+              summary: "Simpler setup and remembered folder or drive access.", sections: [
+                .init(title: "Changes", changes: [
+                    "Setup remembers selected folder access by default; you can change that choice.",
+                    "Review remembered locations, choose them again or forget them from Settings.",
+                    "An optional short tour introduces navigation, file work and storage analysis.",
+                    "A clearer drag-to-Applications installer and improved access explanations."
+                ])
               ]),
-        .init(version: "0.1.1", build: 2, state: .published,
+        .init(version: "0.1.1", build: 2, state: .published, era: .beforePublicLaunch,
               date: "2026-10-22", title: "A more welcoming start",
-              summary: "First-run choices and clearer ways to choose folder access.", changes: [
-                "Choose Glass or Solid, motion and familiar Mac or Explorer workflows during setup.",
-                "Review which features use selected folders, optional protected-data access and network permissions.",
-                "Improved startup-drive discovery, This Mac transitions and the shortcut search field."
+              summary: "First-run choices and clearer ways to choose folder access.", sections: [
+                .init(title: "Changes", changes: [
+                    "Choose Glass or Solid, motion and familiar Mac or Explorer workflows during setup.",
+                    "Review which features use selected folders, optional protected-data access and network permissions.",
+                    "Improved startup-drive discovery, This Mac transitions and the shortcut search field."
+                ])
               ]),
-        .init(version: "0.1.0", build: 1, state: .published,
+        .init(version: "0.1.0", build: 1, state: .published, era: .beforePublicLaunch,
               date: "2026-10-22", title: "The first private beta",
-              summary: "Traverse brings browsing, organisation and useful file tools together.", changes: [
-                "Independent tabs and panes, saved launch profiles and familiar file navigation.",
-                "Guarded local file operations, operation results, Undo and recovery review.",
-                "ZIP browsing, checking, extraction and creation within the supported beta formats.",
-                "Metadata-only storage analysis, private names and labels, and read-only SMB/SFTP browsing."
+              summary: "Traverse brings browsing, organisation and useful file tools together.", sections: [
+                .init(title: "Changes", changes: [
+                    "Independent tabs and panes, saved launch profiles and familiar file navigation.",
+                    "Guarded local file operations, operation results, Undo and recovery review.",
+                    "ZIP browsing, checking, extraction and creation within the supported beta formats.",
+                    "Metadata-only storage analysis, private names and labels, and read-only SMB/SFTP browsing."
+                ])
               ])
     ]
 }

@@ -1,4 +1,5 @@
 import AppKit
+import ExplorerCore
 @_spi(ArchiveFixtureOperations) import FileOperations
 import LocalStorage
 import UniformTypeIdentifiers
@@ -216,6 +217,7 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
     private var sourceAccess: FileAccessLifetimes?
     private var destinationAccess: FileAccessLifetimes?
     private let browser: BrowserViewController, engine: RecoverableFileOperations
+    private var capturedCloudRoots: [URL]
     private let publicFilePublication: Bool, publicTreePublication: Bool
     private weak var archiveWindow: NSWindow?
     private let notice: @MainActor (String) -> Void
@@ -263,6 +265,7 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
         guard let engine = browser.recoverableFileOperations else { throw FileOperationFailure.unavailable }
         self.roots = roots; rootCount = roots.count; names = try roots.offeredNames(); state = try .init(count: roots.count)
         self.sourceAccess = sourceAccess; self.browser = browser; self.engine = engine
+        capturedCloudRoots = browser.chosenCloudRoots
         // Offers keep their independently admitted producer choices through
         // asynchronous callbacks; ZIP permission cannot select a TAR producer.
         switch roots {
@@ -273,7 +276,8 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
             guard TARPromiseExportFeature.available else { throw FileOperationFailure.unavailable }
             let file = TARPromiseExportFeature.publicFile, tree = TARPromiseExportFeature.publicTree
             guard entries.allSatisfy({ entry in
-                entry.singleFileName != nil ? file : entry.singleFolderName != nil && tree
+                guard CompressedTARFeature.allowsFinderExport(of: entry.archiveURL) else { return false }
+                return entry.singleFileName != nil ? file : entry.singleFolderName != nil && tree
             }) else { throw FileOperationFailure.unavailable }
             publicFilePublication = file; publicTreePublication = tree
         }
@@ -295,6 +299,7 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
     @discardableResult func handOff(diagnosticTrace: UUID? = nil) -> Bool {
         guard canHandOff, ApplicationArchiveExports.shared.retain(self) else { retireUncalled(); return false }
         handed = true
+        captureCloudRoots()
         ApplicationDiagnostics.shared.event(.archiveExtract, .requested, trace: id, count: UInt64(rootCount),
             context: .init(.dragSession, flags: [.sourceObserved]), relatedTrace: diagnosticTrace)
         expiry = Task { [weak self] in
@@ -481,14 +486,16 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
                 try Task.checkCancellation()
                 guard !state.stopped else { throw CancellationError() }
                 guard let roots else { throw FileOperationFailure.unavailable }
+                try requireLocalParent(parent)
                 checkpoint("production-plan")
                 let plan = try await roots.prepare(index, engine: engine, parent: parent,
                     name: callbackURL.lastPathComponent, observing: parentObservation,
-                    publicFile: publicFilePublication, publicTree: publicTreePublication)
+                    publicFile: publicFilePublication, publicTree: publicTreePublication, chosenCloudRoots: capturedCloudRoots)
                 guard plan.destination.path.utf8.elementsEqual(callbackURL.path.utf8) else {
                     throw FileOperationFailure.destinationChanged
                 }
                 try Task.checkCancellation()
+                try requireLocalParent(parent)
                 checkpoint("production")
                 let result = await plan.perform(using: engine, progress: { binding.receive($0.jobID); progress?($0) })
                 #if DEBUG || TRAVERSE_SFTP_EDITOR_QA || TRAVERSE_ARCHIVE_DRIVE_QA
@@ -507,7 +514,7 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
                 diagnostics.event(.archiveExtract, phase, trace: trace, count: UInt64(state.completedCount),
                     error: failure.map { DiagnosticErrors.operation($0) })
                 if Task.isCancelled { failPending(state.stop(), error: CocoaError(.userCancelled)) }
-                notice(summary(failed: !succeeded || state.stopped))
+                notice(summary(failed: !succeeded || state.stopped, failure: failure))
             } catch {
                 #if DEBUG || TRAVERSE_ARCHIVE_DRIVE_QA
                 failureForVerification = (error as? FileOperationFailure)?.rawValue
@@ -519,7 +526,7 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
                 failPending(discarded, error: CocoaError(.userCancelled))
                 ApplicationDiagnostics.shared.event(.archiveExtract, error is CancellationError ? .cancelled : .failed,
                     trace: trace, error: DiagnosticErrors.project(error))
-                notice(summary(failed: true))
+                notice(summary(failed: true, failure: error as? FileOperationFailure))
             }
         }
         if latestRecord != nil { browser.inspectOperationRecovery() }
@@ -529,16 +536,29 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
     static func callbackFailure(_ error: Error) -> CocoaError {
         if error is CancellationError || (error as? CocoaError)?.code == .userCancelled { return CocoaError(.userCancelled) }
         switch error as? FileOperationFailure {
-        case .accessDenied: return CocoaError(.fileWriteNoPermission)
+        case .accessDenied, .cloudOperationUnsupported: return CocoaError(.fileWriteNoPermission)
         case .outOfSpace, .quotaExceeded: return CocoaError(.fileWriteOutOfSpace)
         case .conflict: return CocoaError(.fileWriteFileExists)
         case .notFound: return CocoaError(.fileNoSuchFile)
         default: return CocoaError(.fileWriteUnknown)
         }
     }
+    private func captureCloudRoots() {
+        capturedCloudRoots = Array(Set(capturedCloudRoots + browser.chosenCloudRoots))
+    }
+
+    private func requireLocalParent(_ parent: URL) throws {
+        captureCloudRoots()
+        guard !browser.ordinaryOperationRequiresFinder([parent]),
+              !KnownCloudLocation.contains(parent, including: capturedCloudRoots) else {
+            throw FileOperationFailure.cloudOperationUnsupported
+        }
+    }
+
     private func acquireParent(for leaf: URL) async throws {
         let requested = leaf.deletingLastPathComponent()
         guard parentKey == Data(requested.path.utf8) else { throw FileOperationFailure.destinationChanged }
+        try requireLocalParent(requested)
         var selectedParent: FolderAccessChoice?
         if destinationAccess == nil {
             var access = await browser.accessLifetime(for: [requested])
@@ -577,6 +597,7 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
             parent = chosen; destinationAccess = access
         }
         guard let parent else { throw FileOperationFailure.accessDenied }
+        try requireLocalParent(parent)
         #if TRAVERSE_ARCHIVE_DRIVE_QA && MAC_EXPLORER_DISTRIBUTION && !DEBUG
         if GeneratedArchiveDriveReview.tarPromisesAdmitted {
             guard let roots, case let .tar(entries) = roots, let source = entries.first?.archiveURL,
@@ -584,14 +605,14 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
                 throw FileOperationFailure.invalidRequest
             }
             parentObservation = try await engine.checkTARPromiseDestination(source: source, parent: parent,
-                name: leaf.lastPathComponent, observing: parentObservation)
+                name: leaf.lastPathComponent, observing: parentObservation, chosenCloudRoots: capturedCloudRoots)
         } else {
-            parentObservation = try await engine.checkReceivedFileDestination(parent: parent,
-                name: leaf.lastPathComponent, observing: parentObservation)
+            parentObservation = try await engine.checkArchivePromiseDestination(parent: parent,
+                name: leaf.lastPathComponent, observing: parentObservation, chosenCloudRoots: capturedCloudRoots)
         }
         #else
-        parentObservation = try await engine.checkReceivedFileDestination(parent: parent, name: leaf.lastPathComponent,
-            observing: parentObservation)
+        parentObservation = try await engine.checkArchivePromiseDestination(parent: parent, name: leaf.lastPathComponent,
+            observing: parentObservation, chosenCloudRoots: capturedCloudRoots)
         #endif
         try Task.checkCancellation()
         if let selectedParent {
@@ -621,8 +642,11 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
         if drainedForVerification && state.isTerminal { onSettledForVerification?() }
         #endif
     }
-    private func summary(failed: Bool) -> String {
+    private func summary(failed: Bool, failure: FileOperationFailure? = nil) -> String {
         let count = state.completedCount
+        if failure == .cloudOperationUnsupported {
+            return "Export stopped after \(count) of \(rootCount) items. Choose a local folder for the extracted files."
+        }
         let text = failed ? "Export stopped after \(count) of \(rootCount) items. Completed exports remain; inspect Results for any retained work."
             : count == rootCount ? "Exported \(count) item\(count == 1 ? "" : "s"). The archive is unchanged."
             : "Exported \(count) of \(rootCount) items requested by the receiving app. The archive is unchanged."
@@ -632,8 +656,6 @@ final class ArchivePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @un
         browser.lastOperationResult = result.result; browser.lastRecoveryRecordID = result.recordID
         browser.lastRecoveryAction = nil; browser.lastTransferContinuation = nil; browser.continuationMoveClipboard = nil
         browser.operationResultsButton.isHidden = false
-        for current in browser.operationCoordinator.liveBrowsers where !current.isBrowserSuspended && current.location.directoryURL?.path == parent?.path {
-            current.loadLocation()
-        }
+        if let parent { browser.operationCoordinator.reloadLocalDirectory(parent) }
     }
 }

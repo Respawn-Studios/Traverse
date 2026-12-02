@@ -6,16 +6,19 @@ enum EditorOutlineScopes {
     typealias Scope = EditorDocumentOutline.Scope
 
     static func build(entries: [Entry], source: NSString, lines: EditorLineIndex, tokens: [TextSyntaxToken],
-                      language: TextSyntaxLanguage, preparedPairs: [EditorDelimiterWalk.Pair]?, cancelled: () -> Bool) -> [Scope] {
-        guard !entries.isEmpty, !cancelled() else { return [] }
+                      language: TextSyntaxLanguage, preparedPairs: [EditorDelimiterWalk.Pair]?,
+                      inspectingPythonStatements: ((Range<Int>, Int) -> Void)? = nil, cancelled: () -> Bool) -> [Scope] {
+        guard !entries.isEmpty || inspectingPythonStatements != nil, !cancelled() else { return [] }
         let cFamily = EditorCFamilyOutline.languages.contains(language)
+        let script = language == .javascript || language == .typescript
         switch language {
-        case .markdown, .ini: return sectionScopes(entries, end: source.length)
+        case .ini, .editorConfig, .systemdUnit, .desktopEntry, .patch: return sectionScopes(entries, end: source.length)
         case .yaml: return yamlScopes(entries, source: source, lines: lines, tokens: tokens, cancelled: cancelled)
-        case .python:
+        case .python, .starlark, .gdScript:
             guard let preparedPairs else { return [] }
-            return pythonScopes(entries, source: source, lines: lines, tokens: tokens, pairs: preparedPairs, cancelled: cancelled)
-        case .json, .jsonc, .swift, .rust, .go: break
+            return indentedDeclarationScopes(entries, source: source, lines: lines, tokens: tokens, pairs: preparedPairs,
+                gdScript: language == .gdScript, visitStatement: inspectingPythonStatements, cancelled: cancelled)
+        case .json, .jsonc, .swift, .rust, .go, .kotlin, .javascript, .typescript: break
         case _ where cFamily: break
         default: return []
         }
@@ -29,17 +32,18 @@ enum EditorOutlineScopes {
                 if let opening = entry.bodyOpening { knownBodies[opening] = entry }
             }
         }
-        let swiftParameters = Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
+        let functionParameters: [Int: Entry] = cFamily ? [:] : Dictionary(uniqueKeysWithValues: entries.compactMap { entry in
             entry.parametersOffset.map { ($0, entry) }
         })
-        let comments = swiftParameters.isEmpty ? [:] : Dictionary(uniqueKeysWithValues: tokens.lazy.filter { $0.kind == .comment }
+        let comments = functionParameters.isEmpty ? [:] : Dictionary(uniqueKeysWithValues: tokens.lazy.filter { $0.kind == .comment }
             .map { ($0.range.location, NSMaxRange($0.range)) })
-        var swiftBodies: [Int: Entry] = [:]
+        var functionBodies: [Int: Entry] = [:]
         var scopes: [Int: (opening: Int, scope: Scope)] = [:]
         func record(_ pair: EditorDelimiterWalk.Pair) {
-            if pair.openingUnit == 40, !pair.insideExpression, let entry = swiftParameters[pair.opening],
-               let opening = swiftBody(after: pair.closing, startingAt: entry.offset, in: source, comments: comments) {
-                swiftBodies[opening] = entry
+            if pair.openingUnit == 40, !pair.insideExpression, let entry = functionParameters[pair.opening],
+               let opening = functionBody(after: pair.closing, startingAt: entry.offset, in: source,
+                                          language: language, comments: comments) {
+                functionBodies[opening] = entry
             }
             let owner: Entry?
             if json {
@@ -48,21 +52,23 @@ enum EditorOutlineScopes {
                 owner = pair.openingUnit == 123 ? knownBodies[pair.opening] : nil
             } else if pair.openingUnit == 123, !pair.insideExpression,
                       let line = lines.location(at: pair.opening)?.line {
-                owner = swiftBodies[pair.opening] ?? declarations[line]?.last { entry in
+                owner = functionBodies[pair.opening] ?? declarations[line]?.last { entry in
                     let length = pair.opening - entry.offset
                     guard (1...2_048).contains(length) else { return false }
                     let header = source.substring(with: .init(location: entry.offset, length: length))
                     let word = header.prefix { !$0.isWhitespace }
+                    if script { return entry.kind == .type && supportsScriptType(header, named: entry.title, language: language) }
                     if language == .go {
                         let last = header.split(whereSeparator: \.isWhitespace).last
                         let beginsUnnamedType = last == "struct" || last == "interface"
                         return !header.contains(";") && (entry.kind == .type ? beginsUnnamedType : !beginsUnnamedType)
                     }
+                    if language == .kotlin, entry.kind != .type || header.contains("=") { return false }
                     return !header.contains(";") && !["typealias", "associatedtype", "type"].contains(word)
                 }
             } else { owner = nil }
             if let owner, scopes[owner.offset].map({ pair.opening < $0.opening }) ?? true {
-                scopes[owner.offset] = (pair.opening, Scope(entry: owner, end: pair.closing + 1))
+                scopes[owner.offset] = (pair.opening, Scope(entry: owner, end: pair.closing + 1, openingOffset: pair.opening))
             }
         }
         if let preparedPairs {
@@ -80,10 +86,22 @@ enum EditorOutlineScopes {
         return scopes.values.map(\.scope).sorted { $0.entry.offset < $1.entry.offset }
     }
 
+    private static func supportsScriptType(_ header: String, named name: String, language: TextSyntaxLanguage) -> Bool {
+        let words = header.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 2, words[1].utf16.elementsEqual(name.utf16) else { return false }
+        if words[0] == "class" {
+            if words.count == 2 { return true }
+            guard words.count == 4, words[2] == "extends" else { return false }
+            return words[3].split(separator: ".", omittingEmptySubsequences: false)
+                .allSatisfy { EditorDocumentOutline.isIdentifier(String($0), language: language) }
+        }
+        return language == .typescript && words.count == 2 && ["interface", "enum", "namespace"].contains(words[0])
+    }
+
     /// A complete parameter pair already came from the shared delimiter walk.
-    /// Admit the following brace only across trivia and a simple Swift tail.
-    private static func swiftBody(after parameters: Int, startingAt declaration: Int, in source: NSString,
-                                  comments: [Int: Int]) -> Int? {
+    /// Admit the following brace only across trivia and a simple return type.
+    private static func functionBody(after parameters: Int, startingAt declaration: Int, in source: NSString,
+                                     language: TextSyntaxLanguage, comments: [Int: Int]) -> Int? {
         let limit = min(source.length, declaration + 2_048)
         var cursor = parameters + 1
         func unit(_ offset: Int = 0) -> UInt16? {
@@ -96,7 +114,9 @@ enum EditorOutlineScopes {
                 else { return }
             }
         }
-        func nameUnit(_ unit: UInt16) -> Bool { unit != 45 && EditorLexicalCursor.name(unit) }
+        func nameUnit(_ unit: UInt16) -> Bool {
+            (unit != 45 && EditorLexicalCursor.name(unit)) || (language == .typescript && unit == 36)
+        }
         func take(_ word: String) -> Bool {
             let count = word.utf16.count
             guard cursor + count <= limit,
@@ -115,6 +135,62 @@ enum EditorOutlineScopes {
             } while true
         }
         skipTrivia()
+        if language == .go || language == .javascript { return unit() == 123 ? cursor : nil }
+        if language == .typescript {
+            if unit() == 58 {
+                cursor += 1
+                skipTrivia()
+                func simpleType(depth: Int) -> Bool {
+                    guard depth <= 8, qualifiedType() else { return false }
+                    skipTrivia()
+                    if unit() == 60 {
+                        repeat {
+                            cursor += 1
+                            skipTrivia()
+                            guard simpleType(depth: depth + 1) else { return false }
+                        } while unit() == 44
+                        guard unit() == 62 else { return false }
+                        cursor += 1
+                        skipTrivia()
+                    }
+                    while unit() == 91, unit(1) == 93 { cursor += 2; skipTrivia() }
+                    return true
+                }
+                while true {
+                    guard simpleType(depth: 0) else { return nil }
+                    guard unit() == 124 else { break }
+                    cursor += 1
+                    skipTrivia()
+                }
+            }
+            return unit() == 123 ? cursor : nil
+        }
+        if language == .kotlin {
+            if unit() == 58 {
+                cursor += 1
+                skipTrivia()
+                guard qualifiedType() else { return nil }
+                skipTrivia()
+                if unit() == 60 {
+                    var depth = 0
+                    repeat {
+                        skipTrivia()
+                        guard let next = unit() else { return nil }
+                        switch next {
+                        case 60: depth += 1
+                        case 62: depth -= 1
+                        case 42, 44, 46, 63: break // star projection, separator, qualified name, nullable type
+                        default:
+                            guard nameUnit(next) || EditorLexicalCursor.digit(next) else { return nil }
+                        }
+                        cursor += 1
+                    } while depth > 0
+                    skipTrivia()
+                }
+                if unit() == 63 { cursor += 1; skipTrivia() }
+            }
+            return unit() == 123 ? cursor : nil
+        }
         _ = take("async")
         if !take("throws") { _ = take("rethrows") }
         if unit() == 45, unit(1) == 62 {
@@ -128,18 +204,20 @@ enum EditorOutlineScopes {
         return unit() == 123 ? cursor : nil
     }
 
-    static func sectionScopes(_ entries: [Entry], end: Int?) -> [Scope] {
+    static func sectionScopes(_ entries: [Entry], end: Int?, headerEnds: [Int: Int] = [:]) -> [Scope] {
         var active: [Entry] = []
         var scopes: [Scope] = []
         for heading in entries where heading.kind == .heading {
             while let prior = active.last, prior.depth >= heading.depth {
                 let prior = active.removeLast()
-                scopes.append(Scope(entry: prior, end: heading.offset, contentStartsAfterLine: prior.line))
+                scopes.append(Scope(entry: prior, end: heading.offset, contentStartsAfterLine: headerEnds[prior.line] ?? prior.line))
             }
             active.append(heading)
         }
         if let end {
-            for heading in active { scopes.append(Scope(entry: heading, end: end + 1, contentStartsAfterLine: heading.line)) }
+            for heading in active {
+                scopes.append(Scope(entry: heading, end: end + 1, contentStartsAfterLine: headerEnds[heading.line] ?? heading.line))
+            }
         }
         return scopes.sorted { $0.entry.offset < $1.entry.offset }
     }
@@ -161,15 +239,21 @@ enum EditorOutlineScopes {
             let colon = tokens[index + 1], end = NSMaxRange(line)
             guard colon.kind == .punctuation, colon.range.location < end,
                   source.character(at: colon.range.location) == 58 else { continue }
-            var value = NSMaxRange(colon.range)
-            while value < end, EditorLexicalCursor.horizontal(source.character(at: value)) {
-                if value.isMultiple(of: 256), cancelled() { return [] }
-                value += 1
-            }
+            var value = NSMaxRange(colon.range), valueToken = index + 2
+            repeat {
+                while value < end, EditorLexicalCursor.horizontal(source.character(at: value)) {
+                    if value.isMultiple(of: 256), cancelled() { return [] }
+                    value += 1
+                }
+                guard tokens.indices.contains(valueToken), tokens[valueToken].kind == .yamlAnchor,
+                      tokens[valueToken].range.location == value else { break }
+                value = NSMaxRange(tokens[valueToken].range)
+                valueToken += 1
+            } while value < end
             let empty = value == end || source.character(at: value) == 35
             let blockScalar = value < end && [124, 62].contains(source.character(at: value))
-                && tokens.indices.contains(index + 2) && tokens[index + 2].kind == .punctuation
-                && tokens[index + 2].range.location == value
+                && tokens.indices.contains(valueToken) && tokens[valueToken].kind == .punctuation
+                && tokens[valueToken].range.location == value
             guard empty || blockScalar else { continue }
             headers[entry.line - 1] = .init(entry: entry, indent: key.range.location - line.location,
                 headerEnd: lines.start(ofLine: entry.line + 1) ?? source.length, acceptsIndentlessSequence: empty)
@@ -217,28 +301,39 @@ enum EditorOutlineScopes {
         return scopes.sorted { $0.entry.offset < $1.entry.offset }
     }
 
-    private static func pythonScopes(_ entries: [Entry], source: NSString, lines: EditorLineIndex, tokens: [TextSyntaxToken],
-                                     pairs: [EditorDelimiterWalk.Pair], cancelled: () -> Bool) -> [Scope] {
+    private static func indentedDeclarationScopes(_ entries: [Entry], source: NSString, lines: EditorLineIndex,
+        tokens: [TextSyntaxToken], pairs: [EditorDelimiterWalk.Pair], gdScript: Bool,
+        visitStatement: ((Range<Int>, Int) -> Void)?, cancelled: () -> Bool) -> [Scope] {
+        typealias MethodDecorator = Scope.PythonDefinition.MethodDecorator
         struct Suite {
             let entry: Entry
             let indent: Int
             let headerLine: Int
             let headerEnd: Int
+            var definition: Scope.PythonDefinition
+            var bodyIndent: Int?
         }
-        let declarations = Dictionary(grouping: entries, by: \.line)
+        let declarations = Dictionary(grouping: gdScript ? entries.filter { $0.kind.isDeclaration } : entries, by: \.line)
         let continuation = Dictionary(uniqueKeysWithValues: pairs.map { ($0.opening, $0.closing) })
         let opaque = Dictionary(uniqueKeysWithValues: tokens.lazy.filter { $0.kind == .string || $0.kind == .comment }
             .map { ($0.range.location, $0) })
         var cursor = 0, priorEnd = 0, nextPoll = 0
         var active: [Suite] = [], scopes: [Scope] = []
+        var decorators: (indent: Int, method: MethodDecorator?)?
         func finishSuite() {
             let suite = active.removeLast()
             if priorEnd > suite.headerEnd {
-                scopes.append(.init(entry: suite.entry, end: priorEnd, contentStartsAfterLine: suite.headerLine))
+                scopes.append(.init(entry: suite.entry, end: priorEnd, contentStartsAfterLine: suite.headerLine,
+                    pythonDefinition: gdScript ? nil : suite.definition))
             }
         }
         func sortedScopes() -> [Scope] { scopes.sorted { $0.entry.offset < $1.entry.offset } }
         func unit(at offset: Int) -> UInt16? { offset < source.length ? source.character(at: offset) : nil }
+        func isLineBreak(at offset: Int) -> Bool { unit(at: offset) == 10 || gdScript && unit(at: offset) == 13 }
+        func skipLineBreak() {
+            if gdScript, unit(at: cursor) == 13 { cursor += 1 }
+            if unit(at: cursor) == 10 { cursor += 1 }
+        }
         while cursor < source.length {
             if cancelled() { return [] }
             var indent = 0
@@ -248,14 +343,21 @@ enum EditorOutlineScopes {
                 cursor += 1
             }
             guard let first = unit(at: cursor) else { break }
-            if first == 10 { cursor += 1; continue }
+            if isLineBreak(at: cursor) { skipLineBreak(); continue }
             if let comment = opaque[cursor], comment.kind == .comment { cursor = NSMaxRange(comment.range); continue }
             guard first != 12, let startLine = lines.location(at: cursor)?.line else { return sortedScopes() }
             while let suite = active.last, indent <= suite.indent { finishSuite() }
-            var lastCode = cursor
+            if let owner = active.indices.last, active[owner].bodyIndent == nil {
+                active[owner].bodyIndent = indent
+                active[owner].definition.firstStatement = cursor
+            }
+            let directOwner = active.last.flatMap { $0.bodyIndent == indent ? $0.entry.offset : nil }
+            let attached = decorators.flatMap { $0.indent == indent ? $0 : nil }
+            let firstCode = cursor
+            var lastCode = firstCode
             // A logical line can cross physical lines inside a string, a
             // matched expression, or an explicit backslash continuation.
-            while let next = unit(at: cursor), next != 10 {
+            while let next = unit(at: cursor), !isLineBreak(at: cursor) {
                 if cursor >= nextPoll {
                     if cancelled() { return [] }
                     nextPoll = cursor + 256
@@ -263,8 +365,9 @@ enum EditorOutlineScopes {
                 if let token = opaque[cursor] {
                     if token.kind == .string { lastCode = NSMaxRange(token.range) - 1 }
                     cursor = NSMaxRange(token.range)
-                } else if next == 92 && unit(at: cursor + 1) == 10 {
-                    cursor += 2
+                } else if next == 92 && isLineBreak(at: cursor + 1) {
+                    cursor += 1
+                    skipLineBreak()
                 } else if next == 40 || next == 91 || next == 123 {
                     guard let end = continuation[cursor] else { return sortedScopes() }
                     lastCode = end
@@ -275,11 +378,26 @@ enum EditorOutlineScopes {
                     cursor += 1
                 }
             }
-            if unit(at: cursor) == 10 { cursor += 1 }
+            skipLineBreak()
             priorEnd = cursor
+            visitStatement?(firstCode..<(lastCode + 1), active.count)
             if let candidates = declarations[startLine], candidates.count == 1, let entry = candidates.first,
                source.character(at: lastCode) == 58, let header = lines.location(at: lastCode)?.line {
-                active.append(.init(entry: entry, indent: indent, headerLine: header, headerEnd: cursor))
+                active.append(.init(entry: entry, indent: indent, headerLine: header, headerEnd: cursor,
+                    definition: .init(directOwner: directOwner, hasDecorator: attached != nil,
+                        methodDecorator: attached?.method, headerColon: lastCode)))
+            }
+            if !gdScript, first == 64 {
+                let length = lastCode - firstCode
+                let offset = firstCode + 1
+                let method: MethodDecorator?
+                if attached == nil, (11...12).contains(length),
+                   let kind = MethodDecorator.Kind(rawValue: source.substring(with: .init(location: offset, length: length))) {
+                    method = .init(kind: kind, offset: offset)
+                } else { method = nil }
+                decorators = (indent, method)
+            } else {
+                decorators = nil
             }
         }
         while !active.isEmpty { finishSuite() }

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 enum BrowserAppearance: String, CaseIterable, Codable, Identifiable {
     case system, light, dark
@@ -11,6 +12,110 @@ enum BrowserAppearance: String, CaseIterable, Codable, Identifiable {
         case .dark: "Dark"
         }
     }
+
+    @MainActor var nativeOverride: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+
+    var colorSchemeOverride: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+private struct InterfaceAppearance: ViewModifier {
+    @Environment(\.colorScheme) private var inherited
+    let appearance: BrowserAppearance
+
+    func body(content: Content) -> some View {
+        content.environment(\.colorScheme, appearance.colorSchemeOverride ?? inherited)
+    }
+}
+
+extension View {
+    func interfaceAppearance(_ appearance: BrowserAppearance) -> some View {
+        modifier(InterfaceAppearance(appearance: appearance))
+    }
+}
+
+enum InterfaceTextContrast {
+    static func readable(_ preferred: NSColor, over backgrounds: [NSColor],
+                         in appearance: NSAppearance, minimum: CGFloat) -> NSColor {
+        var ink: NSColor?
+        var surfaces: [NSColor] = []
+        appearance.performAsCurrentDrawingAppearance {
+            ink = preferred.usingColorSpace(.sRGB)
+            surfaces = backgrounds.compactMap { $0.usingColorSpace(.sRGB) }
+        }
+        guard let base = surfaces.first else { return .labelColor }
+        func ratio(_ foreground: NSColor) -> CGFloat {
+            surfaces.map { Self.ratio(foreground: foreground, background: $0) }.min() ?? 0
+        }
+        let neutral: NSColor = ratio(.black) >= ratio(.white) ? .black : .white
+        guard let ink,
+              let solid = base.blended(withFraction: ink.alphaComponent, of: ink.withAlphaComponent(1)) else { return neutral }
+        for amount: CGFloat in [0, 0.125, 0.25, 0.4, 0.55, 0.7, 0.875] {
+            if let color = solid.blended(withFraction: amount, of: neutral), ratio(color) >= minimum { return color }
+        }
+        return neutral
+    }
+
+    static func ratio(foreground: NSColor, background: NSColor) -> CGFloat {
+        func luminance(_ color: NSColor) -> CGFloat? {
+            guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
+            func linear(_ value: CGFloat) -> CGFloat {
+                value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent)
+                + 0.0722 * linear(rgb.blueComponent)
+        }
+        guard let foreground = luminance(foreground), let background = luminance(background) else { return 0 }
+        return (max(foreground, background) + 0.05) / (min(foreground, background) + 0.05)
+    }
+}
+
+/// The accent for Traverse's controls, focus cues and active measurements.
+/// Platform controls still draw their native selection and focus treatment.
+enum InterfaceAccent {
+    static var nativeColor: NSColor { .controlAccentColor }
+    static var color: Color { .accentColor }
+}
+
+enum InterfaceStatusTone: CaseIterable, Sendable {
+    case progress, success, warning, error
+
+    var nativeColor: NSColor {
+        switch self {
+        case .progress: InterfaceAccent.nativeColor
+        case .success: .systemGreen
+        case .warning: .systemOrange
+        case .error: .systemRed
+        }
+    }
+
+    var color: Color { Color(nsColor: nativeColor) }
+    var nativeTextColor: NSColor { Self.textPalette[self] ?? nativeColor }
+    var textColor: Color { Color(nsColor: nativeTextColor) }
+
+    // Full-saturation status colors suit icons. Mix text toward the current
+    // label color so small warnings stay legible on pale surfaces.
+    private static let textPalette = Dictionary(uniqueKeysWithValues: allCases.map { tone in
+        (tone, NSColor(name: nil) { appearance in
+            var value = NSColor.labelColor
+            appearance.performAsCurrentDrawingAppearance {
+                let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                value = tone.nativeColor.blended(withFraction: dark ? 0.18 : 0.46, of: .labelColor) ?? .labelColor
+            }
+            return value
+        })
+    })
 }
 
 /// Pure policy; verification can cover accessibility priority without changing
@@ -33,7 +138,7 @@ struct PaneFocusPreferences: Codable, Equatable {
     }
     var color: NSColor {
         switch style {
-        case .accent: .controlAccentColor
+        case .accent: InterfaceAccent.nativeColor
         case .highContrast: .labelColor
         case .custom: NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
         }
@@ -44,11 +149,7 @@ struct PaneFocusPreferences: Codable, Equatable {
 enum BrowserAppearanceController {
     /// Changes this application's appearance only. A nil override tracks the system.
     static func apply(_ appearance: BrowserAppearance) {
-        switch appearance {
-        case .system: NSApplication.shared.appearance = nil
-        case .light: NSApplication.shared.appearance = NSAppearance(named: .aqua)
-        case .dark: NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
-        }
+        NSApplication.shared.appearance = appearance.nativeOverride
     }
 }
 
@@ -74,6 +175,7 @@ final class NavigationGlassSurface: NSView {
     private let notifications: NotificationCenter
     private var materialView: NSView?
     private var backdropView: NSVisualEffectView?
+    private var appliedWindowBackdrop: Bool?
     private var contentConstraints: [NSLayoutConstraint] = []
     private(set) var isUsingOpaqueSurface = false
 
@@ -88,6 +190,7 @@ final class NavigationGlassSurface: NSView {
         self.embedsContentInGlass = embedsContentInGlass
         notifications = NSWorkspace.shared.notificationCenter
         super.init(frame: .zero)
+        if !embedsContentInGlass { installContent(in: self) }
         rebuildMaterial()
         notifications.addObserver(self, selector: #selector(accessibilityOptionsChanged(_:)),
                                   name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
@@ -102,30 +205,35 @@ final class NavigationGlassSurface: NSView {
     }
 
     private func rebuildMaterial() {
-        // Preserve keyboard focus if a field editor or a control belongs to this content.
-        let responder = window?.firstResponder
+        let opaque = !BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        if materialView != nil, opaque == isUsingOpaqueSurface,
+           opaque || appliedWindowBackdrop == usesWindowBackdrop { return }
+
+        // Small controls that live in the material can need a new parent.
+        // Window-sized forms already sit above it, so keep their responder live.
+        let responder = embedsContentInGlass ? window?.firstResponder : nil
         let focusedView = responder as? NSView
         let editorOwner = responder.flatMap { owner(of: $0, in: contentView) }
         let editorSelection = (responder as? NSTextView)?.selectedRange()
         let restoreFocus = editorOwner != nil || (focusedView.map { $0 === contentView || $0.isDescendant(of: contentView) } ?? false)
-        NSLayoutConstraint.deactivate(contentConstraints)
-        contentConstraints = []
-        if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView {
-            glass.contentView = nil
+        if embedsContentInGlass {
+            NSLayoutConstraint.deactivate(contentConstraints)
+            contentConstraints = []
+            if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView { glass.contentView = nil }
+            contentView.removeFromSuperview()
         }
-        contentView.removeFromSuperview()
         materialView?.removeFromSuperview()
         backdropView?.removeFromSuperview()
         backdropView = nil
 
-        isUsingOpaqueSurface = !BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
-            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
-            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        isUsingOpaqueSurface = opaque
+        appliedWindowBackdrop = usesWindowBackdrop
         let material: NSView
-        let contentParent: NSView?
+        var glassOwnsContent = false
         if isUsingOpaqueSurface {
             material = OpaqueNavigationMaterial(color: opaqueColor)
-            contentParent = material
         } else if #available(macOS 26.0, *) {
             if usesWindowBackdrop {
                 let backdrop = NSVisualEffectView()
@@ -133,7 +241,7 @@ final class NavigationGlassSurface: NSView {
                 backdrop.blendingMode = .behindWindow
                 backdrop.state = .followsWindowActiveState
                 backdrop.translatesAutoresizingMaskIntoConstraints = false
-                addSubview(backdrop)
+                addSubview(backdrop, positioned: .below, relativeTo: embedsContentInGlass ? nil : contentView)
                 NSLayoutConstraint.activate([
                     backdrop.leadingAnchor.constraint(equalTo: leadingAnchor),
                     backdrop.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -145,17 +253,16 @@ final class NavigationGlassSurface: NSView {
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = radius
-            contentView.translatesAutoresizingMaskIntoConstraints = false
             if embedsContentInGlass {
+                contentView.translatesAutoresizingMaskIntoConstraints = false
                 glass.contentView = contentView
-                contentParent = nil
+                glassOwnsContent = true
             } else {
                 // Window-sized tools keep their live forms on the window's
                 // palette while the native glass backdrop changes appearance.
                 #if compiler(>=6.4)
                 if #available(macOS 27.0, *) { glass.effectIsInteractive = false }
                 #endif
-                contentParent = self
             }
             material = glass
         } else {
@@ -164,11 +271,11 @@ final class NavigationGlassSurface: NSView {
             visual.blendingMode = usesWindowBackdrop ? .behindWindow : .withinWindow
             visual.state = .followsWindowActiveState
             material = visual
-            contentParent = material
         }
 
         material.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(material)
+        if embedsContentInGlass { addSubview(material) }
+        else { addSubview(material, positioned: .below, relativeTo: contentView) }
         NSLayoutConstraint.activate([
             material.leadingAnchor.constraint(equalTo: leadingAnchor),
             material.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -176,22 +283,24 @@ final class NavigationGlassSurface: NSView {
             material.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
         // NSGlassEffectView owns layout when it embeds its content view.
-        if let parent = contentParent {
-            parent.addSubview(contentView)
-            contentView.translatesAutoresizingMaskIntoConstraints = false
-            contentConstraints = [
-                contentView.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
-                contentView.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
-                contentView.topAnchor.constraint(equalTo: parent.topAnchor),
-                contentView.bottomAnchor.constraint(equalTo: parent.bottomAnchor)
-            ]
-            NSLayoutConstraint.activate(contentConstraints)
-        }
+        if embedsContentInGlass && !glassOwnsContent { installContent(in: material) }
         materialView = material
         if let editorOwner {
             window?.makeFirstResponder(editorOwner)
             if let editorSelection { (editorOwner.currentEditor() as? NSTextView)?.setSelectedRange(editorSelection) }
         } else if restoreFocus, let responder { window?.makeFirstResponder(responder) }
+    }
+
+    private func installContent(in parent: NSView) {
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        parent.addSubview(contentView)
+        contentConstraints = [
+            contentView.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+            contentView.topAnchor.constraint(equalTo: parent.topAnchor),
+            contentView.bottomAnchor.constraint(equalTo: parent.bottomAnchor)
+        ]
+        NSLayoutConstraint.activate(contentConstraints)
     }
 
     private func owner(of editor: NSResponder, in view: NSView) -> NSControl? {

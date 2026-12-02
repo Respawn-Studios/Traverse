@@ -42,7 +42,7 @@ internal final class PreparedZIPDirectory: PublicQuarantineTreeProducerV16, Send
     private let publicQuarantineTree: Bool
     init(_ url: URL, selection: ZIPExtractionSelection? = nil, exporting root: ZIPExtractionSelection.Root? = nil,
         check: @Sendable () throws -> Void, hooks: ZIPProductionHooks = .init(),
-        publicQuarantineFile: Bool = false, publicQuarantineTree: Bool = false) throws {
+        publicQuarantineFile: Bool = false, publicQuarantineTree: Bool = false, preferRootNamed: String? = nil) throws {
         try check()
         guard !publicQuarantineFile || !publicQuarantineTree else { throw FileOperationFailure.invalidRequest }
         if publicQuarantineFile {
@@ -68,19 +68,26 @@ internal final class PreparedZIPDirectory: PublicQuarantineTreeProducerV16, Send
               storage.nodes.allSatisfy({ $0.name.utf8.count <= 255 }) else { throw ZIPArchiveFailure.ambiguousNames }
         let fullLayout = try ZIPContentVerifier.prepare(records, limits: limits, check: checkpoint,
             read: { try source.read($0, $1, maximum: max(readLimits.centralBytes, 65_557), check: checkpoint) })
-        let selected = try selection.map { try Self.selectedLayout($0, full: fullLayout, check: checkpoint) } ?? fullLayout
-        let layout: ZIPContentVerifier.Layout
+        let selected = try selection.map { try fullLayout.selecting($0, check: checkpoint) } ?? fullLayout
+        var outputRoot = root
         if let root {
             guard let selection, selection.roots.count == 1, selection.roots[0].path == root.path,
                   selection.roots[0].kind == root.kind else { throw ZIPArchiveFailure.invalidFolder }
-            layout = try Self.rootedLayout(root, selected: selected, check: checkpoint)
-        } else { layout = selected }
+        } else if selection == nil, let preferRootNamed, let children = storage.nodes.first?.children,
+                  children.count == 1, let child = children.first {
+            let folder = storage.nodes[child]
+            if folder.kind == .directory, folder.name.utf8.elementsEqual(preferRootNamed.utf8) {
+                outputRoot = .init(path: folder.name, kind: .directory)
+            }
+        }
+        let layout = try outputRoot.map { try Self.rootedLayout($0, selected: selected, check: checkpoint) } ?? selected
         try source.validate(); guard try Self.securityWitness(source, hooks: hooks,
             publicQuarantine: publicQuarantineFile || publicQuarantineTree) == security else { throw FileOperationFailure.sourceChanged }; try checkpoint()
         self.url = url; observed = source.observed; self.layout = layout; self.limits = limits; self.hooks = hooks; self.security = security
         self.publicQuarantineTree = publicQuarantineTree
         expectedQuarantineSHA256 = security.exactDigest
-        preview = .init(files: layout.files, folders: selection == nil ? storage.summary.folders : layout.folders, logicalBytes: layout.logical,
+        let folders = selection == nil && outputRoot == nil ? storage.summary.folders : layout.folders
+        preview = .init(files: layout.files, folders: folders, logicalBytes: layout.logical,
             longestPathBytes: layout.extents.map { $0.record.name.utf8.count }.max() ?? 0)
     }
     /// All archive headers/extents have already been validated against their
@@ -120,39 +127,6 @@ internal final class PreparedZIPDirectory: PublicQuarantineTreeProducerV16, Send
             throw ZIPArchiveFailure.invalidFolder
         }
         return .init(extents: extents, logical: selected.logical, packed: selected.packed, files: selected.files, folders: folders.count)
-    }
-    private static func selectedLayout(_ selection: ZIPExtractionSelection, full: ZIPContentVerifier.Layout,
-                                       check: () throws -> Void) throws -> ZIPContentVerifier.Layout {
-        guard !selection.roots.isEmpty, selection.roots.count <= 1_024 else { throw ZIPArchiveFailure.invalidFolder }
-        let requested = Dictionary(selection.roots.map { ($0.path, $0.kind) }, uniquingKeysWith: { first, _ in first })
-        guard requested.count == selection.roots.count else { throw ZIPArchiveFailure.invalidFolder }
-        let directories = Set(selection.roots.filter { $0.kind == .directory }.map(\.path))
-        var found = Set<String>(), outputFolders = Set<String>(), extents: [ZIPPayloadExtent] = []
-        var logical: UInt64 = 0, packed: UInt64 = 0, files = 0
-        for extent in full.extents {
-            try check()
-            let record = extent.record, path = record.name.hasSuffix("/") ? String(record.name.dropLast()) : record.name
-            var included = requested[path] != nil, prefix = ""
-            let parts = path.split(separator: "/").map(String.init)
-            for (index, part) in parts.enumerated() {
-                prefix = prefix.isEmpty ? part : prefix + "/" + part
-                let kind: ZIPMemberKind = index == parts.count - 1 ? record.kind : .directory
-                if let expected = requested[prefix] {
-                    guard expected == kind else { throw ZIPArchiveFailure.invalidFolder }; found.insert(prefix)
-                }
-                if directories.contains(prefix) { included = true }
-            }
-            if included {
-                prefix = ""
-                for part in (record.kind == .directory ? parts[...] : parts.dropLast()) {
-                    prefix = prefix.isEmpty ? part : prefix + "/" + part; outputFolders.insert(prefix)
-                }
-                extents.append(extent); logical += record.logical; packed += record.packed
-                if record.kind == .file { files += 1 }
-            }
-        }
-        guard found.count == requested.count, !extents.isEmpty else { throw ZIPArchiveFailure.invalidFolder }
-        return .init(extents: extents, logical: logical, packed: packed, files: files, folders: outputFolders.count)
     }
     func validate(check: @Sendable () throws -> Void) throws {
         try check(); let source = try ZIPSourceFile(url)
@@ -442,10 +416,13 @@ extension RecoverableFileOperations {
     public func prepareZIPExtraction(source: URL, parent: URL, name: String,
                                      observing selection: FileOperationSelection, members: ZIPExtractionSelection? = nil,
                                      observingParent expectedParent: FileOperationSelection? = nil,
-                                     publicQuarantineTreeV16: Bool = false) async throws -> ArchiveExtractionPlan {
+                                     publicQuarantineTreeV16: Bool = false, preferRootNamed: String? = nil,
+                                     chosenCloudRoots: [URL] = []) async throws -> ArchiveExtractionPlan {
         try await prepareArchiveExtraction(source: source, parent: parent, name: name, observing: selection,
-            observingParent: expectedParent, format: .zip, publicQuarantineTreeV16: publicQuarantineTreeV16) { check in
-            try PreparedZIPDirectory(source, selection: members, check: check, publicQuarantineTree: publicQuarantineTreeV16)
+            observingParent: expectedParent, format: .zip, publicQuarantineTreeV16: publicQuarantineTreeV16,
+            chosenCloudRoots: chosenCloudRoots) { check in
+            try PreparedZIPDirectory(source, selection: members, check: check, publicQuarantineTree: publicQuarantineTreeV16,
+                                     preferRootNamed: preferRootNamed)
         }
     }
 }

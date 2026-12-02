@@ -98,6 +98,7 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
             let started = scope == .readOnly && url.startAccessingSecurityScopedResource()
             defer { if started { url.stopAccessingSecurityScopedResource() } }
             return try Self.coordinated(url) { candidate in
+                try Self.policy(candidate)
                 // Volume roots are not ordinary remembered documents. Refuse
                 // before any optional tracking metadata can be changed.
                 guard try candidate.resourceValues(forKeys: [.isVolumeKey]).isVolume != true else {
@@ -177,15 +178,10 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
         // Admission cancellation is checked before creation. Once a scope is
         // returned it must reach the caller for unconditional actual release.
         try await run(cancellation, checkAfter: false) {
-            var stale = false
-            let url = try URL(resolvingBookmarkData: stored.bookmark,
-                options: stored.scope == .readOnly ? [.withSecurityScope, .withoutUI, .withoutMounting]
-                    : [.withoutUI, .withoutMounting, .withoutImplicitStartAccessing],
-                relativeTo: nil, bookmarkDataIsStale: &stale)
-            try Self.policy(url)
+            let (url, stale) = try Self.resolvedURL(stored)
             let started = stored.scope == .readOnly && url.startAccessingSecurityScopedResource()
             do {
-                let observed = try Self.resolveSynchronously(stored)
+                let observed = try Self.verifyResolved(stored, url: url, stale: stale)
                 return Access(observed, scopedURL: url, started: started)
             } catch { if started { url.stopAccessingSecurityScopedResource() }; throw error }
         }
@@ -238,7 +234,9 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
                         defer { withExtendedLifetime(activity) {} }
                         self.qualificationHold?()
                         guard !cancellation.isCancelled else { throw RememberedReferenceFailure.cancelled }
-                        let result = try autoreleasepool(invoking: work)
+                        let result = try DatalessFilePolicy.withoutMaterialization(unavailable: RememberedReferenceFailure.unavailable) {
+                            try autoreleasepool(invoking: work)
+                        }
                         guard !checkAfter || !cancellation.isCancelled else { throw RememberedReferenceFailure.cancelled }
                         return result
                     }
@@ -248,7 +246,8 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
         } onCancel: { cancellation.cancel() }
     }
 
-    private static func resolveSynchronously(_ stored: NativeDocumentReference) throws -> NativeReferenceObservation {
+    private static func resolvedURL(_ stored: NativeDocumentReference) throws -> (URL, Bool) {
+        try policy(URL(fileURLWithPath: stored.path))
         var stale = false
         let options: URL.BookmarkResolutionOptions = stored.scope == .readOnly
             ? [.withSecurityScope, .withoutUI, .withoutMounting]
@@ -257,9 +256,19 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
         do { url = try URL(resolvingBookmarkData: stored.bookmark, options: options, relativeTo: nil, bookmarkDataIsStale: &stale) }
         catch { throw error is CancellationError ? RememberedReferenceFailure.cancelled : classify(error) }
         try policy(url)
+        return (url, stale)
+    }
+
+    private static func resolveSynchronously(_ stored: NativeDocumentReference) throws -> NativeReferenceObservation {
+        let (url, stale) = try resolvedURL(stored)
         let started = stored.scope == .readOnly && url.startAccessingSecurityScopedResource()
         defer { if started { url.stopAccessingSecurityScopedResource() } }
+        return try verifyResolved(stored, url: url, stale: stale)
+    }
+
+    private static func verifyResolved(_ stored: NativeDocumentReference, url: URL, stale: Bool) throws -> NativeReferenceObservation {
         return try coordinated(url) { candidate in
+            try policy(candidate)
             let anchor = try Anchor(candidate); defer { anchor.close() }
             let evidence = try anchor.evidence(candidate)
             guard evidence.volume == stored.volume, evidence.document == stored.document, evidence.kind == stored.kind else {
@@ -275,7 +284,11 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
     private static func coordinated<T>(_ url: URL, _ work: (URL) throws -> T) throws -> T {
         var error: NSError?, result: Result<T, Error>?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [.withoutChanges, .immediatelyAvailableMetadataOnly], error: &error) { candidate in
-            result = Result { try work(candidate) }
+            result = Result {
+                try DatalessFilePolicy.withoutMaterialization(unavailable: RememberedReferenceFailure.unavailable) {
+                    try work(candidate)
+                }
+            }
         }
         if let result { return try result.get() }
         if let error { throw classify(error) }
@@ -283,8 +296,9 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
     }
     private static func policy(_ url: URL) throws {
         guard url.isFileURL, url.path.hasPrefix("/"), !AutomaticMetadataPolicy.excludes(url),
+              !KnownCloudLocation.contains(url),
               !url.pathComponents.contains(where: { $0.lowercased().hasPrefix(".mac-explorer-recovery-") }),
-              !url.pathComponents.contains(where: { [".Trash", ".Trashes", "CloudStorage", "Mobile Documents", "FileProvider"].contains($0) }),
+              !url.pathComponents.contains(where: { [".Trash", ".Trashes"].contains($0) }),
               !url.pathComponents.contains(where: { $0.hasSuffix(".icloud") }) else { throw RememberedReferenceFailure.unsupported }
         let parts = url.pathComponents
         for pair in zip(parts, parts.dropFirst()) where pair.0 == "Library" && ["Mail", "Messages", "Safari"].contains(pair.1) {
@@ -326,7 +340,7 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
             var info = stat()
             guard fstat(fd, &info) == 0 else { Darwin.close(fd); throw failure(errno) }
             let kind = info.st_mode & S_IFMT
-            guard kind == S_IFDIR || kind == S_IFREG && info.st_nlink == 1 else {
+            guard info.st_flags & UInt32(SF_DATALESS) == 0, kind == S_IFDIR || kind == S_IFREG && info.st_nlink == 1 else {
                 Darwin.close(fd); throw RememberedReferenceFailure.unsupported
             }
             original = info
@@ -344,6 +358,7 @@ internal final class NativeDocumentReferenceReader: @unchecked Sendable {
             defer { Darwin.close(fresh) }
             var info = stat()
             guard fstat(fresh, &info) == 0, info.st_dev == original.st_dev, info.st_ino == original.st_ino,
+                  info.st_flags & UInt32(SF_DATALESS) == 0,
                   info.st_gen == original.st_gen,
                   info.st_birthtimespec.tv_sec == original.st_birthtimespec.tv_sec,
                   info.st_birthtimespec.tv_nsec == original.st_birthtimespec.tv_nsec,

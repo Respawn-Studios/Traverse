@@ -1,7 +1,6 @@
 #if DEBUG
 import AppKit
 import ExplorerCore
-import ObjectiveC
 @_spi(Qualification) import LocalStorage
 
 /// Generated metadata/review only. No connection, credential or upload token.
@@ -12,74 +11,23 @@ import ObjectiveC
         let end = ProcessInfo.processInfo.systemUptime + 10
         while !predicate() { try require(ProcessInfo.processInfo.systemUptime < end); try await Task.sleep(for: .milliseconds(10)) }
     }
-    /// AppKit/SwiftUI can implement the public informal accessibility methods
-    /// without declaring NSAccessibilityButton/NSAccessibility conformance. Walk
-    /// only objects reachable from this owned window; never query another app.
-    @MainActor private struct Control {
-        let object: NSObject
-        var role: String { (value(object, "accessibilityRole") as? String) ?? "none" }
-        var name: String { (value(object, "accessibilityLabel") as? String) ?? (value(object, "accessibilityTitle") as? String) ?? "" }
-        func accessibilityLabel() -> String? { name }
-        func accessibilityFrame() -> NSRect {
-            let selector = NSSelectorFromString("accessibilityFrame")
-            guard let method = class_getInstanceMethod(type(of: object), selector), method_getNumberOfArguments(method) == 2 else { return .zero }
-            let encoding = method_copyReturnType(method)
-            defer { free(encoding) }
-            guard String(cString: encoding) == "{CGRect={CGPoint=dd}{CGSize=dd}}" else { return .zero }
-            typealias Function = @convention(c) (AnyObject, Selector) -> CGRect
-            return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector)
-        }
-        func accessibilityPerformPress() -> Bool {
-            let selector = NSSelectorFromString("accessibilityPerformPress")
-            guard let method = class_getInstanceMethod(type(of: object), selector), method_getNumberOfArguments(method) == 2 else { return false }
-            let encoding = method_copyReturnType(method)
-            defer { free(encoding) }
-            guard ["B", "c"].contains(String(cString: encoding)) else { return false }
-            typealias Function = @convention(c) (AnyObject, Selector) -> ObjCBool
-            return unsafeBitCast(method_getImplementation(method), to: Function.self)(object, selector).boolValue
-        }
-    }
-    private static func value(_ object: NSObject, _ name: String) -> Any? {
-        let selector = NSSelectorFromString(name)
-        guard object.responds(to: selector), let method = class_getInstanceMethod(type(of: object), selector),
-              method_getNumberOfArguments(method) == 2 else { return nil }
-        let encoding = method_copyReturnType(method)
-        defer { free(encoding) }
-        guard String(cString: encoding).hasPrefix("@") else { return nil }
-        return object.perform(selector)?.takeUnretainedValue()
-    }
-    private static func buttons(_ root: Any) -> [Control] {
-        var visited = Set<ObjectIdentifier>(), count = 0
-        func visit(_ element: Any, depth: Int) -> [Control] {
-            guard depth <= 24, count < 2048, let object = element as? NSObject,
-                  visited.insert(ObjectIdentifier(object)).inserted else { return [] }
-            count += 1
-            var children = (value(object, "accessibilityChildren") as? [Any] ?? []) + (value(object, "accessibilityContents") as? [Any] ?? [])
-            if let view = element as? NSView { children += view.subviews }
-            if let window = element as? NSWindow, let content = window.contentView { children.append(content) }
-            let role = value(object, "accessibilityRole") as? String
-            let own = [NSAccessibility.Role.button.rawValue, NSAccessibility.Role.disclosureTriangle.rawValue].contains(role ?? "") ? [Control(object: object)] : []
-            return own + children.flatMap { visit($0, depth: depth + 1) }
-        }
-        return visit(root, depth: 0)
-    }
     static func pressUpload(in preview:SFTPFolderUploadPreview)->Bool {
         guard preview.model.valid,let panel=preview.window,
-              let control=buttons(panel).first(where:{$0.name=="Upload Folder"})else{return false}
+              let control=UIVerification.ownedAccessibilityButtons(in: panel).first(where:{$0.name=="Upload Folder"})else{return false}
         let frame=control.accessibilityFrame()
         guard frame.width>30,frame.height>15,panel.frame.insetBy(dx:-2,dy:-2).contains(frame)else{return false}
         return control.accessibilityPerformPress()
     }
     static func pressDownload(in preview: SFTPFolderDownloadPreview, cancel: Bool) -> Bool {
         guard preview.model.valid, let panel = preview.window,
-              let control = buttons(panel).first(where: { $0.name == (cancel ? "Cancel" : "Download Folder") }) else { return false }
+              let control = UIVerification.ownedAccessibilityButtons(in: panel).first(where: { $0.name == (cancel ? "Cancel" : "Download Folder") }) else { return false }
         let frame = control.accessibilityFrame()
         guard frame.width > 30, frame.height > 15, panel.frame.insetBy(dx: -2, dy: -2).contains(frame) else { return false }
         return control.accessibilityPerformPress()
     }
     static func pressMove(in preview: RemoteMoveDestination, cancel: Bool) -> Bool {
         guard cancel || preview.model.canMove, let panel = preview.window,
-              let control = buttons(panel).first(where: { $0.name == (cancel ? "Cancel" : preview.model.operation.buttonTitle) }) else { return false }
+              let control = UIVerification.ownedAccessibilityButtons(in: panel).first(where: { $0.name == (cancel ? "Cancel" : preview.model.operation.buttonTitle) }) else { return false }
         let frame = control.accessibilityFrame()
         guard frame.width > 30, frame.height > 15,
               panel.frame.insetBy(dx: -2, dy: -2).contains(frame) else { return false }
@@ -128,12 +76,12 @@ import ObjectiveC
             let choice = Task { @MainActor in await review.choose(in: window) }; pending = choice
             try await wait { window.attachedSheet === review.window }; guard let panel = review.window else { throw Failure.scope }
             try await Task.sleep(for: .milliseconds(250)); var clips = [[String: Any]]()
-            let controls = buttons(panel) + (panel.contentView.map { buttons($0) } ?? [])
+            let controls = UIVerification.ownedAccessibilityButtons(in: panel) + (panel.contentView.map { UIVerification.ownedAccessibilityButtons(in: $0) } ?? [])
             try JSONSerialization.data(withJSONObject: controls.map { ["role": $0.role, "label": $0.name] }, options: [.prettyPrinted, .sortedKeys]).write(to: admitted.appendingPathComponent("evidence/owned-controls.json"), options: .withoutOverwriting)
             checkpoint = "disclosure-lookup"
             for (label, expanded) in [("folder-upload-details-open", true), ("folder-upload-details-close", false)] {
                 checkpoint = label
-                guard let button = (buttons(panel) + (panel.contentView.map { buttons($0) } ?? [])).first(where: { $0.accessibilityLabel() == "What happens during Upload" }) else { throw Failure.scope }
+                guard let button = (UIVerification.ownedAccessibilityButtons(in: panel) + (panel.contentView.map { UIVerification.ownedAccessibilityButtons(in: $0) } ?? [])).first(where: { $0.accessibilityLabel() == "What happens during Upload" }) else { throw Failure.scope }
                 let disclosureFrame = button.accessibilityFrame(); try require(disclosureFrame.width >= 120 && disclosureFrame.height >= 15)
                 var pressed = false
                 let report = try await NativeMotionRecorder.record(window: window, root: admitted, label: label, sampling: .diagnostic(for: window)) { pressed = button.accessibilityPerformPress() }
@@ -157,7 +105,7 @@ import ObjectiveC
             clips.append(clip)
             review.model.name = "../refused"; try require(!review.model.valid); review.model.name = "Reviewed Folder"
             checkpoint = "fixed-actions"
-            let actionControls = buttons(panel) + (panel.contentView.map { buttons($0) } ?? [])
+            let actionControls = UIVerification.ownedAccessibilityButtons(in: panel) + (panel.contentView.map { UIVerification.ownedAccessibilityButtons(in: $0) } ?? [])
             for title in ["Cancel", "Upload Folder"] {
                 guard let control = actionControls.first(where: { $0.accessibilityLabel() == title }) else { throw Failure.scope }
                 let frame = control.accessibilityFrame(); try require(frame.width > 30 && frame.height > 15 && panel.frame.insetBy(dx: -2, dy: -2).contains(frame))

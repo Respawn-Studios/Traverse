@@ -13,6 +13,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     var onStop: ((UUID) -> Void)?
     var onMoveWaiting: ((UUID, Int, [UUID]) -> Bool)?
     var onResult: ((UUID) -> Void)?
+    var onClearFinished: (() -> Void)?
     private let titleField = label("Transfer queue", size: 13, weight: .semibold)
     private let summary = label("", size: 11, color: .secondaryLabelColor)
     private let pauseButton = NSButton(title: "Pause Queue", target: nil, action: nil)
@@ -21,6 +22,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     private let earlierButton = NSButton(title: "", target: nil, action: nil)
     private let laterButton = NSButton(title: "", target: nil, action: nil)
     private let progressButton = NSButton(title: "Progress", target: nil, action: nil)
+    private let clearFinishedButton = NSButton(title: "Clear Finished", target: nil, action: nil)
     private let sessionNote = label("Waiting jobs stay in this session only.", size: 10, color: .secondaryLabelColor)
     private var rows: [Row] = []
     private var permitsResultInspection = false
@@ -48,12 +50,15 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         let closeButton = ActionButton(title: "Close") { [weak self] in self?.onClose?() }
-        for button in [pauseButton, stopButton, closeButton, progressButton, earlierButton, laterButton] {
+        for button in [pauseButton, stopButton, closeButton, progressButton, clearFinishedButton, earlierButton, laterButton] {
             button.controlSize = .small; button.font = .systemFont(ofSize: 11); button.bezelStyle = .rounded
         }
         pauseButton.target = self; pauseButton.action = #selector(pauseOrResume(_:))
         stopButton.target = self; stopButton.action = #selector(stop(_:))
         progressButton.target = self; progressButton.action = #selector(progress(_:))
+        clearFinishedButton.target = self; clearFinishedButton.action = #selector(clearFinished(_:))
+        clearFinishedButton.toolTip = "Remove finished results from this list. File history and Undo remain available."
+        clearFinishedButton.isHidden = true
         for (button, image, name, selector) in [
             (earlierButton, "arrow.up", "Move waiting transfer earlier", #selector(earlier(_:))),
             (laterButton, "arrow.down", "Move waiting transfer later", #selector(later(_:)))
@@ -86,7 +91,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.drawsBackground = false
         sessionNote.lineBreakMode = .byTruncatingTail
         sessionNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let bottom = stack([sessionNote, NSView(), earlierButton, laterButton, progressButton], orientation: .horizontal, spacing: 5)
+        let bottom = stack([sessionNote, NSView(), clearFinishedButton, earlierButton, laterButton, progressButton], orientation: .horizontal, spacing: 5)
         bottom.heightAnchor.constraint(equalToConstant: 24).isActive = true
         let content = stack([header, summary, scroll, bottom], orientation: .vertical, spacing: 5)
         for child in content.arrangedSubviews { child.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true }
@@ -109,10 +114,15 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         displayedResumeIntent = state.isPaused
         displayedReviewResultID = queue.reviewResultID
         displayedActiveID = state.active?.id; displayedWaitingOrder = state.waiting.map(\.id)
-        titleField.stringValue = queue.reviewResult != nil ? "Needs attention" : (state.isPaused ? "Queue paused" : "Transfer queue")
+        titleField.stringValue = if queue.reviewResult != nil { "Needs attention" }
+            else if queue.activeQueueHold != nil { "Pausing after current" }
+            else if state.active?.stopRequested == true { "Stopping" }
+            else if state.isPaused && state.active == nil { "Queue paused" }
+            else { "Transfer queue" }
         if let active = state.active, let job = queue.waitingDescription(active.id) {
+            let hold = queue.activeQueueHold ?? (queue.reviewResult != nil ? "Needs attention" : nil)
             summary.stringValue = "\(active.stopRequested ? "Stopping" : "Running"): \(job.title) · \(state.waiting.count) waiting"
-                + (queue.reviewResult != nil ? " · Needs attention" : "")
+                + (hold.map { " · " + $0 } ?? "")
             summary.toolTip = job.detail
         } else {
             summary.stringValue = state.isPaused ? queue.pausedSummary
@@ -120,9 +130,9 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
                     : "\(state.waiting.count) waiting · Checking captured items.")
             summary.toolTip = nil
         }
-        pauseButton.title = state.isPaused ? "Resume Queue" : "Pause Queue"
-        pauseButton.toolTip = state.isPaused ? "Start only waiting transfers. The reviewed job is preserved and is not retried."
-            : "Let the running transfer finish, then hold waiting jobs."
+        pauseButton.title = state.isPaused ? "Resume Queue" : (state.active != nil ? "Pause After Current" : "Pause Queue")
+        pauseButton.toolTip = state.isPaused ? "Allow waiting transfers to start in queue order."
+            : (state.active != nil ? "Let the running transfer finish and hold waiting jobs." : "Hold waiting transfers.")
         pauseButton.isEnabled = state.active?.stopRequested != true
             && (state.isPaused ? queue.canResume : state.outstandingCount > 0)
         stopButton.isHidden = state.active == nil
@@ -130,10 +140,11 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         let actionsChanged = permitsResultInspection != queue.canInspectResults
         permitsResultInspection = queue.canInspectResults
         progressButton.isEnabled = queue.presentation != nil
-        sessionNote.stringValue = queue.reviewResult != nil && !queue.canInspectResults
-            ? "Review actions wait for the current operation."
-            : (state.isPaused ? "Resume starts waiting jobs; review stays protected."
-                : "Waiting jobs stay in this session only.")
+        clearFinishedButton.isHidden = onClearFinished == nil || !queue.hasFinishedResultsToClear
+        sessionNote.stringValue = if queue.reviewResult != nil && !queue.canInspectResults { "Review actions wait for the current operation." }
+            else if queue.activeQueueHold != nil { "The current transfer is still running." }
+            else if state.isPaused { "Resume starts waiting jobs in queue order." }
+            else { "Waiting jobs stay in this session only." }
         sessionNote.toolTip = queue.reviewResult != nil && !queue.canInspectResults
             ? "The current operation is finishing. Review actions become available after its worker drains."
             : "Resume Queue does not retry, recover or change the reviewed job. Continue Remaining and Recovery are separate guarded actions."
@@ -146,8 +157,8 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         func resultRow(_ result: QueuedTransferResult) -> Row {
             let review = result.id == queue.reviewResultID
             return Row(id: result.id,
-                title: (review ? "Review: " : "") + result.title + " · " + OperationResultDescription(result: result.outcome.result).summary,
-                detail: "\(copyExecutionDescription(request: result.copyExecution, decision: result.executionDecision, completed: true)) · From \(result.originDescription) → \(result.destination.path)", waiting: false, review: review)
+                title: (review ? "Review: " : "") + result.title + " · " + result.resultDescription.summary,
+                detail: "From \(result.originDescription) → \(result.destination.path)", waiting: false, review: review)
         }
         let next = recent.filter { $0.id == queue.reviewResultID }.map(resultRow)
             + waiting + recent.filter { $0.id != queue.reviewResultID }.map(resultRow)
@@ -263,6 +274,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     @objc private func pauseOrResume(_ sender: Any?) { onPauseOrResume?(displayedResumeIntent, displayedReviewResultID) }
     @objc private func stop(_ sender: Any?) { if let displayedActiveID, stopButton.isEnabled { onStop?(displayedActiveID) } }
     @objc private func progress(_ sender: Any?) { onProgress?() }
+    @objc private func clearFinished(_ sender: Any?) { if !clearFinishedButton.isHidden { onClearFinished?() } }
 }
 
 @MainActor private final class QueueInspectionTableView: NSTableView {

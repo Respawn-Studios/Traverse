@@ -124,12 +124,13 @@ enum SFTPTrustFinish: Sendable { case verified, cancelled, expired }
     @ObservedObject var settings: BrowserSettings
     let dismiss: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var systemColorScheme
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: model.review.kind == .changed ? "exclamationmark.shield" : "checkmark.shield")
-                    .interfaceFont(.system(size: 30)).foregroundStyle(model.review.kind == .changed ? Color.orange : Color.accentColor).accessibilityHidden(true)
+                    .interfaceFont(.system(size: 30))
+                    .foregroundStyle(model.review.kind == .changed ? InterfaceStatusTone.warning.color : InterfaceAccent.color)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(model.page == .replacement ? "Verify the replacement key" : model.review.heading ?? "Verify server identity").interfaceFont(.title2.weight(.semibold))
                     Text("\(model.review.host) · port \(String(model.review.port))").foregroundStyle(.secondary).textSelection(.enabled)
@@ -178,7 +179,7 @@ enum SFTPTrustFinish: Sendable { case verified, cancelled, expired }
                 }
             }
         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .environment(\.colorScheme, settings.appearance == .system ? systemColorScheme : settings.appearance == .dark ? .dark : .light)
+            .interfaceAppearance(settings.appearance)
             .transaction { if reduceMotion || !settings.motion.allows(.pages) { $0.disablesAnimations = true } }
             .task { while !Task.isCancelled && model.finished == nil {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }; model.tick()

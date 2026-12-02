@@ -6,6 +6,7 @@ import LocalStorage
 /// One ordered writer owns the acknowledged preview fields. Ordinary snapshots
 /// cannot overwrite them with a value captured before an awaited activation.
 final class CopyPreviewPreferencePersistence: @unchecked Sendable {
+    static let maximumEncodedBytes = 128 * 1_024
     private let queue = DispatchQueue(label: "MacExplorer.Preferences")
     private let file: URL
     private var receipt: CopyPreviewActivationReceipt?
@@ -69,10 +70,8 @@ final class CopyPreviewPreferencePersistence: @unchecked Sendable {
         }
     }
 
-    private func write(_ snapshot: Data, receipt: CopyPreviewActivationReceipt?, disclosed: Bool, durable: Bool) throws {
-        let activity = preparation == nil ? nil : try ApplicationFileActivity.gate.begin()
-        defer { withExtendedLifetime(activity) {} }
-        guard snapshot.count <= 131_072,
+    static func preparedData(_ snapshot: Data, receipt: CopyPreviewActivationReceipt?, disclosed: Bool) throws -> Data {
+        guard snapshot.count <= maximumEncodedBytes,
               var values = try JSONSerialization.jsonObject(with: snapshot) as? [String: Any] else { throw FileOperationFailure.invalidRequest }
         values["groupedCopyPreview"] = receipt != nil
         values["copyPreviewDisclosureAccepted"] = disclosed
@@ -80,7 +79,14 @@ final class CopyPreviewPreferencePersistence: @unchecked Sendable {
             values["copyPreviewActivationReceipt"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt))
         } else { values.removeValue(forKey: "copyPreviewActivationReceipt") }
         let data = try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])
-        guard data.count <= 131_072 else { throw FileOperationFailure.unsupported }
+        guard data.count <= maximumEncodedBytes else { throw FileOperationFailure.unsupported }
+        return data
+    }
+
+    private func write(_ snapshot: Data, receipt: CopyPreviewActivationReceipt?, disclosed: Bool, durable: Bool) throws {
+        let activity = preparation == nil ? nil : try ApplicationFileActivity.gate.begin()
+        defer { withExtendedLifetime(activity) {} }
+        let data = try Self.preparedData(snapshot, receipt: receipt, disclosed: disclosed)
         #if DEBUG
         try beforeWrite?(durable)
         #endif

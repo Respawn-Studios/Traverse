@@ -129,10 +129,14 @@ extension UIVerification {
             throw Failure(message: "Icons native flow layout is unavailable")
         }
         let originalPreviewSize = preview.frame.size
+        let scroll = preview.scrollView
+        let legacyScroller = scroll.hasVerticalScroller && scroll.scrollerStyle == .legacy
+            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        let minimumParentWidth = 16 + flow.sectionInset.left + flow.sectionInset.right + legacyScroller
         var parentRows: [[String: Any]] = []
         var parentPassed = true, tinyParentsDeferred = true, tinyParentExercised = false, onePointMaterialized = false
         var minimumTileMaterialized = false
-        for width: CGFloat in [0, 1, 2, 16, 21, 22, 24, 36, 56, 53, 156, 700] {
+        for width: CGFloat in [0, 1, 2, 16, 21, 22, 24, minimumParentWidth - 1, minimumParentWidth, 56, 53, 156, 700] {
             preview.setFrameSize(NSSize(width: width, height: originalPreviewSize.height))
             preview.layoutSubtreeIfNeeded()
             preview.collectionView.layoutSubtreeIfNeeded()
@@ -140,7 +144,7 @@ extension UIVerification {
             let items = preview.visibleItems
             let firstFrame = flow.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame
             let deferred = firstFrame == nil && flow.layoutAttributesForElements(in: preview.collectionView.bounds).isEmpty
-            if exercised && width <= 36 {
+            if exercised && width < minimumParentWidth {
                 tinyParentExercised = true
                 tinyParentsDeferred = tinyParentsDeferred && deferred && items.isEmpty
             }

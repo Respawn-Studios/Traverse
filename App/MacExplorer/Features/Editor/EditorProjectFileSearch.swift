@@ -289,7 +289,10 @@ struct EditorProjectFileQuery: Equatable {
         let query: EditorProjectTextSearch.Query = declarations ? .declarations(.init(text)) : .text(text,
             .init(matchesCase: matchCase.state == .on, matchMode: wholeWords.state == .on ? .wholeWord : .contains))
         let language = (fileType.selectedItem?.representedObject as? String).flatMap(TextSyntaxLanguage.init(rawValue:))
-        guard let metadata = try? EditorProjectTextSearch.metadataRequest(for: query, language: language) else { return }
+        guard let metadata = try? EditorProjectTextSearch.metadataRequest(for: query, language: language) else {
+            status.stringValue = "Traverse couldn’t prepare this file-type filter. Choose a file type and try again."
+            return
+        }
         guard let scope = try? projectScope?.confined(toRelativeFolder: folder.stringValue) else {
             status.stringValue = "Enter a relative folder within the search scope. Leave it blank to search every subfolder."
             return

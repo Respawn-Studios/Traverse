@@ -4,17 +4,32 @@ import Foundation
 /// Presentation vocabulary for a received producer, never access authority or
 /// an alternate recovery protocol. Existing download callers keep their title.
 @_spi(ArchiveProduction) public enum ReceivedItemOrigin: Sendable {
-    case download, zipExtraction, tarExtraction, textSaveAs
+    case download, zipExtraction, tarExtraction, textSaveAs, syncedTextCopy, syncedMediaCopy, diskImageCreation
     internal var fileHistoryTitle: String {
         switch self {
         case .download: "Download"
         case .zipExtraction: "Extract ZIP"
         case .tarExtraction: "Extract TAR"
         case .textSaveAs: "Save Text As"
+        case .syncedTextCopy: "Copy Available Text"
+        case .syncedMediaCopy: "Copy Available File"
+        case .diskImageCreation: "Create Disk Image"
         }
     }
+    internal var isArchiveExtraction: Bool { self == .zipExtraction || self == .tarExtraction }
+    internal var isSyncedFileCopy: Bool { self == .syncedTextCopy || self == .syncedMediaCopy }
+    internal var publishesBoundedLocalFile: Bool { self == .textSaveAs || isSyncedFileCopy }
     internal var directoryHistoryTitle: String { self == .download ? "Download Folder" : fileHistoryTitle }
-    internal var diagnosticPrefix: String { self == .textSaveAs ? "text-save-as" : self == .download ? "download" : "archive" }
+    internal var diagnosticPrefix: String {
+        switch self {
+        case .download: "download"
+        case .zipExtraction, .tarExtraction: "archive"
+        case .textSaveAs: "text-save-as"
+        case .syncedTextCopy: "synced-text-copy"
+        case .syncedMediaCopy: "synced-media-copy"
+        case .diskImageCreation: "create-disk-image"
+        }
+    }
 }
 
 /// Concrete archive adapters import this SPI; native views never receive
@@ -162,17 +177,19 @@ internal final class DirectoryProductionPlan: @unchecked Sendable {
     internal let receivedOrigin: ReceivedItemOrigin
     internal let archiveFormat: ArchiveSourceFormat
     internal let publicProducedTreeV16: PublicProducedTreePurposeV16?
+    internal let ordinaryArchiveAccess: OrdinaryCloudAccess?
     private let lock = NSLock()
     private var consumed = false
     internal init(source: URL?, destination: URL, sourceIdentity: EntrySnapshot?, parentIdentity: EntrySnapshot,
                   producer: any ArchiveDirectoryProducer, engine: UUID, receivedOrigin: ReceivedItemOrigin = .download,
                   archiveFormat: ArchiveSourceFormat = .zip,
-                  publicProducedTreeV16: PublicProducedTreePurposeV16? = nil) {
+                  publicProducedTreeV16: PublicProducedTreePurposeV16? = nil, ordinaryArchiveAccess: OrdinaryCloudAccess? = nil) {
         self.source = source; self.destination = destination; parent = destination.deletingLastPathComponent()
         self.sourceIdentity = sourceIdentity; self.parentIdentity = parentIdentity; self.producer = producer; self.engine = engine
         self.receivedOrigin = receivedOrigin
         self.archiveFormat = archiveFormat
         self.publicProducedTreeV16 = publicProducedTreeV16
+        self.ordinaryArchiveAccess = ordinaryArchiveAccess
         files = producer.preview.files; folders = producer.preview.folders; logicalBytes = producer.preview.logicalBytes
     }
     internal func consume(by engine: UUID) -> Bool {
@@ -185,26 +202,44 @@ internal struct ArchiveProductionHooks: Sendable {
 }
 
 extension RecoverableFileOperations {
+    /// Check a chosen output folder before any archive body needs preparing.
+    public func observeArchiveExtractionDestination(_ parent: URL,
+        observing expected: FileOperationSelection? = nil, chosenCloudRoots: [URL] = []) async throws -> FileOperationSelection {
+        let ordinary = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+        return try await worker(archiveAction: .read, preventingMaterialization: true) { cancellation in
+            try cancellation.check()
+            try ordinary.requirePath(parent)
+            let target = try DirectoryAnchor(parent)
+            if self.archiveFixtureRoot?.path != target.url.path { try self.requireArchiveFixturePaths([target.url]) }
+            try ordinary.requireDirectory(target)
+            try Self.requireArchiveExtractionParent(target, matching: expected)
+            return .init(urls: [target.url], identities: [target.identity])
+        }
+    }
+
+    private static func requireArchiveExtractionParent(_ target: DirectoryAnchor, matching expected: FileOperationSelection?) throws {
+        if let expected {
+            guard expected.urls == [target.url], expected.identities.count == 1,
+                  expected.identities[0].isDirectory else { throw FileOperationFailure.invalidRequest }
+            guard target.identity.sameObject(as: expected.identities[0]) else { throw FileOperationFailure.destinationChanged }
+        }
+        guard try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.unsupported }
+    }
+
     @_spi(ArchiveProduction) public func prepareArchiveExtraction(source: URL, parent: URL, name: String,
         observing selection: FileOperationSelection, observingParent expectedParent: FileOperationSelection? = nil,
-        format: ArchiveSourceFormat = .zip, publicQuarantineTreeV16: Bool = false,
+        format: ArchiveSourceFormat = .zip, publicQuarantineTreeV16: Bool = false, chosenCloudRoots: [URL] = [],
         makeProducer: @escaping @Sendable (@Sendable () throws -> Void) throws -> any ArchiveDirectoryProducer) async throws -> ArchiveExtractionPlan {
         let tarPublic = format == .tar && publicQuarantineTreeV16
-        return try await worker(archiveAction: tarPublic ? .tarRead : nil) { cancellation in
+        let ordinary = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+        return try await worker(archiveAction: tarPublic ? .tarRead : nil, preventingMaterialization: true) { cancellation in
             if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
+            try ordinary.requirePath(parent)
             try self.requireArchiveFixturePaths([source, parent.appendingPathComponent(name)])
             try validateName(name)
             let target = try DirectoryAnchor(parent)
-            if let expectedParent {
-                guard expectedParent.urls.count == 1, expectedParent.identities.count == 1,
-                      expectedParent.urls[0] == target.url, expectedParent.identities[0].isDirectory else {
-                    throw FileOperationFailure.invalidRequest
-                }
-                guard target.identity.sameObject(as: expectedParent.identities[0]) else {
-                    throw FileOperationFailure.destinationChanged
-                }
-            }
-            guard try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.unsupported }
+            try ordinary.requireDirectory(target)
+            try Self.requireArchiveExtractionParent(target, matching: expectedParent)
             let selected = try observeObject(source)
             guard selected.snapshot.type == S_IFREG, selection.urls.count == 1, selection.identities.count == 1,
                   selection.urls[0] == selected.url, selection.identities[0] == selected.snapshot else { throw FileOperationFailure.sourceChanged }
@@ -236,7 +271,7 @@ extension RecoverableFileOperations {
                     + preview.longestPathBytes < PATH_MAX else { throw FileOperationFailure.unsupported }
             let plan = DirectoryProductionPlan(source: selected.url, destination: target.url.appendingPathComponent(name),
                 sourceIdentity: selected.snapshot, parentIdentity: target.identity, producer: producer, engine: self.continuationSession,
-                archiveFormat: format, publicProducedTreeV16: producer.publicProducedTreeV16)
+                archiveFormat: format, publicProducedTreeV16: producer.publicProducedTreeV16, ordinaryArchiveAccess: ordinary)
             try self.validateArchiveExtraction(plan, cancellation: cancellation)
             return ArchiveExtractionPlan(plan, source: selected.url)
         }
@@ -252,7 +287,7 @@ extension RecoverableFileOperations {
         do {
             let tarPublic = plan.archiveFormat == .tar && plan.publicProducedTreeV16?.isTARExtraction == true
             result = try await worker(progress: reporter,
-                archiveAction: tarPublic ? .tarForward : nil) { cancellation in
+                archiveAction: tarPublic ? .tarForward : nil, preventingMaterialization: plan.ordinaryArchiveAccess != nil) { cancellation in
                 if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
                 try self.requireArchiveFixturePaths([plan.source, plan.destination].compactMap { $0 })
                 guard plan.consume(by: self.continuationSession) else { throw FileOperationFailure.invalidRequest }
@@ -265,14 +300,17 @@ extension RecoverableFileOperations {
         } catch { result = archiveFailure(error, plan: plan, record: nil) }
         // A cancelled/capacity-refused admission never entered the worker. Only
         // the creating engine can retire its still-unused producer off-main.
+        await discardUnusedDirectoryProduction(plan)
+        reporter.finish(success: result.result.disposition == .succeeded && result.recordID != nil)
+        return result
+    }
+    internal func discardUnusedDirectoryProduction(_ plan: DirectoryProductionPlan) async {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async { [self] in
                 if plan.consume(by: self.continuationSession) { plan.producer.finished() }
                 continuation.resume()
             }
         }
-        reporter.finish(success: result.result.disposition == .succeeded && result.recordID != nil)
-        return result
     }
     internal func validateArchiveExtraction(_ plan: DirectoryProductionPlan, cancellation: OperationCancellation) throws {
         try cancellation.check()
@@ -295,8 +333,10 @@ extension RecoverableFileOperations {
                       tarTreePublicExtractionPolicy == .sourceQualification else { throw FileOperationFailure.unsupported }
             }
         }
+        try plan.ordinaryArchiveAccess?.requirePath(plan.parent)
         let target = try DirectoryAnchor(plan.parent, resolve: false)
         guard target.identity.sameObject(as: plan.parentIdentity), try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.destinationChanged }
+        try plan.ordinaryArchiveAccess?.requireDirectory(target)
         let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
         if let source = plan.source, let identity = plan.sourceIdentity {
             let sourceParent = try DirectoryAnchor(source.deletingLastPathComponent(), resolve: false)
@@ -312,6 +352,8 @@ extension RecoverableFileOperations {
     }
     private func extractArchive(_ plan: DirectoryProductionPlan, cancellation: OperationCancellation) -> RecoverableOperationResult {
         var store: OperationJournal?, active: JournalEditSession?
+        var publicationMayHaveOccurred = false
+        var verifiedPrivateStage: (DirectoryAnchor, VerifiedTree)?
         let label = plan.source == nil && plan.receivedOrigin == .download ? "folder-download" : "archive"
         var failureStage = label + "-admission"
         do {
@@ -320,6 +362,7 @@ extension RecoverableFileOperations {
             guard target.identity.sameObject(as: plan.parentIdentity), try NativeRenameVolume.qualified(in: target) != nil else {
                 throw FileOperationFailure.destinationChanged
             }
+            try plan.ordinaryArchiveAccess?.requireDirectory(target)
             try requireAbsent(plan.destination.lastPathComponent, in: target.fd)
             let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
             if let source = plan.source { try protection.requireEntry(source) }
@@ -335,7 +378,15 @@ extension RecoverableFileOperations {
             active = record
             if let source = plan.source { try record.appendLocation(source) }; try journal.save(record)
             failureStage = label + "-staging"
-            let area = try recoveryArea(in: target, record: record, journal: journal)
+            let privateStage: PrivateTransferStorage?
+            let longestPath = plan.producer.preview.longestPathBytes
+            if prefersPrivateTransferStorage, plan.publicProducedTreeV16 != nil, let access = plan.ordinaryArchiveAccess,
+               let storage = PrivateTransferStorage.prepare(for: target, journal: journal, cloud: access),
+               longestPath >= 0, longestPath < Int(PATH_MAX) - storage.root.url.path.utf8.count - 74 {
+                privateStage = storage
+            } else { privateStage = nil }
+            let area = try recoveryArea(in: privateStage?.root ?? target, record: record, journal: journal,
+                ordinaryCloudAccess: privateStage == nil ? nil : plan.ordinaryArchiveAccess, privateProduction: privateStage != nil)
             guard mkdirat(area.fd, "payload", 0o700) == 0 else { throw posixFailure() }
             let payload = area.url.appendingPathComponent("payload", isDirectory: true)
             let descriptor = openat(area.fd, "payload", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -364,6 +415,7 @@ extension RecoverableFileOperations {
                 expectedIdentities: proof.identities, expectedQuarantines: plan.publicProducedTreeV16 == nil ? proof.quarantines : nil,
                 osManagedSecurityV1: plan.publicProducedTreeV16 != nil,
                 publicTreeRequiresEveryNode: plan.publicProducedTreeV16?.requiresMarkOnEveryNode)
+            if privateStage != nil { verifiedPrivateStage = (area, tree) }
             try hooks.archiveProduction.stage?(.validated, payload)
             failureStage = label + "-sync"
             try hooks.beforeSync?(payload); try syncTree(payload, cancellation: cancellation)
@@ -372,20 +424,100 @@ extension RecoverableFileOperations {
             try self.validateArchiveExtraction(plan, cancellation: cancellation)
             failureStage = label + "-publication"
             cancellation.progress?.begin(.publishing, destination: plan.destination)
+            let revalidate: (() throws -> Void)? = plan.ordinaryArchiveAccess.map { access in
+                { try access.requireDirectory(target) }
+            }
             try renameStep(payload, plan.destination, expectedTree: tree,
                 expectedQuarantines: plan.publicProducedTreeV16 == nil ? proof.quarantines : nil,
+                expectedSourceParent: area.identity, expectedDestinationParent: target.identity,
                 record: record, journal: journal,
                 cancellation: cancellation, protection: protection,
+                ordinaryCloudAccess: privateStage == nil ? nil : plan.ordinaryArchiveAccess,
+                privateTransferRename: privateStage.map { .init(storage: $0, entry: .publicProduction) },
                 osManagedSecurityV1: plan.publicProducedTreeV16 != nil,
-                publicProducedTreeV16: plan.publicProducedTreeV16)
+                publicProducedTreeV16: plan.publicProducedTreeV16, revalidatePublication: revalidate,
+                observeRenameSubmission: { publicationMayHaveOccurred = $0 })
             failureStage = label + "-completion"
             record.setState("committed"); try journal.save(record)
             try hooks.archiveProduction.stage?(.committed, plan.destination)
             return .init(result: .init(items: [.init(source: plan.source, destination: plan.destination, status: .succeeded, recoveryURLs: [])],
                 cancellationRequested: cancellation.isCancelled), recordID: record.id)
         } catch {
-            if let store, let active { active.setState("needsReview"); active.setFailureStage(failureStage); try? store.save(active) }
-            return archiveFailure(error, plan: plan, record: active?.snapshot, cancelled: cancellation.isCancelled)
+            var settled = false
+            let status = operationStatus(error)
+            if let store, let active {
+                if !publicationMayHaveOccurred, let (area, tree) = verifiedPrivateStage {
+                    settled = settlePrivatePublicProductionWithoutPublication(status, area: area, tree: tree, in: active,
+                        journal: store, fileRequiresMark: false, cancellation: cancellation.draining())
+                }
+                if !settled {
+                    active.setState("needsReview"); active.setFailureStage(failureStage); try? store.save(active)
+                }
+            }
+            let failure = status == .cancelled && publicationMayHaveOccurred ? FileOperationFailure.recoveryUncertain : error
+            return archiveFailure(failure, plan: plan, record: active?.snapshot, cancelled: cancellation.isCancelled, settled: settled)
+        }
+    }
+
+    /// A verified private stage with a recorded but unsubmitted rename has no inverse.
+    internal func settlePrivatePublicProductionWithoutPublication(_ status: FileOperationStatus,
+        area: DirectoryAnchor, tree: VerifiedTree, in record: JournalEditSession,
+        journal: OperationJournal, fileRequiresMark: Bool, cancellation: OperationCancellation) -> Bool {
+        let stage: String
+        switch status {
+        case .failed(.conflict): stage = JournalRecord.creationRefusedStage
+        case .cancelled: stage = JournalRecord.creationStoppedStage
+        default: return false
+        }
+        let checkpoint = record.checkpoint()
+        do {
+            let snapshot = record.snapshot
+            let stageURL = area.url.appendingPathComponent("payload", isDirectory: tree.identity.isDirectory)
+            guard JournalRecord.isPublicProduction(snapshot.version), ["mutating", "needsReview"].contains(snapshot.state),
+                  snapshot.areas.count == 1, snapshot.steps.count == 1,
+                  let savedArea = snapshot.areas.first, savedArea.privateProductionRoot != nil,
+                  savedArea.identity.sameObject(as: area.identity), OperationJournal.sameURLRepresentation(savedArea.url, area.url),
+                  let step = snapshot.steps.first, step.after == nil, !step.undone,
+                  OperationJournal.sameURLRepresentation(step.source, stageURL),
+                  step.sourceParent.sameObject(as: area.identity), step.before.matches(tree) else { return false }
+            try PrivateTransferStorage.validateRecordedProductionArea(snapshot, journalDirectory: directory, protecting: protectedLocations)
+            let parent = try DirectoryAnchor(step.destination.deletingLastPathComponent(), resolve: false)
+            let name = step.destination.lastPathComponent
+            guard parent.identity.sameObject(as: step.destinationParent),
+                  try Set(OperationJournal.privateDirectoryEntries(in: area, limit: 2)) == [recoveryMarkerName, "payload"]
+            else { return false }
+            let occupant: EntrySnapshot?
+            if status == .cancelled {
+                try requireAbsent(name, in: parent.fd)
+                occupant = nil
+            } else {
+                let observed = try EntrySnapshot(parent: parent.fd, name: name)
+                guard !observed.sameObject(as: tree.identity) else { return false }
+                occupant = observed
+            }
+            let staged = try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation, rootURL: stageURL,
+                requiresMaterialized: true, osManagedSecurityV1: true,
+                publicTreeRequiresEveryNode: snapshot.producedTreeV16?.requiresMarkOnEveryNode)
+            guard tree.matches(staged) else { return false }
+            if fileRequiresMark {
+                let fd = openat(area.fd, "payload", O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { return false }
+                defer { close(fd) }
+                try requireReceivedPublicQuarantine(parent: area, name: "payload", descriptor: fd, identity: staged.identity)
+            }
+            try area.validate(); try parent.validate()
+            if let occupant {
+                guard try EntrySnapshot(parent: parent.fd, name: name) == occupant else { return false }
+            } else { try requireAbsent(name, in: parent.fd) }
+            guard try EntrySnapshot(parent: area.fd, name: "payload") == staged.identity else { return false }
+            try record.markStepUndone(at: 0)
+            record.setFailureStage(stage)
+            record.setState("committed")
+            try journal.save(record)
+            return true
+        } catch {
+            try? record.restore(checkpoint)
+            return false
         }
     }
     private func validateArchiveReceipts(_ receipts: [ArchiveProducedNode], plan: DirectoryProductionPlan, area: DirectoryAnchor,
@@ -431,8 +563,10 @@ extension RecoverableFileOperations {
               plan.publicProducedTreeV16 == nil || quarantines.isEmpty else { throw FileOperationFailure.sourceChanged }
         return (contents, identities, quarantines)
     }
-    private func archiveFailure(_ error: Error, plan: DirectoryProductionPlan, record: JournalRecord?, cancelled: Bool? = nil) -> RecoverableOperationResult {
-        .init(result: .init(items: [.init(source: plan.source, destination: plan.destination, status: operationStatus(error), recoveryURLs: record?.locations ?? [])],
+    private func archiveFailure(_ error: Error, plan: DirectoryProductionPlan, record: JournalRecord?, cancelled: Bool? = nil,
+                                settled: Bool = false) -> RecoverableOperationResult {
+        .init(result: .init(items: [.init(source: plan.source, destination: plan.destination, status: operationStatus(error),
+            recoveryURLs: settled ? [] : record?.locations ?? [])],
             cancellationRequested: cancelled ?? (error is CancellationError)), recordID: record?.id)
     }
 }

@@ -25,18 +25,48 @@ typealias BrowserAddressEditingContext = BreadcrumbNavigationContext
         }
     }
     var remoteLoadedQuery: String {
+        if isGoogleDriveLocation { return currentGoogleDriveTab?.loadedNameQuery ?? "" }
         if isSFTPLocation { return sftpTabs[activeID]?.loadedNameQuery ?? "" }
         if isSMBLocation { return smbTabs[activeID]?.loadedNameQuery ?? "" }
-        return ""
+        return currentCloudListing?.loadedNameQuery ?? ""
     }
+
+    var canFilterRemoteLoadedNames: Bool {
+        !isBrowserSuspended && (hasLiveRemoteNavigation || currentGoogleDriveTab?.canFilterPage == true
+            || currentCloudListing?.hasPage == true)
+    }
+
+    var currentCloudListing: CloudFileListingView? {
+        switch location {
+        case .webDAV: currentWebDAVTab?.listing
+        case .dropbox: currentDropboxTab?.listing
+        case .oneDrive: currentOneDriveTab?.listing
+        case .seafile: currentSeafileTab?.listing
+        case .s3Bucket: currentS3BucketTab?.listing
+        default: nil
+        }
+    }
+
     func setRemoteLoadedQuery(_ value: String) {
-        guard hasLiveRemoteNavigation, value.utf8.count <= 2048,
+        guard canFilterRemoteLoadedNames, value.utf8.count <= 2048,
               !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             filterField.stringValue = remoteLoadedQuery
             status.stringValue = "Use a shorter name query without control characters."; return
         }
-        if isSFTPLocation { sftpTabs[activeID]?.setLoadedNameQuery(value) }
+        if let drive = currentGoogleDriveTab { drive.filterPage(value) }
+        else if isSFTPLocation { sftpTabs[activeID]?.setLoadedNameQuery(value) }
         else if isSMBLocation { smbTabs[activeID]?.setLoadedNameQuery(value) }
+        else if let listing = currentCloudListing {
+            listing.filterNames(value)
+            switch location {
+            case .webDAV: renderWebDAVStatus()
+            case .dropbox: renderDropboxStatus()
+            case .oneDrive: renderOneDriveStatus()
+            case .seafile: renderSeafileStatus()
+            case .s3Bucket: renderS3BucketStatus()
+            default: break
+            }
+        }
         folderFilter.synchronize()
     }
     func focusRemoteAddress() {

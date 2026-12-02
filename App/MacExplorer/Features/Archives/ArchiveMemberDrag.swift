@@ -42,13 +42,13 @@ enum ArchivePreparedSelection {
 enum ZIPRootExtractionPreparation {
     static func prepare(_ root: ZIPRootExportSelection, engine: RecoverableFileOperations,
                         parent: URL, name: String, observing destination: FileOperationSelection,
-                        publicFile: Bool, publicTree: Bool) async throws -> ZIPRootExportPlan {
+                        publicFile: Bool, publicTree: Bool, chosenCloudRoots: [URL] = []) async throws -> ZIPRootExportPlan {
         if root.kind == .file && publicFile {
             return try await engine.prepareZIPRootFilePublicExtraction(root,
-                parent: parent, name: name, observing: destination)
+                parent: parent, name: name, observing: destination, chosenCloudRoots: chosenCloudRoots)
         }
         return try await engine.prepareZIPRootExport(root, parent: parent, name: name,
-            observing: destination, publicQuarantineTreeV16: publicTree)
+            observing: destination, publicQuarantineTreeV16: publicTree, chosenCloudRoots: chosenCloudRoots)
     }
 }
 

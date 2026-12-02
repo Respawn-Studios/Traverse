@@ -80,7 +80,7 @@ struct EditorSettingsTools: View {
                 var value = settings.editorPreferences
                 do {
                     try value.clearTarget(forExtension: type.fileExtension)
-                    settings.updateEditorPreferences(value); notice = ""
+                    notice = settings.updateEditorPreferences(value) ? "" : "This choice could not be reset."
                 } catch { notice = "This choice could not be reset." }
             }
         }
@@ -89,8 +89,11 @@ struct EditorSettingsTools: View {
         var value = settings.editorPreferences
         do {
             try value.setTarget(target, forExtension: key)
-            settings.updateEditorPreferences(value); notice = ""
-        } catch { notice = "This choice could not be saved. Use an extension of up to 24 letters or numbers; up to 64 choices can be stored." }
+            notice = settings.updateEditorPreferences(value) ? ""
+                : "The saved opening choices are too large. Remove an unused choice or choose an app with a shorter path."
+        } catch {
+            notice = "Use an extension of up to 24 letters or numbers. You can store up to \(EditorPreferences.maximumOpeningRules) choices."
+        }
     }
     var body: some View {
         Form {
@@ -128,32 +131,40 @@ struct EditorSettingsTools: View {
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingToggle("Wrap lines", isOn: preferences.wrapsLines)
                     settingToggle("Show line numbers", isOn: preferences.showsLineNumbers)
+                    settingToggle("Highlight current line", isOn: preferences.highlightsCurrentLine)
                     settingToggle("Show indent guides", isOn: preferences.showsIndentGuides)
                     settingToggle("Highlight matching brackets", isOn: preferences.showsMatchingBrackets)
-                    settingToggle("Show JSON issues while editing", isOn: preferences.showsLiveJSONIssues)
-                        .help("Highlight the first syntax issue in JSON, JSON with Comments and JSON Lines documents up to 128 KiB.")
+                    settingToggle("Show issues while editing", isOn: preferences.showsLiveSyntaxIssues)
+                        .help("Highlight JSON syntax issues, findings from a selected local JSON schema, or an unmatched XML tag.")
                     settingToggle("Show whitespace marks", isOn: preferences.showsWhitespaceMarks)
                         .help("Make spaces, tabs and line breaks visible in the editor and text comparisons.")
                     settingToggle("Mark unsaved lines", isOn: preferences.showsUnsavedLineChanges)
                     settingToggle("Show scope while scrolling", isOn: preferences.showsScrollContext)
                         .help("Show the active heading or supported code block beside the file path.")
                     settingToggle("Link scrolling in new text comparisons", isOn: preferences.linksComparisonScrolling)
+                    settingPicker("Editor font", selection: preferences.fontFamily) {
+                        ForEach(EditorFontFamily.allCases) { Text($0.title).tag($0) }
+                    }
                     settingPicker("Text size", selection: preferences.basePointSize) {
                         ForEach(11...22, id: \.self) { Text("\($0) pt").tag($0) }
                     }
                     settingPicker("Indent width", selection: preferences.indentation.columns) {
-                        ForEach([2, 4, 8], id: \.self) { Text("\($0) columns").tag($0) }
+                        ForEach(EditorIndentationPreferences.presetColumns, id: \.self) { Text("\($0) columns").tag($0) }
                     }
                     settingPicker("Indent using", selection: preferences.indentation.insertion) {
                         Text("Spaces").tag(EditorIndentationPreferences.Insertion.spaces)
                         Text("Tabs").tag(EditorIndentationPreferences.Insertion.tabs)
                     }
+                    settingToggle("Match existing file indentation", isOn: preferences.matchesFileIndentation)
+                        .help("Use a clear tab or space style from the opened file. Change it for one editor from the footer.")
                     settingToggle("Continue line indentation", isOn: preferences.indentation.continuesIndentation)
                     settingToggle("Backspace removes one indent level", isOn: preferences.backspaceUnindents)
-                    settingToggle("Indent code blocks on Return", isOn: preferences.indentsCodeBlocks)
-                        .help("Swift, Rust, JavaScript, TypeScript, C-family and CSS braces, and Python suite headers")
+                    settingToggle("Continue blocks, lists and doc comments on Return", isOn: preferences.indentsCodeBlocks)
+                        .help("Indent code blocks and YAML headers, continue Markdown lists, or continue Swift and Rust documentation comments.")
                     settingToggle("Indent JSON blocks on Return", isOn: preferences.indentsJSONBlocks)
                     settingToggle("Complete JSON brackets", isOn: preferences.completesJSONBrackets)
+                    settingToggle("Complete JSON quotes", isOn: preferences.completesJSONQuotes)
+                        .help("Pair double quotes in JSON and JSON with Comments. Type a closing quote to move past a pair Traverse inserted.")
                     settingToggle("Complete code brackets", isOn: preferences.completesCodeBrackets)
                         .help("Complete parentheses, brackets and braces in supported code when the editor can identify the context.")
                     settingToggle("Suggest local names inline", isOn: preferences.showsInlineNames)
@@ -260,13 +271,7 @@ struct EditorSettingsTools: View {
         if notice.isEmpty { addedExtension = "" }
     }
     private var findPreviewColor: Color {
-        switch settings.editorPreferences.findHighlightColor {
-        case .blue: .blue
-        case .accent: .accentColor
-        case .purple: .purple
-        case .teal: .teal
-        case .orange: .orange
-        }
+        Color(nsColor: settings.editorPreferences.findHighlightColor.nativeColor)
     }
     private func sample(_ title: String, _ kind: TextSyntaxToken.Kind) -> some View {
         Text(title).interfaceFont(.system(size: 12, design: .monospaced))

@@ -262,7 +262,7 @@ extension UIVerification {
         try require(field.placeholderString == "Filter loaded filenames" && field.stringValue.isEmpty && field.isEnabled,
                     "Icons appearance probe does not contain the expected enabled placeholder")
         let sample = capture.convert(text.insetBy(dx: 2, dy: 1), from: field)
-        var pixels = try iconsSearchTextPixels(bitmap, sample: sample, bounds: capture.bounds, flipped: capture.isFlipped)
+        var pixels = try searchTextPixels(bitmap, sample: sample, bounds: capture.bounds, flipped: capture.isFlipped)
         var resolvedText: [Double] = []
         field.effectiveAppearance.performAsCurrentDrawingAppearance {
             if let color = field.textColor?.usingColorSpace(.deviceRGB) {
@@ -290,8 +290,8 @@ extension UIVerification {
         return rgb
     }
 
-    private static func iconsSearchTextPixels(_ bitmap: NSBitmapImageRep, sample: NSRect,
-                                              bounds: NSRect, flipped: Bool) throws -> [String: Any] {
+    static func searchTextPixels(_ bitmap: NSBitmapImageRep, sample: NSRect,
+                                 bounds: NSRect, flipped: Bool) throws -> [String: Any] {
         let sx = CGFloat(bitmap.pixelsWide) / bounds.width
         let sy = CGFloat(bitmap.pixelsHigh) / bounds.height
         let x0 = max(0, Int((sample.minX - bounds.minX) * sx))
@@ -421,7 +421,7 @@ extension UIVerification {
             throw Failure(message: "Native filter-only PNG unavailable")
         }
         try data.write(to: url, options: .withoutOverwriting)
-        var result = try iconsSearchTextPixels(bitmap, sample: text.insetBy(dx: 2, dy: 1),
+        var result = try searchTextPixels(bitmap, sample: text.insetBy(dx: 2, dy: 1),
                                               bounds: field.bounds, flipped: field.isFlipped)
         result["fieldBounds"] = NSStringFromRect(field.bounds)
         result["nativeTextRect"] = NSStringFromRect(text)

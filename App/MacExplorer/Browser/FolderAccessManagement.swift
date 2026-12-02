@@ -169,29 +169,61 @@ struct TraversePermissionChecklist: View {
     let access: FolderAccessController
     var showConnections: (() -> Void)? = nil
     var motion = BrowserMotionPreferences()
+    var includesFullDiskAccess = true
     @State private var settingsNotice = ""
     @StateObject private var network = LocalNetworkPermissionRequest()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if includesFullDiskAccess { TraverseFullDiskAccessOption(access: access, motion: motion) }
+            TraversePermissionRow(title: "Local network", icon: "network", status: "For nearby SMB and SFTP servers",
+                purpose: "Ask macOS for access before connecting. A system alert appears only when needed; requesting does not connect to a server or search nearby devices.",
+                action: network.requesting ? "Requesting…" : "Request Local Network Access…", perform: { network.request() })
+                .disabled(network.requesting)
+            if !network.notice.isEmpty { Text(network.notice).interfaceFont(.caption).foregroundStyle(.secondary) }
+            HStack {
+                if let showConnections { Button("Connect to Server…", action: showConnections) }
+                Button("Open Privacy & Security…") {
+                    if !access.openPrivacySettings() { settingsNotice = "Open System Settings → Privacy & Security → Local Network." }
+                }
+            }
+            if !settingsNotice.isEmpty { Text(settingsNotice).interfaceFont(.caption).foregroundStyle(.secondary) }
+            Text("Password saving is optional. macOS asks for Keychain access when a saved password needs it. Filename search and your saved names don’t need a separate permission.")
+                .interfaceFont(.caption).foregroundStyle(.secondary)
+            Text("Choose only the access you need. You can return to these options in Settings.")
+                .interfaceFont(.caption).foregroundStyle(.secondary)
+        }.accessibilityIdentifier("traverse-permission-checklist").onDisappear { network.cancel() }
+    }
+}
+
+struct TraverseFullDiskAccessOption: View {
+    let access: FolderAccessController
+    var motion = BrowserMotionPreferences()
+    var showsDragShortcut = true
+    @State private var settingsNotice = ""
+
     private var fullDiskPurpose: String {
         if TraverseAccessPolicy.requiresFolderSelection {
             return "For fuller analysis of protected folders. Enable access in System Settings, then choose the locations you want to use in Traverse."
         }
-        return "Optional for protected folders and attached drives. Enable access in System Settings and use your folders directly in Traverse. macOS still checks the permissions on individual files."
+        return "Allow protected folders and drives in System Settings. You can start browsing with your current access."
     }
     private var fullDiskNextStep: String {
+        if !showsDragShortcut { return "Select Traverse, or add it with +. Reopen Traverse if macOS asks." }
         if #available(macOS 27.3, *) {
-            return "Select Traverse in Full Disk Access, then choose the access you need. Reopen Traverse if macOS asks."
+            return "Select Traverse in Full Disk Access, or add it with +. Choose the access you need and reopen Traverse if macOS asks."
         }
         return "Enable Traverse if it’s listed. Otherwise, use + to add it or drag the app into the list. Reopen Traverse if macOS asks."
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            row("Full Disk Access", icon: "lock.shield", status: "Optional · managed in System Settings",
+            TraversePermissionRow(title: "Full Disk Access", icon: "lock.shield", status: "Optional · managed in System Settings",
                 purpose: fullDiskPurpose,
-                action: "Open Full Disk Access…") {
+                action: "Open Full Disk Access…", actionID: "open-full-disk-access") {
                     let opened = access.openFullDiskAccessSettings()
                     settingsNotice = (opened ? "" : "Open System Settings → Privacy & Security → Full Disk Access. ") + fullDiskNextStep
                 }
-            if #unavailable(macOS 27.3) {
+            if showsDragShortcut, #unavailable(macOS 27.3) {
                 HStack(alignment: .center, spacing: 12) {
                     TraverseApplicationAccessDrag(motion: motion) {
                         if !access.openFullDiskAccessSettings() {
@@ -208,33 +240,29 @@ struct TraversePermissionChecklist: View {
                 }
             }
             if !settingsNotice.isEmpty { Text(settingsNotice).interfaceFont(.caption).foregroundStyle(.secondary) }
-            row("Local network", icon: "network", status: "For nearby SMB and SFTP servers",
-                purpose: "Ask macOS for access before connecting. A system alert appears only when needed; requesting does not connect to a server or search nearby devices.",
-                action: network.requesting ? "Requesting…" : "Request Local Network Access…", perform: { network.request() })
-                .disabled(network.requesting)
-            if !network.notice.isEmpty { Text(network.notice).interfaceFont(.caption).foregroundStyle(.secondary) }
-            HStack {
-                if let showConnections { Button("Connect to Server…", action: showConnections) }
-                Button("Open Privacy & Security…") {
-                    if !access.openPrivacySettings() { settingsNotice = "Open System Settings → Privacy & Security → Local Network." }
-                }
-            }
-            Text("Password saving is optional. macOS asks for Keychain access when a saved password needs it. Filename search and your saved names don’t need a separate permission.")
-                .interfaceFont(.caption).foregroundStyle(.secondary)
-            Text("Choose only the access you need. You can return to these options in Settings.")
-                .interfaceFont(.caption).foregroundStyle(.secondary)
-        }.accessibilityIdentifier("traverse-permission-checklist").onDisappear { network.cancel() }
+        }.accessibilityIdentifier("traverse-full-disk-access")
     }
-    private func row(_ title: String, icon: String, status: String, purpose: String,
-                     action: String? = nil, perform: @escaping () -> Void = {}) -> some View {
+}
+
+private struct TraversePermissionRow: View {
+    let title: String
+    let icon: String
+    let status: String
+    let purpose: String
+    let action: String
+    var actionID: String? = nil
+    let perform: () -> Void
+
+    var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon).interfaceFont(.title3).foregroundStyle(Color(red: 0.55, green: 0.59, blue: 0.76))
+            Image(systemName: icon).interfaceFont(.title3).foregroundStyle(.tint)
                 .frame(width: 25).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 Text(title).interfaceFont(.headline)
                 Text(status).interfaceFont(.caption).foregroundStyle(.secondary)
                 Text(purpose).interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if let action { Button(action, action: perform) }
+                if let actionID { Button(action, action: perform).accessibilityIdentifier(actionID) }
+                else { Button(action, action: perform) }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.padding(12).background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
             .accessibilityElement(children: .contain)
@@ -251,7 +279,7 @@ private struct TraverseApplicationAccessDrag: View {
     var body: some View {
         Image(nsImage: NSImage(named: NSImage.applicationIconName) ?? NSImage())
             .resizable().scaledToFit().frame(width: 48, height: 48)
-            .padding(9).background(Color.accentColor.opacity(hovered ? 0.12 : 0.055), in: RoundedRectangle(cornerRadius: 12))
+            .padding(9).background(InterfaceAccent.color.opacity(hovered ? 0.12 : 0.055), in: RoundedRectangle(cornerRadius: 12))
             .onHover { hovered = $0 }
             .animation(reduceMotion || !motion.allows(.pages) ? nil
                 : .easeOut(duration: motion.mode == .reduced ? 0.08 : 0.12), value: hovered)

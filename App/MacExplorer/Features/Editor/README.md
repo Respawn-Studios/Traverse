@@ -12,6 +12,8 @@ covers the menu commands and settings. This page shows where to make a change.
 | Menus, shortcuts or window behavior | `NativeTextEditorWindow.swift` and `EditorTabPresentation.swift` |
 | Syntax, outline or scope navigation | `EditorSyntax.swift`, `EditorDocumentOutline.swift` and `EditorOutlineScopes.swift` |
 | Find, line commands or indentation | `EditorFindController.swift`, `EditorLineCommandController.swift` and `EditorIndentation.swift` |
+| Rendered document previews | `EditorDocumentPreview.swift` and `EditorDocumentPreviewPane.swift` |
+| JSON, JSON Lines, TOML and property-list structure | `EditorDocumentPreview.swift` and `EditorStructureOutline.swift` |
 | Project files, symbols or search | `EditorFileSidebar.swift`, `EditorProjectFileSearch.swift` and `EditorProjectTextSearch.swift` |
 | Diffs and reviewing unsaved text | `EditorComparisonWindow.swift` and `EditorTextComparison.swift` |
 | Opening, saving or closing a document | `LocalTextDocumentController.swift`, `ArchiveTextDocumentController.swift` or `RemoteTextDocumentController.swift` |
@@ -24,6 +26,8 @@ covers the menu commands and settings. This page shows where to make a change.
 - Prepare syntax, outlines, searches and proposed edits off the main actor.
   Use the captured text generation and selection before applying an edit.
   Ranges passed to AppKit are UTF-16 offsets in the exact captured document.
+- The source and document preview share the selected editor appearance. A
+  preview uses the captured draft, with no external resources or active links.
 - File and project search have separate scopes. Project path lookup uses
   metadata. A text query reads supported files only after the user requests
   it, and a result must verify the file or draft before navigation.
@@ -49,6 +53,7 @@ for the shared development app and its generated fixtures.
 | --- | --- |
 | AppKit editing, command routing and Undo | `python3 -B tools/dev.py native-check editor-lines` |
 | Preferences, project navigation and native layout | `python3 -B tools/dev.py native-check editor-preferences` |
+| Document structure and filter layout | `python3 -B tools/dev.py verify-ui --check-preview --offscreen --count 160` |
 | Local Open, Save and closing | `python3 -B tools/dev.py native-check local-editor` |
 | Split and unified comparisons | `python3 -B tools/dev.py check section editor-comparison` |
 | Editing ZIP or TAR members | `python3 -B tools/dev.py native-check zip-editor-native` or `tar-editor` |

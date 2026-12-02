@@ -1,3 +1,4 @@
+import ExplorerCore
 import Foundation
 
 /// Checks the captured buffer without editing it. A schema is an explicitly
@@ -6,11 +7,35 @@ public enum LocalJSONCheck {
     public static let maximumBytes = 1 << 20
     public static let maximumSchemaBytes = 256 << 10
 
-    public enum Delimiter: String, Equatable, Sendable { case colon = ":", comma = "," }
+    public enum Delimiter: String, Equatable, Sendable {
+        case colon = ":", comma = ",", closingBrace = "}", closingBracket = "]"
+    }
 
     public struct DelimiterInsertion: Equatable, Sendable {
         public let offset: Int
         public let delimiter: Delimiter
+    }
+
+    public struct PunctuationRepair: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable {
+            case insert(Delimiter), removeTrailingComma
+        }
+
+        public let offset: Int
+        public let kind: Kind
+    }
+
+    public struct SourceLocation: Equatable, Sendable {
+        /// Zero-based UTF-16 offset and one-based line and column.
+        public let offset: Int
+        public let line: Int
+        public let column: Int
+
+        public init(offset: Int, line: Int, column: Int) {
+            self.offset = offset
+            self.line = line
+            self.column = column
+        }
     }
 
     public struct Issue: Equatable, Sendable {
@@ -18,7 +43,17 @@ public enum LocalJSONCheck {
         public let line: Int
         public let column: Int
         public let message: String
-        public let missingDelimiter: Delimiter?
+        public let repairKind: PunctuationRepair.Kind?
+        public let firstProperty: SourceLocation?
+
+        public var punctuationRepair: PunctuationRepair? {
+            repairKind.map { .init(offset: offset, kind: $0) }
+        }
+
+        public var missingDelimiter: Delimiter? {
+            if case .insert(let delimiter) = repairKind { return delimiter }
+            return nil
+        }
     }
 
     public enum Result: Equatable, Sendable {
@@ -29,6 +64,75 @@ public enum LocalJSONCheck {
     public enum SchemaRead: Sendable {
         case loaded(String)
         case unavailable(String)
+    }
+
+    public enum ReferencedSchemaRead: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        case loaded(text: String, fileName: String)
+        case unavailable(String)
+        public var description: String { "<referenced local JSON schema result>" }
+        public var debugDescription: String { description }
+    }
+
+    public struct PreparedSchema: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        let bytes: [UInt8]
+        let root: JSONCheckValue
+        fileprivate let references: [Int: JSONCheckValue]
+        fileprivate let remainingSteps: Int
+        public var description: String { "<prepared local JSON schema>" }
+        public var debugDescription: String { description }
+    }
+
+    public enum SchemaPreparation: Sendable {
+        case prepared(PreparedSchema)
+        case unavailable(String)
+    }
+
+    public enum SchemaReferenceLocation: Equatable, Sendable {
+        case found(Int)
+        case noReference
+        case unavailable(String)
+    }
+
+    /// Resolves the selected keyword within the supported local schema.
+    /// The captured document is the only input, even for external references.
+    public static func locateSchemaReference(at selection: NSRange, in text: String,
+                                             allowsComments: Bool) throws -> SchemaReferenceLocation {
+        guard text.utf8.count <= maximumSchemaBytes else { return .unavailable("Use a schema of 256 KiB or less.") }
+        guard let selected = LocalJSONPointer.byteRange(of: selection, in: text) else { return .noReference }
+        try Task.checkCancellation()
+        let bytes = Array(text.utf8)
+        do {
+            var reader = JSONCheckReader(bytes, allowsComments: allowsComments)
+            let root = try reader.read()
+            guard let reference = try LocalJSONPointer.containingValue(selected, in: root),
+                  reference.members.last == Data("$ref".utf8), reference.value.string != nil else { return .noReference }
+            var evaluation = JSONSchemaEvaluation(root: root)
+            try evaluation.verify()
+            guard let target = evaluation.referenceTargets[reference.value.offset] else { return .noReference }
+            try Task.checkCancellation()
+            return .found(String(decoding: bytes[..<target.offset], as: UTF8.self).utf16.count)
+        } catch is JSONCheckSyntax {
+            return .unavailable("Check JSON for incomplete syntax or repeated keys before following a reference.")
+        } catch let failure as JSONSchemaEvaluation.Unavailable {
+            return .unavailable(failure.message)
+        } catch is JSONCheckLimit {
+            return .unavailable("This schema exceeds the local reference limit.")
+        }
+    }
+
+    /// The formatter needs grammar only. Keep duplicate properties and
+    /// original number spellings, including exponents beyond schema bounds.
+    public static func checkGrammar(_ bytes: [UInt8], allowsComments: Bool) throws -> Result {
+        guard bytes.count <= maximumBytes else { return .unavailable("Check a document of 1 MiB or less.") }
+        var reader = JSONCheckReader(bytes, allowsComments: allowsComments)
+        do {
+            try reader.validateSyntax()
+            return .checked(issues: [], moreIssues: false)
+        } catch let syntax as JSONCheckSyntax {
+            return .checked(issues: [location(syntax, in: bytes)], moreIssues: false)
+        } catch is JSONCheckLimit {
+            return .unavailable("This check exceeded the size or complexity it can review.")
+        }
     }
 
     public static func check(_ text: String, allowsComments: Bool, schemaFile: URL) throws -> Result {
@@ -56,28 +160,124 @@ public enum LocalJSONCheck {
         }
     }
 
-    public static func check(_ text: String, allowsComments: Bool, schema: String? = nil) throws -> Result {
+    /// An explicit check can follow a simple root-level $schema path below the
+    /// exact directory of an open local document. Resolve only literal path
+    /// components and keep the document's original identity as the anchor.
+    fileprivate static func readReferencedSchema(in text: String, allowsComments: Bool,
+        document: LocalTextReadToken, cancellation: OperationCancellation,
+        admit: (DirectoryAnchor, String, EntrySnapshot) throws -> Void) throws -> ReferencedSchemaRead {
         guard text.utf8.count <= maximumBytes else { return .unavailable("Check a document of 1 MiB or less.") }
+        try cancellation.check()
+        let components: [Substring]
+        do {
+            var reader = JSONCheckReader(Array(text.utf8), allowsComments: allowsComments, cancelled: { cancellation.isCancelled })
+            let root = try reader.read()
+            guard let raw = root.dictionary?[Data("$schema".utf8)]?.string else {
+                return .unavailable("Add a schema path in this document’s top-level $schema field.")
+            }
+            guard (1...1024).contains(raw.count), let path = localSchemaPath(String(decoding: raw, as: UTF8.self)) else {
+                return .unavailable("Use a relative .json schema path inside this document’s folder.")
+            }
+            components = path
+        } catch is JSONCheckSyntax {
+            return .unavailable("Fix JSON syntax or repeated keys before checking the referenced schema.")
+        } catch is JSONCheckLimit {
+            return .unavailable("This document exceeds the size or complexity of a schema check.")
+        }
+
+        do {
+            return try withoutMaterialization {
+                let folder = try DirectoryAnchor(document.url.deletingLastPathComponent(), resolve: false)
+                func validateDocument() throws {
+                    let entry = try EntrySnapshot(parent: folder.fd, name: document.url.lastPathComponent)
+                    guard folder.isOnLocalVolume, document.matchesSavedIdentity(parent: folder.identity, entry: entry)
+                    else { throw TextComparisonReadFailure.changed }
+                    try folder.validate()
+                }
+                try validateDocument()
+                let file = components.reduce(folder.url) { $0.appendingPathComponent(String($1)) }
+                guard !AutomaticMetadataPolicy.excludesProjectText(file), file.path != document.url.path else {
+                    throw TextComparisonReadFailure.changed
+                }
+                let container = try folder.openDescendant(file.deletingLastPathComponent())
+                let entry = try EntrySnapshot(parent: container.fd, name: file.lastPathComponent)
+                try admit(container, file.lastPathComponent, entry)
+                let bytes = try LocalTextComparisonRead.fileBytes(at: file, within: container, maximumBytes: maximumSchemaBytes,
+                    expecting: entry, checkCancellation: cancellation.check)
+                let schema = try TextDocumentValue.original(bytes).text
+                try validateDocument()
+                try cancellation.check()
+                return .loaded(text: schema, fileName: file.lastPathComponent)
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch { return .unavailable("The referenced local schema could not be read. Refresh the document or choose a schema manually.") }
+    }
+
+    private static func localSchemaPath(_ value: String) -> [Substring]? {
+        let path = value.hasPrefix("./") ? value.dropFirst(2) : value[...]
+        guard !path.contains(where: { ":#?%\\".contains($0) }),
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !path.hasPrefix("~"), path.lowercased().hasSuffix(".json") else { return nil }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard (1...8).contains(components.count), components.allSatisfy({
+            !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.count <= 255
+        }) else { return nil }
+        return components
+    }
+
+    public static func check(_ text: String, allowsComments: Bool, schema: String? = nil,
+                             cancelled: @escaping () -> Bool = { Task.isCancelled }) throws -> Result {
+        try check(text, allowsComments: allowsComments, cancelled: cancelled,
+            preparing: schema.map { source in { try prepareSchema(source, cancelled: cancelled) } })
+    }
+
+    public static func check(_ text: String, allowsComments: Bool, preparedSchema: SchemaPreparation,
+                             cancelled: @escaping () -> Bool = { Task.isCancelled }) throws -> Result {
+        try check(text, allowsComments: allowsComments, cancelled: cancelled, preparing: { preparedSchema })
+    }
+
+    public static func prepareSchema(_ schema: String,
+                                     cancelled: @escaping () -> Bool = { Task.isCancelled }) throws -> SchemaPreparation {
+        guard schema.utf8.count <= maximumSchemaBytes else { return .unavailable("Choose a schema of 256 KiB or less.") }
+        if cancelled() { throw CancellationError() }
+        let bytes = Array(schema.utf8)
+        do {
+            var reader = JSONCheckReader(bytes, allowsComments: false, cancelled: cancelled)
+            let root = try reader.read()
+            var evaluation = JSONSchemaEvaluation(root: root, cancelled: cancelled)
+            try evaluation.verify()
+            if cancelled() { throw CancellationError() }
+            return .prepared(.init(bytes: bytes, root: root, references: evaluation.referenceTargets,
+                                   remainingSteps: evaluation.steps))
+        } catch let failure as JSONCheckSyntax {
+            let problem = location(failure, in: bytes)
+            return .unavailable("The selected schema needs attention at line \(problem.line). \(problem.message)")
+        } catch let failure as JSONSchemaEvaluation.Unavailable {
+            return .unavailable(failure.message)
+        } catch is JSONCheckLimit {
+            return .unavailable("The selected schema exceeded the size or complexity it can review.")
+        }
+    }
+
+    private static func check(_ text: String, allowsComments: Bool, cancelled: @escaping () -> Bool,
+                              preparing: (() throws -> SchemaPreparation)?) throws -> Result {
+        guard text.utf8.count <= maximumBytes else { return .unavailable("Check a document of 1 MiB or less.") }
+        if cancelled() { throw CancellationError() }
         let bytes = Array(text.utf8)
         do {
-            var reader = JSONCheckReader(bytes, allowsComments: allowsComments)
+            var reader = JSONCheckReader(bytes, allowsComments: allowsComments, cancelled: cancelled)
+            guard let preparing else {
+                try reader.validateDocument()
+                return .checked(issues: [], moreIssues: false)
+            }
             let value = try reader.read()
-            guard let schema else { return .checked(issues: [], moreIssues: false) }
-            guard schema.utf8.count <= maximumSchemaBytes else {
-                return .unavailable("Choose a schema of 256 KiB or less.")
+            let schema: PreparedSchema
+            switch try preparing() {
+            case .prepared(let prepared): schema = prepared
+            case .unavailable(let message): return .unavailable(message)
             }
-            let schemaBytes = Array(schema.utf8)
-            var schemaReader = JSONCheckReader(schemaBytes, allowsComments: false)
-            let root: JSONCheckValue
-            do {
-                root = try schemaReader.read()
-            } catch let failure as JSONCheckSyntax {
-                let problem = location(failure, in: schemaBytes)
-                return .unavailable("The selected schema needs attention at line \(problem.line). \(problem.message)")
-            }
-            var evaluation = JSONSchemaEvaluation(root: root)
-            try evaluation.verify(root)
-            try evaluation.apply(root, to: value)
+            var evaluation = JSONSchemaEvaluation(schema, cancelled: cancelled)
+            try evaluation.apply(schema.root, to: value)
             return .checked(issues: evaluation.issues.map { location($0, in: bytes) }, moreIssues: evaluation.moreIssues)
         } catch let syntax as JSONCheckSyntax {
             return .checked(issues: [location(syntax, in: bytes)], moreIssues: false)
@@ -89,21 +289,30 @@ public enum LocalJSONCheck {
     }
 
     public static func singleDelimiterRepair(in text: String, allowsComments: Bool) throws -> DelimiterInsertion? {
+        guard let repair = try singlePunctuationRepair(in: text, allowsComments: allowsComments),
+              case .insert(let delimiter) = repair.kind else { return nil }
+        return .init(offset: repair.offset, delimiter: delimiter)
+    }
+
+    public static func singlePunctuationRepair(in text: String, allowsComments: Bool) throws -> PunctuationRepair? {
         guard text.utf8.count < maximumBytes else { return nil }
         var bytes = Array(text.utf8)
         var original = JSONCheckReader(bytes, allowsComments: allowsComments)
         do {
-            _ = try original.read()
+            try original.validateDocument()
             return nil
         } catch let syntax as JSONCheckSyntax {
-            guard let insertion = syntax.insertion, let byte = insertion.delimiter.rawValue.utf8.first else { return nil }
-            let offset = String(decoding: bytes[..<insertion.offset], as: UTF8.self).utf16.count
-            bytes.insert(byte, at: insertion.offset)
+            guard let repair = syntax.repair else { return nil }
+            let offset = String(decoding: bytes[..<repair.offset], as: UTF8.self).utf16.count
+            switch repair.kind {
+            case .insert(let delimiter): bytes.insert(contentsOf: delimiter.rawValue.utf8, at: repair.offset)
+            case .removeTrailingComma: bytes.remove(at: repair.offset)
+            }
             var corrected = JSONCheckReader(bytes, allowsComments: allowsComments)
-            do { _ = try corrected.read() }
+            do { try corrected.validateDocument() }
             catch is JSONCheckSyntax { return nil }
             catch is JSONCheckLimit { return nil }
-            return .init(offset: offset, delimiter: insertion.delimiter)
+            return .init(offset: offset, kind: repair.kind)
         } catch is JSONCheckLimit {
             return nil
         }
@@ -111,43 +320,57 @@ public enum LocalJSONCheck {
 
     /// JSON Lines uses one value per physical line. A terminal LF or CRLF
     /// ends the preceding record. Interior blank lines remain visible errors.
+    public static func checkJSON5(_ text: String, cancelled: () -> Bool = { false }) throws -> Result {
+        guard text.utf8.count <= maximumBytes else { return .unavailable("Check a document of 1 MiB or less.") }
+        func requireCurrent() throws {
+            try Task.checkCancellation()
+            if cancelled() { throw CancellationError() }
+        }
+        try requireCurrent()
+        let data = Data(text.utf8)
+        do {
+            _ = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed, .fragmentsAllowed])
+        } catch {
+            try requireCurrent()
+            let message = "The macOS parser found invalid JSON5 syntax."
+            // Foundation may provide a byte index. Use only the validated
+            // number and keep parser descriptions out of diagnostics.
+            let error = error as NSError
+            guard error.domain == NSCocoaErrorDomain, let index = error.userInfo["NSJSONSerializationErrorIndex"] as? Int,
+                  (0...data.count).contains(index) else { return .unavailable(message) }
+            let bytes = [UInt8](data)
+            var offset = index
+            while offset > 0 && offset < bytes.count && bytes[offset] & 0xc0 == 0x80 { offset -= 1 }
+            let location = sourceLocation(offset, in: bytes, json5: true)
+            try requireCurrent()
+            return .checked(issues: [.init(offset: location.offset, line: location.line, column: location.column,
+                message: message, repairKind: nil, firstProperty: nil)], moreIssues: false)
+        }
+        try requireCurrent()
+        return .checked(issues: [], moreIssues: false)
+    }
+
     public static func checkJSONLines(_ text: String) throws -> Result {
         guard text.utf8.count <= maximumBytes else { return .unavailable("Check a document of 1 MiB or less.") }
-        let bytes = Array(text.utf8)
+        var records = JSONLineRecords(Array(text.utf8))
         var issues: [Issue] = []
-        var start = 0, line = 1, utf16Offset = 0
-        func checkRecord(before end: Int, terminated: Bool) throws -> Bool {
-            guard line <= 65_536 else { throw JSONCheckLimit() }
-            if line.isMultiple(of: 64) { try Task.checkCancellation() }
-            let contentEnd = terminated && end > start && bytes[end - 1] == 13 ? end - 1 : end
-            let record = Array(bytes[start..<contentEnd])
-            do {
-                if let carriageReturn = record.firstIndex(of: 13) {
-                    throw JSONCheckSyntax(offset: carriageReturn, message: "Use a line feed between JSON values.")
-                }
-                guard record.contains(where: { $0 != 9 && $0 != 32 }) else {
-                    throw JSONCheckSyntax(offset: 0, message: "Add a JSON value or remove this blank line.")
-                }
-                var reader = JSONCheckReader(record, allowsComments: false)
-                _ = try reader.read()
-            } catch let syntax as JSONCheckSyntax {
-                guard issues.count < 24 else { return false }
-                let finding = location(syntax, in: record)
-                issues.append(.init(offset: utf16Offset + finding.offset, line: line,
-                                    column: finding.column, message: finding.message, missingDelimiter: nil))
-            }
-            utf16Offset += String(decoding: bytes[start..<end], as: UTF8.self).utf16.count + (terminated ? 1 : 0)
-            start = end + (terminated ? 1 : 0)
-            line += 1
-            return true
-        }
         do {
             try Task.checkCancellation()
-            for end in bytes.indices where bytes[end] == 10 {
-                if try !checkRecord(before: end, terminated: true) { return .checked(issues: issues, moreIssues: true) }
-            }
-            if start < bytes.count, try !checkRecord(before: bytes.count, terminated: false) {
-                return .checked(issues: issues, moreIssues: true)
+            while let record = records.next() {
+                guard record.line <= 65_536 else { throw JSONCheckLimit() }
+                if record.line.isMultiple(of: 64) { try Task.checkCancellation() }
+                do {
+                    var reader = try record.reader()
+                    try reader.validateDocument()
+                } catch let syntax as JSONCheckSyntax {
+                    guard issues.count < 24 else { return .checked(issues: issues, moreIssues: true) }
+                    let finding = location(syntax, in: record.bytes)
+                    let firstProperty = finding.firstProperty.map {
+                        SourceLocation(offset: record.utf16Offset + $0.offset, line: record.line, column: $0.column)
+                    }
+                    issues.append(.init(offset: record.utf16Offset + finding.offset, line: record.line, column: finding.column,
+                                        message: finding.message, repairKind: finding.repairKind, firstProperty: firstProperty))
+                }
             }
             try Task.checkCancellation()
             return .checked(issues: issues, moreIssues: false)
@@ -156,17 +379,43 @@ public enum LocalJSONCheck {
         }
     }
 
-    private static func location(_ finding: JSONCheckSyntax, in bytes: [UInt8]) -> Issue {
+    static func location(_ finding: JSONCheckSyntax, in bytes: [UInt8]) -> Issue {
+        let position = sourceLocation(finding.repair?.offset ?? finding.offset, in: bytes)
+        let firstProperty = finding.firstPropertyOffset.map { sourceLocation($0, in: bytes) }
+        return .init(offset: position.offset, line: position.line, column: position.column,
+                     message: finding.message, repairKind: finding.repair?.kind, firstProperty: firstProperty)
+    }
+
+    private static func sourceLocation(_ position: Int, in bytes: [UInt8], json5: Bool = false) -> SourceLocation {
         var line = 1
         var start = 0
-        for index in 0..<finding.offset {
+        for index in 0..<position {
             if bytes[index] == 13 || bytes[index] == 10 && (index == 0 || bytes[index - 1] != 13) { line += 1 }
             if bytes[index] == 13 || bytes[index] == 10 { start = index + 1 }
+            if json5 && index + 2 < position && bytes[index] == 0xe2 && bytes[index + 1] == 0x80
+                && (bytes[index + 2] == 0xa8 || bytes[index + 2] == 0xa9) {
+                line += 1
+                start = index + 3
+            }
         }
-        let offset = String(decoding: bytes[..<finding.offset], as: UTF8.self).utf16.count
-        let column = String(decoding: bytes[start..<finding.offset], as: UTF8.self).utf16.count + 1
-        return Issue(offset: offset, line: line, column: column, message: finding.message,
-                     missingDelimiter: finding.insertion?.delimiter)
+        let offset = String(decoding: bytes[..<position], as: UTF8.self).utf16.count
+        let column = String(decoding: bytes[start..<position], as: UTF8.self).utf16.count + 1
+        return .init(offset: offset, line: line, column: column)
+    }
+}
+
+public extension RecoverableFileOperations {
+    func readReferencedLocalJSONSchema(in draft: String, allowsComments: Bool,
+                                       document: LocalTextReadToken) async throws -> LocalJSONCheck.ReferencedSchemaRead {
+        guard document.engine == continuationSession else { throw FileOperationFailure.invalidRequest }
+        return try await worker { cancellation in
+            try LocalJSONCheck.readReferencedSchema(in: draft, allowsComments: allowsComments, document: document,
+                cancellation: cancellation) { parent, name, entry in
+                    let protection = try HistoryProtection(self.directory, cancellation: cancellation,
+                        protecting: self.protectedLocations)
+                    try protection.requireEntry(parent: parent, name: name, snapshot: entry)
+                }
+        }
     }
 }
 
@@ -175,32 +424,54 @@ struct JSONSchemaEvaluation {
     private struct Visit: Hashable { let schema: Int; let document: Int }
 
     let root: JSONCheckValue
+    private let cancelled: () -> Bool
     private(set) var issues: [JSONCheckSyntax] = []
     private(set) var moreIssues = false
-    private var visited: Set<Int> = []
+    fileprivate private(set) var referenceTargets: [Int: JSONCheckValue] = [:]
     private var active: Set<Visit> = []
-    private var steps = 100_000
+    fileprivate private(set) var steps = 100_000
     private var issueLimit = 24
 
-    init(root: JSONCheckValue) { self.root = root }
+    init(root: JSONCheckValue, cancelled: @escaping () -> Bool = { Task.isCancelled }) {
+        self.root = root
+        self.cancelled = cancelled
+    }
+
+    init(_ schema: LocalJSONCheck.PreparedSchema, cancelled: @escaping () -> Bool = { Task.isCancelled }) {
+        self.init(root: schema.root, cancelled: cancelled)
+        referenceTargets = schema.references
+        steps = schema.remainingSteps
+    }
 
     private static let annotations: Set<String> = [
         "title", "description", "default", "examples", "readOnly", "writeOnly", "deprecated", "$comment"
     ]
     private static let types: Set<String> = ["object", "array", "string", "number", "integer", "boolean", "null"]
-    private static let namedSubschemas: Set<String> = ["$defs", "properties"]
+    private static let namedSubschemas: Set<String> = ["$defs", "properties", "dependentSchemas"]
     private static let indexedSubschemas: Set<String> = ["allOf", "anyOf", "oneOf", "prefixItems"]
-    private static let singleSubschemas: Set<String> = ["additionalProperties", "items", "not", "if", "then", "else"]
+    private static let singleSubschemas: Set<String> = [
+        "additionalProperties", "propertyNames", "items", "contains", "not", "if", "then", "else"
+    ]
 
-    private mutating func advance() throws {
-        steps -= 1
+    private mutating func advance(by work: Int = 1) throws {
+        steps -= work
         guard steps >= 0 else { throw JSONCheckLimit() }
-        if steps & 63 == 0 { try Task.checkCancellation() }
+        if (work != 1 || steps & 63 == 0), cancelled() { throw CancellationError() }
     }
 
-    mutating func verify(_ schema: JSONCheckValue, depth: Int = 0) throws {
+    mutating func verify() throws {
+        var anchors: [Data: JSONCheckValue] = [:]
+        var references: [(offset: Int, fragment: Data)] = []
+        try verify(root, depth: 0, anchors: &anchors, references: &references)
+        for (offset, fragment) in references {
+            try advance(by: max(1, (fragment.count + 63) / 64))
+            referenceTargets[offset] = try referenceTarget(fragment, anchors: anchors)
+        }
+    }
+
+    private mutating func verify(_ schema: JSONCheckValue, depth: Int, anchors: inout [Data: JSONCheckValue],
+                                 references: inout [(offset: Int, fragment: Data)]) throws {
         guard depth <= 64 else { throw JSONCheckLimit() }
-        guard visited.insert(schema.offset).inserted else { return }
         try advance()
         if case .boolean = schema.kind { return }
         guard let rules = schema.dictionary else { throw Unavailable(message: "A schema rule must be an object or a Boolean.") }
@@ -214,31 +485,55 @@ struct JSONSchemaEvaluation {
                 }
             case "$id" where schema.offset == root.offset && rule.string != nil:
                 break
+            case "$anchor":
+                guard let anchor = rule.string, isAnchorName(anchor) else { throw malformed(name) }
+                guard anchors.updateValue(schema, forKey: anchor) == nil else {
+                    throw Unavailable(message: "Two rules use the same local schema anchor.")
+                }
             case "$ref":
-                try verify(resolve(rule), depth: depth + 1)
+                guard let reference = rule.string else { throw malformed(name) }
+                references.append((rule.offset, reference))
             case _ where Self.namedSubschemas.contains(name):
                 guard let definitions = rule.dictionary else { throw malformed(name) }
                 for definition in definitions.values.sorted(by: { $0.offset < $1.offset }) {
-                    try verify(definition, depth: depth + 1)
+                    try verify(definition, depth: depth + 1, anchors: &anchors, references: &references)
                 }
             case _ where Self.indexedSubschemas.contains(name):
                 guard let subschemas = rule.elements, !subschemas.isEmpty else { throw malformed(name) }
-                for subschema in subschemas { try verify(subschema, depth: depth + 1) }
+                for subschema in subschemas {
+                    try verify(subschema, depth: depth + 1, anchors: &anchors, references: &references)
+                }
             case _ where Self.singleSubschemas.contains(name):
-                try verify(rule, depth: depth + 1)
+                try verify(rule, depth: depth + 1, anchors: &anchors, references: &references)
             case "required":
-                guard let names = names(in: rule), Set(names).count == names.count else { throw malformed(name) }
+                guard hasUniqueNames(rule) else { throw malformed(name) }
+            case "dependentRequired":
+                guard let dependencies = rule.dictionary else { throw malformed(name) }
+                try advance(by: dependencies.count)
+                for dependency in dependencies.values {
+                    try advance(by: dependency.elements?.count ?? 1)
+                    guard hasUniqueNames(dependency) else { throw malformed(name) }
+                }
             case "type":
                 guard let options = typeNames(in: rule), !options.isEmpty, Set(options).count == options.count,
                       options.allSatisfy({ Self.types.contains($0) }) else { throw malformed(name) }
             case "enum":
                 guard let values = rule.elements, !values.isEmpty else { throw malformed(name) }
+            case "uniqueItems":
+                guard case .boolean = rule.kind else { throw malformed(name) }
             case "const":
                 break
-            case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
+            case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains":
                 guard size(rule) != nil else { throw malformed(name) }
             case "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum":
                 guard rule.number != nil else { throw malformed(name) }
+            case "multipleOf":
+                guard let divisor = rule.number, !divisor.negative, divisor.digits.first != 48 else { throw malformed(name) }
+                guard divisor.positiveCoefficient != nil else {
+                    throw Unavailable(message: "The schema’s multipleOf divisor must have 18 significant digits or fewer.")
+                }
+            case "format":
+                guard rule.string != nil else { throw malformed(name) }
             default:
                 guard Self.annotations.contains(name) else {
                     throw Unavailable(message: "This check does not support the schema keyword “\(name.prefix(60))”.")
@@ -285,22 +580,49 @@ struct JSONSchemaEvaluation {
         }
         if let dictionary = value.dictionary {
             checkSize(dictionary.count, measure: "Properties", rules: rules, value: value)
-            if let required = rules[data("required")].flatMap(names(in:)) {
-                for name in required where dictionary[name] == nil {
+            if rules[data("required")] != nil || rules[data("dependentRequired")] != nil {
+                let required = try missingRequiredProperties(in: rules, present: Set(dictionary.keys))
+                for name in required {
                     add("Add the required property “\(String(decoding: name, as: UTF8.self).prefix(60))”.", at: value)
+                    if moreIssues { return }
                 }
             }
             let properties = rules[data("properties")]?.dictionary ?? [:]
             let additional = rules[data("additionalProperties")]
-            if !properties.isEmpty || additional != nil {
+            let propertyNames = rules[data("propertyNames")]
+            if !properties.isEmpty || additional != nil || propertyNames != nil {
                 for (key, child) in dictionary.sorted(by: { $0.value.offset < $1.value.offset }) {
+                    if let propertyNames {
+                        let name = JSONCheckValue(offset: child.leadingOffset, kind: .string(key))
+                        try apply(propertyNames, to: name, depth: depth + 1)
+                    }
                     if let rule = properties[key] ?? additional { try apply(rule, to: child, depth: depth + 1) }
-                    if moreIssues { break }
+                    if moreIssues { return }
+                }
+            }
+            if let dependent = rules[data("dependentSchemas")]?.dictionary {
+                try advance(by: dictionary.count)
+                let applicable = Self.triggeredSchemas(in: dependent, present: dictionary.keys)
+                for rule in applicable {
+                    try apply(rule, to: value, depth: depth + 1)
+                    if moreIssues { return }
                 }
             }
         }
         if let elements = value.elements {
             checkSize(elements.count, measure: "Items", rules: rules, value: value)
+            if case .boolean(true) = rules[data("uniqueItems")]?.kind {
+                var seen = Set<JSONCheckValue>()
+                for item in elements {
+                    // Hashing compares full values. Charge nested spellings before
+                    // each lookup so repeated rule applications share the work cap.
+                    try advance(by: max(1, (item.range.count + 63) / 64))
+                    if !seen.insert(item).inserted {
+                        add("This item repeats an earlier value.", at: item)
+                        if moreIssues { return }
+                    }
+                }
+            }
             let prefix = rules[data("prefixItems")]?.elements ?? []
             for (child, rule) in zip(elements, prefix) {
                 try apply(rule, to: child, depth: depth + 1)
@@ -309,14 +631,54 @@ struct JSONSchemaEvaluation {
             if let item = rules[data("items")] {
                 for child in elements.dropFirst(prefix.count) {
                     try apply(item, to: child, depth: depth + 1)
-                    if moreIssues { break }
+                    if moreIssues { return }
                 }
+            }
+            if let rule = rules[data("contains")] {
+                try checkContains(rule, elements: elements, rules: rules, array: value, depth: depth + 1)
             }
         }
         if let string = value.string {
             checkSize(String(decoding: string, as: UTF8.self).unicodeScalars.count, measure: "Length", rules: rules, value: value)
         }
-        if let number = value.number { checkNumber(number, rules: rules, value: value) }
+        if let number = value.number { try checkNumber(number, rules: rules, value: value) }
+    }
+
+    static func triggeredSchemas(in dependencies: [Data: JSONCheckValue], present: some Collection<Data>) -> [JSONCheckValue] {
+        present.compactMap { dependencies[$0] }.sorted { $0.offset < $1.offset }
+    }
+
+    mutating func missingRequiredProperties(in rules: [Data: JSONCheckValue], present: Set<Data>) throws -> [Data] {
+        var required = rules[data("required")].flatMap(names(in:)) ?? []
+        try advance(by: required.count)
+        if let dependent = rules[data("dependentRequired")]?.dictionary, !dependent.isEmpty {
+            try advance(by: present.count)
+            let active = Self.triggeredSchemas(in: dependent, present: present)
+            for group in active {
+                let names = names(in: group) ?? []
+                try advance(by: names.count)
+                required.append(contentsOf: names)
+            }
+        }
+        var seen = Set<Data>()
+        return required.filter { !present.contains($0) && seen.insert($0).inserted }
+    }
+
+    private mutating func checkContains(_ rule: JSONCheckValue, elements: [JSONCheckValue], rules: [Data: JSONCheckValue],
+                                        array: JSONCheckValue, depth: Int) throws {
+        let minimum = rules[data("minContains")].flatMap(size) ?? 1
+        let maximum = rules[data("maxContains")].flatMap(size)
+        if minimum == 0, maximum == nil { return }
+        var count = 0
+        for element in elements where try satisfies(rule, value: element, depth: depth) {
+            count += 1
+            if let maximum, count > maximum {
+                add("Expected at most \(maximum) items to match the schema’s contains rule.", at: array)
+                return
+            }
+            if maximum == nil, count >= minimum { return }
+        }
+        if count < minimum { add("Expected at least \(minimum) items to match the schema’s contains rule.", at: array) }
     }
 
     private mutating func applyComposition(_ rules: [Data: JSONCheckValue], to value: JSONCheckValue, depth: Int) throws {
@@ -392,7 +754,15 @@ struct JSONSchemaEvaluation {
         }
     }
 
-    private mutating func checkNumber(_ number: JSONCheckNumber, rules: [Data: JSONCheckValue], value: JSONCheckValue) {
+    private mutating func checkNumber(_ number: JSONCheckNumber, rules: [Data: JSONCheckValue], value: JSONCheckValue) throws {
+        if let divisor = rules[data("multipleOf")]?.number {
+            guard let coefficient = divisor.positiveCoefficient else { throw malformed("multipleOf") }
+            try advance(by: max(1, (number.digits.count + 63) / 64))
+            let cancelled = self.cancelled
+            if try !number.isMultiple(of: coefficient, divisorExponent: divisor.exponent, check: {
+                if cancelled() { throw CancellationError() }
+            }) { add("This number must be a multiple of the value in the schema.", at: value) }
+        }
         if let minimum = rules[data("minimum")]?.number, number < minimum {
             add("This number is below the schema’s minimum.", at: value)
         }
@@ -423,6 +793,11 @@ struct JSONSchemaEvaluation {
         return names.count == elements.count ? names : nil
     }
 
+    private func hasUniqueNames(_ value: JSONCheckValue) -> Bool {
+        guard let names = names(in: value) else { return false }
+        return Set(names).count == names.count
+    }
+
     private func typeNames(in value: JSONCheckValue) -> [String]? {
         if let name = value.string { return [String(decoding: name, as: UTF8.self)] }
         return names(in: value)?.map { String(decoding: $0, as: UTF8.self) }
@@ -449,28 +824,43 @@ struct JSONSchemaEvaluation {
     }
 
     func resolve(_ reference: JSONCheckValue) throws -> JSONCheckValue {
-        guard let raw = reference.string else { throw malformed("$ref") }
-        let string = String(decoding: raw, as: UTF8.self)
-        guard let pointer = string.removingPercentEncoding, pointer == "#" || pointer.hasPrefix("#/"),
-              string.hasPrefix("#") else {
+        guard let target = referenceTargets[reference.offset] else { throw malformed("$ref") }
+        return target
+    }
+
+    private func isAnchorName(_ bytes: Data) -> Bool {
+        func isStart(_ byte: UInt8) -> Bool { (65...90).contains(byte) || (97...122).contains(byte) || byte == 95 }
+        guard let first = bytes.first, isStart(first) else { return false }
+        return bytes.dropFirst().allSatisfy { isStart($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }
+    }
+
+    private func referenceTarget(_ raw: Data, anchors: [Data: JSONCheckValue]) throws -> JSONCheckValue {
+        guard let path = LocalJSONPointer.decodeURIFragment(String(decoding: raw, as: UTF8.self)) else {
             throw Unavailable(message: "This check can only follow references inside the selected schema.")
         }
-        if pointer == "#" { return root }
+        if !path.isEmpty, path.utf8.first != 47 {
+            guard let found = anchors[data(path)] else {
+                throw Unavailable(message: "A local reference did not identify a schema anchor.")
+            }
+            return found
+        }
+        guard let pointer = LocalJSONPointer(path) else {
+            throw Unavailable(message: "A schema reference has an invalid JSON pointer.")
+        }
         var found = root
-        var segments = pointer.dropFirst(2).split(separator: "/", omittingEmptySubsequences: false).makeIterator()
+        var segments = pointer.members.makeIterator()
         let missing = Unavailable(message: "A local reference did not identify a schema rule.")
         while let next = segments.next() {
-            let name = String(next)
-            guard let child = found.dictionary?[data(name)] else { throw missing }
+            let name = String(decoding: next, as: UTF8.self)
+            guard let child = found.dictionary?[next] else { throw missing }
             switch name {
             case _ where Self.singleSubschemas.contains(name):
                 found = child
             case _ where Self.namedSubschemas.contains(name):
-                guard let member = segments.next(),
-                      let property = child.dictionary?[data(try decodePointerName(member))] else { throw missing }
+                guard let member = segments.next(), let property = child.dictionary?[member] else { throw missing }
                 found = property
             case _ where Self.indexedSubschemas.contains(name):
-                guard let member = segments.next(), let index = Int(member), member == String(index),
+                guard let member = segments.next(), let index = LocalJSONPointer.arrayIndex(member),
                       let children = child.elements, children.indices.contains(index) else { throw missing }
                 found = children[index]
             default:
@@ -478,17 +868,5 @@ struct JSONSchemaEvaluation {
             }
         }
         return found
-    }
-
-    private func decodePointerName(_ name: Substring) throws -> String {
-        var check = name
-        while let escaped = check.firstIndex(of: "~") {
-            check = check[check.index(after: escaped)...]
-            guard check.first == "0" || check.first == "1" else {
-                throw Unavailable(message: "A schema reference has an invalid JSON pointer.")
-            }
-            check = check.dropFirst()
-        }
-        return name.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
     }
 }

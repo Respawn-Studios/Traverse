@@ -8,7 +8,6 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
     static let compactThreshold: CGFloat = 600
     let view = NSView(frame: NSRect(x: 0, y: 0, width: 230, height: 28))
     let button = NSButton()
-    let scopeButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private(set) var isCompact = false
     var focusTarget: NSView { isCompact ? button : field }
     var isPresented: Bool { popover?.isShown == true }
@@ -76,11 +75,6 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
             button.heightAnchor.constraint(equalToConstant: 28)
         ])
         button.isHidden = true
-        scopeButton.isBordered = false
-        scopeButton.setAccessibilityLabel("Filter and search scope")
-        scopeButton.toolTip = "Choose Filter (loaded items), Search Folder (including subfolders), or Search This Mac (Spotlight)."
-        scopeButton.widthAnchor.constraint(equalToConstant: 30).isActive = true
-        scopeButton.heightAnchor.constraint(equalToConstant: 28).isActive = true
         rebuildScopeMenu()
         browser.metadataSearch.onSearchMenuChanged = { [weak self] in self?.rebuildScopeMenu() }
         placeField(in: view, inset: 0)
@@ -135,7 +129,8 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
         fieldConstraints = [
             field.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: inset),
             field.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -inset),
-            field.centerYAnchor.constraint(equalTo: parent.centerYAnchor)
+            field.centerYAnchor.constraint(equalTo: parent.centerYAnchor),
+            field.heightAnchor.constraint(equalToConstant: 26)
         ]
         NSLayoutConstraint.activate(fieldConstraints)
     }
@@ -167,9 +162,6 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
             return
         }
         let menu = NSMenu(); menu.autoenablesItems = false
-        let header = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        header.image = NSImage(systemSymbolName: displaysSearch ? "magnifyingglass" : "line.3.horizontal.decrease", accessibilityDescription: "Filter and search scope")
-        menu.addItem(header)
         for (index, title) in ["Filter this folder · loaded items only", "Search Folder · include subfolders", "Search This Mac · indexed filenames"].enumerated() {
             let item = NSMenuItem(title: title, action: #selector(scopeChosen(_:)), keyEquivalent: "")
             item.tag = index; item.target = self
@@ -178,29 +170,39 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
             item.state = (displaysSearch ? browser.metadataSearch.scopePopup.indexOfSelectedItem + 1 : 0) == index ? .on : .off
             menu.addItem(item)
         }
-        scopeButton.menu = menu
-        let inline = menu.copy() as! NSMenu
-        inline.removeItem(at: 0) // NSPopUpButton's image header is not a command
-        inline.addItem(.separator())
-        browser.metadataSearch.appendSearchOptions(to: inline)
-        browser.filterField.searchMenuTemplate = inline
-        browser.metadataSearch.queryField.searchMenuTemplate = inline
-        button.menu = inline
+        if let folder = browser.location.directoryURL, !browser.metadataSearch.isShowingResults,
+           browser.fileAvailabilityFilter != .all || browser.displayedOnlineOnlyCount > 0
+            || browser.currentSyncedDrive != nil || KnownCloudLocation.contains(folder) {
+            menu.addItem(.separator())
+            let choices: [(BrowserTab.AvailabilityFilter, String, String)] = [
+                (.onlineOnly, "Online-Only Items", "Show items macOS reports as online only in this folder’s current listing."),
+                (.hideOnlineFiles, "Hide Online-Only Files", "Keep folders visible and hide only files macOS reports as online only."),
+            ]
+            for (choice, title, help) in choices {
+                let item = NSMenuItem(title: title, action: #selector(toggleAvailabilityFilter(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = choice.rawValue
+                item.representedObject = browser.sessionID
+                item.state = browser.fileAvailabilityFilter == choice ? .on : .off
+                item.toolTip = help
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(.separator())
+        browser.metadataSearch.appendSearchOptions(to: menu)
+        browser.filterField.searchMenuTemplate = menu
+        browser.metadataSearch.queryField.searchMenuTemplate = menu
+        button.menu = menu
     }
     private func rebuildArchiveScopeMenu(_ scope: ArchiveSearchScope) {
         let menu = NSMenu(); menu.autoenablesItems = false
-        let header = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        header.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Archive name search scope")
-        menu.addItem(header)
         for (index, title) in ["This folder in the archive", "Entire archive · recorded names"].enumerated() {
             let item = NSMenuItem(title: title, action: #selector(archiveScopeChosen(_:)), keyEquivalent: "")
             item.target = self; item.tag = index
             item.state = (scope == .archive ? 1 : 0) == index ? .on : .off
             menu.addItem(item)
         }
-        scopeButton.menu = menu
-        let inline = menu.copy() as! NSMenu; inline.removeItem(at: 0)
-        browser?.filterField.searchMenuTemplate = inline; button.menu = inline
+        browser?.filterField.searchMenuTemplate = menu; button.menu = menu
         presentedArchiveScope = scope
     }
     @objc private func archiveScopeChosen(_ sender: NSMenuItem) {
@@ -208,6 +210,25 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
         browser.currentArchive?.setScope(sender.tag == 1 ? .archive : .folder)
     }
     @objc private func scopeChosen(_ sender: NSMenuItem) { selectScope(sender.tag) }
+
+    @objc private func toggleAvailabilityFilter(_ sender: NSMenuItem) {
+        guard let browser, let context = liveContext(), sender.representedObject as? UUID == context.visit,
+              browser.location.directoryURL != nil, let choice = BrowserTab.AvailabilityFilter(rawValue: sender.tag), choice != .all,
+              !browser.metadataSearch.isShowingResults, view.window?.attachedSheet == nil,
+              (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+        browser.saveViewState()
+        let selected: BrowserTab.AvailabilityFilter = browser.fileAvailabilityFilter == choice ? .all : choice
+        if selected != .all && displaysSearch {
+            let text = field.stringValue
+            showFilterField()
+            if !text.isEmpty { browser.tabs[browser.activeIndex].filter = text }
+            field.stringValue = browser.tabs[browser.activeIndex].filter
+        }
+        browser.tabs[browser.activeIndex].availabilityFilter = selected
+        synchronize()
+        browser.requestOrdering()
+    }
+
     func selectScope(_ index: Int) {
         guard let browser, !browser.isRemoteLocation, !browser.isArchiveLocation, (0...2).contains(index), index == 2 || (index == 1 ? browser.metadataSearch.canSearchFolder : !browser.showsComputerVolumes) else { return }
         let text = field.stringValue
@@ -239,7 +260,6 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
             presentedArchive = true
             replaceField(with: browser.filterField)
             field.isEnabled = !browser.isBrowserSuspended; button.isEnabled = field.isEnabled
-            scopeButton.isEnabled = field.isEnabled
             let scope = browser.currentArchive?.state.scope ?? browser.tabs[browser.activeIndex].archiveState?.scope ?? .folder
             if presentedArchiveScope != scope { rebuildArchiveScopeMenu(scope) }
             field.placeholderString = "Find archive names"
@@ -252,16 +272,22 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
         if presentedArchive { presentedArchive = false; presentedArchiveScope = nil; rebuildScopeMenu() }
         if browser.isRemoteLocation {
             replaceField(with: browser.filterField)
-            field.isEnabled = browser.hasLiveRemoteNavigation; button.isEnabled = field.isEnabled; scopeButton.isEnabled = false
-            field.placeholderString = "Find in this folder"
-            field.setAccessibilityLabel("Find names in this remote folder")
-            field.toolTip = "Find file and folder names here. Case is ignored; accents and punctuation match exactly. Searches this folder only, without reading file contents."
+            field.searchMenuTemplate = nil; button.menu = nil
+            let drive = browser.isGoogleDriveLocation
+            let cloud = browser.location.isLiveCloudStorageRoute
+            field.isEnabled = browser.canFilterRemoteLoadedNames
+            button.isEnabled = field.isEnabled
+            field.placeholderString = drive ? "Filter this Drive page" : cloud ? "Filter loaded names" : "Find in this folder"
+            let label = drive ? "Filter names on this Google Drive page" : cloud ? "Filter loaded names in this view" : "Find names in this remote folder"
+            field.setAccessibilityLabel(label)
+            field.toolTip = drive ? "Filter the names shown on this page without requesting more files."
+                : cloud ? "Match file and folder names in the current listing."
+                : "Find file and folder names here. Case is ignored; accents and punctuation match exactly. Searches this folder only, without reading file contents."
             if field.currentEditor() == nil { field.stringValue = browser.remoteLoadedQuery }
-            synchronizeNameFindButton(label: "Find names in this remote folder", query: browser.remoteLoadedQuery)
+            synchronizeNameFindButton(label: label, query: browser.remoteLoadedQuery)
             return
         }
         if !displaysSearch { field.setAccessibilityLabel("Filter filenames in this folder") }
-        scopeButton.isEnabled = true
         if appliesDefaultOnSynchronization && !browser.isBrowserSuspended {
             appliesDefaultOnSynchronization = false
             let scope: Int
@@ -269,7 +295,7 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
             // Restored tabs, Back/Forward and reopened visits retain their row
             // filter. Reveal it instead of hiding it behind an empty default
             // search editor while it continues to narrow the displayed rows.
-            else if !browser.tabs[browser.activeIndex].filter.isEmpty { scope = 0 }
+            else if !browser.tabs[browser.activeIndex].filter.isEmpty || browser.fileAvailabilityFilter != .all { scope = 0 }
             else if !browser.metadataSearch.canSearchFolder { scope = 2 }
             else { scope = browser.settings.defaultSearchScope.index }
             if scope == 0 { replaceField(with: browser.filterField) }
@@ -282,9 +308,16 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
         field.isEnabled = enabled
         if displaysSearch { browser.filterField.isEnabled = false }
         button.isEnabled = enabled
-        let active = enabled && !field.stringValue.isEmpty
+        let availability = enabled && !displaysSearch ? browser.fileAvailabilityFilter : .all
+        let availabilityDescription = switch availability {
+        case .all: ""
+        case .onlineOnly: "Online-only items"
+        case .hideOnlineFiles: "Online-only files hidden"
+        }
+        let active = enabled && (!field.stringValue.isEmpty || availability != .all)
         button.image = displaysSearch ? NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search filenames") : (active ? activeImage : idleImage)
-        button.setAccessibilityValue(enabled ? (active ? field.stringValue : "No folder filter") : "Unavailable")
+        let filters = [field.stringValue, availabilityDescription].filter { !$0.isEmpty }.joined(separator: " · ")
+        button.setAccessibilityValue(enabled ? (active ? filters : "No folder filter") : "Unavailable")
         let help: String
         if displaysSearch {
             let scope = browser.metadataSearch.scopePopup.indexOfSelectedItem == 1 ? "This Mac · Spotlight index" : "this folder and subfolders"
@@ -295,14 +328,13 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
         else if browser.metadataSearch.isShowingResults { help = "Folder filtering is unavailable in search results. Use the search controls." }
         else if browser.showsComputerVolumes { help = "Open a folder to filter its filenames." }
         else {
-            help = active ? "Folder filter is active: " + field.stringValue + ". Open to edit or clear (⌘F)." : "Filter loaded filenames only (⌘F). Choose a search scope for subfolders or This Mac."
+            help = active ? "Folder filter is active: " + filters + ". Open the filter menu to change it (⌘F)." : "Filter loaded filenames only (⌘F). Choose a search scope for subfolders or This Mac."
             field.placeholderString = "Filter loaded filenames"
             button.setAccessibilityLabel("Filter this folder")
         }
         button.toolTip = help
         button.setAccessibilityHelp(help)
         field.toolTip = help
-        scopeButton.isEnabled = !browser.isBrowserSuspended
         rebuildScopeMenu()
         if !enabled { dismiss() }
     }

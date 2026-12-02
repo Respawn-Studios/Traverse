@@ -81,11 +81,12 @@ enum ArchivePaneDestinationActivation {
     private let ownsWholeTARSelection: Bool
     var selectedExtraction:Bool { selectedCount != nil }
     let isFileExtraction: Bool
+    private let isFolderExtraction: Bool
     let presentation: Presentation
     var title: String {
         if presentation == .paste { return "Paste from \(isTARExtraction ? "TAR" : "ZIP")" }
         if isFileExtraction { return "Extract File" }
-        if zipRoot != nil || tarMembers?.singleFolderName != nil { return "Extract Folder" }
+        if isFolderExtraction { return "Extract Folder" }
         return selectedExtraction ? "Extract Selected to New Folder" : "Extract to New Folder"
     }
     var actionTitle: String { presentation == .paste ? "Paste" : "Extract" }
@@ -94,7 +95,7 @@ enum ArchivePaneDestinationActivation {
         if isFileExtraction {
             return "Places this file directly in the chosen folder and keeps the archive unchanged. Existing items are never replaced."
         }
-        if zipRoot != nil || tarMembers?.singleFolderName != nil {
+        if isFolderExtraction {
             return "Copies this folder and its contents directly into the chosen folder. The archive and existing items stay unchanged."
         }
         if isTARExtraction {
@@ -114,7 +115,8 @@ enum ArchivePaneDestinationActivation {
     private var debouncesPreview = true
     private var automaticNameRequested = false, installingAutomaticName = false
     private let initiatingTab: UUID, initiatingVisit: UUID
-    private let initiatingDirectory: URL?
+    private let initiatingLocation: BrowserLocation
+    private let initiatingCloudRoots: [URL]
     private var ownedTARReader: TARArchiveReader?
     private var ownedTARSession: TARArchiveSession?
     private var sourcePreparationWork: Task<TARArchiveSession, Error>?
@@ -131,7 +133,8 @@ enum ArchivePaneDestinationActivation {
     var openPaneDestinations: [LocalPaneDestination] {
         guard ArchiveExtractionActivation.wholeArchiveAvailable,
               ArchivePaneDestinationActivation.available, let browser else { return [] }
-        return LocalPaneDestination.available(from: browser)
+        let roots = Array(Set(initiatingCloudRoots + browser.chosenCloudRoots))
+        return LocalPaneDestination.available(from: browser).filter { !KnownCloudLocation.contains($0.directory, including: roots) }
     }
     var canReview: Bool { !closed && !isPreparing && !isChoosing && !isRunning && outcome == nil && coordinator.activeOwner == nil && coordinator.preparationOwner == nil && coordinator.transfers.canRunExclusiveCommand && !ApplicationFileActivity.gate.isClosed }
     var canExtract: Bool { canReview && plan != nil }
@@ -152,7 +155,8 @@ enum ArchivePaneDestinationActivation {
         self.source = source; parent = destination?.directory ?? source.deletingLastPathComponent()
         self.presentation = presentation
         initiatingTab = browser.activeID; initiatingVisit = browser.sessionID
-        initiatingDirectory = browser.location.directoryURL
+        initiatingLocation = browser.location
+        initiatingCloudRoots = browser.chosenCloudRoots
         destinationAccess = destination?.access; destinationObservation = destination?.observation; incomingSourceAccess = sourceAccess
         precondition(members==nil || tarMembers==nil)
         precondition(zipRoot == nil || members == nil && tarMembers == nil)
@@ -162,6 +166,7 @@ enum ArchivePaneDestinationActivation {
         offersAutomaticPaste = presentation == .paste && destination != nil && extractedName != nil
             && !browser.settings.alwaysReviewArchiveCopies
         isFileExtraction = zipRoot?.kind == .file || tarMembers?.singleFileName != nil
+        isFolderExtraction = zipRoot?.kind == .directory || tarMembers?.singleFolderName != nil
         let base = ArchiveActionNames.extractionFolder(for: source)
         name = extractedName ?? base + (members != nil || tarMembers?.isWholeArchive == false ? " Selected":"")
         self.members = members
@@ -204,7 +209,7 @@ enum ArchivePaneDestinationActivation {
     }
     var automaticActionShouldReveal: Bool {
         guard !closed, let browser, !browser.isBrowserSuspended, browser.recoverableFileOperations === engine else { return false }
-        return presentation != .direct || browser.activeID == initiatingTab && browser.location.directoryURL == initiatingDirectory
+        return presentation != .direct || browser.activeID == initiatingTab && browser.location == initiatingLocation
     }
     var automaticActionSucceeded: Bool { outcome?.result.disposition == .succeeded }
     func prepareAutomaticAction() async -> Bool {
@@ -229,7 +234,13 @@ enum ArchivePaneDestinationActivation {
             if debouncesPreview { try? await Task.sleep(for: .milliseconds(160)) }
             guard token == generation else { continue }
             let owner = UUID()
-            guard let browser, !browser.isBrowserSuspended, coordinator.beginPreparation(owner: owner) else {
+            guard let browser, !browser.isBrowserSuspended else { continue }
+            let cloudRoots = Array(Set(initiatingCloudRoots + browser.chosenCloudRoots))
+            if browser.ordinaryOperationRequiresFinder([chosenParent]) || KnownCloudLocation.contains(chosenParent, including: cloudRoots) {
+                notice = Self.message(FileOperationFailure.cloudOperationUnsupported)
+                continue
+            }
+            guard coordinator.beginPreparation(owner: owner) else {
                 notice = "Finish other file work, then choose Review Again."; continue
             }
             preparation = owner
@@ -239,13 +250,19 @@ enum ArchivePaneDestinationActivation {
                 + (parentAccess.map { [$0] } ?? []) + (chosenAccess?.leases ?? []))
             do {
                 guard !closed, token == generation, !Task.isCancelled else { throw CancellationError() }
+                let parentObservation = try await engine.observeArchiveExtractionDestination(chosenParent,
+                    observing: chosenObservation, chosenCloudRoots: cloudRoots)
+                guard !closed, token == generation, !Task.isCancelled else { throw CancellationError() }
                 let outputName: String
                 if choosesAutomaticName {
-                    outputName = try await LocalAvailableName.available(in: chosenParent, preferredName: chosenName)
+                    let fileExtension = isFileExtraction ? ArchiveFilename(chosenName)?.matchedExtension
+                        ?? (chosenName as NSString).pathExtension : nil
+                    outputName = try await LocalAvailableName.available(in: chosenParent, preferredName: chosenName,
+                        extension: fileExtension.flatMap { $0.isEmpty ? nil : $0 })
                     guard !closed, token == generation, automaticActionCanSubmit else { throw CancellationError() }
                     installingAutomaticName = true; name = outputName; installingAutomaticName = false
                 } else { outputName = chosenName }
-                if observation == nil { observation = try await engine.observeSelection([source]) }
+                if observation == nil { observation = try await engine.observeSelection([source], preventingMaterialization: true) }
                 guard !closed, token == generation, let observation else { releasePreparation(); continue }
                 if ownsWholeTARSelection {
                     await closeOwnedTAR()
@@ -275,38 +292,36 @@ enum ArchivePaneDestinationActivation {
                     tarMembers = try await opened.selectionForWholeExtraction()
                 }
                 guard !closed, token == generation else { releasePreparation(); continue }
+                let preferredRootName = presentation == .direct ? ArchiveActionNames.extractionFolder(for: source) : nil
                 let work = Task { [engine, source, members, tarMembers, zipRoot] () async throws -> ArchiveWritePlan in
                     if ArchiveExtractionActivation.limitsToSingleZIPFile, zipRoot?.kind != .file {
                         throw FileOperationFailure.unsupported
                     }
                     if let zipRoot {
-                        let destination = zipRoot.kind == .file
-                            ? try await engine.checkReceivedFileDestination(parent: chosenParent, name: outputName, observing: chosenObservation)
-                            : try await engine.checkReceivedDirectoryDestination(parent: chosenParent, name: outputName, observing: chosenObservation)
                         return .export(try await ZIPRootExtractionPreparation.prepare(zipRoot, engine: engine,
-                            parent: chosenParent, name: outputName, observing: destination,
+                            parent: chosenParent, name: outputName, observing: parentObservation,
                             publicFile: ArchiveExtractionActivation.qualifiedZIPFileAvailable,
-                            publicTree: ArchiveExtractionActivation.qualifiesPublicZIPTree))
+                            publicTree: ArchiveExtractionActivation.qualifiesPublicZIPTree, chosenCloudRoots: cloudRoots))
                     }
                     if let tarMembers {
                         if tarMembers.singleFileName != nil {
-                            let destination = try await engine.checkReceivedFileDestination(parent: chosenParent,
-                                name: outputName, observing: chosenObservation)
                             if ArchiveExtractionActivation.qualifiesPublicTARFile {
                                 return .extractFile(try await engine.prepareTARFilePublicExtraction(tarMembers,
-                                    parent: chosenParent, name: outputName, observing: destination))
+                                    parent: chosenParent, name: outputName, observing: parentObservation, chosenCloudRoots: cloudRoots))
                             }
                             return .extractFile(try await engine.prepareTARFileExtraction(tarMembers, parent: chosenParent,
-                                name: outputName, observing: destination))
+                                name: outputName, observing: parentObservation, chosenCloudRoots: cloudRoots))
                         }
                         return .extract(try await engine.prepareTARExtraction(source: source, parent: chosenParent,
-                            name: outputName, observing: observation, members: tarMembers, observingParent: chosenObservation,
+                            name: outputName, observing: observation, members: tarMembers, observingParent: parentObservation,
                             directly: tarMembers.singleFolderName != nil,
-                            publicQuarantineTreeV16: ArchiveExtractionActivation.qualifiesPublicTARTree))
+                            publicQuarantineTreeV16: ArchiveExtractionActivation.qualifiesPublicTARTree,
+                            preferRootNamed: preferredRootName, chosenCloudRoots: cloudRoots))
                     }
                     return .extract(try await engine.prepareZIPExtraction(source: source, parent: chosenParent, name: outputName, observing: observation,
-                        members: members, observingParent: chosenObservation,
-                        publicQuarantineTreeV16: ArchiveExtractionActivation.qualifiesPublicZIPTree))
+                        members: members, observingParent: parentObservation,
+                        publicQuarantineTreeV16: ArchiveExtractionActivation.qualifiesPublicZIPTree,
+                        preferRootNamed: preferredRootName, chosenCloudRoots: cloudRoots))
                 }
                 previewWork = work
                 let prepared = try await work.value
@@ -381,6 +396,10 @@ enum ArchivePaneDestinationActivation {
             defer { runningWork = nil; isRunning = false; browser.finishOperationPresentation(); withExtendedLifetime(access) {}; if closed { lifetime = nil } }
             do {
                 try await coordinator.prepareOperationState(for: engine); try Task.checkCancellation()
+                let target = plan.destination.deletingLastPathComponent()
+                let roots = Array(Set(initiatingCloudRoots + browser.chosenCloudRoots))
+                guard !browser.ordinaryOperationRequiresFinder([target]), !KnownCloudLocation.contains(target, including: roots)
+                else { throw FileOperationFailure.cloudOperationUnsupported }
                 let result = await plan.perform(using: engine, progress: browser.operationProgressSink)
                 outcome = result.recordID == nil && result.result.disposition != .succeeded ? nil : result
                 // Once the engine has returned a durable outcome, Undo uses
@@ -450,7 +469,7 @@ enum ArchivePaneDestinationActivation {
             if afterUndo, result.result.disposition == .succeeded, let extracted = outcome?.result.items.first?.destination,
                let location = current.location.directoryURL,
                location.path == extracted.path || location.path.hasPrefix(extracted.path + "/") { current.navigate(to: .directory(parent)) }
-            else if current.location.directoryURL == parent { current.loadLocation() }
+            else if current.location.directoryURL == parent { current.refreshAfterDirectoryOperation() }
         }
         browser.inspectOperationRecovery()
     }
@@ -461,7 +480,9 @@ enum ArchivePaneDestinationActivation {
             return failure == .quarantinedOrUncertain ? "This archive’s download-security information could not be preserved safely. The source was left unchanged. Use Open With → Archive Utility."
                 : "This source or destination is outside the currently qualified extraction scope. Use a local APFS location."
         }
-        if let failure = error as? FileOperationFailure { return failure.userMessage }
+        if let failure = error as? FileOperationFailure {
+            return failure == .cloudOperationUnsupported ? "Choose a local folder for the extracted files." : failure.userMessage
+        }
         return ArchiveBrowserModel.message(error)
     }
 }
@@ -469,6 +490,13 @@ enum ArchivePaneDestinationActivation {
 private struct ArchiveExtractionView: View {
     @ObservedObject var model: ArchiveExtractionModel
     var body: some View {
+        VStack(spacing: 0) {
+            ScrollView { details.padding(22).frame(maxWidth: .infinity, alignment: .leading) }
+            Divider()
+            footer.padding(.horizontal, 22).padding(.vertical, 16)
+        }.frame(minWidth: 620, minHeight: 420)
+    }
+    private var details: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
                 Image(systemName: "archivebox.fill").interfaceFont(.largeTitle).foregroundStyle(.secondary)
@@ -476,30 +504,22 @@ private struct ArchiveExtractionView: View {
                     Text(model.title).interfaceFont(.title2.weight(.semibold))
                     Text(model.source.lastPathComponent).foregroundStyle(.secondary).lineLimit(1).help(model.source.path)
                 }
-                Spacer(); if model.isPreparing || model.isRunning { ProgressView().controlSize(.small) }
+                Spacer()
+                DelayedActivityIndicator(active: model.isPreparing || model.isRunning)
             }
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 TextField(model.isFileExtraction ? "File name" : "New folder name", text: $model.name).textFieldStyle(ToolTextEntryStyle())
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Destination").interfaceFont(.caption).foregroundStyle(.secondary)
-                        Text(model.parent.path).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                            .toolPageEntrance(model.parent, enabled: model.settings.motion.allows(.pages), mode: model.settings.motion.mode)
-                            .help(model.parent.path)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top) {
+                        destination.frame(minWidth: 180, alignment: .leading)
+                        Spacer(minLength: 12)
+                        destinationActions.fixedSize()
                     }
-                    Spacer()
-                    let destinations = model.openPaneDestinations
-                    if !destinations.isEmpty {
-                        Menu {
-                            ForEach(destinations) { destination in
-                                Button(destination.title) { model.chooseDestination(destination) }.help(destination.directory.path)
-                            }
-                        } label: { Label("Use Open Pane", systemImage: "rectangle.split.2x1") }
-                            .disabled(!model.canReview)
-                            .help("Choose a local folder already open in another pane. Review it before extracting.")
+                    VStack(alignment: .leading, spacing: 8) {
+                        destination
+                        destinationActions
                     }
-                    Button("Choose Folder…", action: model.chooseDestination).disabled(!model.canReview).fixedSize()
                 }
                 Text(model.summary.map { summary in
                     model.isFileExtraction ? ArchiveBrowserModel.size(summary.bytes)
@@ -511,27 +531,51 @@ private struct ArchiveExtractionView: View {
             Text(model.notice).interfaceFont(.callout).textSelection(.enabled).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             Text(model.explanation)
                 .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Divider()
-            ArchiveReviewFooter(showsCompleted: !model.isRunning && model.outcome != nil) {
-                Button("View Results…", action: model.viewResults).disabled(!model.canViewResults)
-                Button(model.undoTitle, action: model.undo).disabled(!model.canUndo)
-                if model.undoOutcome == nil, model.outcome?.result.disposition == .succeeded {
-                    Button(model.isFileExtraction ? "Show in Explorer" : "Open Folder", action: model.openFolder)
-                }
-            } auxiliary: {
-                if model.isRunning || model.isPreparing { Button("Stop", action: model.stop) }
-                else if model.outcome == nil, model.plan == nil, !model.isPreparing {
-                    Button("Review Again", action: model.reviewAgain).disabled(!model.canReview)
-                }
-            } primary: {
-                Button(model.outcome == nil && !model.isRunning ? "Cancel" : "Close") { model.window?.performClose(nil) }
-                    .keyboardShortcut(.cancelAction)
-                    .help(model.isRunning ? "Close this window and keep copying. Use Stop to cancel the operation." : "Close this review.")
-                if !model.isRunning, model.outcome == nil {
-                    Button(model.actionTitle, action: model.extract).disabled(!model.canExtract).keyboardShortcut(.defaultAction)
-                }
+        }
+    }
+    private var destination: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Destination").interfaceFont(.caption).foregroundStyle(.secondary)
+            Text(model.parent.path).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                .toolPageEntrance(model.parent, enabled: model.settings.motion.allows(.pages), mode: model.settings.motion.mode)
+                .help(model.parent.path)
+        }
+    }
+    private var destinationActions: some View {
+        HStack(spacing: 8) {
+            let destinations = model.openPaneDestinations
+            if !destinations.isEmpty {
+                Menu {
+                    ForEach(destinations) { destination in
+                        Button(destination.title) { model.chooseDestination(destination) }.help(destination.directory.path)
+                    }
+                } label: { Label("Use Open Pane", systemImage: "rectangle.split.2x1") }
+                    .disabled(!model.canReview)
+                    .help("Choose a local folder already open in another pane. Review it before extracting.")
             }
-        }.padding(22).frame(minWidth: 620, minHeight: model.selectedExtraction ? 460 : 440)
+            Button("Choose Folder…", action: model.chooseDestination).disabled(!model.canReview).fixedSize()
+        }
+    }
+    private var footer: some View {
+        ArchiveReviewFooter(showsCompleted: !model.isRunning && model.outcome != nil) {
+            Button("View Results…", action: model.viewResults).disabled(!model.canViewResults)
+            Button(model.undoTitle, action: model.undo).disabled(!model.canUndo)
+            if model.undoOutcome == nil, model.outcome?.result.disposition == .succeeded {
+                Button(model.isFileExtraction ? "Show in Explorer" : "Open Folder", action: model.openFolder)
+            }
+        } auxiliary: {
+            if model.isRunning || model.isPreparing { Button("Stop", action: model.stop) }
+            else if model.outcome == nil, model.plan == nil, !model.isPreparing {
+                Button("Review Again", action: model.reviewAgain).disabled(!model.canReview)
+            }
+        } primary: {
+            Button(model.outcome == nil && !model.isRunning ? "Cancel" : "Close") { model.window?.performClose(nil) }
+                .keyboardShortcut(.cancelAction)
+                .help(model.isRunning ? "Close this window and keep copying. Use Stop to cancel the operation." : "Close this review.")
+            if !model.isRunning, model.outcome == nil {
+                Button(model.actionTitle, action: model.extract).disabled(!model.canExtract).keyboardShortcut(.defaultAction)
+            }
+        }
     }
 }
 @MainActor final class ArchiveExtractionWindowController: NSWindowController, NSWindowDelegate {
@@ -540,8 +584,8 @@ private struct ArchiveExtractionView: View {
     init(model: ArchiveExtractionModel) {
         self.model = model
         let viewport = ToolWindowChrome.initialViewport(
-            size: .init(width: 700, height: model.selectedExtraction ? 520 : 500),
-            minimum: .init(width: 650, height: model.selectedExtraction ? 480 : 460),
+            size: .init(width: 700, height: model.isFileExtraction ? 450 : 500),
+            minimum: .init(width: 650, height: 440),
             scale: model.settings.interfaceSize.scale)
         let window = ToolWindowChrome.makeWindow(title: model.title,
             size: viewport.size, minimumSize: viewport.minimum,
@@ -563,10 +607,14 @@ private struct ArchiveExtractionView: View {
     @discardableResult func showSelection(source: URL, from browser: BrowserViewController, selection: ArchivePreparedSelection,
         destination: ArchiveExtractionDestination? = nil, sourceAccess: FileAccessLifetimes? = nil,
         presentation: ArchiveExtractionModel.Presentation = .extract) -> Bool {
+        guard CompressedTARFeature.allowsExtraction(of: source) else { return false }
         // A supplied pane destination is an internal drag/Paste handoff. An
         // explicit Extract review arrives without one and has its own gate.
         if destination != nil, !ArchiveMemberDragActivation.available { return false }
         if case .paste = presentation, !ArchiveMemberDragActivation.available { return false }
+        if presentation == .direct, destination != nil || !canAcceptPreparedSelection { return false }
+        if let target = destination?.directory ?? (presentation == .direct ? source.deletingLastPathComponent() : nil),
+           browser.ordinaryOperationRequiresFinder([target]) { return false }
         if ArchiveExtractionActivation.limitsToSingleZIPFile {
             guard case .zipRoot(let root) = selection, root.kind == .file,
                   destination == nil else { return false }
@@ -580,7 +628,7 @@ private struct ArchiveExtractionView: View {
         case .zipRoot(let root):
             show(source: source, from: browser, zipRoot: root, destination: destination, sourceAccess: sourceAccess, presentation: presentation)
         case .tar(let members):
-            guard !members.isWholeArchive else { return false }
+            guard !members.isWholeArchive, members.archiveURL == source else { return false }
             show(source: source, from: browser, tarMembers: members, destination: destination, sourceAccess: sourceAccess, presentation: presentation)
         }
         return controller != nil
@@ -589,6 +637,10 @@ private struct ArchiveExtractionView: View {
         tarMembers:TARExtractionSelection?=nil, zipRoot: ZIPRootExportSelection? = nil,
         destination: ArchiveExtractionDestination? = nil, sourceAccess: FileAccessLifetimes? = nil,
         presentation: ArchiveExtractionModel.Presentation = .extract) {
+        guard CompressedTARFeature.allowsExtraction(of: source),
+              tarMembers.map({ $0.archiveURL == source }) != false else { return }
+        if let target = destination?.directory ?? (presentation == .direct ? source.deletingLastPathComponent() : nil),
+           browser.ordinaryOperationRequiresFinder([target]) { return }
         if ArchiveExtractionActivation.limitsToSingleZIPFile {
             guard zipRoot?.kind == .file, members == nil, tarMembers == nil,
                   destination == nil else { return }
@@ -597,7 +649,7 @@ private struct ArchiveExtractionView: View {
         guard ArchiveExtractionActivation.available, retirement == nil, browser.canStartArchiveExtraction,
               zipRoot == nil || (zipRoot?.archiveURL == source && members == nil && tarMembers == nil),
               let engine = browser.recoverableFileOperations else { return }
-        if destination != nil, !canAcceptPreparedSelection { return }
+        if (destination != nil || presentation == .direct), !canAcceptPreparedSelection { return }
         if let controller {
             if controller.model.isRunning { controller.window?.makeKeyAndOrderFront(nil); return }
             Task { [weak self, weak browser] in
@@ -619,7 +671,10 @@ private struct ArchiveExtractionView: View {
         controller = created
         if browser.isControlledVerification { created.window?.setFrameOrigin(.init(x: -12000, y: -12000)) }
         else if let window = created.window { ToolWindowChrome.position(window, relativeTo: browser.view.window) }
-        if model.offersAutomaticAction { startAutomaticAction(created) }
+        if model.offersAutomaticAction {
+            if presentation == .direct { browser.status.stringValue = "Preparing extraction…" }
+            startAutomaticAction(created)
+        }
         else { reveal(created); model.requestPreview() }
     }
     private func reveal(_ created: ArchiveExtractionWindowController) {
@@ -647,15 +702,24 @@ private struct ArchiveExtractionView: View {
 }
 @MainActor extension BrowserViewController {
     var canStartArchiveExtraction: Bool { ArchiveExtractionActivation.available && !isBrowserSuspended && !isReadOnlyFileSession && recoverableFileOperations != nil && canRunExclusiveFileCommand }
-    var canExtractArchive: Bool { ArchiveExtractionActivation.wholeArchiveAvailable && canStartArchiveExtraction && canModifyCurrentFolder && selectedArchiveURL != nil }
-    var canExtractArchiveDirect: Bool { canExtractArchive }
+    var canExtractArchive: Bool {
+        ArchiveExtractionActivation.wholeArchiveAvailable && canStartArchiveExtraction && canModifyCurrentFolder
+            && selectedArchiveURL.map(CompressedTARFeature.allowsExtraction) == true
+    }
+    var canExtractArchiveDirect: Bool {
+        if isArchiveLocation { return currentArchive?.canExtractBesideArchive == true }
+        guard canExtractArchive, let source = selectedArchiveURL,
+              !ordinaryOperationRequiresFinder([source.deletingLastPathComponent()]) else { return false }
+        return ApplicationArchiveExtraction.shared.canAcceptPreparedSelection
+    }
     @objc func extractArchive(_ sender: Any?) {
         guard canExtractArchive else{return}
         if let source = selectedArchiveURL { ApplicationArchiveExtraction.shared.show(source: source, from: self) }
     }
     @objc func extractArchiveDirect(_ sender: Any?) {
-        guard canExtractArchiveDirect, let source = selectedArchiveURL else { return }
-        status.stringValue = "Preparing extraction…"
+        guard canExtractArchiveDirect else { return }
+        if isArchiveLocation { currentArchive?.extractBesideArchive(sender); return }
+        guard let source = selectedArchiveURL else { return }
         ApplicationArchiveExtraction.shared.show(source: source, from: self, presentation: .direct)
     }
 }

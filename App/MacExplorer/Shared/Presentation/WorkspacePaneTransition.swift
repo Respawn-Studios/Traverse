@@ -31,14 +31,22 @@ final class WorkspacePaneTransition: NSView {
         let foregroundSide: UUID
         let axis: PaneSplitAxis
         let bounds: NSRect
+        var clipsToSides = false
     }
     var origin: Origin?
     var arrivingPaneID: UUID?
     var rearrangement: Rearrangement?
     var mode = BrowserMotionMode.full
+    var retainedGrids: [UUID: VolumeBrowserView.GridReflow] = [:]
     private(set) var frames: [UUID: Frame] = [:]
     #if DEBUG
     private(set) var capturedForVerification = Set<UUID>()
+    func stageContainsForVerification(_ point: NSPoint) -> Bool {
+        guard let stage = subviews.first as? PaneTransitionClip else { return false }
+        let local = stage.convert(point, from: superview)
+        guard stage.bounds.contains(local), let layer = stage.layer else { return false }
+        return (layer.mask as? CAShapeLayer)?.path?.contains(stage.convertToLayer(local)) ?? true
+    }
     #endif
     private var masks: [(CALayer, CAShapeLayer)] = []
     private var incomingFades: [CALayer] = []
@@ -156,6 +164,20 @@ final class WorkspacePaneTransition: NSView {
         stage.layer?.masksToBounds = true
         addSubview(stage)
         parent.addSubview(self, positioned: .above, relativeTo: nil)
+        if rearrangement.clipsToSides, let layer = stage.layer {
+            // Different-sized neighbouring panes can leave an unrelated pane
+            // inside their bounding rectangle. Mask the moving cards to the
+            // original slots and leave that pane's live surface untouched.
+            let path = CGMutablePath()
+            for id in rearrangement.sides {
+                guard let region = frames[id]?.rect else { continue }
+                path.addRect(stage.convertToLayer(stage.convert(region, from: parent)))
+            }
+            let mask = CAShapeLayer()
+            mask.frame = layer.bounds
+            mask.path = path
+            layer.mask = mask
+        }
         let order = rearrangement.sides.filter { $0 != rearrangement.foregroundSide } + [rearrangement.foregroundSide]
         var targets: [(PaneTransitionClip, NSRect)] = []
         for id in order {

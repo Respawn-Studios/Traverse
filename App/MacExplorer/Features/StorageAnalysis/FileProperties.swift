@@ -1,12 +1,35 @@
 import AppKit
 import Combine
 import Darwin
+import ExplorerCore
 import Foundation
-import LocalStorage
 import SwiftUI
+@_spi(ApplicationOwnership) import LocalStorage
 @_spi(ApplicationOwnership) import StorageAnalysis
 
+private enum ICloudDownloadRemovalFeature {
+    static let maximumItems = 8
+
+    static var available: Bool {
+        AppFeatureAvailability.policy.edition == .development && TraverseAccessPolicy.current == .localUser
+    }
+}
+
 struct FilePropertyObservation: Identifiable, Sendable {
+    struct Identity: Hashable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+            birthSeconds = info.st_birthtimespec.tv_sec
+            birthNanoseconds = info.st_birthtimespec.tv_nsec
+        }
+    }
+
     let id: Int
     let url: URL
     let kind: String
@@ -24,19 +47,36 @@ struct FilePropertyObservation: Identifiable, Sendable {
     let failure: String?
     var volumeCapacity: PropertyVolumeCapacity?
     var allocatedByteCount: UInt64?
+    var unsharedAllocationBytes: UInt64?
     var linkedNameCount: UInt64?
+    var checksumSelection: LocalFileChecksumSelection?
+    var cloudAvailability: LocalCloudAvailability?
+    var cloudDownloadSelection: InlineOnlineFile?
+    var cloudVersionSelection: ICloudVersionSelection?
+    var cloudDownloadRemoval: ICloudDownloadRemoval?
+    var identity: Identity?
 
     var name: String { url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent }
+    var cloudCategory: FileSelectionCloudSummary.Category {
+        cloudAvailability?.isExcludedFromSync == true ? .excluded : .init(cloudAvailability?.download)
+    }
     var sizeDescription: String {
         if isDirectory { return "Not calculated (folder contents are not read)" }
         guard let byteCount else { return "Unavailable" }
-        let size = "\(FileSizeText.string(byteCount)) (\(byteCount) bytes)"
+        let size = FileSizeText.string(byteCount, includesActualByteCount: true)
         return isSymbolicLink ? size + " · link itself" : size
     }
     var allocatedSizeDescription: String {
-        guard let allocatedByteCount else {return "Unavailable"}
-        guard allocatedByteCount<=UInt64(Int64.max) else {return "\(allocatedByteCount) bytes"}
-        return "\(FileSizeText.string(Int64(allocatedByteCount))) (\(allocatedByteCount) bytes)"
+        allocatedByteCount.map(Self.allocationDescription) ?? "Unavailable"
+    }
+
+    var unsharedAllocationDescription: String? {
+        unsharedAllocationBytes.map(Self.allocationDescription)
+    }
+
+    static func allocationDescription(_ bytes: UInt64) -> String {
+        guard let signed = Int64(exactly: bytes) else { return "\(bytes) bytes" }
+        return FileSizeText.string(signed, includesActualByteCount: true)
     }
 
     var permissionDescription: String {
@@ -66,31 +106,14 @@ struct FilePropertyObservation: Identifiable, Sendable {
     }
 }
 
-struct PropertyVolumeCapacity: Sendable {
-    let capacity: UInt64
-    let available: UInt64
-    let free: UInt64?
-    let observedAt: Date
-    let reportedUsed: NativeVolumeUsedSpace?
-    var used: UInt64? { reportedUsed?.bytes }
-    var capacityMinusFree: UInt64? { free.map { capacity - $0 } }
-    var freeUnavailableToApps: UInt64? { free.flatMap { $0 >= available ? $0 - available : nil } }
-    static func observed(blocks: UInt64, available: UInt64, blockSize: UInt64, freeBlocks: UInt64? = nil,
-                         reportedUsed: NativeVolumeUsedSpace? = nil) -> Self? {
-        let (total, totalOverflow) = blocks.multipliedReportingOverflow(by: blockSize)
-        let (free, freeOverflow) = available.multipliedReportingOverflow(by: blockSize)
-        guard blockSize > 0, !totalOverflow, !freeOverflow, free <= total else { return nil }
-        let allFree = freeBlocks.flatMap { blocks -> UInt64? in
-            let (bytes, overflow) = blocks.multipliedReportingOverflow(by: blockSize)
-            return !overflow && bytes >= free && bytes <= total ? bytes : nil
-        }
-        return .init(capacity: total, available: free, free: allFree, observedAt: Date(), reportedUsed: reportedUsed)
-    }
-}
+typealias PropertyVolumeCapacity = VolumeInspection.Space
 
 struct FilePropertiesReport: Sendable {
+    static let maximumCloudRequestItems = 16
+    static let maximumAllocationItems = 16
     let selectedCount: Int
     let observations: [FilePropertyObservation]
+    var cloudSummary: FileSelectionCloudSummary?
     var omittedCount: Int { max(0, selectedCount - observations.count) }
     var unavailableCount: Int { observations.filter { $0.failure != nil }.count }
     var directoryCount: Int { observations.filter(\.isDirectory).count }
@@ -106,6 +129,76 @@ struct FilePropertiesReport: Sendable {
             total = sum
         }
         return total
+    }
+
+    /// APFS reports this per object. Blocks shared by two selected files are
+    /// still shared, so this is not a prediction of freed space.
+    var unsharedSelectionBytes: UInt64? {
+        guard (2...Self.maximumAllocationItems).contains(selectedCount), observations.count == selectedCount,
+              let device = observations.first?.identity?.device else { return nil }
+        var inodes = Set<ino_t>()
+        var total: UInt64 = 0
+        for item in observations {
+            guard let amount = item.unsharedAllocationBytes, let identity = item.identity,
+                  identity.device == device, inodes.insert(identity.inode).inserted else { return nil }
+            let (sum, overflow) = total.addingReportingOverflow(amount)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return total
+    }
+}
+
+struct FileSelectionCloudSummary: Sendable {
+    enum Category: String, CaseIterable, Sendable {
+        case onThisMac = "on this Mac"
+        case onlineOnly = "online only"
+        case pending = "queued or downloading"
+        case older = "with older local data"
+        case failed = "with download errors"
+        case excluded = "excluded from sync"
+        case unknown = "unknown or unavailable"
+
+        init(_ state: LocalCloudAvailability.Download?) {
+            switch state {
+            case .localData, .current: self = .onThisMac
+            case .onlineOnly: self = .onlineOnly
+            case .requested, .downloading: self = .pending
+            case .olderCopy: self = .older
+            case .failed: self = .failed
+            case .unknown, nil: self = .unknown
+            }
+        }
+
+        var pickerTitle: String {
+            switch self {
+            case .onThisMac: "On This Mac"
+            case .onlineOnly: "Online Only"
+            case .pending: "Queued or Downloading"
+            case .older: "Older Local Copy"
+            case .failed: "Download Error"
+            case .excluded: "Excluded from Sync"
+            case .unknown: "Unknown or Unavailable"
+            }
+        }
+    }
+
+    private let totals: [Category: Int]
+
+    init?(observations: [FilePropertyObservation], recognizedFolder: Bool) {
+        guard recognizedFolder || observations.contains(where: { $0.cloudAvailability != nil }) else { return nil }
+        var totals: [Category: Int] = [:]
+        for item in observations { totals[item.cloudCategory, default: 0] += 1 }
+        self.totals = totals
+    }
+
+    func count(_ category: Category) -> Int { totals[category, default: 0] }
+
+    var description: String {
+        Category.allCases.compactMap { category in
+            let count = count(category)
+            return count > 0 ? "\(count) \(category.rawValue)" : nil
+        }.joined(separator: " · ")
     }
 }
 
@@ -153,20 +246,40 @@ final class FilePropertiesReader: FilePropertiesReading, @unchecked Sendable {
                         try cancellation.check()
                         let activity = try ApplicationFileActivity.gate.begin()
                         defer { withExtendedLifetime(activity) {} }
-                        var observations: [FilePropertyObservation] = []
-                        for (index, url) in inspected.enumerated() {
-                            try cancellation.check()
-                            observations.append(Self.observe(url, index: index))
+                        let parent = requestedCount > 1 ? LocalPaneFileSelection.commonParent(of: inspected) : nil
+                        let recognizedFolder = parent.map(KnownCloudLocation.contains) ?? false
+                        // A small, explicitly inspected group can include native
+                        // iCloud files at paths such as Desktop or Documents.
+                        let observesCloud = recognizedFolder
+                            || (parent != nil && requestedCount <= FilePropertiesReport.maximumCloudRequestItems)
+                        let isSingle = requestedCount == 1
+                        let offersDownloadRemoval = ICloudDownloadRemovalFeature.available
+                            && (isSingle || parent != nil && requestedCount <= ICloudDownloadRemovalFeature.maximumItems)
+                        let measuresAllocation = isSingle || (!recognizedFolder && parent != nil
+                            && requestedCount <= FilePropertiesReport.maximumAllocationItems)
+                        let observations = try LocalFileSystem.withoutMaterializingDatalessFiles {
+                            try inspected.enumerated().map { index, url in
+                                try cancellation.check()
+                                return Self.observe(url, index: index, isSingleSelection: isSingle,
+                                    observeCloud: observesCloud, checkDataless: parent != nil,
+                                    measureAllocation: measuresAllocation, offersDownloadRemoval: offersDownloadRemoval)
+                            }
                         }
                         try cancellation.check()
-                        continuation.resume(returning: FilePropertiesReport(selectedCount: requestedCount, observations: observations))
+                        let summary = parent.flatMap { _ in
+                            FileSelectionCloudSummary(observations: observations, recognizedFolder: recognizedFolder)
+                        }
+                        continuation.resume(returning: FilePropertiesReport(selectedCount: requestedCount,
+                            observations: observations, cloudSummary: summary))
                     } catch { continuation.resume(throwing: error) }
                 }
             }
         } onCancel: { cancellation.cancel() }
     }
 
-    private static func observe(_ url: URL, index: Int) -> FilePropertyObservation {
+    private static func observe(_ url: URL, index: Int, isSingleSelection: Bool,
+                                observeCloud: Bool, checkDataless: Bool, measureAllocation: Bool,
+                                offersDownloadRemoval: Bool) -> FilePropertyObservation {
         func unavailable(_ message: String) -> FilePropertyObservation {
             FilePropertyObservation(id: index, url: url, kind: "Unavailable", byteCount: nil,
                                     createdAt: nil, modifiedAt: nil, accessedAt: nil, mode: nil,
@@ -183,6 +296,7 @@ final class FilePropertiesReader: FilePropertiesReading, @unchecked Sendable {
             switch errno {
             case EACCES, EPERM: return unavailable("Access to this item was denied. Its metadata is unavailable.")
             case ENOENT, ENOTDIR: return unavailable("This item is no longer at the selected path.")
+            case EDEADLK: return unavailable("Make this item’s containing folder available to read its metadata.")
             default: return unavailable("This item is unavailable. Check its connection and permissions.")
             }
         }
@@ -218,47 +332,78 @@ final class FilePropertiesReader: FilePropertiesReading, @unchecked Sendable {
             isImmutable: info.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE) != 0,
             isVolumeReadOnly: readOnly, failure: nil
         )
+        observation.identity = .init(info)
         if fileType == S_IFREG {
             observation.allocatedByteCount = allocatedBytes(blocks:info.st_blocks)
             observation.linkedNameCount = info.st_nlink>0 ? UInt64(info.st_nlink) : nil
+            if isSingleSelection { observation.checksumSelection = .init(matching: url, observed: info) }
         }
-        if isDirectory, volumeResult == 0, volume.f_bsize > 0 {
-            let mount = withUnsafePointer(to: &volume.f_mntonname) {
-                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
-            }
-            if url.standardizedFileURL.path == mount {
-                observation.volumeCapacity = .observed(blocks: volume.f_blocks, available: volume.f_bavail,
-                    blockSize: UInt64(volume.f_bsize), freeBlocks: volume.f_bfree,
-                    reportedUsed: observeVolumeUsed(url, expected: info, volume: volume))
-            }
+        if isSingleSelection || observeCloud || (checkDataless && info.st_flags & UInt32(SF_DATALESS) != 0) {
+            let cloud = LocalCloudAvailability.inspect(at: url, matching: info, includeSyncStatus: isSingleSelection,
+                includeDownloadRemoval: offersDownloadRemoval)
+            observation.cloudAvailability = cloud?.availability
+            observation.cloudDownloadSelection = cloud?.downloadSelection
+            observation.cloudVersionSelection = cloud?.versionSelection
+            observation.cloudDownloadRemoval = cloud?.downloadRemoval
+        }
+        if measureAllocation, fileType == S_IFREG, let allocated = observation.allocatedByteCount,
+           observation.cloudAvailability == nil, !KnownCloudLocation.contains(url) {
+            observation.unsharedAllocationBytes = unsharedAllocation(at: url, matching: info, upTo: allocated)
+        }
+        if isDirectory, volumeResult == 0 {
+            observation.volumeCapacity = .read(at: url, matching: info, filesystem: volume)
         }
         return observation
     }
 
-    /// The supplemental query never becomes a traversal or replaces valid
-    /// statfs facts. Bind it to the selected root before and after its one call.
-    private static func observeVolumeUsed(_ url: URL, expected: stat, volume: statfs) -> NativeVolumeUsedSpace? {
-        let descriptor = url.withUnsafeFileSystemRepresentation {
-            $0.map { open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY) } ?? -1
+    /// The selected-file observation runs under the metadata worker's
+    /// no-materialization policy. Event-only access cannot read file contents.
+    private static func unsharedAllocation(at url: URL, matching expected: stat, upTo allocated: UInt64) -> UInt64? {
+        guard expected.st_nlink == 1, expected.st_flags & UInt32(SF_DATALESS | SF_FIRMLINK | UF_COMPRESSED) == 0
+        else { return nil }
+        let identity = FilePropertyObservation.Identity(expected)
+        func matches(_ file: stat) -> Bool {
+            file.st_mode == expected.st_mode && file.st_flags == expected.st_flags
+                && file.st_nlink == expected.st_nlink && file.st_size == expected.st_size
+                && file.st_blocks == expected.st_blocks && FilePropertyObservation.Identity(file) == identity
+                && file.st_mtimespec.tv_sec == expected.st_mtimespec.tv_sec
+                && file.st_mtimespec.tv_nsec == expected.st_mtimespec.tv_nsec
+                && file.st_ctimespec.tv_sec == expected.st_ctimespec.tv_sec
+                && file.st_ctimespec.tv_nsec == expected.st_ctimespec.tv_nsec
         }
-        guard descriptor >= 0 else { return nil }
-        defer { close(descriptor) }
-        func same(_ value: stat) -> Bool {
-            value.st_mode & S_IFMT == S_IFDIR && expected.st_dev == value.st_dev && expected.st_ino == value.st_ino
-                && expected.st_gen == value.st_gen && expected.st_birthtimespec.tv_sec == value.st_birthtimespec.tv_sec
-                && expected.st_birthtimespec.tv_nsec == value.st_birthtimespec.tv_nsec
+        return url.withUnsafeFileSystemRepresentation { path -> UInt64? in
+            guard let path else { return nil }
+            let descriptor = open(path, O_EVTONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard descriptor >= 0 else { return nil }
+            defer { close(descriptor) }
+            var current = stat(), filesystem = statfs()
+            guard fstat(descriptor, &current) == 0, matches(current),
+                  fstatfs(descriptor, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_LOCAL) != 0,
+                  withUnsafeBytes(of: filesystem.f_fstypename, { $0.prefix(while: { $0 != 0 }).elementsEqual("apfs".utf8) })
+            else { return nil }
+
+            var query = attrlist()
+            query.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            query.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)
+            query.forkattr = UInt32(ATTR_CMNEXT_PRIVATESIZE)
+            let maskOffset = MemoryLayout<UInt32>.size
+            let amountOffset = maskOffset + MemoryLayout<attribute_set_t>.size
+            let length = amountOffset + MemoryLayout<off_t>.size
+            var response = [UInt8](repeating: 0, count: length)
+            let value = response.withUnsafeMutableBytes { bytes -> UInt64? in
+                guard fgetattrlist(descriptor, &query, bytes.baseAddress, bytes.count, UInt32(FSOPT_ATTR_CMN_EXTENDED)) == 0,
+                      bytes.loadUnaligned(as: UInt32.self) == UInt32(length) else { return nil }
+                let returned = bytes.loadUnaligned(fromByteOffset: maskOffset, as: attribute_set_t.self)
+                guard returned.commonattr == query.commonattr, returned.volattr == 0, returned.dirattr == 0,
+                      returned.fileattr == 0, returned.forkattr == query.forkattr,
+                      let privateBytes = UInt64(exactly: bytes.loadUnaligned(fromByteOffset: amountOffset, as: off_t.self)),
+                      privateBytes <= allocated else { return nil }
+                return privateBytes
+            }
+            guard let value, fstat(descriptor, &current) == 0, matches(current),
+                  lstat(path, &current) == 0, matches(current) else { return nil }
+            return value
         }
-        func sameVolume(_ value: statfs) -> Bool {
-            volume.f_fsid.val.0 == value.f_fsid.val.0 && volume.f_fsid.val.1 == value.f_fsid.val.1
-                && withUnsafeBytes(of: volume.f_mntonname, Array.init) == withUnsafeBytes(of: value.f_mntonname, Array.init)
-                && withUnsafeBytes(of: volume.f_mntfromname, Array.init) == withUnsafeBytes(of: value.f_mntfromname, Array.init)
-        }
-        var held = stat(), named = stat(), before = statfs(), after = statfs()
-        guard fstat(descriptor, &held) == 0, same(held), fstatfs(descriptor, &before) == 0, sameVolume(before) else { return nil }
-        let value = NativeVolumeUsedSpace.read(directoryDescriptor: descriptor)
-        guard fstat(descriptor, &held) == 0, same(held), fstatfs(descriptor, &after) == 0, sameVolume(after),
-              url.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &named) } ?? -1 }) == 0, same(named) else { return nil }
-        return value
     }
 }
 
@@ -271,11 +416,65 @@ private final class PropertiesReadCancellation: @unchecked Sendable {
 
 @MainActor
 final class FilePropertiesModel: ObservableObject {
+    enum ChecksumState: Equatable { case idle, calculating, stopping, calculated(String), unavailable }
+    enum CloudVersionState: Equatable { case idle, checking, stopping, reported(ICloudVersionReport), unavailable }
+    enum OnlineVersionState: Equatable { case idle, checking, stopping, reported(ICloudOnlineVersionReport), unavailable }
+    struct CloudFileCheck {
+        let entry: FileEntry
+        let folder: CloudFolderObservation
+    }
+    struct DiskImageSource: Identifiable {
+        let id = UUID()
+        let entry: FileEntry
+        let excludedCloudRoots: [URL]
+
+        var isVHDX: Bool { VHDXDiskImage.supports(entry) }
+        static func supports(_ file: FileEntry) -> Bool { RawDiskImageLayout.supports(file) || VHDXDiskImage.supports(file) }
+    }
+    private struct CloudDownloadCandidate {
+        let url: URL
+        let selection: InlineOnlineFile
+        let identity: FilePropertyObservation.Identity
+    }
+    fileprivate struct CloudRemovalCandidate {
+        let selection: ICloudDownloadRemoval
+        let identity: FilePropertyObservation.Identity
+        let url: URL
+    }
+    struct CloudRemovalReview {
+        fileprivate let candidates: [CloudRemovalCandidate]
+        fileprivate let revision: UUID
+        var count: Int { candidates.count }
+    }
+
     @Published private(set) var urls: [URL] = []
     @Published private(set) var report: FilePropertiesReport?
+    @Published private(set) var cloudFile: CloudFileCheck?
+    @Published private(set) var diskImageSource: DiskImageSource?
+    @Published private(set) var cloudFileAvailability: LocalCloudAvailability?
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
-    @Published var selectedObservationID = 0
+    @Published private(set) var isCheckingAvailability = false
+    @Published private(set) var isWatchingDownloads = false
+    @Published private(set) var availabilityCheckFailed = false
+    @Published private(set) var isSubmittingCloudDownloads = false
+    @Published private(set) var cloudDownloadFeedback: String?
+    @Published private(set) var isRemovingCloudDownload = false
+    @Published private(set) var cloudRemovalFeedback: String?
+    @Published private(set) var cloudVersions: CloudVersionState = .idle
+    @Published private(set) var onlineCloudVersions: OnlineVersionState = .idle
+    @Published private(set) var checksum: ChecksumState = .idle
+    @Published var selectedObservationID = 0 {
+        didSet {
+            if oldValue != selectedObservationID {
+                retireCloudFinderReveal()
+                pendingFinderReturn = nil
+                retireVersionCheck()
+            }
+        }
+    }
+    @Published private(set) var inspectionCloudFilter: FileSelectionCloudSummary.Category?
+    @Published private(set) var checksFolderAvailability = false
     @Published private(set) var analysisValue: FolderSummaryValue?
     @Published private(set) var attribution: AnalysisAttributionReport?
     @Published private(set) var startupAccounting: StartupStorageAccounting?
@@ -293,18 +492,51 @@ final class FilePropertiesModel: ObservableObject {
     let chartDrill = StorageBreakdownChartModel()
     private var recordedQueries: RecordedAnalysisQueries?
     private let analysisAccess: @MainActor ([URL]) async -> (any Sendable)?
+    private let diskImageVerificationDirectory: URL?
+    var hasAPFSVerificationStorage: Bool { diskImageVerificationDirectory != nil }
     private let reader: any FilePropertiesReading
+    private let fileSystem: LocalFileSystem
     private var loadTask: Task<Void, Never>?
+    private var checksumTask: Task<Void, Never>?
+    private var cloudDownloadTask: Task<Void, Never>?
+    private var cloudVersionTask: Task<Void, Never>?
+    private var cloudRemovalTask: Task<Void, Never>?
+    private var requestedCloudRemovals: [URL: FilePropertyObservation.Identity] = [:]
+    private let permitsCloudDownloadRemoval: @MainActor () -> Bool
+    #if DEBUG
+    var cloudRemovalForVerification: ((ICloudDownloadRemoval) async throws -> ICloudDownloadRemoval.Outcome)?
+    #endif
+    private var requestedCloudDownloads: [URL: FilePropertyObservation.Identity] = [:]
+    private var onCloudAvailabilityChanged: ((Set<URL>) -> Void)?
+    private var metadataRevision = UUID()
     private var revision = UUID()
+    private struct CloudFinderItem: Equatable {
+        let url: URL
+        let identity: FilePropertyObservation.Identity
+    }
+    private var cloudFinderRevision = UUID()
+    private var pendingFinderReturn: CloudFinderItem?
     let copyPaths: ([URL]) -> Void
+    let copyText: ((String) -> Void)?
+    private let revealInFinder: ((URL) -> Bool)?
 
     init(reader: any FilePropertiesReading = FilePropertiesReader(),
          analysisAccess: @escaping @MainActor ([URL]) async -> (any Sendable)? = { _ in nil },
+         fileSystem: LocalFileSystem = .init(activityGate: ApplicationFileActivity.gate),
          settings: BrowserSettings? = nil,
+         diskImageVerificationDirectory: URL? = nil,
+         copyText: ((String) -> Void)? = nil,
+         revealInFinder: ((URL) -> Bool)? = nil,
+         permitsCloudDownloadRemoval: @escaping @MainActor () -> Bool = { false },
          copyPaths: @escaping ([URL]) -> Void) {
         self.reader = reader
         self.analysisAccess = analysisAccess
         self.settings = settings
+        self.diskImageVerificationDirectory = diskImageVerificationDirectory
+        self.fileSystem = fileSystem
+        self.copyText = copyText
+        self.revealInFinder = revealInFinder
+        self.permitsCloudDownloadRemoval = permitsCloudDownloadRemoval
         self.copyPaths = copyPaths
         if let settings {
             scopePreferenceSubscription = Publishers.CombineLatest(settings.$analysisIncludesApplicationDataByDefault, settings.$analysisLocationChoices)
@@ -316,62 +548,590 @@ final class FilePropertiesModel: ObservableObject {
         }
     }
 
-    deinit { loadTask?.cancel() }
+    deinit {
+        loadTask?.cancel(); checksumTask?.cancel(); cloudDownloadTask?.cancel(); cloudVersionTask?.cancel(); cloudRemovalTask?.cancel()
+    }
 
-    func update(urls: [URL]) {
+    func update(urls: [URL], checkingFolderAvailability: Bool = false, cloudFile: CloudFileCheck? = nil, diskImage: DiskImageSource? = nil,
+                onCloudAvailabilityChanged: ((Set<URL>) -> Void)? = nil) {
         cancel()
         self.urls = urls
+        checksFolderAvailability = checkingFolderAvailability && urls.count == 1
+        self.cloudFile = cloudFile
+        if let diskImage, cloudFile == nil, urls == [diskImage.entry.url], DiskImageSource.supports(diskImage.entry) {
+            diskImageSource = .init(entry: diskImage.entry, excludedCloudRoots: diskImage.excludedCloudRoots)
+        }
+        self.onCloudAvailabilityChanged = onCloudAvailabilityChanged
         report = nil
         errorMessage = nil
         selectedObservationID = 0
-        analysisValue = nil; attribution = nil; startupAccounting = nil; canAnalyzeStartupData = false
-        displayedAnalysisPolicy = nil
-        analysisMetadataPolicy = nil; includeApplicationData = false
+        inspectionCloudFilter = nil
+        resetAnalysisPresentation()
         if urls.count == 1, let root = urls.first {
             includeApplicationData = settings?.analysisPolicy(for: root) == .applicationData
             rememberAnalysisScope = settings?.hasAnalysisChoice(for: root) == true
         }
         guard !urls.isEmpty else { return }
-        isLoading = true
-        let token = revision
-        loadTask = Task { [weak self, reader] in
-            do {
-                let report = try await reader.read(urls)
-                guard let self, self.revision == token, !Task.isCancelled else { return }
-                self.report = report
-                self.isLoading = false
-                self.loadTask = nil
-                self.restoreCachedStorageAnalysis()
-            } catch {
-                guard let self, self.revision == token, !Task.isCancelled else { return }
-                self.errorMessage = "Metadata could not be loaded. Check the selected paths and try again."
-                self.isLoading = false
-                self.loadTask = nil
+        loadMetadata(checkingAvailability: false)
+    }
+
+    func retryMetadata() {
+        update(urls: urls, checkingFolderAvailability: checksFolderAvailability, cloudFile: cloudFile,
+               diskImage: diskImageSource, onCloudAvailabilityChanged: onCloudAvailabilityChanged)
+    }
+
+    func readDiskImage(_ source: DiskImageSource) async throws -> RawDiskImageLayout {
+        try await withDiskImageAccess(source) { access in
+            try await RawDiskImageLayout.inspect(source.entry, excluding: source.excludedCloudRoots, retaining: access)
+        }
+    }
+
+    func readVHDX(_ source: DiskImageSource) async throws -> VHDXDiskImage {
+        try await withDiskImageAccess(source) { access in
+            try await VHDXDiskImage.inspect(source.entry, excluding: source.excludedCloudRoots, retaining: access)
+        }
+    }
+
+    func readVHDXLayout(_ source: DiskImageSource, metadata: VHDXDiskImage) async throws -> RawDiskImageLayout {
+        try await withDiskImageAccess(source) { access in
+            try await metadata.inspectGuestLayout(source.entry, excluding: source.excludedCloudRoots, retaining: access)
+        }
+    }
+
+    func verifyAPFS(_ source: DiskImageSource, layout: RawDiskImageLayout, partition: Int?, vhdx: VHDXDiskImage?) async throws -> Bool {
+        try await withDiskImageAccess(source) { access in
+            if partition != nil || layout.imageFormat != .raw || vhdx != nil, let diskImageVerificationDirectory {
+                try await PrivateStateDirectory(directory: diskImageVerificationDirectory).prepare()
+            }
+            return try await layout.verifyAPFSImage(source.entry, partitionID: partition,
+                scratchDirectory: diskImageVerificationDirectory, observingVHDX: vhdx,
+                excluding: source.excludedCloudRoots, retaining: access)
+        }
+    }
+
+    private func withDiskImageAccess<Result>(_ source: DiskImageSource,
+        read: @MainActor ((any Sendable)?) async throws -> Result) async throws -> Result {
+        guard diskImageSource?.id == source.id, let observation = selectedObservation,
+              observation.url == source.entry.url, observation.failure == nil else {
+            throw RawDiskImageLayout.Failure.changed
+        }
+        let activity = try ApplicationFileActivity.beginOperation()
+        defer { withExtendedLifetime(activity) {} }
+        let access = await analysisAccess([source.entry.url])
+        try Task.checkCancellation()
+        guard diskImageSource?.id == source.id else { throw RawDiskImageLayout.Failure.changed }
+        let result = try await read(access)
+        guard diskImageSource?.id == source.id else { throw RawDiskImageLayout.Failure.changed }
+        return result
+    }
+
+    var showsAvailabilityCheck: Bool {
+        if cloudFile != nil { return !isLoading && errorMessage == nil }
+        guard let report else { return false }
+        if report.cloudSummary != nil { return true }
+        if report.selectedCount == 1, let item = report.observations.first {
+            return item.cloudAvailability != nil || KnownCloudLocation.contains(item.url) || showsUnreportedFolderAvailability
+        }
+        return false
+    }
+
+    var showsUnreportedFolderAvailability: Bool {
+        checksFolderAvailability && selectedObservation?.isDirectory == true && selectedObservation?.cloudAvailability == nil
+    }
+
+    var canCheckAvailability: Bool {
+        showsAvailabilityCheck && loadTask == nil && checksumTask == nil && cloudDownloadTask == nil
+            && cloudVersionTask == nil && cloudRemovalTask == nil
+    }
+
+    var cloudRemovalReview: CloudRemovalReview? {
+        guard ICloudDownloadRemovalFeature.available, permitsCloudDownloadRemoval(),
+              let report, report.selectedCount == urls.count,
+              (1...ICloudDownloadRemovalFeature.maximumItems).contains(urls.count),
+              report.observations.count == urls.count,
+              urls.count == 1 || report.cloudSummary != nil && LocalPaneFileSelection.commonParent(of: urls) != nil
+        else { return nil }
+        var seen = Set<FilePropertyObservation.Identity>()
+        let candidates = report.observations.compactMap { item -> CloudRemovalCandidate? in
+            guard let selection = item.cloudDownloadRemoval, selection.url.path.utf8.elementsEqual(item.url.path.utf8),
+                  item.cloudAvailability?.isICloud == true, let identity = item.identity,
+                  requestedCloudRemovals[item.url] != identity, seen.insert(identity).inserted else { return nil }
+            return .init(selection: selection, identity: identity, url: item.url)
+        }
+        guard candidates.map(\.url) == urls else { return nil }
+        return .init(candidates: candidates, revision: metadataRevision)
+    }
+
+    var canRemoveCloudDownload: Bool {
+        cloudRemovalReview != nil && canCheckAvailability && !ApplicationFileActivity.gate.isClosed
+    }
+
+    func removeCloudDownloads(_ review: CloudRemovalReview) {
+        guard review.revision == metadataRevision, canRemoveCloudDownload, let fresh = cloudRemovalReview,
+              fresh.count == review.count, zip(fresh.candidates, review.candidates).allSatisfy({ current, reviewed in
+                  current.selection === reviewed.selection
+              }) else { return }
+        let ticket = metadataRevision
+        isRemovingCloudDownload = true
+        cloudRemovalFeedback = nil
+        checksum = .idle
+        cloudRemovalTask = Task { [weak self, analysisAccess, fileSystem] in
+            var accepted = 0, skipped = 0, unconfirmed = 0, unavailable = 0
+            defer {
+                self?.cloudRemovalTask = nil
+                if let self, metadataRevision == ticket {
+                    isRemovingCloudDownload = false
+                    let attempted = accepted + skipped + unconfirmed + unavailable
+                    cloudRemovalFeedback = Self.removalFeedback(total: fresh.count, accepted: accepted, skipped: skipped,
+                        unconfirmed: unconfirmed, unavailable: unavailable)
+                    if attempted > 0 && !Task.isCancelled { checkAvailability() }
+                }
+            }
+            let access = await analysisAccess(fresh.candidates.map(\.url))
+            for candidate in fresh.candidates {
+                guard let self, metadataRevision == ticket, permitsCloudDownloadRemoval(), !Task.isCancelled,
+                      !ApplicationFileActivity.gate.isClosed else { break }
+                do {
+                    let result: ICloudDownloadRemoval.Outcome
+                    #if DEBUG
+                    if let verify = cloudRemovalForVerification { result = try await verify(candidate.selection) }
+                    else { result = try await fileSystem.removeICloudDownload(candidate.selection, retaining: access) }
+                    #else
+                    result = try await fileSystem.removeICloudDownload(candidate.selection, retaining: access)
+                    #endif
+                    guard metadataRevision == ticket else { break }
+                    switch result {
+                    case .requested:
+                        requestedCloudRemovals[candidate.url] = candidate.identity
+                        accepted += 1
+                    case .unconfirmed:
+                        requestedCloudRemovals[candidate.url] = candidate.identity
+                        unconfirmed += 1
+                    case .noLongerEligible:
+                        skipped += 1
+                    }
+                } catch is CancellationError { break }
+                catch { unavailable += 1 }
             }
         }
     }
 
+    func stopCloudRemovals() { cloudRemovalTask?.cancel() }
+
+    private static func removalFeedback(total: Int, accepted: Int, skipped: Int, unconfirmed: Int, unavailable: Int) -> String {
+        if total == 1 {
+            if accepted == 1 { return "macOS accepted the removal request." }
+            if skipped == 1 { return "The file or its sync status changed. Check availability before trying again." }
+            if unconfirmed == 1 { return "macOS didn’t confirm the removal. Check availability." }
+            if unavailable == 1 { return "The local download couldn’t be checked." }
+            return "No removal request sent."
+        }
+        let remaining = total - accepted - skipped - unconfirmed - unavailable
+        var parts = [accepted == 1 ? "1 removal request accepted" : "\(accepted.formatted()) removal requests accepted"]
+        if skipped > 0 { parts.append("\(skipped.formatted()) skipped after recheck") }
+        if unconfirmed > 0 { parts.append("\(unconfirmed.formatted()) unconfirmed") }
+        if unavailable > 0 { parts.append("\(unavailable.formatted()) couldn’t be checked") }
+        if remaining > 0 { parts.append("\(remaining.formatted()) not requested") }
+        return parts.joined(separator: " · ")
+    }
+
+    var canCheckICloudVersions: Bool {
+        urls.count == 1 && selectedObservation?.cloudVersionSelection != nil && canCheckAvailability
+            && !ApplicationFileActivity.gate.isClosed
+    }
+
+    var showsOnlineICloudHistory: Bool {
+        guard selectedObservation?.cloudVersionSelection?.canCheckOnlineHistory == true,
+              case .reported(.reported(_, _, _, false, _)) = cloudVersions else { return false }
+        return true
+    }
+
+    var canCheckOnlineICloudHistory: Bool { showsOnlineICloudHistory && canCheckICloudVersions }
+
+    func checkICloudVersions() {
+        guard canCheckICloudVersions, let selection = selectedObservation?.cloudVersionSelection else { return }
+        onlineCloudVersions = .idle
+        checkVersionMetadata(selection, online: false)
+    }
+
+    func checkICloudOnlineVersions() {
+        guard canCheckOnlineICloudHistory, let selection = selectedObservation?.cloudVersionSelection else { return }
+        checkVersionMetadata(selection, online: true)
+    }
+
+    private func checkVersionMetadata(_ selection: ICloudVersionSelection, online: Bool) {
+        let ticket = metadataRevision
+        if online { onlineCloudVersions = .checking }
+        else { cloudVersions = .checking }
+        cloudVersionTask = Task { [weak self, analysisAccess, fileSystem] in
+            defer { self?.finishVersionCheck() }
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && self?.metadataRevision == ticket && self?.selectedObservation?.cloudVersionSelection == selection
+            }
+            do {
+                let access = await analysisAccess([selection.url])
+                guard isCurrent() else { return }
+                if online {
+                    let result = try await fileSystem.readICloudOnlineVersions(selection, retaining: access)
+                    if isCurrent() { self?.onlineCloudVersions = .reported(result) }
+                } else {
+                    let result = try await fileSystem.readICloudVersions(selection, retaining: access)
+                    if isCurrent() { self?.cloudVersions = .reported(result) }
+                }
+            } catch {
+                guard isCurrent() else { return }
+                if online { self?.onlineCloudVersions = .unavailable }
+                else { self?.cloudVersions = .unavailable }
+            }
+        }
+    }
+
+    func stopCheckingICloudVersions() {
+        if cloudVersions == .checking { cloudVersions = .stopping }
+        else if onlineCloudVersions == .checking { onlineCloudVersions = .stopping }
+        else { return }
+        cloudVersionTask?.cancel()
+    }
+
+    private func finishVersionCheck() {
+        cloudVersionTask = nil
+        if cloudVersions == .checking || cloudVersions == .stopping { cloudVersions = .idle }
+        if onlineCloudVersions == .checking || onlineCloudVersions == .stopping { onlineCloudVersions = .idle }
+    }
+
+    private func retireVersionCheck() {
+        cloudVersionTask?.cancel()
+        cloudVersions = .idle
+        onlineCloudVersions = .idle
+    }
+
+    var inspectionCloudCategories: [FileSelectionCloudSummary.Category] {
+        guard let summary = report?.cloudSummary else { return [] }
+        return FileSelectionCloudSummary.Category.allCases.filter { summary.count($0) > 0 }
+    }
+
+    var inspectableObservations: [FilePropertyObservation] {
+        guard let report else { return [] }
+        guard let inspectionCloudFilter else { return report.observations }
+        return report.observations.filter { $0.cloudCategory == inspectionCloudFilter }
+    }
+
+    func filterInspection(by category: FileSelectionCloudSummary.Category?) {
+        guard category != inspectionCloudFilter else { return }
+        if let category {
+            guard let report, report.cloudSummary?.count(category) ?? 0 > 0,
+                  let first = report.observations.first(where: { $0.cloudCategory == category }) else { return }
+            if selectedObservation?.cloudCategory != category { selectedObservationID = first.id }
+        }
+        inspectionCloudFilter = category
+    }
+
+    func checkAvailability() {
+        guard canCheckAvailability else { return }
+        loadMetadata(checkingAvailability: true)
+    }
+
+    var showsCloudFinderAction: Bool {
+        revealInFinder != nil && cloudFinderItem != nil
+            && report.map { (1...FilePropertiesReport.maximumCloudRequestItems).contains($0.selectedCount) } == true
+    }
+
+    private var cloudFinderItem: CloudFinderItem? {
+        guard let selected = selectedObservation, selected.cloudAvailability != nil,
+              let identity = selected.identity else { return nil }
+        return .init(url: selected.url, identity: identity)
+    }
+
+    func revealCloudItem() {
+        guard canCheckAvailability, showsCloudFinderAction, let item = cloudFinderItem else { return }
+        pendingFinderReturn = nil
+        loadMetadata(checkingAvailability: true, reveal: (item, cloudFinderRevision))
+    }
+
+    func retireCloudFinderReveal() { cloudFinderRevision = UUID() }
+
+    func checkAfterFinderReturn() {
+        guard let item = pendingFinderReturn else { return }
+        pendingFinderReturn = nil
+        guard canCheckAvailability, cloudFinderItem == item else { return }
+        checkAvailability()
+    }
+
+    private var cloudDownloads: [CloudDownloadCandidate] {
+        guard let report, (1...FilePropertiesReport.maximumCloudRequestItems).contains(report.selectedCount), report.omittedCount == 0,
+              report.selectedCount == 1 || report.cloudSummary != nil else { return [] }
+        var examined = Set<URL>()
+        return report.observations.compactMap { observation in
+            guard let selection = observation.cloudDownloadSelection, let identity = observation.identity,
+                  identity != requestedCloudDownloads[observation.url],
+                  examined.insert(observation.url).inserted else { return nil }
+            return .init(url: observation.url, selection: selection, identity: identity)
+        }
+    }
+
+    var cloudDownloadCount: Int { cloudDownloads.count }
+    var cloudDownloadTitle: String? {
+        let requests = cloudDownloads
+        guard let request = requests.first else { return nil }
+        if requests.count == 1 {
+            return request.selection.downloadAction == .latestVersion ? "Get Latest Version" : "Download from iCloud"
+        }
+        return "Download \(requests.count) Files from iCloud"
+    }
+    var canSubmitCloudDownloads: Bool {
+        cloudDownloadTask == nil && loadTask == nil && checksumTask == nil && cloudVersionTask == nil && cloudRemovalTask == nil
+            && !ApplicationFileActivity.gate.isClosed && cloudDownloadCount > 0
+    }
+
+    func submitCloudDownloads() {
+        guard canSubmitCloudDownloads else { return }
+        let selection = cloudDownloads, ticket = metadataRevision
+        checksum = .idle
+        isSubmittingCloudDownloads = true
+        cloudDownloadFeedback = nil
+        cloudDownloadTask = Task { [weak self, fileSystem, analysisAccess] in
+            var submitted = 0, skipped = 0, failed = 0
+            defer {
+                if let self {
+                    self.cloudDownloadTask = nil
+                    self.isSubmittingCloudDownloads = false
+                    if self.metadataRevision == ticket {
+                        let remaining = selection.count - submitted - skipped - failed
+                        var parts = [submitted == 1 ? "1 download requested" : "\(submitted) downloads requested"]
+                        if skipped > 0 { parts.append("\(skipped) skipped after recheck") }
+                        if failed > 0 { parts.append("\(failed) could not be requested") }
+                        if remaining > 0 { parts.append("\(remaining) not requested") }
+                        self.cloudDownloadFeedback = parts.joined(separator: " · ")
+                        if !Task.isCancelled {
+                            if submitted > 0 { self.watchRequestedDownloads() }
+                            else { self.checkAvailability() }
+                        }
+                    }
+                }
+            }
+            let access = await analysisAccess(selection.map(\.url))
+            for candidate in selection {
+                guard self?.metadataRevision == ticket, !Task.isCancelled, !ApplicationFileActivity.gate.isClosed else { break }
+                do {
+                    if try await fileSystem.submitICloudDownload(candidate.selection, retaining: access) {
+                        submitted += 1
+                        if self?.metadataRevision == ticket { self?.requestedCloudDownloads[candidate.url] = candidate.identity }
+                    } else { skipped += 1 }
+                } catch is CancellationError { break }
+                catch { failed += 1 }
+            }
+        }
+    }
+
+    func stopCloudDownloads() { cloudDownloadTask?.cancel() }
+
+    private func watchRequestedDownloads() {
+        guard loadTask == nil, !requestedCloudDownloads.isEmpty else { return }
+        loadMetadata(checkingAvailability: true, watchingDownloads: true)
+    }
+
+    func stopWatchingDownloads() {
+        if isWatchingDownloads { loadTask?.cancel() }
+    }
+
+    private func loadMetadata(checkingAvailability: Bool, watchingDownloads: Bool = false,
+                              reveal: (item: CloudFinderItem, revision: UUID)? = nil) {
+        retireVersionCheck()
+        isLoading = !checkingAvailability
+        isCheckingAvailability = checkingAvailability && !watchingDownloads
+        isWatchingDownloads = watchingDownloads
+        availabilityCheckFailed = false
+        let token = metadataRevision
+        let urls = self.urls
+        let cloudFile = self.cloudFile
+        let schedule = watchingDownloads ? CloudAvailabilityTiming.rechecks : [.zero]
+        loadTask = Task { [weak self, reader, fileSystem, analysisAccess] in
+            defer {
+                if let self, self.metadataRevision == token {
+                    self.loadTask = nil
+                    self.isLoading = false
+                    self.isCheckingAvailability = false
+                    self.isWatchingDownloads = false
+                }
+            }
+            for delay in schedule {
+                do {
+                    if delay > .zero { try await Task.sleep(for: delay) }
+                    guard self?.metadataRevision == token, !Task.isCancelled, !ApplicationFileActivity.gate.isClosed else { return }
+                    if let cloudFile {
+                        let access = await analysisAccess([cloudFile.entry.url])
+                        guard self?.metadataRevision == token, !Task.isCancelled else { return }
+                        let status = try await fileSystem.chosenCloudFileAvailability(cloudFile.entry, in: cloudFile.folder, retaining: access)
+                        guard let self, self.metadataRevision == token, !Task.isCancelled else { return }
+                        self.cloudFileAvailability = status
+                        return
+                    }
+                    let report = try await reader.read(urls)
+                    guard let self, self.metadataRevision == token, !Task.isCancelled else { return }
+                    self.presentMetadata(report, checkingAvailability: checkingAvailability)
+                    if let reveal, self.cloudFinderRevision == reveal.revision, self.cloudFinderItem == reveal.item,
+                       !ApplicationFileActivity.gate.isClosed, self.revealInFinder?(reveal.item.url) == true {
+                        self.pendingFinderReturn = reveal.item
+                    }
+                    if watchingDownloads && self.requestedCloudDownloads.isEmpty { return }
+                } catch {
+                    guard let self, self.metadataRevision == token, !Task.isCancelled else { return }
+                    if cloudFile != nil {
+                        self.cloudFileAvailability = nil
+                        self.errorMessage = "The file’s availability could not be checked. Reopen the cloud location from the browser’s Locations menu and select the file again."
+                    } else if checkingAvailability { self.availabilityCheckFailed = true }
+                    else { self.errorMessage = "Metadata could not be loaded. Check the selected paths and try again." }
+                    return
+                }
+            }
+        }
+    }
+
+    private func presentMetadata(_ report: FilePropertiesReport, checkingAvailability: Bool) {
+        if checkingAvailability {
+            checksum = .idle
+            if let previous = selectedObservation, urls.count == 1, previous.isDirectory,
+               report.observations.first?.isDirectory != true || report.observations.first?.identity != previous.identity {
+                closeStorageAnalysis()
+                resetAnalysisPresentation()
+            }
+        }
+        var availabilityChanged = Set(report.observations.compactMap { item -> URL? in
+            guard let identity = requestedCloudDownloads[item.url], item.identity == identity,
+                  let availability = item.cloudAvailability, availability.isICloud, availability.download == .current,
+                  !availability.isExcludedFromSync else { return nil }
+            return item.url
+        })
+        requestedCloudDownloads = requestedCloudDownloads.filter { url, identity in
+            report.observations.contains {
+                $0.url == url && $0.identity == identity && $0.cloudAvailability?.download != .failed
+                    && $0.cloudAvailability?.download != .current
+                    && $0.cloudAvailability?.isExcludedFromSync != true
+            }
+        }
+        let removedDownloads = Set(report.observations.compactMap { item -> URL? in
+            guard let identity = requestedCloudRemovals[item.url], item.identity == identity,
+                  item.cloudAvailability?.isICloud == true, item.cloudAvailability?.download == .onlineOnly else { return nil }
+            return item.url
+        })
+        let sameObjects = requestedCloudRemovals.filter { url, identity in
+            report.observations.contains { $0.url == url && $0.identity == identity }
+        }
+        if sameObjects.count != requestedCloudRemovals.count { cloudRemovalFeedback = nil }
+        if report.selectedCount == 1 && !removedDownloads.isEmpty {
+            cloudRemovalFeedback = "This file is online only."
+        }
+        requestedCloudRemovals = sameObjects.filter { !removedDownloads.contains($0.key) }
+        availabilityChanged.formUnion(removedDownloads)
+        self.report = report
+        if let filter = inspectionCloudFilter,
+           selectedObservation?.cloudCategory != filter || inspectionCloudCategories.count < 2 {
+            // Keep inspecting the same item if a background check changes its state.
+            inspectionCloudFilter = nil
+        }
+        if !checkingAvailability { restoreCachedStorageAnalysis() }
+        if !availabilityChanged.isEmpty { onCloudAvailabilityChanged?(availabilityChanged) }
+    }
+
+    #if DEBUG
+    func watchAcceptedDownloadForVerification(_ item: FilePropertyObservation) {
+        guard let identity = item.identity else { return }
+        requestedCloudDownloads[item.url] = identity
+        watchRequestedDownloads()
+    }
+    #endif
+
     func cancel() {
+        metadataRevision = UUID()
+        retireVersionCheck()
+        retireCloudFinderReveal()
+        pendingFinderReturn = nil
+        closeStorageAnalysis()
+        includeApplicationData = false
+        rememberAnalysisScope = false
+        loadTask?.cancel()
+        loadTask = nil
+        stopCloudDownloads()
+        stopCloudRemovals()
+        isRemovingCloudDownload = false
+        cloudRemovalFeedback = nil
+        requestedCloudRemovals.removeAll()
+        isSubmittingCloudDownloads = false
+        cloudDownloadFeedback = nil
+        requestedCloudDownloads.removeAll()
+        onCloudAvailabilityChanged = nil
+        isLoading = false
+        isCheckingAvailability = false
+        isWatchingDownloads = false
+        availabilityCheckFailed = false
+        cloudFile = nil
+        diskImageSource = nil
+        cloudFileAvailability = nil
+        stopChecksum()
+        if checksumTask == nil { checksum = .idle }
+    }
+
+    private func closeStorageAnalysis() {
         // Closing the coordinator can publish its final stopped observation.
         // Reject that callback before it can reconfigure this closed chart.
         revision = UUID()
         opensFullAnalysisAfterRestore = false
-        includeApplicationData = false
-        rememberAnalysisScope = false
         chartDrill.close()
         recordedQueries = nil
         ApplicationStorageAnalysis.shared.closeProperties(owner: analysisOwner)
-        loadTask?.cancel()
-        loadTask = nil
-        isLoading = false
+    }
+
+    private func resetAnalysisPresentation() {
+        analysisValue = nil; attribution = nil; startupAccounting = nil; canAnalyzeStartupData = false
+        displayedAnalysisPolicy = nil
+        analysisMetadataPolicy = nil
     }
 
     var selectedObservation: FilePropertyObservation? {
         report?.observations.first { $0.id == selectedObservationID }
     }
 
+    var canCalculateChecksum: Bool {
+        checksumTask == nil && loadTask == nil && cloudDownloadTask == nil && cloudVersionTask == nil && cloudRemovalTask == nil
+            && urls.count == 1 && selectedObservation?.checksumSelection != nil
+    }
+
+    func calculateChecksum() {
+        guard canCalculateChecksum, let observation = selectedObservation,
+              let selection = observation.checksumSelection else { return }
+        checksum = .calculating
+        let ticket = revision
+        checksumTask = Task { [weak self, fileSystem, analysisAccess] in
+            defer {
+                self?.checksumTask = nil
+                if self?.checksum == .stopping || self?.checksum == .calculating { self?.checksum = .idle }
+            }
+            let access = await analysisAccess([observation.url])
+            guard self?.revision == ticket, !Task.isCancelled else { return }
+            do {
+                let value = try await fileSystem.sha256(for: selection, retaining: access)
+                guard self?.revision == ticket, !Task.isCancelled else { return }
+                self?.checksum = .calculated(value)
+            } catch is CancellationError {
+            } catch {
+                guard self?.revision == ticket, !Task.isCancelled else { return }
+                self?.checksum = .unavailable
+            }
+        }
+    }
+
+    func stopChecksum() {
+        guard let checksumTask else { return }
+        checksum = .stopping
+        checksumTask.cancel()
+    }
+
     var canAnalyzeStorage: Bool {
         urls.count == 1 && selectedObservation?.isDirectory == true && selectedObservation?.failure == nil
+    }
+    var storageScanActionTitle: String { analysisValue?.counts == nil ? "Scan Storage" : "Refresh" }
+    var canOpenFullAnalysis: Bool {
+        analysisValue?.isRunning == true || analysisValue?.counts != nil || attribution != nil
     }
 
     #if DEBUG
@@ -492,7 +1252,8 @@ final class FilePropertiesModel: ObservableObject {
     private func showFullAnalysisUnavailable() {
         if let previous = analysisValue {
             analysisValue = .init(counts: previous.counts, bytes: previous.bytes, isRunning: false,
-                isComplete: previous.isComplete, message: "The full breakdown could not be reopened. Refresh to check this folder.",
+                isComplete: previous.isComplete,
+                message: "The full breakdown could not be reopened. Choose \(storageScanActionTitle) to check this folder.",
                 observedAt: previous.observedAt, scanStatus: previous.scanStatus, coverage: previous.coverage,
                 observationIsPrevious: previous.counts != nil, scanElapsed: previous.scanElapsed)
         }
@@ -514,12 +1275,19 @@ final class FilePropertiesWindowController: NSWindowController, NSWindowDelegate
          retainAccess: @escaping @MainActor @Sendable ([URL]) async -> (any Sendable)? = { _ in nil },
          settings: BrowserSettings? = nil,
          namesOwner: ApplicationPrivateNames? = nil,
+         fileSystem: LocalFileSystem = .init(activityGate: ApplicationFileActivity.gate),
+         diskImageVerificationDirectory: URL? = AppStorageLocations.stateDirectory,
+         copyText: ((String) -> Void)? = nil,
+         revealInFinder: ((URL) -> Bool)? = nil,
+         permitsCloudDownloadRemoval: @escaping @MainActor () -> Bool = { false },
          copyPaths: @escaping ([URL]) -> Void) {
         if let namesOwner, let settings {
             namesEditor = PrivateNamesEditorModel(owner: namesOwner, settings: settings, access: { url in await retainAccess([url]) })
         } else { namesEditor = nil }
         model = FilePropertiesModel(reader: reader ?? FilePropertiesReader(retainAccess: retainAccess),
-            analysisAccess: retainAccess, settings: settings, copyPaths: copyPaths)
+            analysisAccess: retainAccess, fileSystem: fileSystem, settings: settings,
+            diskImageVerificationDirectory: diskImageVerificationDirectory, copyText: copyText,
+            revealInFinder: revealInFinder, permitsCloudDownloadRemoval: permitsCloudDownloadRemoval, copyPaths: copyPaths)
         let window = ToolWindowChrome.makeWindow(title: "Properties", size: .init(width: 580, height: 600),
             minimumSize: .init(width: 440, height: 460),
             content: InterfaceHostingController(rootView: FilePropertiesView(model: model, namesEditor: namesEditor)))
@@ -532,22 +1300,32 @@ final class FilePropertiesWindowController: NSWindowController, NSWindowDelegate
 
     required init?(coder: NSCoder) { nil }
 
-    func show(urls: [URL], relativeTo parent: NSWindow? = nil) {
+    func show(urls: [URL], relativeTo parent: NSWindow? = nil, checkingFolderAvailability: Bool = false,
+              cloudFile: FilePropertiesModel.CloudFileCheck? = nil, diskImage: FilePropertiesModel.DiskImageSource? = nil,
+              onCloudAvailabilityChanged: ((Set<URL>) -> Void)? = nil) {
         guard !urls.isEmpty, let window else { return }
-        update(urls: urls)
+        update(urls: urls, checkingFolderAvailability: checkingFolderAvailability, cloudFile: cloudFile, diskImage: diskImage,
+               onCloudAvailabilityChanged: onCloudAvailabilityChanged)
         if !window.isVisible {
             ToolWindowChrome.position(window, relativeTo: parent)
         }
         window.makeKeyAndOrderFront(nil)
     }
 
-    func update(urls: [URL]) {
+    func update(urls: [URL], checkingFolderAvailability: Bool = false, cloudFile: FilePropertiesModel.CloudFileCheck? = nil,
+                diskImage: FilePropertiesModel.DiskImageSource? = nil,
+                onCloudAvailabilityChanged: ((Set<URL>) -> Void)? = nil) {
         guard namesEditor?.saving != true else { return }
-        if namesEditor?.hasChanges == true, namesEditor?.source != urls.first, let window {
-            confirmDiscard(in: window) { [weak self] in self?.update(urls: urls) }; return
+        if namesEditor?.hasChanges == true, cloudFile != nil || namesEditor?.source != urls.first, let window {
+            confirmDiscard(in: window) { [weak self] in
+                self?.update(urls: urls, checkingFolderAvailability: checkingFolderAvailability, cloudFile: cloudFile, diskImage: diskImage,
+                             onCloudAvailabilityChanged: onCloudAvailabilityChanged)
+            }
+            return
         }
-        model.update(urls: urls)
-        if urls.count == 1, let first = urls.first {
+        model.update(urls: urls, checkingFolderAvailability: checkingFolderAvailability, cloudFile: cloudFile, diskImage: diskImage,
+                     onCloudAvailabilityChanged: onCloudAvailabilityChanged)
+        if cloudFile == nil, urls.count == 1, let first = urls.first {
             if namesEditor?.source != first || (namesEditor?.itemID == nil && namesEditor?.hasChanges != true) { namesEditor?.select(first) }
         } else { namesEditor?.cancel() }
     }
@@ -568,6 +1346,10 @@ final class FilePropertiesWindowController: NSWindowController, NSWindowDelegate
         }
     }
     func windowWillClose(_ notification: Notification) { cancel() }
+    func windowDidResignKey(_ notification: Notification) { model.retireCloudFinderReveal() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        if window?.attachedSheet == nil { model.checkAfterFinderReturn() }
+    }
 }
 
 private struct FilePropertiesView: View {
@@ -575,6 +1357,7 @@ private struct FilePropertiesView: View {
     var namesEditor: PrivateNamesEditorModel? = nil
     @State private var scrollPosition = ScrollPosition()
     @State private var chartViewport = ChartViewport()
+    @State private var confirmingDownloadRemoval: FilePropertiesModel.CloudRemovalReview?
 
     private final class ChartViewport {
         var visibleY: CGFloat = 0
@@ -597,10 +1380,14 @@ private struct FilePropertiesView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(model.urls.count == 1 ? "Properties" : "\(model.urls.count) items selected")
+                Text(model.cloudFile != nil ? "Cloud Availability" : model.urls.count == 1 ? "Properties" : "\(model.urls.count) items selected")
                     .interfaceFont(.title2.weight(.semibold))
                 Spacer()
-                if model.isLoading { ProgressView().controlSize(.small).accessibilityLabel("Loading metadata") }
+                if model.isWatchingDownloads {
+                    Text("Checking iCloud availability…").interfaceFont(.caption).foregroundStyle(.secondary)
+                }
+                DelayedActivityIndicator(active: model.isLoading || model.isCheckingAvailability,
+                    label: model.isCheckingAvailability ? "Checking availability" : nil)
             }.padding(20)
             Divider()
             ScrollView {
@@ -609,16 +1396,21 @@ private struct FilePropertiesView: View {
                         Text("Reading selected-item metadata…").foregroundStyle(.secondary)
                     } else if let error = model.errorMessage {
                         Text(error).foregroundStyle(.secondary)
-                        Button("Retry") { model.update(urls: model.urls) }
-                        Button("Review Access…") { ApplicationStorageAnalysis.shared.reviewAccess() }
+                        Button("Retry", action: model.retryMetadata)
+                        if model.cloudFile == nil { Button("Review Access…") { ApplicationStorageAnalysis.shared.reviewAccess() } }
+                    } else if let file = model.cloudFile {
+                        property("Name", file.entry.name)
+                        property("Path", file.entry.url.path)
+                        if let availability = model.cloudFileAvailability { cloudDetails(availability, isDirectory: false) }
+                        else { property("Sync status", "macOS did not report sync status for this file.") }
                     } else if let report = model.report {
+                        if model.availabilityCheckFailed {
+                            Text("Availability could not be checked. These are the earlier details.")
+                                .interfaceFont(.callout).foregroundStyle(.secondary)
+                        }
                         if report.selectedCount > 1 { summary(report) }
                         if report.observations.count > 1 {
-                            Picker("Inspect item", selection: $model.selectedObservationID) {
-                                ForEach(report.observations) { item in
-                                    Text(item.name).lineLimit(1).tag(item.id)
-                                }
-                            }
+                            inspectionPicker
                         }
                         driveCapacitySection
                         if model.canAnalyzeStorage { storageSection }
@@ -635,7 +1427,7 @@ private struct FilePropertiesView: View {
                     }
                     Text("Inspecting storage doesn’t change your files.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
-                        .help("Properties reads selected-item metadata. Scanning reads names and sizes inside the chosen folder, never file contents. Symbolic-link targets are not followed. macOS privacy and file permissions can restrict access.")
+                        .help("Properties reads selected-item metadata. Folder scans read names and sizes. Checking a disk image reads its partition and filesystem headers. macOS privacy and file permissions can restrict access.")
                 }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollPosition($scrollPosition)
@@ -655,6 +1447,16 @@ private struct FilePropertiesView: View {
             HStack {
                 Button(model.urls.count > 1 ? "Copy Paths" : "Copy Path") { model.copyPaths(model.urls) }
                     .disabled(model.urls.isEmpty)
+                if model.isWatchingDownloads {
+                    Button("Stop Checking", action: model.stopWatchingDownloads)
+                        .help("Stop checking availability. macOS can continue downloads already requested.")
+                        .accessibilityIdentifier("properties-stop-checking")
+                } else if model.showsAvailabilityCheck {
+                    Button("Check Availability", action: model.checkAvailability)
+                        .disabled(!model.canCheckAvailability)
+                        .help("Check the selected items’ status without requesting downloads.")
+                        .accessibilityIdentifier("properties-check-availability")
+                }
                 Spacer()
                 Text("File details are read-only").interfaceFont(.caption).foregroundStyle(.secondary)
             }.padding(16)
@@ -776,16 +1578,42 @@ private struct FilePropertiesView: View {
         }
     }
 
+    private var inspectionPicker: some View {
+        let categories = model.inspectionCloudCategories
+        let items = model.inspectableObservations
+        return VStack(alignment: .leading, spacing: 8) {
+            if categories.count > 1 {
+                Picker("Show availability", selection: Binding(get: { model.inspectionCloudFilter },
+                    set: { model.filterInspection(by: $0) })) {
+                    Text("All statuses").tag(Optional<FileSelectionCloudSummary.Category>.none)
+                    ForEach(categories, id: \.self) { category in
+                        let count = model.report?.cloudSummary?.count(category) ?? 0
+                        Text("\(category.pickerTitle) (\(count))").tag(Optional(category))
+                    }
+                }
+                .pickerStyle(.menu)
+                .help("Filter the items you can inspect below.")
+                .accessibilityIdentifier("properties-cloud-inspection-filter")
+            }
+            Picker("Inspect item", selection: $model.selectedObservationID) {
+                ForEach(items) { item in
+                    Text(item.name).lineLimit(1).tag(item.id)
+                }
+            }
+            .disabled(items.count < 2)
+        }
+    }
+
     private var storageActions: some View {
         HStack(spacing: 8) {
-            if model.analysisValue != nil {
+            if model.canOpenFullAnalysis {
                 Button("Open Full Analysis") { model.openFullAnalysis() }
                     .accessibilityIdentifier("properties-open-full-analysis")
             }
             if model.analysisValue?.isRunning == true {
                 Button("Stop") { model.stopAnalysis() }.accessibilityIdentifier("properties-stop-storage")
             } else {
-                Button(model.analysisValue?.counts == nil ? "Scan Storage" : "Refresh") { model.analyzeStorage() }
+                Button(model.storageScanActionTitle) { model.analyzeStorage() }
                     .accessibilityIdentifier("properties-analyze-storage")
                     .help(StorageScanPresentation.refreshHelp)
             }
@@ -805,7 +1633,8 @@ private struct FilePropertiesView: View {
     @ViewBuilder private func summary(_ report: FilePropertiesReport) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Selection").interfaceFont(.headline)
-            property("Metadata coverage", "\(report.observations.count) of \(report.selectedCount) selected items")
+            property("Metadata available",
+                "\(report.observations.count - report.unavailableCount) of \(report.selectedCount) selected items")
             if report.omittedCount > 0 {
                 Text("The remaining \(report.omittedCount) items were not inspected. Subtotals below cover only the inspected items.")
                     .interfaceFont(.caption).foregroundStyle(.secondary)
@@ -814,8 +1643,81 @@ private struct FilePropertiesView: View {
             property("Known file sizes", report.regularFileBytes.map(FileSizeText.string) ?? "Subtotal exceeds supported size")
             Text("Size subtotal excludes folders, package contents, symbolic links and unavailable sizes.")
                 .interfaceFont(.caption).foregroundStyle(.secondary)
-            if report.unavailableCount > 0 { property("Unavailable metadata", "\(report.unavailableCount) items") }
+            if let total = report.unsharedSelectionBytes {
+                property("Unshared APFS allocation", FilePropertyObservation.allocationDescription(total))
+                Text("Blocks shared by selected files are excluded. Snapshots can retain storage after deletion.")
+                    .interfaceFont(.caption).foregroundStyle(.secondary)
+            }
+            if report.unavailableCount > 0 {
+                property("Unavailable metadata", report.unavailableCount == 1 ? "1 item" : "\(report.unavailableCount) items")
+            }
+            if let cloud = report.cloudSummary {
+                property("Cloud availability", cloud.description)
+                if report.directoryCount > 0 {
+                    Text("Folder status covers the folder itself. Each folder counts as one item.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                }
+                if report.selectedCount > FilePropertiesReport.maximumCloudRequestItems,
+                   report.observations.contains(where: { $0.cloudDownloadSelection != nil }) {
+                    Text("Select up to \(FilePropertiesReport.maximumCloudRequestItems.formatted()) items to request iCloud downloads together.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                }
+                cloudDownloadControls
+                cloudRemovalControls
+            }
         }
+    }
+
+    @ViewBuilder private var cloudDownloadControls: some View {
+        let submitting = model.isSubmittingCloudDownloads
+        if let title = submitting ? "Stop Requests" : model.cloudDownloadTitle {
+            Button(title) {
+                if submitting { model.stopCloudDownloads() }
+                else { model.submitCloudDownloads() }
+            }
+            .disabled(!submitting && !model.canSubmitCloudDownloads)
+            .help(submitting ? "Downloads already requested may continue in iCloud."
+                : "Request the latest versions of the eligible files. macOS handles the downloads.")
+            .accessibilityIdentifier("properties-icloud-downloads")
+        }
+        if let feedback = model.cloudDownloadFeedback {
+            Text(feedback).interfaceFont(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var cloudRemovalControls: some View {
+        if model.isRemovingCloudDownload {
+            HStack {
+                ProgressView("Requesting removal…").controlSize(.small)
+                Button("Stop Requests", action: model.stopCloudRemovals)
+                    .help("macOS may finish requests already sent.")
+            }
+        } else if let review = model.cloudRemovalReview {
+            Button(review.count == 1 ? "Remove Download…" : "Remove \(review.count.formatted()) Downloads…") {
+                confirmingDownloadRemoval = review
+            }
+                .disabled(!model.canRemoveCloudDownload)
+                .accessibilityIdentifier("properties-icloud-remove-download")
+                .confirmationDialog(removalPrompt, isPresented: Binding(get: { confirmingDownloadRemoval != nil },
+                    set: { if !$0 { confirmingDownloadRemoval = nil } }), titleVisibility: .visible) {
+                        if let confirmingDownloadRemoval {
+                            Button(confirmingDownloadRemoval.count == 1 ? "Remove Download" : "Remove Downloads") {
+                                model.removeCloudDownloads(confirmingDownloadRemoval)
+                            }
+                        }
+                        Button("Cancel", role: .cancel) { confirmingDownloadRemoval = nil }
+                    } message: {
+                        Text("Files stay in iCloud. You may need to download them again to open them.")
+                    }
+        }
+        if let feedback = model.cloudRemovalFeedback {
+            Text(feedback).interfaceFont(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var removalPrompt: String {
+        guard let review = confirmingDownloadRemoval, review.count > 1 else { return "Remove this download?" }
+        return "Remove \(review.count.formatted()) local downloads?"
     }
 
     @ViewBuilder private func details(_ item: FilePropertyObservation) -> some View {
@@ -827,10 +1729,37 @@ private struct FilePropertiesView: View {
             if let failure = item.failure {
                 property("Status", failure)
             } else {
+                if let cloud = item.cloudAvailability {
+                    cloudDetails(cloud, isDirectory: item.isDirectory)
+                    if model.urls.count == 1 {
+                        cloudDownloadControls
+                        cloudRemovalControls
+                    }
+                    if item.cloudVersionSelection != nil { ICloudVersionDetailsView(model: model) }
+                    if model.showsCloudFinderAction {
+                        Button("Reveal in Finder", action: model.revealCloudItem)
+                            .disabled(!model.canCheckAvailability)
+                            .accessibilityIdentifier("properties-cloud-reveal")
+                            .help("Show this item in Finder to use the sync app’s controls.")
+                    }
+                } else if model.showsUnreportedFolderAvailability {
+                    property("Cloud Folder Availability", "macOS did not report sync status for this folder.")
+                }
                 property("Size", item.isDirectory && model.analysisValue != nil
                     ? "See Storage above for the separate descendant observation." : item.sizeDescription)
+                if let source = model.diskImageSource, item.url == source.entry.url {
+                    DiskImageProperties(source: source, read: model.readDiskImage, readVHDX: model.readVHDX,
+                        readVHDXLayout: model.readVHDXLayout, hasAPFSVerificationStorage: model.hasAPFSVerificationStorage,
+                        verifyAPFS: model.verifyAPFS, copyReport: model.copyText).id(source.id)
+                }
+                if item.checksumSelection != nil {
+                    FilePropertyChecksumView(model: model).id(item.url)
+                }
                 if !item.isDirectory && !item.isSymbolicLink && item.byteCount != nil {
                     property("Size on disk",item.allocatedSizeDescription)
+                    if let unshared = item.unsharedAllocationDescription {
+                        property("Unshared allocation", unshared)
+                    }
                     Text("Shared blocks and snapshots may remain after a file is deleted.")
                         .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                     if let names = item.linkedNameCount,names>1 {
@@ -852,15 +1781,121 @@ private struct FilePropertiesView: View {
         }
     }
 
-    private func property(_ name: String, _ value: String) -> some View {
+    @ViewBuilder private func cloudDetails(_ cloud: LocalCloudAvailability, isDirectory: Bool) -> some View {
+        let download = switch cloud.download {
+        case .onlineOnly: "Online only"
+        case .localData: "Local data is present"
+        case .current: "Up to date on this Mac"
+        case .olderCopy: "An older copy is on this Mac"
+        case .requested: "Download requested"
+        case .downloading: "Downloading"
+        case .failed: "Download failed"
+        case .unknown: "Download state unavailable"
+        }
+        let title = isDirectory ? "Cloud Folder Availability" : (cloud.isICloud ? "iCloud Download" : "Storage Availability")
+        property(title, download,
+                 tone: cloud.download == .failed ? .error : nil)
+        if cloud.isSyncPaused == true { property("iCloud Sync", "Paused", tone: .warning) }
+        if let support = cloud.syncSupport {
+            let value = switch support {
+            case .unavailable: "Sync pause unavailable"
+            case .pause: "Pause sync supported"
+            case .pauseAndFailOnConflict: "Pause and conflict-checked upload supported"
+            }
+            property("iCloud Sync Controls", value)
+        }
+        if cloud.isExcludedFromSync { property("Sync Status", "Excluded from sync") }
+        if let sharing = cloud.sharing {
+            let role: String? = switch sharing.role {
+            case .owner: "Owner"
+            case .participant: "Participant"
+            case nil: nil
+            }
+            let access: String? = switch sharing.access {
+            case .readOnly: "View only"
+            case .readWrite: "Can make changes"
+            case nil: nil
+            }
+            property("iCloud Sharing", (["Shared"] + [role, access].compactMap { $0 }).joined(separator: " · "))
+        }
+        if isDirectory {
+            Text("This status covers the folder itself. Open it to check individual files.")
+                .interfaceFont(.caption).foregroundStyle(.secondary)
+        }
+        if let upload = cloud.upload {
+            let value = switch upload {
+            case .waiting: "Waiting to upload"
+            case .uploading: "Uploading"
+            case .uploaded: "Stored in iCloud"
+            case .failed: "Upload failed"
+            }
+            property("iCloud Upload", value, tone: upload == .failed ? .error : nil)
+        }
+        if cloud.hasConflicts { property("iCloud Versions", "Unresolved versions were reported by macOS.", tone: .warning) }
+    }
+
+    private func property(_ name: String, _ value: String, tone: InterfaceStatusTone? = nil) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(name).interfaceFont(.caption).foregroundStyle(.secondary)
-            Text(value).interfaceFont(.body).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            Text(value).interfaceFont(.body).foregroundStyle(tone?.textColor ?? Color.primary)
+                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
         }.accessibilityElement(children: .combine)
     }
 
     private func formatted(_ date: Date?) -> String {
         date?.formatted(date: .abbreviated, time: .standard) ?? "Unavailable"
+    }
+}
+
+private struct FilePropertyChecksumView: View {
+    @ObservedObject var model: FilePropertiesModel
+    @State private var expected = ""
+
+    var body: some View {
+        switch model.checksum {
+        case .idle:
+            Button("Calculate SHA-256", action: model.calculateChecksum)
+                .disabled(!model.canCalculateChecksum)
+        case .calculating, .stopping:
+            HStack {
+                ProgressView().controlSize(.small)
+                Text(model.checksum == .stopping ? "Stopping checksum…" : "Calculating SHA-256…")
+                    .interfaceFont(.callout).foregroundStyle(.secondary)
+                if model.checksum == .calculating { Button("Stop", action: model.stopChecksum) }
+            }
+        case .calculated(let digest):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("SHA-256").interfaceFont(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if let copy = model.copyText { Button("Copy Checksum") { copy(digest) } }
+                }
+                Text(digest).interfaceFont(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                TextField("Expected SHA-256", text: $expected, prompt: Text("Paste an expected SHA-256"))
+                    .textFieldStyle(.roundedBorder).interfaceFont(.callout.monospaced())
+                if let message = comparison(with: digest) {
+                    Label(message.text, systemImage: message.symbol).interfaceFont(.caption)
+                }
+            }
+        case .unavailable:
+            VStack(alignment: .leading, spacing: 6) {
+                Text("The file changed or could not be read. Refresh its metadata before trying again.")
+                    .interfaceFont(.callout).foregroundStyle(.secondary)
+                Button("Refresh Item") { model.update(urls: model.urls) }
+            }
+        }
+    }
+
+    private func comparison(with digest: String) -> (text: String, symbol: String)? {
+        let invalid = ("Enter 64 hexadecimal digits.", "info.circle")
+        guard expected.utf8.prefix(256).count < 256 else { return invalid }
+        let input = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return nil }
+        guard input.utf8.count == 64, input.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
+        else { return invalid }
+        return input.lowercased() == digest ? ("Checksum matches", "checkmark.circle")
+                                             : ("Checksum differs", "exclamationmark.circle")
     }
 }
 
@@ -931,18 +1966,27 @@ struct StorageAttributionView: View {
     var folderRootTitle: String
     var onOpenFullAnalysis: (() -> Void)? = nil
     var onNavigation: (() -> Void)? = nil
-    #if DEBUG
-    @State private var group = StorageChartIntegration.startAtFileTypesForQualification ? Group.fileTypes
-        : StorageChartIntegration.startAtStorageRolesForQualification || StoragePurposeJourneyFeature.isEnabled ? .roles : .fileTypes
-    #else
-    @State private var group = StoragePurposeJourneyFeature.isEnabled ? Group.roles : .fileTypes
-    #endif
+    var onRankLargestFiles: ((AnalysisFileType, AnalysisLargestFileMetric) -> Void)? = nil
+    var onRankFolderFiles: ((UInt64, AnalysisLargestFileMetric) -> Void)? = nil
+    var onRankPurposeFolder: ((StorageBreakdownChartModel.PurposeLocationSelection, AnalysisLargestFileMetric) -> Void)? = nil
+    var rankableOverviewTypes: [AnalysisFileType] = []
+    var onRankOverviewType: ((AnalysisFileType, AnalysisLargestFileMetric) -> Void)? = nil
+    @State private var chosenGroup: Group?
     @State private var allocated = false
+    @State private var showsSizeMap = false
     @State private var showsOtherExplanation = false
     @State private var projectFacet = StoredAnalysisFacet.storageRoles
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private var metric: AnalysisByteMetric { allocated ? .allForkAllocated : .dataLogical }
+    private var group: Group {
+        if let chosenGroup { return chosenGroup }
+        #if DEBUG
+        if StorageChartIntegration.startAtFileTypesForQualification { return .fileTypes }
+        if StorageChartIntegration.startAtStorageRolesForQualification { return .roles }
+        #endif
+        return overview || !StoragePurposeJourneyFeature.isEnabled ? .fileTypes : .roles
+    }
     private var displayGroup: Group { report.isProvisional ? .fileTypes : group }
     private var baseRows: [Slice] {
         let values: [AnalysisAttributionSlice]
@@ -995,6 +2039,15 @@ struct StorageAttributionView: View {
         }.sorted { ($0.bytes[metric].knownBytes ?? 0) > ($1.bytes[metric].knownBytes ?? 0) }
     }
     private var rows: [Slice] { report.isProvisional ? baseRows : drill.current.map(slices) ?? baseRows }
+    private var overviewTypes: [AnalysisFileType] {
+        guard overview, displayGroup == .fileTypes, !report.isProvisional, drill.levels.isEmpty else { return [] }
+        return baseRows.compactMap { row in
+            guard case .filtered(folder: 0, facet: .fileTypes, key: let key)? = row.target,
+                  let type = Int(exactly: key).flatMap(AnalysisFileType.init(rawValue:)), rankableOverviewTypes.contains(type)
+            else { return nil }
+            return type
+        }
+    }
     private var backEnabled: Bool { !drill.levels.isEmpty && (group != .folders || drill.levels.count > 1) }
     private var emptyChartMessage: String {
         if !report.hasLayoutAttribution && (displayGroup == .roles || displayGroup == .projects) {
@@ -1019,7 +2072,7 @@ struct StorageAttributionView: View {
         drill.reset(); drill.setMetric(metric)
         if value == .folders { drill.openRootFolder(title: folderRootTitle) }
         if value == .layouts { drill.loadApplicationLayouts() }
-        group = value
+        chosenGroup = value
     }
     private func open(_ row: Slice) {
         guard !report.isProvisional, !drill.loading, !drill.locationActionRunning else { return }
@@ -1127,6 +2180,33 @@ struct StorageAttributionView: View {
                     .interfaceFont(.caption).monospacedDigit()
             }
         }
+        if overview, drill.offersOpenCurrentFolder {
+            Button("Open Folder in Traverse") { drill.openCurrentFolder() }
+                .disabled(drill.loading || drill.locationActionRunning)
+                .accessibilityIdentifier("storage-open-chart-folder")
+        }
+        let types = overviewTypes
+        if let onRankOverviewType, !types.isEmpty {
+            Menu("Largest by Type") {
+                ForEach(types, id: \.self) { type in
+                    Button(type.title) { onRankOverviewType(type, allocated ? .allocated : .logical) }
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(drill.loading || drill.locationActionRunning)
+            .accessibilityIdentifier("analysis-largest-by-type")
+        }
+        if let onRankLargestFiles, case .filtered(folder: 0, facet: .fileTypes, key: let key)? = drill.current?.target,
+           let type = Int(exactly: key).flatMap(AnalysisFileType.init(rawValue:)) {
+            Button("Show Largest Files") { onRankLargestFiles(type, allocated ? .allocated : .logical) }
+                .disabled(drill.loading || drill.locationActionRunning)
+                .accessibilityIdentifier("analysis-largest-from-chart")
+        }
+        if let onRankFolderFiles, case .folder(let folder)? = drill.current?.target, folder != 0 {
+            Button("Largest Files in This Folder") { onRankFolderFiles(folder, allocated ? .allocated : .logical) }
+                .disabled(drill.loading || drill.locationActionRunning)
+                .accessibilityIdentifier("analysis-largest-folder-from-chart")
+        }
         if !drill.message.isEmpty && chartReady { Text(drill.message).interfaceFont(.caption).foregroundStyle(.secondary) }
         if drill.canExplainOther {
             Button("Why are these files Other?") { showsOtherExplanation = true; drill.explainOther() }
@@ -1151,6 +2231,7 @@ struct StorageAttributionView: View {
         let chartReady = !missingLayout && !rows.isEmpty && !frames.isEmpty && frames.last?.slices.isEmpty == false
         let presentedFrames = chartReady ? frames : []
         let chartHeight: CGFloat = compact || overview ? 220 : 300
+        let showsMap = overview && showsSizeMap && !report.isProvisional
         let content = VStack(alignment: .leading, spacing: 10) {
             if report.isProvisional {
                 Text("Counted so far").interfaceFont(.callout.weight(.semibold))
@@ -1162,32 +2243,46 @@ struct StorageAttributionView: View {
                 .help(report.isProvisional ? "More views and folder details become available when scanning finishes." : "File Types groups by filename. Purpose and App Libraries use known folder layouts. Projects opens each recognized project’s own composition. These are clues, not a cleanup recommendation.")
               if overview {
                   Spacer()
-                  if drill.loading && chartReady { ProgressView().controlSize(.small).help("Loading stored totals") }
+                  DelayedActivityIndicator(active: drill.loading && chartReady, label: "Loading stored totals")
+                  if !report.isProvisional {
+                      Picker("Chart view", selection: $showsSizeMap) {
+                          Text("Ring").tag(false)
+                          Text("Map").tag(true)
+                      }.pickerStyle(.segmented).labelsHidden().frame(width: 138)
+                          .accessibilityIdentifier("storage-chart-view")
+                          .help("Use rectangles or a ring to compare observed sizes.")
+                  }
                   sizePicker
               }
             }
             if !overview { HStack {
                 sizePicker
                 Spacer()
-                if drill.loading && chartReady { ProgressView().controlSize(.small).help("Loading stored totals") }
+                DelayedActivityIndicator(active: drill.loading && chartReady, label: "Loading stored totals")
             } }
             HStack(alignment: .top, spacing: 18) {
                     ZStack {
-                        StorageDimensionalChart(frames: presentedFrames, scopeIdentity: drill.scopeIdentity, style: chartAppearance.style,
-                            interactive: chartReady && !report.isProvisional && !drill.loading,
-                            reduceMotion: reduceMotion || !chartAppearance.motion.allows(.charts),
-                            reduceTransparency: reduceTransparency, motionMode: chartAppearance.motion.mode,
-                            onOpen: { openNativeSlice($0, frames: frames) },
-                            onReturn: returnToFrame, onStyle: { chartAppearance.choose($0) })
-                            .opacity(chartReady ? 1 : 0).accessibilityHidden(!chartReady)
+                        if showsMap {
+                            if let frame = presentedFrames.last {
+                                StorageTileMap(slices: frame.slices, onOpen: { openNativeSlice($0, frames: frames) })
+                            }
+                        } else {
+                            StorageDimensionalChart(frames: presentedFrames, scopeIdentity: drill.scopeIdentity, style: chartAppearance.style,
+                                interactive: chartReady && !report.isProvisional && !drill.loading,
+                                reduceMotion: reduceMotion || !chartAppearance.motion.allows(.charts),
+                                reduceTransparency: reduceTransparency, motionMode: chartAppearance.motion.mode,
+                                onOpen: { openNativeSlice($0, frames: frames) },
+                                onReturn: returnToFrame, onStyle: { chartAppearance.choose($0) })
+                                .opacity(chartReady ? 1 : 0).accessibilityHidden(!chartReady)
+                        }
                         if !chartReady {
                             VStack(spacing: 8) {
-                                if drill.loading { ProgressView().controlSize(.small) }
+                                DelayedActivityIndicator(active: drill.loading)
                                 Text(emptyChartMessage).interfaceFont(.caption).multilineTextAlignment(.center)
                                     .foregroundStyle(.secondary)
                             }.padding(12).accessibilityIdentifier("storage-chart-placeholder")
                         }
-                    }.frame(width: compact ? 200 : overview ? 250 : 300, height: chartHeight)
+                    }.frame(width: showsMap ? 325 : compact ? 200 : overview ? 250 : 300, height: chartHeight)
                     VStack(alignment: .leading, spacing: 5) {
                       breakdownContext(chartReady: chartReady)
                       if chartReady, let frame = frames.last {
@@ -1232,7 +2327,9 @@ struct StorageAttributionView: View {
                 Text("Select a chart segment or folder row to explore stored subtotals. Other folders remain available in the full folder table.").interfaceFont(.caption).foregroundStyle(.secondary)
             }
             if report.crossFolderHardlinkObjects > 0 {
-                Text("\(report.crossFolderHardlinkObjects) objects have names in multiple folders. Group totals may overlap physical storage.").interfaceFont(.caption).foregroundStyle(.secondary)
+                let count = report.crossFolderHardlinkObjects
+                let summary = count == 1 ? "One file has names in multiple folders." : "\(count.formatted()) files have names in multiple folders."
+                Text(summary + " Group totals may overlap physical storage.").interfaceFont(.caption).foregroundStyle(.secondary)
             } else if !report.crossFolderHardlinkCountIsKnown {
                 Text("Shared storage may be counted more than once.").interfaceFont(.caption).foregroundStyle(.secondary)
                     .help("Hard links and shared APFS data can overlap physical storage. These totals do not measure exclusive or reclaimable space.")
@@ -1245,8 +2342,8 @@ struct StorageAttributionView: View {
             if group == .folders && drill.canBrowse { drill.openRootFolder(title: folderRootTitle) }
             if group == .layouts && drill.canShowApplicationLayouts { drill.loadApplicationLayouts() }
         }
-        .onChange(of: drill.canBrowse) { _, available in if !available && group == .folders { group = .fileTypes } }
-        .onChange(of: drill.canShowApplicationLayouts) { _, available in if !available && group == .layouts { group = .fileTypes } }
+        .onChange(of: drill.canBrowse) { _, available in if !available && group == .folders { chosenGroup = .fileTypes } }
+        .onChange(of: drill.canShowApplicationLayouts) { _, available in if !available && group == .layouts { chosenGroup = .fileTypes } }
         #if DEBUG
         return content.onReceive(StorageChartIntegration.groupSelectionForQualification) { selection in
             let (scope, name) = selection
@@ -1296,11 +2393,11 @@ struct StorageAttributionView: View {
         }
     }
     @ViewBuilder private func purposeLocationActions(_ selection: StorageBreakdownChartModel.PurposeLocationSelection) -> some View {
-        if drill.onLocationAction != nil {
-                ViewThatFits(in: .horizontal) {
-                    purposeLocationButtons(selection, vertical: false)
-                    purposeLocationButtons(selection, vertical: true)
-                }
+        if drill.onLocationAction != nil || onRankPurposeFolder != nil && !selection.location.isSourceRoot {
+            ViewThatFits(in: .horizontal) {
+                purposeLocationButtons(selection, vertical: false)
+                purposeLocationButtons(selection, vertical: true)
+            }
         } else if let onOpenFullAnalysis {
             Button("Open Full Analysis") { onOpenFullAnalysis() }
         }
@@ -1308,19 +2405,26 @@ struct StorageAttributionView: View {
     @ViewBuilder private func purposeLocationButtons(_ selection: StorageBreakdownChartModel.PurposeLocationSelection, vertical: Bool) -> some View {
         let location = selection.location
         let content = SwiftUI.Group {
-            Button("Show in Explorer") { drill.actOnPurposeLocation(selection, action: .showInExplorer) }
-                .disabled(!drill.canActOnPurposeLocation(selection, action: .showInExplorer))
-            Menu("More") {
-                Button("Properties") { drill.actOnPurposeLocation(selection, action: .properties) }
-                    .disabled(!drill.canActOnPurposeLocation(selection, action: .properties))
-                Button("Copy Path") { drill.actOnPurposeLocation(selection, action: .copyPath) }
-                    .disabled(!drill.canActOnPurposeLocation(selection, action: .copyPath))
+            if let onRankPurposeFolder, !location.isSourceRoot {
+                Button("Largest Files in This Folder") { onRankPurposeFolder(selection, allocated ? .allocated : .logical) }
+                    .disabled(drill.loading || drill.locationActionRunning)
+                    .help("Rank all files recorded in this folder, including files with another purpose.")
             }
-            if location.matchesWholeRecordedLocation && !location.isSourceRoot {
+            if drill.onLocationAction != nil {
+                Button("Show in Explorer") { drill.actOnPurposeLocation(selection, action: .showInExplorer) }
+                    .disabled(!drill.canActOnPurposeLocation(selection, action: .showInExplorer))
+                Menu("More") {
+                    Button("Properties") { drill.actOnPurposeLocation(selection, action: .properties) }
+                        .disabled(!drill.canActOnPurposeLocation(selection, action: .properties))
+                    Button("Copy Path") { drill.actOnPurposeLocation(selection, action: .copyPath) }
+                        .disabled(!drill.canActOnPurposeLocation(selection, action: .copyPath))
+                }
+            }
+            if drill.onLocationAction != nil, StoredLocationAction.reviewTrash.availableInCurrentBuild,
+               location.matchesWholeRecordedLocation, !location.isSourceRoot {
                 Button("Review whole folder…") { drill.actOnPurposeLocation(selection, action: .reviewTrash) }
                     .disabled(!drill.canActOnPurposeLocation(selection, action: .reviewTrash))
-                    .help(StoredLocationAction.reviewTrash.unavailableHelp
-                        ?? "Review moving this entire folder to Trash through the normal guarded operation. This does not delete only a filtered portion.")
+                    .help("Review moving the entire folder to Trash, including files outside this filter.")
                     .background {
                         #if DEBUG
                         if StoragePurposeLocationProbe.enabled { StoragePurposeReviewBounds(node: location.id) }
@@ -1334,12 +2438,12 @@ struct StorageAttributionView: View {
     #if DEBUG
     static func verificationView(report: AnalysisAttributionReport, drill: StorageBreakdownChartModel) -> Self {
         var view = Self(report: report, drill: drill, folderRootTitle: "Generated layout sample")
-        view._group = State(initialValue: .roles)
+        view._chosenGroup = State(initialValue: .roles)
         return view
     }
     static func applicationLayoutsVerificationView(report: AnalysisAttributionReport, drill: StorageBreakdownChartModel) -> Self {
         var view = Self(report: report, drill: drill, folderRootTitle: "Generated layout sample")
-        view._group = State(initialValue: .layouts)
+        view._chosenGroup = State(initialValue: .layouts)
         return view
     }
     #endif

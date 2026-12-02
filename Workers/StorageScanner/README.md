@@ -34,8 +34,11 @@ only after the actual worker and native work drain; dropping a Swift task is
 not evidence of drain. Stderr diagnostics use fixed codes without filenames.
 
 Traversal uses raw path identity, descriptor-relative no-follow opens,
-source-relative revalidation and root identity checks. Directory namespace edges
-and distinct regular objects have different accounting. Sparse allocation,
+source-relative revalidation and root identity checks. Each directory scan
+compares the guarded open's identity with a fresh close observation.
+The serial traversal recycles completed sibling buffers within its depth bound.
+Directory namespace edges and distinct regular objects have different accounting.
+Sparse allocation,
 resource forks, hard links, unavailable fields and partial traversal must remain
 explicit. Neither logical totals nor allocated totals predict exclusively
 reclaimable space. See the [pure accounting module](../../Packages/ExplorerKit/Sources/StorageAnalysis/README.md).

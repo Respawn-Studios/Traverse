@@ -2,6 +2,7 @@
 import AppKit
 import ExplorerCore
 import FileMemory
+@testable import FileOperations
 import SwiftUI
 
 @MainActor
@@ -455,7 +456,12 @@ enum ToolWindowVerification {
         focusWindow.isReleasedWhenClosed = false; focusWindow.setContentSize(.init(width: 400, height: 320))
         let focusChrome = ToolWindowChrome.install(in: focusWindow, settings: settings)
         focusWindow.makeFirstResponder(field); field.selectText(nil)
-        (field.currentEditor() as? NSTextView)?.setSelectedRange(NSRange(location: 10, length: 4))
+        guard let fieldEditor = field.currentEditor() as? NSTextView else {
+            throw UIVerification.Failure(message: "Generated field did not acquire its field editor")
+        }
+        fieldEditor.setSelectedRange(NSRange(location: 10, length: 4))
+        try UIVerification.require(focusChrome.contentHost.superview === focusChrome.surface,
+            "The Solid material owns the tool's live form")
         settings.navigationStyle = .glass; settings.appearance = .dark; settings.motion = .init()
         let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         try await wait("Open windows failed Glass/Dark") {
@@ -464,8 +470,10 @@ enum ToolWindowVerification {
                 && $0.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
         }
         try UIVerification.require(field.stringValue == "Generated editable text"
+            && field.currentEditor() === fieldEditor && focusWindow.firstResponder === fieldEditor
             && (field.currentEditor() as? NSTextView)?.selectedRange() == NSRange(location: 10, length: 4)
-            && focusChrome.children[0].view === field, "Glass header rebuild lost the active editor/selection")
+            && focusChrome.children[0].view === field && focusChrome.contentHost.superview === focusChrome.surface,
+            "Glass/Solid restyling disturbed the live form or field editor")
         focusWindow.close()
         preferences.makeKeyAndOrderFront(nil)
         try await wait("Settings navigation did not materialize") { settingsNavigation(in: preferences) != nil && pageEvents[.general, default: 0] > 0 }
@@ -547,6 +555,9 @@ enum ToolWindowVerification {
                 "Tool material changed controller ownership or native allocation")
         }
         checks.append("eight actual window/panel controllers retain sized content under one native material")
+        try verifyRecoveryFilters(in: recovery)
+        try await verifyRecoveryAcknowledgement()
+        checks.append("Recovery separates pending review, reversible operations and full history")
         settings.navigationStyle = .solid; settings.appearance = .dark
         try await wait("Open tool windows did not apply Solid/Dark") {
             windows.allSatisfy { ($0.contentViewController as? ToolWindowChrome)?.surface.isUsingOpaqueSurface == true
@@ -642,6 +653,98 @@ enum ToolWindowVerification {
         return ["passed": true, "generatedOnly": true, "checks": checks, "foregroundPages": foreground,
                 "metadataOnly": true, "operationEngineExercised": false, "personalCatalogOpened": false]
     }
+    private static func verifyRecoveryFilters(in recovery: OperationRecoveryWindowController) throws {
+        let pending = OperationRecoveryRecord(id: UUID(), operation: "Move", createdAt: .now, state: "needsReview",
+            locations: [], canUndo: false, canRecover: true)
+        let reversible = OperationRecoveryRecord(id: UUID(), operation: "Copy", createdAt: .now, state: "committed",
+            locations: [], canUndo: true, canRecover: false)
+        let older = OperationRecoveryRecord(id: UUID(), operation: "Copy", createdAt: .now, state: "undone",
+            locations: [], canUndo: false, canRecover: false)
+        func filter(in view: NSView) -> NSSegmentedControl? {
+            if let control = view as? NSSegmentedControl, control.accessibilityIdentifier() == "operation-recovery-filter" { return control }
+            return view.subviews.lazy.compactMap(filter(in:)).first
+        }
+        guard let content = recovery.window?.contentView, let control = filter(in: content),
+              let action = control.action else { throw UIVerification.Failure(message: "Operation history filter missing") }
+        recovery.update(records: [pending, reversible, older], refusedEntries: [], hasMore: false, unfinishedCount: 1)
+        try UIVerification.require(control.selectedSegment == 0 && recovery.selectedRecordID == pending.id,
+            "Recovery opened away from the pending operation")
+        control.selectedSegment = 1
+        NSApp.sendAction(action, to: control.target, from: control)
+        try UIVerification.require(recovery.selectedRecordID == reversible.id, "Undo did not show the reversible record")
+        recovery.selectKnownRecordForVerification(older.id)
+        try UIVerification.require(control.selectedSegment == 2 && recovery.selectedRecordID == older.id,
+            "A direct history link lost its selected operation")
+    }
+
+    private static func verifyRecoveryAcknowledgement() async throws {
+        let settings = BrowserSettings(persist: false)
+        let id = UUID()
+        let receipt = OperationReviewAcknowledgement(recordID: id, catalogOwner: UUID(), revision: 2)
+        let record = OperationRecoveryRecord(id: id, operation: "Download", createdAt: .now, state: "needsReview",
+            locations: [], canUndo: false, canRecover: false, acknowledgement: receipt)
+        let recovery = OperationRecoveryWindowController(onUndo: { _ in }, onRecover: { _ in }, onRefresh: {},
+            onSetAcknowledged: { selected, acknowledged in
+                let exact = Set(selected.compactMap(\.acknowledgement))
+                _ = settings.setOperationReviewsAcknowledged(exact, acknowledged: acknowledged)
+                return exact
+            })
+        defer { recovery.close() }
+        recovery.beginReview()
+        recovery.update(records: [record], refusedEntries: [], unfinishedCount: 1)
+        let views = recovery.window?.contentView.map(UIVerification.viewTree(from:)) ?? []
+        guard let control = views.compactMap({ $0 as? NSSegmentedControl })
+                .first(where: { $0.accessibilityIdentifier() == "operation-recovery-filter" }),
+              let action = control.action,
+              let button = views.compactMap({ $0 as? NSButton })
+                .first(where: { $0.accessibilityIdentifier() == "operation-recovery-acknowledge" }) else {
+            throw UIVerification.Failure(message: "Recovery acknowledgement controls missing")
+        }
+        try UIVerification.require(button.title == "Dismiss Reminder" && !button.isHidden && recovery.selectedRecordID == id,
+            "A visible unresolved record did not offer acknowledgement")
+        button.performClick(nil)
+        try await wait("Acknowledgement did not settle") { control.selectedSegment == 2 }
+        let restored = BrowserSettings(persist: false, restoredData: try settings.encodedSnapshot())
+        try UIVerification.require(restored.operationReviewAcknowledgements == [receipt] && control.selectedSegment == 2,
+            "Acknowledging the current review did not retain its preference or open History")
+        recovery.update(records: [record], refusedEntries: [], acknowledged: [receipt])
+        try UIVerification.require(recovery.selectedRecordID == id && button.title == "Return to Needs Attention",
+            "The acknowledged operation could not be found or reopened in History")
+        control.selectedSegment = 0
+        NSApp.sendAction(action, to: control.target, from: control)
+        try UIVerification.require(recovery.selectedRecordID == nil, "Acknowledged operation still appeared in Needs Attention")
+        recovery.selectKnownRecordForVerification(id)
+        button.performClick(nil)
+        try await wait("Returning the review left it acknowledged") { settings.operationReviewAcknowledgements.isEmpty }
+        recovery.update(records: [record], refusedEntries: [], unfinishedCount: 1)
+        control.selectedSegment = 0
+        NSApp.sendAction(action, to: control.target, from: control)
+        try UIVerification.require(recovery.selectedRecordID == id && button.title == "Dismiss Reminder",
+            "The returned review did not appear in Needs Attention again")
+
+        let other = (0..<2).map { _ in OperationReviewAcknowledgement(recordID: UUID(), catalogOwner: UUID(), revision: 1) }
+        let records = [record] + other.map { token in
+            OperationRecoveryRecord(id: token.recordID, operation: "Copy", createdAt: .now, state: "needsReview",
+                locations: [], canUndo: false, canRecover: false, acknowledgement: token)
+        }
+        guard let table = views.compactMap({ $0 as? NSTableView }).first,
+              let all = views.compactMap({ $0 as? NSButton })
+                  .first(where: { $0.accessibilityIdentifier() == "operation-recovery-dismiss-all" }) else {
+            throw UIVerification.Failure(message: "Multi-selection or Dismiss All is missing")
+        }
+        recovery.update(records: records, refusedEntries: [], unfinishedCount: records.count)
+        table.selectRowIndexes(IndexSet(integersIn: 0..<2), byExtendingSelection: false)
+        try UIVerification.require(button.title == "Dismiss 2 Reminders" && !all.isHidden,
+            "Multi-selection did not expose a bounded reminder action")
+        button.performClick(nil)
+        try await wait("Selected reminders did not settle") { settings.operationReviewAcknowledgements.count == 2 && table.numberOfRows == 1 }
+        all.performClick(nil)
+        try await wait("Visible reminders were not all dismissed") { settings.operationReviewAcknowledgements.count == 3 && table.numberOfRows == 0 }
+        control.selectedSegment = 2
+        NSApp.sendAction(action, to: control.target, from: control)
+        try UIVerification.require(table.numberOfRows == 3, "Dismissing reminders removed the original records from History")
+    }
+
     private static func wait(_ message: String, _ condition: () -> Bool) async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 10
         while !condition(), ProcessInfo.processInfo.systemUptime < deadline { try await Task.sleep(for: .milliseconds(10)) }

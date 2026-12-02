@@ -80,8 +80,8 @@ internal enum LocalStorageGeneratedCheckoutOrigin {
                     try walk(child, relative: path)
                 } else {
                     // The App's sole selected, published Local Text Copy is
-                    // deliberately user-readable (BoundedTextFileProducer:
-                    // 0644). Private workspace, history, and backend leaves
+                    // deliberately user-readable (0644). Private workspace,
+                    // history, and backend leaves
                     // remain 0600. A different export name or location must
                     // not widen this exception.
                     let publishedCopy = path == "state/Exports/Generated Retained Copy.txt"

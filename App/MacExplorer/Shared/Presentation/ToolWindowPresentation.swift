@@ -161,11 +161,17 @@ final class ToolWindowChrome: NSViewController {
 
     private func apply(appearance: BrowserAppearance? = nil) {
         let workspace = NSWorkspace.shared
-        // Embedded tools can bind the same chrome again while their first
-        // observations arrive. Styling alone must not cut an entrance short.
-        if let toolWindow, workspace.accessibilityDisplayShouldReduceMotion
-            || appliedMotion.map({ $0 != motion }) == true {
-            ToolContentMotion.finish(in: toolWindow)
+        let reduceMotion = workspace.accessibilityDisplayShouldReduceMotion
+        let previous = appliedMotion ?? motion
+        if let toolWindow {
+            if reduceMotion || previous.mode != motion.mode {
+                ToolContentMotion.finish(in: toolWindow)
+            } else {
+                if previous.windows != motion.windows { ToolContentMotion.finishWindowEntrance(in: toolWindow) }
+                if previous.pages != motion.pages || previous.panes != motion.panes {
+                    ToolContentMotion.finishContentMotion(in: toolWindow)
+                }
+            }
         }
         appliedMotion = motion
         if let appearance {
@@ -185,15 +191,9 @@ final class ToolWindowChrome: NSViewController {
         toolWindow?.titlebarAppearsTransparent = glass
         toolWindow?.backgroundColor = .windowBackgroundColor
         toolWindow?.isOpaque = true
-        toolWindow?.animationBehavior = workspace.accessibilityDisplayShouldReduceMotion || !motion.allows(.windows) || motion.mode != .full ? .none : .utilityWindow
+        toolWindow?.animationBehavior = reduceMotion || !motion.allows(.windows) || motion.mode != .full ? .none : .utilityWindow
         if let toolWindow { ToolWindowCloseMotion.finishIfDisabled(toolWindow, motion: motion) }
-        if let appearance {
-            switch appearance {
-            case .system: toolWindow?.appearance = nil
-            case .light: toolWindow?.appearance = NSAppearance(named: .aqua)
-            case .dark: toolWindow?.appearance = NSAppearance(named: .darkAqua)
-            }
-        }
+        if let appearance { toolWindow?.appearance = appearance.nativeOverride }
     }
     @objc nonisolated private func accessibilityChanged() {
         Task { @MainActor [weak self] in self?.apply() }
@@ -202,6 +202,8 @@ final class ToolWindowChrome: NSViewController {
 
 @MainActor
 enum ToolPageMotionPolicy {
+    enum Detail { case disclosure, valueChange, progress }
+
     static var crossfadeTiming: CAMediaTimingFunction { CAMediaTimingFunction(name: .easeInEaseOut) }
 
     static func crossfadeDuration(_ motion: BrowserMotionPreferences) -> TimeInterval {
@@ -211,6 +213,17 @@ enum ToolPageMotionPolicy {
 
     static func initialOpacity(_ mode: BrowserMotionMode) -> Double {
         mode == .off ? 1 : mode.initialOpacity(0.72)
+    }
+
+    static func detailAnimation(_ detail: Detail, motion: BrowserMotionPreferences,
+                                effect: BrowserMotionEffect = .pages, reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion, motion.allows(effect) else { return nil }
+        let scale = motion.mode.durationScale
+        return switch detail {
+        case .disclosure: .easeInOut(duration: 0.22 * scale)
+        case .valueChange: .easeOut(duration: 0.16 * scale)
+        case .progress: .easeInOut(duration: 0.18 * scale)
+        }
     }
 }
 
@@ -287,6 +300,7 @@ enum ToolContentMotion {
     static func registerPageViewport(_ viewport: NativeToolPageViewport) {
         pageViewports.add(viewport)
     }
+
     /// A retained window can be shown repeatedly. Bringing it forward, or
     /// cancelling an accepted close, must not replay its entrance.
     private static func windowEntranceMotion(_ window: NSWindow) -> BrowserMotionPreferences? {
@@ -331,13 +345,16 @@ enum ToolContentMotion {
         entrances.object(forKey: window)?.cancel()
         entrances.removeObject(forKey: window)
     }
-    static func finish(in window:NSWindow) {
+    static func finishWindowEntrance(in window: NSWindow) {
         cancelWindowEntrance(in: window)
         if !ToolWindowCloseMotion.isClosing(window), window.alphaValue < 1 {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0; window.animator().alphaValue = 1
             }
         }
+    }
+    static func finish(in window: NSWindow) {
+        finishWindowEntrance(in: window)
         finishContentMotion(in: window)
     }
     static func hasCrossfade(in view: NSView, kind: CrossfadeKind? = nil) -> Bool {
@@ -368,6 +385,10 @@ enum ToolContentMotion {
     static func hasContentEntrance(in view: NSView) -> Bool {
         view.layer?.animation(forKey: entranceKey) != nil
     }
+    static func contentEntranceMoves(in view: NSView) -> Bool {
+        let group = view.layer?.animation(forKey: entranceKey) as? CAAnimationGroup
+        return group?.animations?.contains { ($0 as? CAPropertyAnimation)?.keyPath == "transform.translation.y" } == true
+    }
     #endif
     static func crossfade(_ view: NSView) {
         finishCrossfade(in: view)
@@ -395,11 +416,16 @@ enum ToolContentMotion {
         transition.timingFunction = ToolPageMotionPolicy.crossfadeTiming
         layer.add(transition, forKey: kCATransition)
     }
-    static func reveal(_ view: NSView, effect: BrowserMotionEffect = .pages, movesContent: Bool = true) {
-        finishCrossfade(in: view)
+    static func finishEntrance(in view: NSView) {
         view.layer?.removeAnimation(forKey: entranceKey)
         views.remove(view)
-        let motion = (view.window?.contentViewController as? ToolWindowChrome)?.motion ?? InterfacePresentation.shared.motion
+    }
+    static func reveal(_ view: NSView, effect: BrowserMotionEffect = .pages, movesContent: Bool = true,
+                       motion requestedMotion: BrowserMotionPreferences? = nil) {
+        finishCrossfade(in: view)
+        finishEntrance(in: view)
+        let motion = requestedMotion ?? (view.window?.contentViewController as? ToolWindowChrome)?.motion
+            ?? InterfacePresentation.shared.motion
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               motion.allows(effect),
               view.window?.isVisible == true, views.allObjects.count<128 else { return }

@@ -20,6 +20,7 @@ REPORT = BUILD / 'maintenance/2026-10-31'
 # These contain the current unintegrated investigation, not obsolete builds.
 KEEP = (
     'maintenance', 'runtime', 'runtime-cache', 'xcode', 'xcode-release',
+    'xcode-unsigned', 'xcode-release-unsigned',
     'swift-tests', 'swift-tests-release', 'compiler-cache',
     # These are the ordinary network workers' current incremental caches, not
     # per-attempt build copies. Their packet/build entry points still use them.

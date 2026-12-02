@@ -77,7 +77,7 @@ import LocalStorage
         if formatHeld {
             try require(!NativeAPFSFormatFeature.ordinaryEnabled
                 && model.volumeFormatTarget?.mediaID == 7 && model.page == .volumes,
-                "Generated APFS image selection did not reach the held Format control")
+                "Generated APFS image selection did not reach the Disk Utility handoff")
             model.showVolumeFormat()
             try require(!model.showsVolumeFormat && !model.volumeFormat.isWorking,
                 "Held ordinary Format opened a sheet or began a request")
@@ -88,7 +88,7 @@ import LocalStorage
         }
         if let window = model.window {
             if formatHeld {
-                window.title = "Generated APFS image · held Format control"
+                window.title = "Generated APFS image · Disk Utility handoff"
                 settings.interfaceSize = .init(100); settings.appearance = .dark
                 try await Task.sleep(for: .milliseconds(120))
                 try await UIVerification.snapshot(window, to: root.appendingPathComponent("evidence/format-held-dark-100.png"))
@@ -139,7 +139,7 @@ import LocalStorage
                 "Failed refresh retains labelled prior observation; explicit refresh recovers",
                 "Selection stays within device; Details handoff injected; real native snapshot reads metadata only"]
                 + (missingDeviceCheck ? ["A removed device clears its native selection during a held folder choice; another device is refused until cancellation drains, then normal selection resumes without a workload"] : [])
-                + (formatHeld ? ["Generated APFS image selection displays a held Format control without opening a sheet or submitting a request"] : [])]
+                + (formatHeld ? ["Generated APFS image selection keeps native Format unavailable and offers the manual Disk Utility handoff"] : [])]
     }
     private static func verifyMissingDevice(model: ApplicationDriveManagement, reader: Reader,
         benchmark: ApplicationDriveBenchmark, settings: BrowserSettings, offscreen: Bool) async throws {
@@ -205,27 +205,33 @@ import LocalStorage
             throw UIVerification.Failure(message: "Generated missing-device \(stage) failed: \(facts); \(detail)")
         }
     }
-    static func fixture(formatHeld: Bool = false) throws -> DriveTopologySnapshot {
+    static func fixture(formatHeld: Bool = false, generatedMount: URL? = nil,
+                        externalAPFS: Bool = false) throws -> DriveTopologySnapshot {
         func node(_ id: UInt64, _ parent: UInt64?, _ kind: DriveTopologyNode.Kind, _ name: String,
-                  _ size: UInt64, path: String? = nil, fs: String? = nil, verified: Bool = true) -> DriveTopologyNode {
+                  _ size: UInt64, path: String? = nil, fs: String? = nil, verified: Bool = true,
+                  start: UInt64? = nil) -> DriveTopologyNode {
             let image = formatHeld && id == 7
+            let external = externalAPFS && id == 7
             let volume = ManagedVolume(id: UUID(), name: name, url: path.map { URL(fileURLWithPath: $0) },
-                isInternal: image ? false : id < 6, canMount: false, canUnmount: image, canEject: image,
-                fileSystemID: image ? 717 : nil, group: image ? 6 : nil, deviceKind: image ? .diskImage : nil,
-                mediaID: id, volumeUUID: image ? UUID(uuidString: "A5DF9D43-1D17-4953-B5E2-7023AB3CBB06") : nil)
-            return .init(id: id, parentID: parent, kind: kind, name: name, deviceName: "generated-\(id)", capacity: size,
+                isInternal: id < 6, canMount: false, canUnmount: image || external, canEject: image || external,
+                fileSystemID: image || external ? 717 : nil, group: image || external ? 6 : nil,
+                deviceKind: image ? .diskImage : external ? .externalDisk : nil,
+                mediaID: id, volumeUUID: image || external ? UUID(uuidString: "A5DF9D43-1D17-4953-B5E2-7023AB3CBB06") : nil)
+            return .init(id: id, parentID: parent, kind: kind, name: name, deviceName: "disk90000\(id)", capacity: size,
                 fields: .init(fileSystem: fs, model: id < 6 ? "Generated internal storage" : "Generated USB storage",
-                    transport: id < 6 ? "PCI-Express" : "USB", mediaBytes: size, writable: image),
-                volume: volume, relationshipVerified: verified)
+                    transport: id < 6 ? "PCI-Express" : "USB", mediaBytes: size, writable: image || external,
+                    partitionScheme: id == 1 || (id == 6 && (formatHeld || externalAPFS)) ? .guid : id == 6 ? .masterBootRecord : nil),
+                volume: volume, relationshipVerified: verified, partitionStartByte: start)
         }
         return try .init(nodes: [
-            node(1, nil, .device, "Internal SSD", 512 << 30), node(2, 1, .partition, "APFS physical store", 500 << 30),
+            node(1, nil, .device, "Internal SSD", 512 << 30), node(2, 1, .partition, "APFS physical store", 500 << 30, start: 4 << 20),
             node(3, 2, .apfsContainer, "Startup container", 500 << 30),
             node(4, 3, .volume, "Macintosh HD", 500 << 30, path: "/", fs: "apfs"),
             node(5, 3, .volume, "Macintosh HD — Data", 500 << 30, path: "/System/Volumes/Data", fs: "apfs"),
             node(6, nil, .device, "Generated USB device", 256 << 30),
-            node(7, 6, .volume, formatHeld ? "Generated APFS Image" : "Generated Media", 256 << 30,
-                 path: "/generated/media", fs: formatHeld ? "apfs" : "exfat"),
+            node(7, 6, .volume, formatHeld ? "Generated APFS Image" : "Generated Media", 240 << 30,
+                 path: generatedMount?.path ?? "/generated/media", fs: formatHeld || externalAPFS ? "apfs" : "exfat",
+                 start: formatHeld ? nil : 1 << 20),
             node(8, 999, .unresolved, "Unresolved generated storage", 64 << 30, verified: false)
         ])
     }
@@ -239,7 +245,7 @@ import LocalStorage
             try await Task.sleep(for: .milliseconds(10))
         }
     }
-    private final class Reader: DriveTopologyReading, @unchecked Sendable {
+    final class Reader: DriveTopologyReading, @unchecked Sendable {
         private var storedSnapshot: DriveTopologySnapshot
         private let queue = DispatchQueue(label: "MacExplorer.GeneratedTopology", attributes: .concurrent)
         private let lock = NSCondition()

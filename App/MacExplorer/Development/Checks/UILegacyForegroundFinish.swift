@@ -100,10 +100,11 @@ import StorageAnalysis
                 notExercised.append("Human folder-picker bookmark save/restore/forget")
             }
             if !args.contains("--qualify-glass") { notExercised.append("Compositor glass") }
+            if args.contains("--glass-in-window") { notExercised.append("Transmission from behind the browser window") }
             var report: [String: Any] = [
                 "passed": true, "checks": state.checks, "measurements": state.measurements,
                 "captureMethod": args.contains("--qualify-glass")
-                    ? "App view renders plus exact owned-window compositor glass captures; excludes desktop and other apps"
+                    ? "Exact owned-window compositor captures of the Glass workspace and generated controls"
                     : "Native app view cacheDisplay; excludes desktop and other apps; compositor glass not captured",
                 "clipboard": "Injected writer and private native pasteboard for file Copy/Cut/Paste; system clipboard untouched",
                 "preferences": "In memory; user preferences untouched",

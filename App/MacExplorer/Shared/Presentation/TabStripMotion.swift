@@ -7,6 +7,18 @@ private final class RetiredTabPicture: NSImageView {
     override func isAccessibilityElement() -> Bool { false }
 }
 
+@MainActor enum LayerPositionAnimation {
+    static func offset(from point: CGPoint, duration: TimeInterval, timing: CAMediaTimingFunction) -> CABasicAnimation {
+        let animation = CABasicAnimation(keyPath: "position")
+        animation.isAdditive = true
+        animation.fromValue = NSValue(point: point)
+        animation.toValue = NSValue(point: .zero)
+        animation.duration = duration
+        animation.timingFunction = timing
+        return animation
+    }
+}
+
 /// A bounded presentation lifetime, independent of tab identity and native drag
 /// ownership. Additive layer offsets survive unrelated native layout passes.
 @MainActor
@@ -29,9 +41,8 @@ final class TabStripMotion {
         let offset = entering ? CGPoint(x: 12 * mode.distanceScale, y: -2 * mode.distanceScale)
             : CGPoint(x: previous.minX - view.frame.minX, y: previous.minY - view.frame.minY)
         if !entering && abs(offset.x) < 0.1 && abs(offset.y) < 0.1 { return }
-        let movement = CABasicAnimation(keyPath: "position"); movement.isAdditive = true
-        movement.fromValue = NSValue(point: offset); movement.toValue = NSValue(point: .zero)
-        movement.duration = duration; movement.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.68, 0.2, 1)
+        let movement = LayerPositionAnimation.offset(from: offset, duration: duration,
+            timing: CAMediaTimingFunction(controlPoints: 0.22, 0.68, 0.2, 1))
         layer.add(movement, forKey: "tabPosition")
         var ownedMask: CAShapeLayer?
         if entering {

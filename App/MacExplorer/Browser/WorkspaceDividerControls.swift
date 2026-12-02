@@ -2,14 +2,14 @@ import AppKit
 import ExplorerCore
 
 enum WorkspaceDividerAction: CaseIterable {
-    case swap, balance, rotate, compare, compareText, compareMatchingText, selectMatch, link, compareGit, copy
+    case swap, balance, rotate, compare, compareArchiveListings, compareText, compareMatchingText, selectMatch, link, compareGit, copy
 
     var command: BrowserCommand {
         switch self {
         case .swap: .swapPaneSides
         case .balance: .balancePaneSizes
         case .rotate: .rotatePaneSplit
-        case .compare: .compareFolders
+        case .compare, .compareArchiveListings: .compareFolders
         case .compareText, .compareMatchingText: .compareTextFiles
         case .selectMatch: .selectMatchingPaneItem
         case .link: .linkPaneNavigation
@@ -19,6 +19,7 @@ enum WorkspaceDividerAction: CaseIterable {
     }
     var title: String {
         switch self {
+        case .compareArchiveListings: "Compare Archive Listings"
         case .compareText: "Compare Selected Text Files"
         case .compareMatchingText: "Compare Text with Matching Filename"
         default: command.title
@@ -37,6 +38,7 @@ enum WorkspaceDividerAction: CaseIterable {
         case (.rotate, .columns): "rectangle.split.1x2"
         case (.rotate, .rows): "rectangle.split.2x1"
         case (.compare, _): "doc.on.doc"
+        case (.compareArchiveListings, _): "list.bullet.rectangle"
         case (.compareText, _): "doc.text"
         case (.compareMatchingText, _): "doc.text.magnifyingglass"
         case (.selectMatch, _): "scope"
@@ -142,6 +144,7 @@ final class WorkspaceDividerControls: NSView {
     private var positioned: Divider?
     private var buttonSize: CGFloat = 0
     private let shelf = WorkspaceDividerShelf()
+    private let opacityTransition = DisplayLinkedTransition()
     private var buttons: [NSButton] = []
     private let more = NSButton()
     private(set) var overflowActions: [WorkspaceDividerAction] = []
@@ -280,7 +283,7 @@ final class WorkspaceDividerControls: NSView {
                 button.setAccessibilityLabel(title)
             }
             button.isEnabled = divider.enables(action)
-            button.contentTintColor = action == .link && divider.isLinked ? .controlAccentColor
+            button.contentTintColor = action == .link && divider.isLinked ? InterfaceAccent.nativeColor
                 : button.isEnabled ? .labelColor : .tertiaryLabelColor
         }
         more.isHidden = !overflow
@@ -308,15 +311,17 @@ final class WorkspaceDividerControls: NSView {
     private func setPresented(_ presented: Bool, animated: Bool) {
         if presented { shelf.isHidden = false }
         let opacity: CGFloat = presented ? 1 : 0
-        let duration = animated && motion.allows(.panes) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            ? (presented ? 0.16 : 0.10) * motion.mode.durationScale : 0
-        guard duration > 0 else {
+        let start = shelf.alphaValue
+        guard animated, motion.allows(.panes), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let window, window.isVisible, start != opacity else {
+            opacityTransition.cancel()
             for button in buttons + [more] { button.layer?.removeAnimation(forKey: "dividerReveal") }
             shelf.alphaValue = opacity
             shelf.isHidden = !presented
             return
         }
-        if presented && motion.mode == .full {
+        let duration = (presented ? 0.16 : 0.10) * motion.mode.durationScale * abs(opacity - start)
+        if presented && start == 0 && motion.mode == .full {
             let reveal = CABasicAnimation(keyPath: "transform.scale")
             reveal.fromValue = 0.86
             reveal.toValue = 1.0
@@ -324,14 +329,12 @@ final class WorkspaceDividerControls: NSView {
             reveal.timingFunction = CAMediaTimingFunction(name: .easeOut)
             for button in buttons + [more] where !button.isHidden { button.layer?.add(reveal, forKey: "dividerReveal") }
         }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = duration
-            shelf.animator().alphaValue = opacity
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                if let self, self.dividerID == nil { self.shelf.isHidden = true }
-            }
-        }
+        opacityTransition.animate(in: window, duration: duration, startsOnFirstFrame: true,
+            update: { [weak shelf] progress in shelf?.alphaValue = start + (opacity - start) * progress },
+            completion: { [weak shelf] in
+                shelf?.alphaValue = opacity
+                shelf?.isHidden = !presented
+            })
     }
 
     func button(at windowPoint: NSPoint) -> NSButton? {

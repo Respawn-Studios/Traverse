@@ -183,7 +183,7 @@ import ExplorerCore
         table.menu = menu
         table.contextMenuProvider = { [weak self] in self?.contextMenu() }
         registerForDraggedTypes([.fileURL])
-        scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
+        scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false; addSubview(scroll)
         NSLayoutConstraint.activate([scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16), scroll.trailingAnchor.constraint(equalTo: trailingAnchor), scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: bottomAnchor)])
         dropHighlight.isHidden = true; dropHighlight.autoresizingMask = [.width, .height]; dropHighlight.frame = bounds

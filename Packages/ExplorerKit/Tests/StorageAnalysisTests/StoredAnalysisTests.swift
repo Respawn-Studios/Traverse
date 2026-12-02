@@ -50,6 +50,26 @@ private func packed(_ value: UInt64) -> Data {
         let plain = StoredAnalysisBreakdown(rankingMetric: .dataLogical, value: value, rows: [], remainder: value, filter: nil)
         #expect(plain.target(for: 42) == .folder(42))
     }
+    @Test func extensionBreakdownBindsTheRecordedRootExtensionAndMetric() throws {
+        let suffix = try #require(AnalysisFileExtension(".MOV"))
+        let target = StoredAnalysisDrillTarget.matchingExtension(folder: 7, suffix)
+        let zero = Data(repeating: 0, count: 140).base64EncodedString()
+        let frame: [String: Any] = ["kind": "breakdown", "metric": 0, "file_extension": "mov", "parent": "7",
+            "value": zero, "remainder": zero, "rows": [[String: Any]]()]
+        let result = try StoredAnalysisBreakdown.decode([frame], target: target, metric: .dataLogical)
+        #expect(result.fileExtension == suffix && result.target(for: 91) == .matchingExtension(folder: 91, suffix))
+        let mismatches: [(String, Any)] = [("parent", "8"), ("file_extension", "MOV"), ("filter_facet", 3), ("metric", 3)]
+        for (key, value) in mismatches {
+            var invalid = frame
+            invalid[key] = value
+            #expect(throws: StorageScanFailure.self) {
+                try StoredAnalysisBreakdown.decode([invalid], target: target, metric: .dataLogical)
+            }
+        }
+        #expect(throws: StorageScanFailure.self) {
+            try StoredAnalysisBreakdown.decode([frame], target: .folder(7), metric: .dataLogical)
+        }
+    }
     @Test func storedMetricsDoNotConflateReturnedZeroMissingErrorAndOverflow() throws {
         var data = Data(repeating: 0, count: 140)
         data[7] = 3

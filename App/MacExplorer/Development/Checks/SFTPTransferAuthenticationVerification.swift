@@ -580,7 +580,7 @@ import FileOperations
         let view = document.window.surface.textView
         document.window.window?.makeFirstResponder(view)
         view.insertText(text, replacementRange: NSRange(location: 0, length: 0)); view.breakUndoCoalescing()
-        try await wait { document.pendingEdit == nil && document.state.isDirty && document.window.saveButton.isEnabled }
+        try await wait { document.state.pendingEdit == nil && document.state.isDirty && document.window.saveButton.isEnabled }
         trace.name = "same-session-editor-save"
         document.window.saveButton.performClick(nil)
         try require(document.state.activeCapture != nil)

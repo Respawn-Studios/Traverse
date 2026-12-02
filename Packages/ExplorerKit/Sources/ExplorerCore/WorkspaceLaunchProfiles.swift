@@ -83,8 +83,10 @@ extension PaneWorkspaceSnapshot {
                     archiveState?.selectedPaths = []; archiveState?.offset = 0; archiveState?.scrollOffset = 0
                     if !includeFilters { archiveState?.query = ""; archiveState?.scope = .folder }
                 }
-                return WorkspaceSession.Tab(location: tab.location, filter: includeFilters ? tab.filter : "", sortField: tab.sortField,
+                var saved = WorkspaceSession.Tab(location: tab.location, filter: includeFilters ? tab.filter : "", sortField: tab.sortField,
                     ascending: tab.ascending, foldersFirst: tab.foldersFirst, archiveState: archiveState)
+                saved.savedSyncedDrive = tab.savedSyncedDrive
+                return saved
             }
             return Pane(id: pane.id, tabs: WorkspaceSession(tabs: tabs, activeTab: pane.tabs.activeTab), viewMode: pane.viewMode)
         }

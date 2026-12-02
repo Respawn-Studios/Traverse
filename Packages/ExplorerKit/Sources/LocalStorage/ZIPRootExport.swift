@@ -71,44 +71,46 @@ extension RecoverableFileOperations {
     /// Observation and a promised leaf URL do not grant parent-folder access.
     public func prepareZIPRootExport(_ selection: ZIPRootExportSelection, parent: URL, name: String,
         observing destination: FileOperationSelection,
-        publicQuarantineTreeV16: Bool = false) async throws -> ZIPRootExportPlan {
+        publicQuarantineTreeV16: Bool = false, chosenCloudRoots: [URL] = []) async throws -> ZIPRootExportPlan {
         try await prepareZIPRootExport(selection, parent: parent, name: name,
-            observing: destination, hooks: .init(), publicQuarantineTreeV16: publicQuarantineTreeV16)
+            observing: destination, hooks: .init(), publicQuarantineTreeV16: publicQuarantineTreeV16, chosenCloudRoots: chosenCloudRoots)
     }
     /// Explicit source-only candidate. Ordinary extraction continues through
     /// the exact-mark route above; the engine independently holds this policy.
     public func prepareZIPRootFilePublicExtraction(_ selection: ZIPRootExportSelection,
-        parent: URL, name: String, observing destination: FileOperationSelection) async throws -> ZIPRootExportPlan {
+        parent: URL, name: String, observing destination: FileOperationSelection, chosenCloudRoots: [URL] = []) async throws -> ZIPRootExportPlan {
         guard selection.kind == .file else { throw ZIPArchiveFailure.unsupported }
         let plan = try await prepareReceivedFile(parent: parent, name: name, observing: destination,
-            origin: .zipExtraction, publicZIPExtractionV1: true) { check in
+            origin: .zipExtraction, publicZIPExtractionV1: true, chosenCloudRoots: chosenCloudRoots) { check in
             try PreparedZIPRootFile(selection, check: check, hooks: .init(), publicQuarantineFile: true)
         }
         return .init(.file(plan))
     }
     internal func prepareZIPRootExport(_ selection: ZIPRootExportSelection, parent: URL, name: String,
         observing destination: FileOperationSelection, hooks: ZIPProductionHooks,
-        publicQuarantineTreeV16: Bool = false) async throws -> ZIPRootExportPlan {
+        publicQuarantineTreeV16: Bool = false, chosenCloudRoots: [URL] = []) async throws -> ZIPRootExportPlan {
         switch selection.kind {
         case .file:
             guard !publicQuarantineTreeV16 else { throw ZIPArchiveFailure.unsupported }
-            let plan = try await prepareReceivedFile(parent: parent, name: name, observing: destination, origin: .zipExtraction) { check in
+            let plan = try await prepareReceivedFile(parent: parent, name: name, observing: destination, origin: .zipExtraction,
+                chosenCloudRoots: chosenCloudRoots) { check in
                 try PreparedZIPRootFile(selection, check: check, hooks: hooks)
             }
             return .init(.file(plan))
         case .directory:
             if publicQuarantineTreeV16 {
-                let source = try await observeSelection([selection.binding.source])
+                let source = try await observeSelection([selection.binding.source], preventingMaterialization: true)
                 let plan = try await prepareArchiveExtraction(source: selection.binding.source,
                     parent: parent, name: name, observing: source, observingParent: destination,
-                    format: .zip, publicQuarantineTreeV16: true) { check in
+                    format: .zip, publicQuarantineTreeV16: true, chosenCloudRoots: chosenCloudRoots) { check in
                     try PreparedZIPDirectory(selection.binding.source, selection: .init(source: selection.binding.source,
                         stamp: selection.binding.stamp, roots: [selection.root]), exporting: selection.root,
                         check: check, hooks: hooks, publicQuarantineTree: true)
                 }
                 return .init(.publicZIPDirectory(plan))
             }
-            let plan = try await prepareReceivedDirectory(parent: parent, name: name, observing: destination, origin: .zipExtraction) { check in
+            let plan = try await prepareReceivedDirectory(parent: parent, name: name, observing: destination, origin: .zipExtraction,
+                chosenCloudRoots: chosenCloudRoots) { check in
                 try PreparedZIPDirectory(selection.binding.source, selection: .init(source: selection.binding.source,
                     stamp: selection.binding.stamp, roots: [selection.root]), exporting: selection.root, check: check, hooks: hooks)
             }

@@ -9,9 +9,12 @@ import Foundation
 internal final class TAROutputStream {
     enum Failure: Error, Equatable { case limit, mismatch }
     enum Encoding {
-        case plain, gzip(Int32), bzip2(Int32)
+        case plain, gzip(Int32), bzip2(Int32), xz
         var codec: TARCompressedCodec? {
-            switch self { case .plain: nil; case .gzip: .gzip; case .bzip2: .bzip2 }
+            switch self { case .plain: nil; case .gzip: .gzip; case .bzip2: .bzip2; case .xz: .xz }
+        }
+        var level: Int32 {
+            switch self { case .gzip(let level), .bzip2(let level): level; case .plain, .xz: 0 }
         }
     }
     private struct Metadata { let offset: UInt64; let bytes: Data; var end: UInt64 { offset + UInt64(bytes.count) } }
@@ -37,16 +40,12 @@ internal final class TAROutputStream {
         writer = ZIPFileEncoder(descriptor, hooks: hooks)
         self.encoding = encoding
         preservedGzipHeader = gzipHeader
-        switch encoding {
-        case .plain: rawLimit = min(1 << 30, hooks.maximumEncodedBytes)
-        case .gzip(let level), .bzip2(let level):
-            rawLimit = TARCompressedDecoder.maximumBytes
-            let stageWriter = writer
-            encoder = try CompressedArchiveEncoder(maximumRaw: rawLimit,
-                maximumEncoded: min(TARCompressedDecoder.maximumBytes, hooks.maximumEncodedBytes), level: level,
-                codec: encoding.codec!, header: gzipHeader,
-                check: check, output: { try stageWriter.write($0, check: check) })
-        }
+        guard let codec = encoding.codec else { rawLimit = min(1 << 30, hooks.maximumEncodedBytes); return }
+        rawLimit = TARCompressedDecoder.maximumBytes
+        let stageWriter = writer
+        encoder = try CompressedArchiveEncoder(maximumRaw: rawLimit,
+            maximumEncoded: min(TARCompressedDecoder.maximumBytes, hooks.maximumEncodedBytes), level: encoding.level,
+            codec: codec, header: gzipHeader, check: check, output: { try stageWriter.write($0, check: check) })
     }
     func write(_ bytes: Data, metadata retainMetadata: Bool = false,
         check: @Sendable () throws -> Void) throws {

@@ -409,7 +409,7 @@ struct EditorDiffSearchBar: View {
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .frame(height: rowHeight).padding(.horizontal, 5)
-                                .background(search.selected == hit.id ? Color.accentColor.opacity(0.14) : .clear,
+                                .background(search.selected == hit.id ? InterfaceAccent.color.opacity(0.14) : .clear,
                                             in: RoundedRectangle(cornerRadius: 4))
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)

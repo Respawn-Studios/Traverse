@@ -1,9 +1,10 @@
 import AppKit
 import ExplorerCore
 import LocalStorage
+import SwiftUI
 
 @MainActor final class BrowserGitControls {
-    private enum WorktreePlacement: Sendable { case tab, pane }
+    private enum WorktreePlacement: Sendable { case here, tab, pane }
     private enum WorkingFileSource: Sendable { case disk, editor }
     private struct Visit: Equatable {
         let tab: UUID
@@ -15,12 +16,33 @@ import LocalStorage
     private var requested: Visit?
     private var work: Task<Void, Never>?
     private let selectionRequest = GitReviewRequest()
+    private let indexRequest = GitReviewRequest()
+    private var indexObservation: BrowserNotificationObservation?
+    private var indexSummaryOwner: GitRepositoryLocation?
+    private var indexRead: UUID?
+    private var attemptedIndexRead = false
+    private var indexSummary: GitIndexSummary?
+    private weak var indexMenuStatus: NSMenuItem?
     private(set) var checkout: GitCheckoutObservation?
+    private var pendingLabel: (root: URL, head: GitWorktree.Head)?
+    var refreshingHead: GitWorktree.Head? { pendingLabel?.head }
+    var refreshingRepositoryName: String? { pendingLabel?.root.lastPathComponent }
     var repository: GitRepositoryLocation? { checkout?.location }
     private lazy var badges = GitViewportBadges(request: { [weak self] in self?.badgeRequest() },
         delivered: { [weak self] changed, _ in self?.browser?.redrawGitBadges(changed) })
 
-    init(browser: BrowserViewController) { self.browser = browser }
+    init(browser: BrowserViewController) {
+        self.browser = browser
+        indexObservation = BrowserNotificationObservation(name: GitViewportBadges.indexChanged) { [weak self] event in
+            guard let edited = event.object as? GitRepositoryLocation else { return }
+            MainActor.assumeIsolated {
+                guard let self, let repository = self.repository, repository.isSameRepository(as: edited),
+                      self.wantsIndexSummary(for: repository) else { return }
+                self.clearIndexSummary()
+                self.browser?.updateGitButton()
+            }
+        }
+    }
     isolated deinit { work?.cancel() }
 
     var isAvailable: Bool {
@@ -32,12 +54,27 @@ import LocalStorage
     func update(refreshingCheckout: Bool = false) {
         let next = browser.flatMap(visit)
         guard requested != next else {
-            if refreshingCheckout { startIfIdle() }
+            if refreshingCheckout { startIfIdle(refreshingIndex: true) }
             updateBadges()
             return
         }
+        if let current = requested, let next, current.tab == next.tab {
+            let label = checkout.flatMap { observation in
+                observation.head.map { (root: observation.location.root, head: $0) }
+            } ?? pendingLabel
+            // A remembered label only reserves the footer while discovery runs.
+            // Nested checkouts and changed roots must still complete discovery.
+            pendingLabel = label.flatMap {
+                next.directory.pathComponents.starts(with: $0.root.pathComponents,
+                    by: { $0.utf8.elementsEqual($1.utf8) }) ? $0 : nil
+            }
+        } else {
+            pendingLabel = nil
+            indexSummaryOwner = nil
+        }
         requested = next
         checkout = nil
+        clearIndexSummary()
         badges.invalidate(clear: true)
         browser?.updateGitButton()
         work?.cancel()
@@ -48,6 +85,9 @@ import LocalStorage
     func cancel() {
         requested = nil
         checkout = nil
+        pendingLabel = nil
+        indexSummaryOwner = nil
+        clearIndexSummary()
         work?.cancel()
         selectionRequest.stop()
         badges.invalidate(clear: true)
@@ -61,7 +101,7 @@ import LocalStorage
         return .init(tab: browser.activeID, session: browser.sessionID, directory: directory)
     }
 
-    private func startIfIdle() {
+    private func startIfIdle(refreshingIndex: Bool = false) {
         guard work == nil, let request = requested, let browser else { return }
         let access = browser.folderAccess
         let fileSystem = browser.fileSystem
@@ -74,8 +114,19 @@ import LocalStorage
                 return
             }
             guard !Task.isCancelled, let browser = self.browser, visit(browser) == request else { return }
-            if checkout?.head != found?.head { badges.invalidate(clear: false) }
+            pendingLabel = nil
+            let changed = checkout?.head != found?.head || checkout?.location != found?.location
+            if changed {
+                badges.invalidate(clear: false)
+                clearIndexSummary()
+            }
             checkout = found
+            if let owner = indexSummaryOwner, found?.location.isSameRepository(as: owner) != true {
+                indexSummaryOwner = nil
+            }
+            if refreshingIndex, !changed, let repository, wantsIndexSummary(for: repository) {
+                requestIndexSummary()
+            }
             browser.updateGitButton()
             updateBadges()
         }
@@ -91,7 +142,163 @@ import LocalStorage
         updateBadges()
     }
 
+    var indexSummaryTitle: String? {
+        indexSummary.map { value in
+            if value.conflicts == 0 { return "\(value.stagedPaths) staged" }
+            let conflict = value.conflicts == 1 ? "conflict" : "conflicts"
+            return "\(value.stagedPaths) staged · \(value.conflicts) \(conflict)"
+        }
+    }
+
+    /// Opening the footer requests a fresh count for this tab and checkout.
+    func refreshIndexSummary() {
+        guard isAvailable, browser?.isActiveCommandPane == true, let repository else {
+            indexMenuStatus?.title = "Git index unavailable"
+            return
+        }
+        indexSummaryOwner = repository
+        requestIndexSummary()
+    }
+
+    private func wantsIndexSummary(for repository: GitRepositoryLocation) -> Bool {
+        indexSummaryOwner?.isSameRepository(as: repository) == true
+            || browser?.isActiveCommandPane == true && browser?.settings.showsGitIndexCounts == true
+    }
+
+    func updateIndexSummaryAvailability() {
+        guard isAvailable, let repository else { return }
+        if wantsIndexSummary(for: repository) {
+            if !attemptedIndexRead { requestIndexSummary() }
+        } else if attemptedIndexRead { clearIndexSummary() }
+    }
+
+    private func requestIndexSummary() {
+        attemptedIndexRead = true
+        indexRead = UUID()
+        indexMenuStatus?.title = "Checking Git index…"
+        startIndexReadIfIdle()
+    }
+
+    private func startIndexReadIfIdle() {
+        guard !indexRequest.isRunning, let ticket = indexRead, let original = requested,
+              isAvailable, let browser, let repository,
+              wantsIndexSummary(for: repository) else { return }
+        guard let access = GitReviewAccess(location: repository, fileSystem: browser.fileSystem, access: browser.folderAccess) else {
+            indexRead = nil
+            indexMenuStatus?.title = "Git index unavailable"
+            return
+        }
+        let waitsForNavigation = indexSummaryOwner?.isSameRepository(as: repository) != true
+        indexRequest.start({
+            if waitsForNavigation { try await Task.sleep(for: .milliseconds(200)) }
+            return try await access.indexSummary()
+        }, accept: { [weak self] result in
+            guard let self else { return }
+            defer { startIndexReadIfIdle() }
+            guard indexRead == ticket else { return }
+            indexRead = nil
+            guard requested == original, isAvailable, let browser = self.browser else { return }
+            if case .failure(is CancellationError) = result {
+                indexMenuStatus?.title = "Git index changed"
+                return
+            }
+            indexSummary = try? result.get()
+            indexMenuStatus?.title = indexSummaryTitle.map { $0 + " in Git index" } ?? "Git index unavailable"
+            browser.updateGitButton()
+        })
+    }
+
+    func addIndexStatus(to menu: NSMenu, refreshing: Bool) {
+        let count = indexSummaryTitle.map { $0 + " in Git index" }
+        guard refreshing || count != nil else { return }
+        let item = NSMenuItem.sectionHeader(title: refreshing ? "Checking Git index…" : count ?? "Git index unavailable")
+        menu.addItem(item)
+        if refreshing { indexMenuStatus = item }
+    }
+
+    private func clearIndexSummary() {
+        indexRequest.stop()
+        indexRead = nil
+        attemptedIndexRead = false
+        indexSummary = nil
+        indexMenuStatus?.title = "Git index changed"
+    }
+
     var isChoosing: Bool { selectionRequest.isRunning }
+
+    func goToRepositoryRoot(in parent: NSWindow) {
+        guard let browser, browser.canGoToGitRepositoryRoot, let original = requested, let repository else { return }
+        let fileSystem = browser.fileSystem
+        let access = browser.folderAccess
+        selectionRequest.start({
+            guard let current = try await GitReviewAccess.discover(in: original.directory, fileSystem: fileSystem, access: access),
+                  current.location.isSameRepository(as: repository) else { throw GitInspectionFailure.changed }
+            return current.location.root
+        }, accept: { [weak self, weak parent] result in
+            guard let self, let parent, let browser = self.browser, requested == original, isAvailable,
+                  browser.canVisitGitCheckout, browser.viewIfLoaded?.window === parent,
+                  parent.isKeyWindow, parent.attachedSheet == nil else { return }
+            switch result {
+            case .success(let root): browser.navigate(to: .directory(root))
+            case .failure(let error) where !(error is CancellationError):
+                browser.status.stringValue = GitReviewAccess.message(for: error)
+            default: break
+            }
+        })
+    }
+
+    func compareLocalBranch(using access: GitReviewAccess, in parent: NSWindow) {
+        guard !isChoosing, let browser, let original = requested else { return }
+        let reading = "Reading local branches…"
+        let prior = browser.status.stringValue
+        browser.status.stringValue = reading
+
+        func restoreReadingStatus(_ owner: BrowserGitControls) {
+            guard owner.requested == original, let browser = owner.browser,
+                  browser.status.stringValue == reading else { return }
+            browser.status.stringValue = prior
+        }
+
+        func currentBrowser(_ owner: BrowserGitControls, in window: NSWindow) -> BrowserViewController? {
+            guard owner.requested == original, owner.isAvailable, let browser = owner.browser,
+                  browser.isActiveCommandPane, browser.viewIfLoaded?.window === window,
+                  browser.workspace?.isClosing == false else { return nil }
+            return browser
+        }
+
+        selectionRequest.start({ [weak self, weak parent] () async throws -> GitRevisionOption? in
+            guard let self, let parent else { throw CancellationError() }
+            let catalog = try await access.catalog()
+            restoreReadingStatus(self)
+            try Task.checkCancellation()
+            guard parent.isKeyWindow, let browser = currentBrowser(self, in: parent) else { throw CancellationError() }
+            let ids = Set(catalog.references.filter { $0.kind == .branch && $0.name != catalog.headName }.map(\.id))
+            let branches = GitRevisionOption.choices(catalog).filter { ids.contains($0.id) }
+            guard !branches.isEmpty else {
+                browser.status.stringValue = "No other local branches are available in this repository."
+                return nil
+            }
+            let sheet = NativeChoiceSheet<GitRevisionOption>(title: "Compare With Local Branch") { finish in
+                GitRevisionChoices(selected: nil, choices: branches, submitTitle: "Compare Branch",
+                    showsCancel: true, searchesBranchesOnly: true, onSelection: { finish($0) }, dismiss: { finish(nil) })
+            }
+            let selected = await sheet.choose(in: parent)
+            guard parent.isKeyWindow || sheet.isReturningKeyFocus else { throw CancellationError() }
+            return selected
+        }, accept: { [weak self, weak parent] result in
+            guard let self else { return }
+            restoreReadingStatus(self)
+            guard let parent, let browser = currentBrowser(self, in: parent) else { return }
+            switch result {
+            case .success(let branch?):
+                browser.workspace?.presentGitComparison(access: access, parent: parent, settings: browser.settings,
+                    comparingBranch: branch)
+            case .failure(let error) where !(error is CancellationError):
+                browser.status.stringValue = GitReviewAccess.message(for: error)
+            default: break
+            }
+        })
+    }
 
     func editIndex(_ action: GitIndexEditAction, file: (url: URL, path: GitSnapshotPath),
                    using access: GitReviewAccess, in parent: NSWindow) {
@@ -129,7 +336,7 @@ import LocalStorage
         })
     }
 
-    func browseWorktrees(using access: GitReviewAccess, in parent: NSWindow) {
+    func browseWorktrees(using access: GitReviewAccess, in parent: NSWindow, opensHere: Bool = false) {
         guard !isChoosing, let browser else { return }
         let originalVisit = requested
         let status = browser.status.stringValue
@@ -138,7 +345,8 @@ import LocalStorage
 
         func currentBrowser(_ owner: BrowserGitControls, _ window: NSWindow) -> BrowserViewController? {
             guard owner.requested == originalVisit, owner.isAvailable, let browser = owner.browser,
-                  browser.canOpenWorktree, browser.viewIfLoaded?.window === window, window.isKeyWindow else { return nil }
+                  browser.canVisitGitCheckout, opensHere || browser.canOpenBrowserTab,
+                  browser.viewIfLoaded?.window === window, window.isKeyWindow else { return nil }
             return browser
         }
 
@@ -149,11 +357,17 @@ import LocalStorage
             }
             let listing = try await access.worktrees()
             guard let browser = currentBrowser(self, parent) else { throw CancellationError() }
+            let openTab = GitWorktreeSheet<WorktreePlacement>.Action(title: "Open in Tab", destination: .tab,
+                identifier: "git-worktree-tab", enabled: browser.canOpenBrowserTab)
+            let openHere = GitWorktreeSheet<WorktreePlacement>.Action(title: "Open Here", destination: .here,
+                identifier: "git-worktree-here")
+            let openPane = GitWorktreeSheet<WorktreePlacement>.Action(title: "Open in Pane", destination: .pane,
+                identifier: "git-worktree-pane", enabled: browser.worktreeSplitEdge != nil)
             guard let choice = await GitWorktreeSheet<WorktreePlacement>.choose(listing,
+                title: opensHere ? "Switch Git Checkout" : "Browse Git Worktrees",
                 matchingFolder: GitSnapshotPath(access.location.relativeFolder),
-                primary: .init(title: "Open in Tab", destination: .tab, identifier: "git-worktree-tab"),
-                alternate: .init(title: "Open in Pane", destination: .pane, identifier: "git-worktree-pane",
-                                 enabled: browser.worktreeSplitEdge != nil), in: parent) else { return nil }
+                primary: opensHere ? openHere : openTab, alternate: opensHere ? openTab : openPane,
+                showsBranchesFirst: opensHere, in: parent) else { return nil }
             let url = try await access.verifiedURL(for: choice.worktree, matching: choice.folder)
             return (url, choice.destination, choice.folder != nil && url == choice.worktree.url)
         }, accept: { [weak self, weak parent] result in
@@ -161,7 +375,10 @@ import LocalStorage
             switch result {
             case .success(let choice?):
                 switch choice.placement {
+                case .here:
+                    browser.navigate(to: .directory(choice.url))
                 case .tab:
+                    guard browser.canOpenBrowserTab else { return }
                     if let open = browser.tabs.first(where: { $0.location.directoryURL?.path.utf8.elementsEqual(choice.url.path.utf8) == true }) {
                         browser.selectTab(open.id)
                     } else { browser.openNewTab(at: .directory(choice.url)) }
@@ -307,8 +524,8 @@ import LocalStorage
             && workspace?.isClosing == false && !ApplicationFileActivity.gate.isClosed
     }
 
-    fileprivate var canOpenWorktree: Bool {
-        isActiveCommandPane && canOpenBrowserTab && !hasExclusiveBrowserOperation && cutPreparationTask == nil
+    fileprivate var canVisitGitCheckout: Bool {
+        isActiveCommandPane && !hasExclusiveBrowserOperation && cutPreparationTask == nil
             && workspace?.isClosing == false && !ApplicationFileActivity.gate.isClosed
     }
 
@@ -316,14 +533,21 @@ import LocalStorage
         [.trailing, .bottom].first { workspace?.canSplitActive(at: $0) == true }
     }
 
-    var canBrowseGitWorktrees: Bool { gitControls.isAvailable && canOpenWorktree && !gitControls.isChoosing }
+    var canBrowseGitWorktrees: Bool {
+        gitControls.isAvailable && canVisitGitCheckout && canOpenBrowserTab && !gitControls.isChoosing
+    }
+
+    fileprivate var canGoToGitRepositoryRoot: Bool {
+        gitControls.isAvailable && gitControls.repository?.relativeFolder.isEmpty == false
+            && canVisitGitCheckout && !gitControls.isChoosing && viewIfLoaded?.window?.attachedSheet == nil
+    }
 
     @objc func browseGitWorktrees(_ sender: Any?) {
         guard canBrowseGitWorktrees, let access = gitReviewAccess, let parent = view.window, parent.isKeyWindow else { return }
         gitControls.browseWorktrees(using: access, in: parent)
     }
 
-    private var gitReviewAccess: GitReviewAccess? {
+    fileprivate var gitReviewAccess: GitReviewAccess? {
         guard gitControls.isAvailable, isActiveCommandPane, let repository = gitControls.repository else { return nil }
         return GitReviewAccess(location: repository, fileSystem: fileSystem, access: folderAccess)
     }
@@ -348,25 +572,87 @@ import LocalStorage
     func updateGitButton() {
         // Git discovery and ordinary navigation validation also affect the
         // actions beside a split, even while the pointer remains still.
-        defer { workspace?.refreshPaneDividerControls() }
+        defer {
+            updateLocalStatusContext()
+            workspace?.refreshPaneDividerControls()
+        }
         guard let button = navigationButtons.first(where: { $0.1 == #selector(showGitMenu(_:)) })?.0 else { return }
+        gitControls.updateIndexSummaryAvailability()
         button.isEnabled = commandEnabled(#selector(showGitMenu(_:)))
         let head = gitControls.checkout?.head?.displayName
         button.toolTip = head.map { "Git Tools · " + $0 } ?? "Git Tools"
-        button.setAccessibilityValue([gitControls.repository?.root.lastPathComponent, head].compactMap { $0 }.joined(separator: ", "))
+        let repository = gitControls.repository?.root.lastPathComponent
+        let description = [repository, head].compactMap { $0 }
+        button.setAccessibilityValue(description.joined(separator: ", "))
+        let refreshingHead = gitControls.refreshingHead?.displayName
+        let hideFooter = !gitControls.isAvailable && refreshingHead == nil
+        let restoreFocus = hideFooter && isActiveCommandPane && viewIfLoaded?.window?.firstResponder === gitFooterButton
+        gitFooterButton.isHidden = hideFooter
+        gitFooterButton.isEnabled = button.isEnabled
+        if restoreFocus { focusBrowserContent() }
+        let summary = gitControls.indexSummaryTitle
+        gitFooterButton.title = head ?? refreshingHead ?? "Git"
+        gitIndexStatus.stringValue = summary ?? ""
+        gitIndexStatus.isHidden = hideFooter || summary == nil
+        let footerDetails = description + (summary.map { ["Last index check: " + $0] } ?? [])
+        gitFooterButton.toolTip = refreshingHead == nil ? footerDetails.joined(separator: " · ") : "Rechecking Git checkout…"
+        gitFooterButton.setAccessibilityValue(refreshingHead.map { "\($0), rechecking" } ?? footerDetails.joined(separator: ", "))
         addressLayout?.updateCommandVisibility()
     }
 
     @objc func showGitMenu(_ sender: NSButton) {
         guard gitControls.isAvailable, isActiveCommandPane, let parent = view.window, parent.attachedSheet == nil else { return }
-        gitToolsMenu().popUp(positioning: nil, at: .init(x: 0, y: sender.bounds.minY), in: sender)
+        let footer = sender === gitFooterButton
+        let menu = gitToolsMenu(refreshingIndex: footer, showsCheckoutHeader: !footer)
+        if footer { gitControls.refreshIndexSummary() }
+        let y: CGFloat
+        if footer {
+            // The native menu's top-left point is one menu height above the
+            // footer control. AppKit still clamps it to the active screen.
+            let offset = menu.size.height + 4
+            y = sender.isFlipped ? sender.bounds.minY - offset : sender.bounds.maxY + offset
+        } else { y = sender.bounds.minY }
+        menu.popUp(positioning: nil, at: .init(x: sender.bounds.minX, y: y), in: sender)
     }
 
-    func gitToolsMenu() -> NSMenu {
+    func gitToolsMenu(refreshingIndex: Bool = false, showsCheckoutHeader: Bool = true) -> NSMenu {
         let menu = NSMenu(title: "Git")
-        if let head = gitControls.checkout?.head { menu.addItem(.sectionHeader(title: head.displayName)) }
+        menu.autoenablesItems = false
+        if showsCheckoutHeader, let head = gitControls.checkout?.head { menu.addItem(.sectionHeader(title: head.displayName)) }
+        if showsCheckoutHeader || gitControls.indexSummaryTitle == nil {
+            gitControls.addIndexStatus(to: menu, refreshing: refreshingIndex)
+        }
+        let checkout = BrowserMenus.item("Switch Checkout…", #selector(switchGitCheckout(_:)), target: self)
+        checkout.isEnabled = gitReviewAccess != nil && canVisitGitCheckout && !gitControls.isChoosing
+        menu.addItem(checkout)
+        if gitControls.repository?.relativeFolder.isEmpty == false {
+            let root = BrowserMenus.item("Go to Repository Root", #selector(goToGitRepositoryRoot(_:)), target: self)
+            root.isEnabled = canGoToGitRepositoryRoot
+            menu.addItem(root)
+        }
+        menu.addItem(.separator())
+        let branch = BrowserMenus.item("Compare With Local Branch…", #selector(compareWithLocalGitBranch(_:)), target: self)
+        branch.isEnabled = gitReviewAccess != nil && !gitControls.isChoosing
+        menu.addItem(branch)
         BrowserMenus.gitReviewItems(target: self).filter(validateMenuItem).forEach(menu.addItem)
         return menu
+    }
+
+    @objc private func goToGitRepositoryRoot(_ sender: Any?) {
+        guard let parent = viewIfLoaded?.window, parent.isKeyWindow else { return }
+        gitControls.goToRepositoryRoot(in: parent)
+    }
+
+    @objc func switchGitCheckout(_ sender: Any?) {
+        guard canVisitGitCheckout, let access = gitReviewAccess, let parent = view.window,
+              parent.isKeyWindow, parent.attachedSheet == nil else { return }
+        gitControls.browseWorktrees(using: access, in: parent, opensHere: true)
+    }
+
+    @objc func compareWithLocalGitBranch(_ sender: Any?) {
+        guard let access = gitReviewAccess, let parent = view.window, parent.isKeyWindow,
+              parent.attachedSheet == nil else { return }
+        gitControls.compareLocalBranch(using: access, in: parent)
     }
 
     @objc func compareGitRevisions(_ sender: Any?) {

@@ -175,7 +175,7 @@ final class BrowserSelectionGroupDraftController: NSObject, NSTextFieldDelegate 
 
     private func install(initialName: String) -> Bool {
         guard let browser, let request, current(request.context), let body = browser.paneBody,
-              let position = body.arrangedSubviews.firstIndex(where: { $0 === browser.splitController.view }) else { return false }
+              let position = body.arrangedSubviews.firstIndex(where: { $0 === browser.paneContentView }) else { return false }
         let scroll = browser.activeFileScrollView
         guard scroll.window === browser.view.window else { return false }
         let offset = browser.currentScrollOffset
@@ -340,7 +340,7 @@ private final class SelectionGroupDraftAccessory: NSView {
 
     func show(message: String?, checking: Bool) {
         help.stringValue = message ?? (checking ? "Checking the proposed name… No folder has been created." : "Return submits the proposed name for \(count) selected item\(count == 1 ? "" : "s"). Escape cancels.")
-        help.textColor = message == nil ? .secondaryLabelColor : .systemRed
+        help.textColor = message == nil ? .secondaryLabelColor : InterfaceStatusTone.error.nativeTextColor
         help.toolTip = help.stringValue
         nameField.toolTip = help.stringValue
     }

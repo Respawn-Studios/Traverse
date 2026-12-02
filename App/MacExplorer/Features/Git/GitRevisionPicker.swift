@@ -144,6 +144,7 @@ struct GitRevisionChoices: View {
     let alternate: GitRevisionPicker.Action?
     let group: GitRevisionPicker.ActionGroup?
     let showsCancel: Bool
+    let searchesBranchesOnly: Bool
     let back: (() -> Void)?
     let beforeSelection: () -> Void
     let onSelection: (GitRevisionOption) -> Void
@@ -153,13 +154,14 @@ struct GitRevisionChoices: View {
 
     init(selected: GitRevisionOption?, choices: [GitRevisionOption], submitTitle: String,
          alternate: GitRevisionPicker.Action? = nil, group: GitRevisionPicker.ActionGroup? = nil,
-         showsCancel: Bool = false, back: (() -> Void)? = nil, beforeSelection: @escaping () -> Void = {},
+         showsCancel: Bool = false, searchesBranchesOnly: Bool = false, back: (() -> Void)? = nil, beforeSelection: @escaping () -> Void = {},
          onSelection: @escaping (GitRevisionOption) -> Void, dismiss: @escaping () -> Void) {
         self.choices = choices
         self.submitTitle = submitTitle
         self.alternate = alternate
         self.group = group
         self.showsCancel = showsCancel
+        self.searchesBranchesOnly = searchesBranchesOnly
         self.back = back
         self.beforeSelection = beforeSelection
         self.onSelection = onSelection
@@ -170,7 +172,7 @@ struct GitRevisionChoices: View {
     private func options(for trimmed: String) -> (visible: [GitRevisionOption], limited: Bool) {
         let matches = trimmed.isEmpty ? choices
             : choices.filter { $0.title.localizedStandardContains(trimmed) || $0.detail.localizedStandardContains(trimmed) }
-        let entered = GitRevisionOption.entered(trimmed)
+        let entered = searchesBranchesOnly ? nil : GitRevisionOption.entered(trimmed)
         return ((entered.map { [$0] } ?? []) + matches.prefix(120), matches.count > 120)
     }
 
@@ -181,7 +183,7 @@ struct GitRevisionChoices: View {
         return VStack(alignment: .leading, spacing: 9) {
             NativeQueryField(text: Binding(get: { query }, set: { value in
                 if query != value { highlighted = nil; query = value }
-            }), identifier: "git-revision-search", placeholder: "Find a branch, tag or commit", style: .focusedSearch,
+            }), identifier: "git-revision-search", placeholder: searchesBranchesOnly ? "Find a local branch" : "Find a branch, tag or commit", style: .focusedSearch,
                 onCommand: handleKey)
             if visible.isEmpty {
                 ContentUnavailableView.search(text: trimmed)
@@ -215,24 +217,44 @@ struct GitRevisionChoices: View {
                     }
                 }
             }
-            HStack {
-                if showsCancel { Button("Cancel", role: .cancel, action: dismiss) }
-                if let back { Button("Back", action: back) }
-                Spacer()
-                if let alternate {
-                    Button { choose(selection, using: alternate.perform) } label: {
-                        Text(alternate.title).interfaceFont(.caption)
-                    }.disabled(selection == nil || !alternate.enabled)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    navigationButtons
+                    Spacer(minLength: 0)
+                    revisionButtons(for: selection)
                 }
-                Button { choose(selection) } label: { Text(submitTitle).interfaceFont(.caption) }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selection == nil)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if showsCancel || back != nil {
+                        HStack {
+                            navigationButtons
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    HStack { revisionButtons(for: selection) }
+                }
             }
         }
         .padding(12)
         .frame(width: 394, height: 400)
         .background(Color(nsColor: .windowBackgroundColor))
         .onExitCommand(perform: dismiss)
+    }
+
+    @ViewBuilder private var navigationButtons: some View {
+        if showsCancel { Button("Cancel", role: .cancel, action: dismiss).fixedSize() }
+        if let back { Button("Back", action: back).fixedSize() }
+    }
+
+    @ViewBuilder private func revisionButtons(for selection: GitRevisionOption?) -> some View {
+        if let alternate {
+            Button { choose(selection, using: alternate.perform) } label: {
+                Text(alternate.title).interfaceFont(.caption)
+            }.fixedSize().disabled(selection == nil || !alternate.enabled)
+        }
+        Button { choose(selection) } label: { Text(submitTitle).interfaceFont(.caption) }
+            .fixedSize()
+            .keyboardShortcut(.defaultAction)
+            .disabled(selection == nil)
     }
 
     private func handleKey(_ key: NativeQueryField.Key) -> Bool {
@@ -274,11 +296,14 @@ struct GitRevisionChoices: View {
 
     static func choose(_ listing: GitWorktreeListing, title: String = "Browse Git Worktrees", file: String? = nil,
                        matchingFolder: GitSnapshotPath? = nil,
-                       primary: Action, alternate: Action? = nil, in parent: NSWindow) async -> Choice? {
+                       primary: Action, alternate: Action? = nil, showsBranchesFirst: Bool = false,
+                       in parent: NSWindow) async -> Choice? {
         let rows = listing.worktrees.map { tree -> NativeChoiceSheet<Choice>.Row in
             let role = tree.isCurrent ? "Current checkout" : tree.isPrimary ? "Main checkout" : ""
-            let detail = [tree.head.displayName, role].filter { !$0.isEmpty }.joined(separator: " · ")
-            return .init(title: tree.url.lastPathComponent, detail: detail,
+            let folder = tree.url.lastPathComponent
+            let branch = tree.head.displayName
+            let detail = [showsBranchesFirst ? folder : branch, role].filter { !$0.isEmpty }.joined(separator: " · ")
+            return .init(title: showsBranchesFirst ? branch : folder, detail: detail,
                 value: .init(worktree: tree, destination: primary.destination, folder: matchingFolder),
                 isEnabled: !tree.isCurrent, help: tree.url.path)
         }
@@ -292,7 +317,8 @@ struct GitRevisionChoices: View {
                 help: "Open \(path.display) when it exists in the chosen checkout.", initial: true)
         }
         let note = listing.isIncomplete ? "Some worktrees could not be read with the current access or inspection limit."
-            : listing.worktrees.count == 1 ? "This repository has one available checkout." : nil
+            : listing.worktrees.count == 1 ? "This repository has one available checkout."
+            : showsBranchesFirst ? "Open a branch that already has a working folder." : nil
         let sheet = NativeChoiceSheet<Choice>(title: title, heading: file ?? "Choose a Git checkout", rows: rows,
             primary: button(primary), alternate: alternate.map(button), option: option, note: note,
             size: .init(width: 510, height: 330))

@@ -19,6 +19,7 @@ HELPERS = ('storage-scanner-worker', 'smb-browser-worker',
 POLICY = 'optimized-line-tables-packed-v1'
 RUST_SOURCE_PATH_POLICY = 'release-rust-repository-prefix-v1'
 MAX_SYMBOL_BYTES = 128 << 20
+MAX_MAIN_APP_SYMBOL_BYTES = 224 << 20
 HEALTH_HELPER = 'drive-health-worker'
 HEALTH_VERSION_KEY = 'TraverseDriveHealthHelperVersion'
 HEALTH_QA_CASE = '9309F6A1-E7A3-45C2-A864-0CBF02880D63'
@@ -155,7 +156,17 @@ def build_path(path: Path) -> None:
                 raise ValueError('Unowned or writable symbol path')
 
 
-def symbol_file(bundle: Path) -> Path:
+def symbol_size_limit(binary: Path, bundle: Path) -> int:
+    if binary.name == 'Mac Explorer' and bundle.name == 'Mac Explorer.app.dSYM':
+        return MAX_MAIN_APP_SYMBOL_BYTES
+    archive = bundle.parent.parent
+    if archive.suffix == '.xcarchive' and bundle == archive / 'dSYMs/Traverse.app.dSYM' \
+            and binary == archive / 'Products/Applications/Traverse.app/Contents/MacOS/Traverse':
+        return MAX_MAIN_APP_SYMBOL_BYTES
+    return MAX_SYMBOL_BYTES
+
+
+def symbol_file(bundle: Path, *, maximum_bytes: int = MAX_SYMBOL_BYTES) -> Path:
     build_path(bundle)
     if not bundle.is_dir() or bundle.suffix != '.dSYM':
         raise ValueError('Missing debug-symbol bundle')
@@ -172,7 +183,7 @@ def symbol_file(bundle: Path) -> Path:
                 if facts.st_nlink != 1:
                     raise ValueError('Shared debug-symbol file')
                 total += facts.st_size
-                if total > MAX_SYMBOL_BYTES:
+                if total > maximum_bytes:
                     raise ValueError('Debug-symbol bundle exceeds bound')
     directory = bundle / 'Contents/Resources/DWARF'
     entries = list(directory.iterdir())
@@ -229,7 +240,7 @@ def validate(binary: Path, bundle: Path) -> dict:
     build_path(binary)
     if not binary.is_file() or binary.stat().st_nlink != 1:
         raise ValueError('Missing or shared symbol source binary')
-    dwarf = symbol_file(bundle)
+    dwarf = symbol_file(bundle, maximum_bytes=symbol_size_limit(binary, bundle))
     identifiers = uuids(binary)
     if identifiers != uuids(dwarf):
         raise ValueError('Helper/dSYM UUID mismatch')

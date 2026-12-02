@@ -1228,6 +1228,8 @@ import Testing
         let unborn = try await reader.gitFileStatuses(in: location, urls: [fixture.worktree.appendingPathComponent("Staged.txt")],
                                                        scratch: fixture.scratch)
         #expect(unborn.first?.hasStagedChange == true)
+        let initialSummary = try await reader.gitIndexSummary(in: location, scratch: fixture.scratch)
+        #expect(initialSummary.stagedPaths == 4 && initialSummary.conflicts == 0)
         _ = try fixture.git("commit", "-m", "Base")
         try fixture.write("Staged.txt", Data("staged only\n".utf8))
         try fixture.write("Intent.txt", Data("intent\n".utf8))
@@ -1252,6 +1254,8 @@ import Testing
         #expect(report[3].hasStagedChange && report[3].isUntracked)
         #expect(report[4].isUntracked && report[9].isUntracked)
         #expect(report[5...8].map(\.isIgnored) == [true, true, true, true])
+        let summary = try await reader.gitIndexSummary(in: location, scratch: fixture.scratch)
+        #expect(summary.stagedPaths == 2 && summary.conflicts == 0)
         let staged = try #require(report[1].indexed)
         #expect(try await reader.readGitText(in: location, member: staged, scratch: fixture.scratch).text == "staged only\n")
         #expect(report.allSatisfy { $0.workingCopy == .notChecked })
@@ -1289,6 +1293,8 @@ import Testing
         let status = try await service.gitFileStatuses(in: location, urls: [file], scratch: fixture.scratch)
         let conflict = try #require(status.first)
         #expect(conflict.isConflicted && conflict.indexed == nil && !conflict.isUntracked)
+        let summary = try await service.gitIndexSummary(in: location, scratch: fixture.scratch)
+        #expect(summary.stagedPaths == 0 && summary.conflicts == 1)
         await #expect(throws: GitInspectionFailure.indexConflict) {
             try await service.readGitIndexText(in: location, url: file, scratch: fixture.scratch)
         }
@@ -1384,6 +1390,7 @@ import Testing
         let base = try fixture.head()
         _ = try fixture.git("branch", "topic")
         try fixture.write("Scope/Left.txt", Data("from main\n".utf8))
+        try fixture.write("Outside.txt", Data("also changed outside the chosen folder\n".utf8))
         _ = try fixture.git("add", "-A")
         _ = try fixture.git("commit", "-m", "Main only")
         let left = try fixture.head()
@@ -1431,6 +1438,10 @@ import Testing
             wholeRepository: false, scratch: fixture.scratch)
         #expect(parentOne.parent == left && parentOne.summary.changes.count == 2)
         #expect(parentTwo.parent == right && parentTwo.summary.changes.isEmpty)
+        let wholeMerge = try await reader.readGitFirstParentChanges(in: location, commit: mergeOne, scratch: fixture.scratch)
+        #expect(wholeMerge.entry.id == mergeOne && wholeMerge.entry.parents == [left, right] && wholeMerge.parent == left)
+        #expect(wholeMerge.summary.changes.count == 3
+            && wholeMerge.summary.changes.contains { $0.left?.path.display == "Outside.txt" && $0.kind == .removed })
         await #expect(throws: GitInspectionFailure.revisionUnavailable) {
             try await reader.readGitCommitChanges(in: location, commit: merge, parent: base,
                 wholeRepository: true, scratch: fixture.scratch)
@@ -1441,6 +1452,8 @@ import Testing
         let initial = try await reader.readGitCommitChanges(in: location, commit: root, parent: nil,
             wholeRepository: false, scratch: fixture.scratch)
         #expect(initial.parent == nil && initial.summary.changes.count == 2 && initial.summary.changes.allSatisfy { $0.kind == .added })
+        let wholeRoot = try await reader.readGitFirstParentChanges(in: location, commit: unrelated, scratch: fixture.scratch)
+        #expect(wholeRoot.entry.id == unrelated && wholeRoot.parent == nil && wholeRoot.summary.changes.count == 2)
         try fixture.write(".git/shallow", Data((right.hex + "\n").utf8))
         let shallow = try await reader.readGitCommitRange(in: location, left: left, right: right, scratch: fixture.scratch)
         let boundary = try #require(shallow.right.commits.first)
@@ -1452,6 +1465,9 @@ import Testing
         await #expect(throws: GitInspectionFailure.revisionUnavailable) {
             try await reader.readGitCommitChanges(in: location, commit: boundary, parent: nil,
                 wholeRepository: false, scratch: fixture.scratch)
+        }
+        await #expect(throws: GitInspectionFailure.revisionUnavailable) {
+            try await reader.readGitFirstParentChanges(in: location, commit: boundary.id, scratch: fixture.scratch)
         }
         #expect(try Data(contentsOf: fixture.worktree.appendingPathComponent(".git/index")) == earlierIndex)
         #expect(try fixture.head() == right)

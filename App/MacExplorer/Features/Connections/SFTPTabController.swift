@@ -27,6 +27,13 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
     private var invalidatedDirectory: (prefix: SFTPDefaultDirectory, confirmedRename: Bool)?
     private var diagnosticRead: (read: UUID, trace: UUID)?, lastDiagnosticRead: UUID?
     private var navigation: Task<Void, Never>?, pageTask: Task<Void, Never>?, updates: Task<Void, Never>?
+    private struct StorageSpaceVisit: Equatable {
+        let visit: UUID
+        let generation: UUID
+        let snapshot: SFTPStoredSnapshot
+    }
+    private var storageSpaceTask: Task<Void, Never>?
+    private var storageSpace: (visit: StorageSpaceVisit, display: ConnectionStorageSpaceDisplay)?
     private var sourceObservation: RemoteSourceObservationLease?
     private var sourceRestoration: Task<Void, Never>?
     private var queuedOffset: UInt64?, sort = SFTPStoredSort.name, descending = false
@@ -36,6 +43,49 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
     private var closing: Task<SFTPWorkerClose, Never>?
     var connectionID: UUID { session.id }
     var hasPendingPages: Bool { pageTask != nil || queuedOffset != nil }
+    private var storageSpaceVisit: StorageSpaceVisit? {
+        guard session.supportsStorageSpace, !isClosing, isVisible, desired == admitted, sourceObservation == nil,
+              navigation == nil,
+              let browser, !browser.isBrowserSuspended, let readID, rows.cache.generation == readID,
+              let snapshot = rows.cache.snapshot, snapshot.state == .complete, snapshot.revision > 0 else { return nil }
+        let update = session.latest
+        guard update.failure == nil, update.generation == readID, update.snapshot == snapshot else { return nil }
+        return .init(visit: browser.sessionID, generation: readID, snapshot: snapshot)
+    }
+    var storageSpaceDisplay: ConnectionStorageSpaceDisplay? {
+        guard let storageSpace, storageSpace.visit == storageSpaceVisit else { return nil }
+        return storageSpace.display
+    }
+    var canCheckStorageSpace: Bool {
+        storageSpaceTask == nil && storageSpaceVisit != nil && !hasPendingPages && !session.latest.reading
+    }
+    func checkStorageSpace() {
+        guard canCheckStorageSpace, let visit = storageSpaceVisit else { return }
+        storageSpace = (visit, .checking)
+        let session = session
+        storageSpaceTask = Task { [weak self] in
+            defer {
+                self?.storageSpaceTask = nil
+                if case .checking? = self?.storageSpace?.display { self?.storageSpace = nil }
+                self?.browser?.updateConnectionStatusIndicator()
+            }
+            let display: ConnectionStorageSpaceDisplay?
+            do {
+                let result = try await session.checkStorageSpace(generation: visit.generation, snapshot: visit.snapshot)
+                display = result.map { .reported(available: $0.availableBytes, total: $0.totalBytes,
+                    measuredAt: Date(), readOnly: $0.isReadOnly) } ?? .unavailable
+            } catch SFTPBrowserFailure.busy {
+                display = nil
+            } catch is CancellationError {
+                display = nil
+            } catch {
+                display = .unavailable
+            }
+            guard !Task.isCancelled, let self, storageSpaceVisit == visit else { return }
+            storageSpace = display.map { (visit, $0) }
+        }
+        browser?.updateConnectionStatusIndicator()
+    }
     #if DEBUG
     var navigationAdmittedForVerification: Bool {
         !isClosing && navigation == nil && desired != nil && desired == admitted
@@ -463,6 +513,10 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
         rows.table.behavior = browser.settings.behavior
         self.browser = browser; rows.configure(glass: browser.contentSurface?.isGlassEnabled == true, motion: browser.settings.motion.allows(.sortIndicators), mode: browser.settings.motion.mode)
         guard !isClosing, references.resolve(location) != nil else { rows.disconnected("Connection closed. Connect explicitly to browse again."); return }
+        if desired != location || refresh {
+            storageSpace = nil
+            storageSpaceTask?.cancel()
+        }
         if desired != location {
             rows.setFindQuery("")
             clearTransferOutcome()
@@ -474,7 +528,11 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
         if admitted == location && !refresh { observe(session.latest); return }; rows.loading()
         guard navigation == nil else { return }
         navigation = Task { [weak self] in
-            guard let self else { return }; defer { navigation = nil }
+            guard let self else { return }
+            defer {
+                navigation = nil
+                if session.supportsStorageSpace { self.browser?.updateConnectionStatusIndicator() }
+            }
             while !isClosing, let desired = self.desired, let path = references.pathUTF8(for: desired) {
                 let revision = observationRevision
                 let diagnostic = ApplicationDiagnostics.shared.begin(.remoteBrowse)
@@ -596,6 +654,7 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
         pageTask = Task { [weak self] in
             guard let self else { return }; defer {
                 pageTask = nil; browser?.listedItemPropertiesController?.refreshFolderSizeAvailability()
+                if session.supportsStorageSpace && isVisible { browser?.updateConnectionStatusIndicator() }
             }
             var findDebounced = false
             while !isClosing, let offset = queuedOffset {
@@ -646,6 +705,8 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
         browser?.clearRemoteClipboard(for: self)
         if let closing { return closing }; ApplicationRemoteTextEditors.shared.connectionWillClose(connectionID); isClosing = true; references.close(); queuedOffset = nil
         updates?.cancel(); navigation?.cancel(); pageTask?.cancel()
+        storageSpaceTask?.cancel()
+        storageSpace = nil
         sourceObservation?.finishWaiting(); sourceRestoration?.cancel()
         rows.onPage = nil; rows.onOpen = nil; rows.onSort = nil; rows.onRefresh = nil; rows.onStop = nil; rows.onDisconnect = nil
         rows.onBack = nil; rows.onUp = nil; rows.onHome = nil; rows.table.onShortcut = nil; rows.table.onFocus = nil

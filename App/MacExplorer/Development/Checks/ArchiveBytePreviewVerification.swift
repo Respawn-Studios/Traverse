@@ -109,8 +109,18 @@ import LocalStorage
             && preview.statusForVerification?.contains("UTF-8") == true && preview.wrappedTextLayoutForVerification,
             "Text refusal silently fell back to bytes or retained Hex layout")
         checks.append("Narrow Hex rows stay unwrapped and complete; explicit Text restores wrapping and refuses binary without an automatic byte read")
-        preview.findForVerification()
         guard let panel = preview.windowForVerification else { throw UIVerification.Failure(message: "Native byte window missing") }
+        guard let content = panel.contentView, let fallback = UIVerification.viewTree(from: content).compactMap({ $0 as? NSButton })
+            .first(where: { $0.accessibilityIdentifier() == "archive-preview-as-hex" }) else {
+            throw UIVerification.Failure(message: "Native byte fallback missing")
+        }
+        try UIVerification.require(!fallback.isHidden, "Binary Text refusal did not offer an explicit Hex action")
+        fallback.performClick(nil)
+        await model.drain()
+        try UIVerification.require(fallback.isHidden && preview.hexadecimalLayoutForVerification
+            && preview.statusForVerification?.contains("hexadecimal offsets") == true && preview.windowForVerification === panel,
+            "The explicit Hex action did not update the same native window")
+        preview.findForVerification()
         try UIVerification.require(panel.firstResponder is NSTextView, "Native Find did not focus text navigation")
         try UIVerification.require(preview.plainTextPolicyForVerification, "Byte view enabled rich text, detection or editing")
         let corrupt = root.appendingPathComponent("source/Corrupt.zip")

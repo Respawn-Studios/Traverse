@@ -24,6 +24,11 @@ import LocalStorage
         // invent a home for tilde input when the account lookup was unavailable.
         text.hasPrefix("~") ? url : url ?? URL(fileURLWithPath: "/", isDirectory: true)
     }
+
+    static var cloudStorageURL: URL? {
+        url?.appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("CloudStorage", isDirectory: true)
+    }
     #if DEBUG
     /// The sidebar check exits before ordinary account-Home preparation. Give
     /// it an explicit generated Home without consulting or listing the owner’s.

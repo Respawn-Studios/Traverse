@@ -35,7 +35,8 @@ use smb2::{client::Connection,transport::{TcpTransport,TransportSend}};
 use std::{sync::{Arc,atomic::{AtomicU64,Ordering}},time::Duration};
 
 #[derive(Clone)]enum SendPolicy{Metadata,File(Arc<smb2::client::selected_download::SelectedDownloadPolicy>),Folder(Arc<smb2::client::selected_folder_download::SelectedFolderPolicy>),Upload(Arc<smb2::client::selected_upload::SelectedUploadPolicy>)}
-impl SendPolicy{fn permits(&self,data:&[u8])->bool{match self{Self::Metadata=>common::permitted_frame(data),Self::File(p)=>p.permits_frame(data),Self::Folder(p)=>p.permits_frame(data),Self::Upload(p)=>p.permits_frame(data)}}}
+impl SendPolicy{fn permits(&self,data:&[u8])->bool{match self{Self::Metadata=>common::permitted_frame(data)
+    ||smb2::client::tree::permits_share_capacity_query(data),Self::File(p)=>p.permits_frame(data),Self::Folder(p)=>p.permits_frame(data),Self::Upload(p)=>p.permits_frame(data)}}}
 struct GuardedSend{transport:Arc<TcpTransport>,download:SendPolicy,plain:Arc<[AtomicU64;19]>,encrypted:Arc<AtomicU64>}
 #[async_trait]
 impl TransportSend for GuardedSend{

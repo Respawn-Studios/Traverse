@@ -1,14 +1,58 @@
 import ExplorerCore
 import Foundation
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// Source-complete ordinary image Format remains held until its separate
 /// native acceptance. This app-local switch grants no generated QA authority.
 enum NativeAPFSFormatFeature { static let ordinaryEnabled = false }
 
+enum PreviewCloudConnections {
+    static var profile: (id: UUID, storage: DevelopmentReviewProfile.Storage)? {
+        guard AppFeatureAvailability.hasReleasePreviewProfile, !GeneratedArchiveDriveReview.requested,
+              !GeneratedDriveImageReview.requested, !GeneratedSandboxReview.admitted,
+              let info = Bundle.main.infoDictionary, let caseID = info["MacExplorerReviewCase"] as? String,
+              let id = UUID(uuidString: caseID) else { return nil }
+        let raw = info["MacExplorerReviewStorage"] as? String ?? DevelopmentReviewProfile.Storage.repository.rawValue
+        guard let storage = DevelopmentReviewProfile.Storage(rawValue: raw) else { return nil }
+        return (id, storage)
+    }
+
+    static var available: Bool { profile != nil }
+
+    static func hasNativeCallbacks(in bundle: Bundle) -> Bool {
+        let info = bundle.infoDictionary ?? [:]
+        var expected: [(name: String, scheme: String)] = []
+        if let rawGoogleClient = info["TraverseGoogleDrivePreviewClientID"] {
+            guard let client = rawGoogleClient as? String,
+                  let scheme = GoogleDriveAccountConsent.installedCallbackScheme(for: client) else { return false }
+            expected.append((DevelopmentReviewProfile.identifier + ".google-drive", scheme))
+        }
+        if let rawMicrosoftClient = info["TraverseOneDrivePreviewClientID"] {
+            guard let client = rawMicrosoftClient as? String, OneDriveConsent.validClientID(client) else { return false }
+            expected.append((DevelopmentReviewProfile.identifier + ".onedrive", OneDriveConsent.Registration.preview.callbackScheme))
+        }
+        guard !expected.isEmpty, let actual = info["CFBundleURLTypes"] as? [[String: Any]], actual.count == expected.count
+        else { return false }
+        return zip(actual, expected).allSatisfy { type, callback in
+            Set(type.keys) == ["CFBundleURLName", "CFBundleURLSchemes"]
+                && type["CFBundleURLName"] as? String == callback.name
+                && type["CFBundleURLSchemes"] as? [String] == [callback.scheme]
+        }
+    }
+}
+
 /// The common presentation policy for both product packages. This is not an
 /// entitlement check: operation owners and signed helpers retain that authority.
 enum AppFeatureAvailability {
     static let policy = ProductCapabilities(edition: edition)
+
+    static var hasReleasePreviewProfile: Bool {
+        #if DEBUG || TRAVERSE_SFTP_EDITOR_QA || MAC_EXPLORER_DISTRIBUTION
+        false
+        #else
+        policy.edition == .preview && AppStorageLocations.layout != nil
+        #endif
+    }
 
     static func allows(_ feature: ProductCapabilities.Feature) -> Bool {
         if GeneratedDriveImageReview.requested {

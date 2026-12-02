@@ -9,9 +9,11 @@ enum EditorCFamilyOutline {
         let line: Int
         let indent: Int
         let bodyOpening: Int?
+        var parametersOffset: Int? = nil
+        var fileScoped = false
     }
 
-    static let languages: Set<TextSyntaxLanguage> = [.c, .cpp, .objectiveC, .objectiveCPP]
+    static let languages: Set<TextSyntaxLanguage> = [.c, .cpp, .objectiveC, .objectiveCPP, .java, .csharp]
 
     private static let typeKeywords: Set<String> = ["struct", "union", "enum", "class", "namespace"]
     private static let objectiveKeywords: Set<String> = ["@interface", "@implementation", "@protocol"]
@@ -20,9 +22,34 @@ enum EditorCFamilyOutline {
     private static let statementWords: Set<String> = ["if", "else", "while", "for", "switch", "case", "return", "throw",
         "co_return", "co_yield", "new", "delete", "using", "typedef", "goto", "do", "catch", "sizeof"]
     private static let qualifiers: Set<String> = ["const", "volatile", "noexcept", "override", "final", "&", "&&"]
+    private static let parameterTypeWords: Set<String> = ["void", "char", "wchar_t", "char8_t", "char16_t", "char32_t",
+        "short", "int", "long", "signed", "unsigned", "float", "double", "bool", "_Bool", "auto"]
+
+    static func argumentName(in declaration: Substring) -> String? {
+        var text = declaration.trimmingCharacters(in: .whitespaces)
+        while text.last == "]" {
+            guard let bracket = text.lastIndex(of: "["),
+                  text[text.index(after: bracket)..<text.index(before: text.endIndex)].allSatisfy({
+                      horizontal($0) || $0.asciiValue.map { (48...57).contains($0) } == true
+                  }) else { return nil }
+            text = text[..<bracket].trimmingCharacters(in: .whitespaces)
+        }
+        let count = text.reversed().prefix { $0 == "_" || $0.unicodeScalars.allSatisfy { $0.properties.isXIDContinue } }.count
+        let binding = text.suffix(count)
+        let name = String(binding), type = String(text[..<binding.startIndex])
+        guard identifier(in: binding) == binding, !name.isEmpty,
+              !specifiers.contains(name), !typeKeywords.contains(name), !parameterTypeWords.contains(name),
+              !statementWords.contains(name), !qualifiers.contains(name), hasReturnType(type),
+              let last = type.last, horizontal(last) || last == "*" || last == "&",
+              let finalType = type.split(whereSeparator: { $0.isWhitespace || $0 == "*" || $0 == "&" }).last,
+              !typeKeywords.contains(String(finalType)) else { return nil }
+        return name
+    }
 
     static func declaration(for token: TextSyntaxToken, in source: NSString, lines: EditorLineIndex,
                             language: TextSyntaxLanguage, pairs: EditorDelimiterWalk.MatchIndex?) -> Declaration? {
+        if language == .java { return EditorJavaOutline.declaration(for: token, in: source, lines: lines, pairs: pairs) }
+        if language == .csharp { return EditorCSharpOutline.declaration(for: token, in: source, lines: lines, pairs: pairs) }
         switch token.kind {
         case .keyword, .function, .type: break
         default: return nil
@@ -48,7 +75,8 @@ enum EditorCFamilyOutline {
               let match = pairs?.matchingOffsets(at: .init(location: opening, length: 1)), match.1 > opening,
               match.1 - opening <= 2_048, lines.location(at: match.1)?.line == location.line,
               let bodyOpening = bodyOpening(after: match.1 + 1, in: source, cpp: cpp) else { return nil }
-        return .init(name: word, kind: .function, line: location.line, indent: indent, bodyOpening: bodyOpening)
+        return .init(name: word, kind: .function, line: location.line, indent: indent, bodyOpening: bodyOpening,
+                     parametersOffset: prefix.trimmingCharacters(in: .whitespaces).hasSuffix("::") ? nil : opening)
     }
 
     private static func typeName(_ word: String, after offset: Int, in source: NSString, prefix: String,

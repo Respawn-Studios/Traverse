@@ -63,6 +63,7 @@ import SwiftUI
     var canGoOlder: Bool { !busy && history?.older != nil && !atPageLimit }
     var atPageLimit: Bool { newerPages.count >= maximumRememberedPages }
     var canOpen: Bool { !busy && selected?.after?.isTextCandidate == true }
+    var canReviewCommit: Bool { !busy && !closed && selected != nil }
     var canSetBase: Bool { canOpen && selected?.id != comparisonBase?.id }
     var compareTitle: String { selectedCommits.count == 2 ? "Compare Versions" : "Compare Change" }
     var canCompare: Bool {
@@ -311,6 +312,7 @@ enum GitLocalDiff: Int, CaseIterable {
     private let settings: BrowserSettings
     private var snapshot: NativeTextSnapshotController?
     private var diff: EditorComparisonWindow?
+    private var commitReview: GitComparisonWindow?
     private var started = false
     var didClose: (() -> Void)?
 
@@ -325,6 +327,7 @@ enum GitLocalDiff: Int, CaseIterable {
         native.delegate = self
         native.contentViewController = InterfaceHostingController(rootView: GitFileHistoryContent(model: model,
             open: { [weak self] in self?.openVersion(nil) }, compare: { [weak self] in self?.compareChange(nil) },
+            reviewCommit: { [weak self] in self?.reviewSelectedCommit(nil) },
             compareBase: { [weak self] in self?.compareWithBase(nil) },
             compareWith: { [weak self] in self?.compareRevisions(with: $0) },
             openAt: { [weak self] in self?.openRevision($0) },
@@ -362,6 +365,28 @@ enum GitLocalDiff: Int, CaseIterable {
                 leftLabel: "Before \(commit) · \(entry.before?.path.display ?? "Absent")",
                 rightLabel: "\(commit) · \(entry.after?.path.display ?? "Absent")")
         }
+    }
+
+    @objc private func reviewSelectedCommit(_ sender: Any?) {
+        guard let parent = window, parent.isKeyWindow, parent.attachedSheet == nil, model.canReviewCommit,
+              let entry = model.selected, let path = (entry.after ?? entry.before)?.path else { return }
+        let mode = GitComparisonModel.Mode.commit(entry.id, path: path)
+        if let commitReview, commitReview.model.mode == mode {
+            commitReview.present()
+            return
+        }
+        commitReview?.window?.close()
+        let review = GitComparisonWindow(parent: parent, settings: settings, access: model.access, mode: mode)
+        commitReview = review
+        review.didClose = { [weak self, weak review] in
+            if self?.commitReview === review { self?.commitReview = nil }
+        }
+        review.onDiff = { [weak self, weak review] labels, files, read in
+            guard let self, let review, commitReview === review, let window = review.window else { return }
+            presentDiff(relativeTo: window, labels: labels, files: files, capture: read)
+        }
+        review.present()
+        review.model.load()
     }
 
     func compareRevisions(with revision: GitRevisionOption) {
@@ -451,13 +476,19 @@ enum GitLocalDiff: Int, CaseIterable {
 
     private func presentDiff(leftLabel: String, rightLabel: String, detail: String,
                              capture: @escaping @MainActor () async throws -> EditorComparisonCapture) {
-        guard let parent = window, parent.isVisible else { return }
+        guard let parent = window else { return }
+        presentDiff(relativeTo: parent, labels: .init(title: "Git Text Diff", source: model.path.display, left: leftLabel,
+            right: rightLabel, detail: detail, refresh: "Refresh"), capture: capture)
+    }
+
+    private func presentDiff(relativeTo parent: NSWindow, labels: EditorComparisonWindow.Labels,
+                             files: EditorComparisonWindow.FileList? = nil, capture: @escaping EditorComparisonWindow.TextRead) {
+        guard parent.isVisible else { return }
         if diff?.preparing == true { diff?.present(); return }
         diff?.window?.performClose(nil)
         let pointSize = CGFloat(settings.editorPreferences.basePointSize) * settings.interfaceSize.scale
         let result = EditorComparisonWindow(relativeTo: parent, settings: settings, pointSize: pointSize,
-            labels: .init(title: "Git Text Diff", source: model.path.display, left: leftLabel, right: rightLabel,
-                detail: detail, refresh: "Refresh"), capture: capture)
+            labels: labels, files: files, capture: capture)
         diff = result
         result.didClose = { [weak self, weak result] in if self?.diff === result { self?.diff = nil } }
         result.present()
@@ -480,6 +511,7 @@ enum GitLocalDiff: Int, CaseIterable {
         case #selector(compareChange(_:)):
             item.title = model.compareTitle
             return model.canCompare
+        case #selector(reviewSelectedCommit(_:)): return model.canReviewCommit && window?.attachedSheet == nil
         case #selector(reload(_:)): return !model.busy
         case #selector(older(_:)): return model.canGoOlder
         case #selector(newer(_:)): return model.canGoNewer
@@ -498,6 +530,7 @@ enum GitLocalDiff: Int, CaseIterable {
             var actions = [
                 BrowserMenus.item("Open Version", #selector(openVersion(_:)), key: "\r", modifiers: [], target: self),
                 BrowserMenus.item(model.compareTitle, #selector(compareChange(_:)), key: "\r", target: self),
+                BrowserMenus.item("Review Whole Commit…", #selector(reviewSelectedCommit(_:)), target: self),
                 BrowserMenus.item("Set Comparison Base", #selector(setComparisonBase(_:)), target: self),
                 BrowserMenus.item("Compare with Base", #selector(compareWithBase(_:)), key: "\r", modifiers: [.command, .option], target: self),
                 BrowserMenus.item("Clear Comparison Base", #selector(clearComparisonBase(_:)), target: self),
@@ -527,6 +560,7 @@ enum GitLocalDiff: Int, CaseIterable {
         model.close()
         snapshot?.window.window?.performClose(nil)
         diff?.window?.performClose(nil)
+        commitReview?.window?.close()
         ToolWindowMenuOwnership.release(self)
         didClose?()
     }
@@ -534,6 +568,7 @@ enum GitLocalDiff: Int, CaseIterable {
     #if DEBUG
     var snapshotForVerification: NativeTextSnapshotController? { snapshot }
     var diffForVerification: EditorComparisonWindow? { diff }
+    var commitReviewForVerification: GitComparisonWindow? { commitReview }
     #endif
 }
 
@@ -573,6 +608,7 @@ private struct GitFileHistoryContent: View {
     @ObservedObject var model: GitFileHistoryModel
     let open: () -> Void
     let compare: () -> Void
+    let reviewCommit: () -> Void
     let compareBase: () -> Void
     let compareWith: (GitRevisionOption) -> Void
     let openAt: (GitRevisionOption) -> Void
@@ -585,6 +621,8 @@ private struct GitFileHistoryContent: View {
                 Label(model.path.display, systemImage: "doc.text").interfaceFont(.headline)
                     .lineLimit(1).truncationMode(.middle).help(model.path.display)
                 Spacer(minLength: 4)
+                Button("Review Whole Commit…", systemImage: "list.bullet.rectangle", action: reviewCommit)
+                    .labelStyle(.iconOnly).help("Review all files changed by the selected commit").disabled(!model.canReviewCommit)
                 Button("Filter This History Page", systemImage: "magnifyingglass", action: model.showFilter)
                     .labelStyle(.iconOnly).help("Filter this history page (⌘F)").disabled(!model.canFilter)
                 if model.busy { Button("Stop", role: .cancel, action: model.stop).keyboardShortcut(.cancelAction) }

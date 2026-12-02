@@ -38,6 +38,9 @@ extension BrowserWorkspaceController {
             // Geometry informs only the animation after authentication above.
             let dropFrame = footprint.map { paneTreeHost.convert($0, from: nil) }
                 ?? NSRect(origin: paneTreeHost.convert(info.draggingLocation, from: nil), size: .zero)
+            // The split owns the reveal from this point. The old half-pane
+            // highlight would otherwise fade over the surviving pane.
+            host.clearSnap(animated: false)
             clearTabDropPresentation(matching: info)
             return moveTab(context.id, from: context.source, beside: target, edge: edge, dropFrame: dropFrame) ? .move : []
         }

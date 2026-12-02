@@ -74,6 +74,28 @@ import Testing
     #expect(layout == original)
 }
 
+@Test func swappingExactNeighborPanesDoesNotSwapTheirBranches() throws {
+    let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+    var layout = PaneLayout(paneID: a)
+    try layout.split(a, inserting: b, at: .trailing)
+    try layout.split(a, inserting: c, at: .bottom)
+    try layout.split(b, inserting: d, at: .bottom)
+    let left = try #require(layout.parent(of: a)?.id), right = try #require(layout.parent(of: d)?.id)
+    try layout.setFraction(0.63, for: left)
+    try layout.setFraction(0.33, for: right)
+    let original = layout
+    try layout.swapPanes(a, d)
+    try layout.validate()
+    #expect(layout.paneIDs == [d, c, b, a])
+    #expect(layout.node(layout.rootID) == original.node(original.rootID))
+    #expect(layout.node(left)?.content == .split(axis: .rows, fraction: 0.63, first: d, second: c))
+    #expect(layout.node(right)?.content == .split(axis: .rows, fraction: 0.33, first: b, second: a))
+    try layout.swapPanes(a, d)
+    #expect(layout == original)
+    #expect(throws: PaneLayout.Failure.self) { try layout.swapPanes(left, d) }
+    #expect(layout == original)
+}
+
 @Test func paneLayoutRejectsDisconnectedDuplicateAndCyclicEncodedGraphs() throws {
     let a = UUID(), b = UUID()
     let valid = PaneLayout(paneID: a)

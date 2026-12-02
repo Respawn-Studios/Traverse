@@ -1,5 +1,5 @@
 import AppKit
-import ExplorerCore
+@_spi(ApplicationOwnership) import ExplorerCore
 import QuartzCore
 
 /// Tabs share their active surface with the address row below. Window chrome
@@ -45,6 +45,10 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
     #if DEBUG
     var hasMotionForVerification: Bool { motion.isAnimating }
     var retiringPicturesForVerification: Int { motion.retiringCount }
+    func presentationForVerification(id: UUID) -> (image: NSImage?, tooltip: String?, accessibility: String?)? {
+        guard let button = items.first(where: { $0.id == id })?.choose else { return nil }
+        return (button.image, button.toolTip, button.accessibilityLabel())
+    }
     #endif
     private weak var managementMenu: NSMenu?
     private weak var managementWindow: NSWindow?
@@ -57,10 +61,12 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
     }
 
     var onSelect: ((UUID) -> Void)?
+    var connectionDetails: ((BrowserTab) -> [String])?
     var onAccessibleActivation: ((UUID) -> Bool)?
     var onClose: ((UUID) -> Void)?
     var onNew: (() -> Void)?
     var onDuplicate: ((UUID) -> Void)?
+    var canDuplicate: ((UUID) -> Bool)?
     var onReopenClosed: (() -> Void)?
     var onMove: ((UUID, UUID?) -> Void)?
     var onReceiveTab: ((TabStripView, UUID, UUID?) -> Bool)?
@@ -119,7 +125,7 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         NSColor.separatorColor.setFill()
         NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
         if let insertionX {
-            NSColor.controlAccentColor.setFill()
+            InterfaceAccent.nativeColor.setFill()
             NSRect(x: insertionX - 1, y: 3, width: 2, height: max(0, bounds.height - 6)).fill()
         }
     }
@@ -138,7 +144,7 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         items = tabs.map { tab in
             let item = existing[tab.id] ?? BrowserTabView(id: tab.id)
             item.isGlassEnabled = isGlassEnabled
-            item.configure(tab: tab, selected: tab.id == activeID)
+            item.configure(tab: tab, selected: tab.id == activeID, details: connectionDetails?(tab) ?? [])
             item.choose.actionHandler = { [weak self] in self?.onSelect?(tab.id) }
             item.close.actionHandler = { [weak self] in self?.motion.finish(); self?.onClose?(tab.id) }
             item.choose.onMiddleClick = { [weak self] in self?.motion.finish(); self?.onClose?(tab.id) }
@@ -154,7 +160,7 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
             item.choose.onMoveLeft = { [weak self] in self?.moveTab(tab.id, direction: -1) ?? false }
             item.choose.onMoveRight = { [weak self] in self?.moveTab(tab.id, direction: 1) ?? false }
             item.choose.onDuplicate = { [weak self] in
-                guard let self, self.managementAllowed else { return false }
+                guard let self, self.managementAllowed, self.canDuplicate?(tab.id) != false else { return false }
                 self.onDuplicate?(tab.id); return self.onDuplicate != nil
             }
             item.choose.onContextMenu = { [weak self] in self?.contextMenu(for: tab.id) }
@@ -497,7 +503,8 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
             menu.addItem(item)
         }
         if let id, let index = items.firstIndex(where: { $0.id == id }) {
-            add("Duplicate Tab", #selector(duplicateContextTab(_:)), enabled: managementAllowed && onDuplicate != nil)
+            add("Duplicate Tab", #selector(duplicateContextTab(_:)),
+                enabled: managementAllowed && onDuplicate != nil && canDuplicate?(id) != false)
             add("Move Tab Left", #selector(moveContextTabLeft(_:)), enabled: managementAllowed && index > 0 && onMove != nil)
             add("Move Tab Right", #selector(moveContextTabRight(_:)), enabled: managementAllowed && index + 1 < items.count && onMove != nil)
             add("Close Tab", #selector(closeContextTab(_:)), enabled: managementAllowed && onClose != nil)
@@ -515,7 +522,8 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
             let id = contextID(item)
             let index = id.flatMap { id in items.firstIndex { $0.id == id } }
             switch item.action {
-            case #selector(duplicateContextTab(_:)): item.isEnabled = managementAllowed && index != nil && onDuplicate != nil
+            case #selector(duplicateContextTab(_:)):
+                item.isEnabled = managementAllowed && index != nil && onDuplicate != nil && id.map { canDuplicate?($0) != false } == true
             case #selector(moveContextTabLeft(_:)): item.isEnabled = managementAllowed && (index ?? 0) > 0 && onMove != nil
             case #selector(moveContextTabRight(_:)): item.isEnabled = managementAllowed && index.map { $0 + 1 < items.count } == true && onMove != nil
             case #selector(closeContextTab(_:)): item.isEnabled = managementAllowed && index != nil && onClose != nil
@@ -540,7 +548,7 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         (sender.representedObject as? String).flatMap(UUID.init(uuidString:))
     }
     @objc private func duplicateContextTab(_ sender: NSMenuItem) {
-        if managementAllowed, let id = contextID(sender) { onDuplicate?(id) }
+        if managementAllowed, let id = contextID(sender), canDuplicate?(id) != false { onDuplicate?(id) }
     }
     @objc private func moveContextTabLeft(_ sender: NSMenuItem) { if let id = contextID(sender) { moveTab(id, direction: -1) } }
     @objc private func moveContextTabRight(_ sender: NSMenuItem) { if let id = contextID(sender) { moveTab(id, direction: 1) } }
@@ -660,16 +668,24 @@ private final class BrowserTabView: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(tab: BrowserTab, selected: Bool) {
+    func configure(tab: BrowserTab, selected: Bool, details: [String]) {
         self.selected = selected
-        choose.title = tab.location.displayName
-        choose.image = symbol(tab.location == .computer ? "desktopcomputer" : tab.location.isArchive ? "archivebox" : "folder.fill", "")
+        let provider: BrowserProviderMark? = if case .browsing(_, let drive) = tab.syncedDriveState {
+            BrowserProviderMark.synced(drive)
+        } else { BrowserProviderMark.forLocation(tab.location) }
+        choose.title = tab.displayName
+        choose.image = provider?.image(maximumSize: 15)
+            ?? symbol(tab.location == .computer ? "desktopcomputer" : tab.location.isArchive ? "archivebox" : "folder.fill", "")
         choose.imagePosition = .imageLeading
-        choose.contentTintColor = .labelColor
-        choose.setAccessibilityLabel("Tab: \(tab.location.displayName)")
+        choose.contentTintColor = choose.image?.isTemplate == false ? nil : .labelColor
+        let providerLabel = provider.flatMap { $0.name == tab.displayName ? nil : $0.name }
+        let tabLabel = ([providerLabel, tab.displayName].compactMap { $0 } + details).joined(separator: ", ")
+        choose.setAccessibilityLabel("Tab: \(tabLabel)")
         choose.setAccessibilityValue(selected ? 1 : 0)
-        choose.toolTip = tab.location.directoryURL?.path ?? tab.location.displayName
-        close.setAccessibilityLabel("Close \(tab.location.displayName) tab")
+        let action = provider.map { $0.name == tab.displayName ? "Open \($0.name)" : "Open \(tab.displayName) in \($0.name)" }
+            ?? tab.location.directoryURL?.path ?? tab.location.displayName
+        choose.toolTip = ([action] + details).joined(separator: "\n")
+        close.setAccessibilityLabel("Close \(tab.displayName) tab")
         close.toolTip = "Close Tab (⌘W / Ctrl+W)"
         needsDisplay = true
     }

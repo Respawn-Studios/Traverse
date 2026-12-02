@@ -101,37 +101,32 @@ struct FolderDefaultSettingsWindowReader: NSViewRepresentable {
 @MainActor final class FolderDefaultSettingsWindow: ToolMotionWindow {
     private let folderDefaults: ApplicationFolderDefaults
     private var hidingDepth = 0
-    private var userClose = false
     init(contentRect: NSRect, folderDefaults: ApplicationFolderDefaults) {
         self.folderDefaults = folderDefaults
         super.init(contentRect: contentRect, styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false)
     }
     required init?(coder: NSCoder) { nil }
     override func makeKeyAndOrderFront(_ sender: Any?) {
-        ToolWindowCloseMotion.cancel(self)
         super.makeKeyAndOrderFront(sender)
         if hidingDepth == 0 { folderDefaults.settingsWindowDidShow(self) }
     }
     override func orderOut(_ sender: Any?) {
-        hidingDepth += 1; defer { hidingDepth -= 1 }
-        folderDefaults.settingsWindowWillHide(self); super.orderOut(sender)
+        whileHiding { super.orderOut(sender) }
     }
-    override func close() {
-        hidingDepth += 1; defer { hidingDepth -= 1 }
-        folderDefaults.settingsWindowWillHide(self)
-        if userClose, !ToolWindowCloseMotion.shouldClose(self) { return }
-        super.close()
-    }
-    override func performClose(_ sender: Any?) {
-        userClose = true; defer { userClose = false }
-        super.performClose(sender)
+    override func performNativeClose(_ close: () -> Void) {
+        whileHiding(close)
     }
     override func miniaturize(_ sender: Any?) {
-        hidingDepth += 1; defer { hidingDepth -= 1 }
-        folderDefaults.settingsWindowWillHide(self); super.miniaturize(sender)
+        whileHiding { super.miniaturize(sender) }
     }
     override func deminiaturize(_ sender: Any?) {
         super.deminiaturize(sender)
         if hidingDepth == 0 { folderDefaults.settingsWindowDidShow(self) }
+    }
+
+    private func whileHiding(_ hide: () -> Void) {
+        hidingDepth += 1; defer { hidingDepth -= 1 }
+        folderDefaults.settingsWindowWillHide(self)
+        hide()
     }
 }

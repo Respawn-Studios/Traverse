@@ -40,6 +40,7 @@ public struct TransferPlan: Sendable {
     internal var continuation: TransferContinuation? = nil
     internal var moveReservation: MoveRecordReservation? = nil
     internal var referenceMembers: [MoveReferenceTicket] = []
+    internal var cloudAccess = OrdinaryCloudAccess(chosenCloudRoots: [])
 }
 
 internal struct TransferEntry: Sendable {
@@ -68,7 +69,18 @@ public struct OperationUndoAccessRequirement: Sendable, Equatable {
     }
 }
 
+/// A particular journal revision seen in Recovery's attention list. It is
+/// presentation state only and carries no authority to touch the operation.
+public struct OperationReviewAcknowledgement: Codable, Hashable, Sendable {
+    public static let limit = 256
+    public let recordID: UUID
+    let catalogOwner: UUID
+    let revision: Int
+}
+
 public struct OperationRecoveryRecord: Identifiable, Sendable {
+    static let settledStates = ["committed", "undone", "cleaned", "trashDeleted",
+                                "completed", "stoppedSettled", "closedRetained", "notApplied"]
     public let id: UUID
     public let operation: String
     public let createdAt: Date
@@ -76,15 +88,13 @@ public struct OperationRecoveryRecord: Identifiable, Sendable {
     public let locations: [URL]
     public let canUndo: Bool
     public let canRecover: Bool
-    /// V13 ZIP / v18 TAR / v19 TAR.gz: one retained-original after-image and no replacement
+    /// Native archive updates with one retained-original after-image and no replacement
     /// intent. The explicit restore action still rechecks the live filesystem.
     public let canRestoreOriginalZIP: Bool
     /// Shared presentation for separately admitted ZIP and TAR original updates.
     public var canRestoreOriginalArchive: Bool { canRestoreOriginalZIP }
     public var originalArchiveFormatName: String {
-        switch operation {
-        case "Update TAR": "TAR"; case "Update TAR.gz": "TAR.gz"; case "Update TAR.bz2": "TAR.bz2"; default: "ZIP"
-        }
+        AuthoredArchiveFormat.allCases.first { operation == "Update " + $0.displayName }?.displayName ?? "ZIP"
     }
     /// A fully validated v11 regular-file Trash record. This is independent of
     /// whether the native mark changed; older history never gains this status.
@@ -101,20 +111,75 @@ public struct OperationRecoveryRecord: Identifiable, Sendable {
     /// A validated archive job stopped before recording a replacement step.
     /// Display only: this does not observe the ZIP now or grant any action.
     public let zipReplacementNotStarted: Bool
+    /// This attempt proved that the affected item was refused before publication.
+    /// Earlier items in the same job may still have Undo.
+    public let transferRefusedBeforePublication: Bool
+    /// The last staged item was not published. A completed prefix can still have Undo.
+    public let transferStoppedBeforePublication: Bool
+    /// The initial Copy or Move record was saved before any filesystem step was recorded or submitted.
+    public let transferPreparationInterrupted: Bool
+    /// A single Copy retained its checked private payload before any publication was recorded.
+    public let stagedCopyInterruptedBeforePublication: Bool
+    public let creationRefusedBeforePublication: Bool
+    public let creationStoppedBeforePublication: Bool
+    public let creationInputsChangedBeforePublication: Bool
+    public let renameRefusedBeforePublication: Bool
+    public let renameStoppedBeforePublication: Bool
+    /// A checked same-parent rename was prepared before any forward intent was recorded.
+    public let renamePreparationInterrupted: Bool
+    /// The selected historical spelling was checked without moving the entry.
+    public let renameOriginalNameVerified: Bool
+    public let selectedTrashRestoreEntryID: Int?
+    public var selectedTrashRestoreNeedsCheck: Bool { selectedTrashRestoreEntryID != nil }
     public let kind: OperationRecoveryRecordKind
+    public let acknowledgement: OperationReviewAcknowledgement?
+    public let locationCheck: OperationRecoveryLocationRequest?
+    /// A display classification. Any selected action still checks the exact record.
+    public var requiresReviewAttention: Bool {
+        requiresManualTrashReview || canRecover || canRestoreOriginalArchive || selectedTrashRestoreNeedsCheck
+            || (!transferPreparationInterrupted && !stagedCopyInterruptedBeforePublication
+                && !renamePreparationInterrupted && !Self.settledStates.contains(state))
+    }
 
     internal init(id: UUID, operation: String, createdAt: Date, state: String, locations: [URL],
                   canUndo: Bool, canRecover: Bool, canRestoreOriginalZIP: Bool = false,
                   requiresManualTrashReview: Bool = false,
                   kind: OperationRecoveryRecordKind = .ordinary, zipReplacementNotStarted: Bool = false,
+                  transferRefusedBeforePublication: Bool = false,
+                  transferStoppedBeforePublication: Bool = false,
+                  transferPreparationInterrupted: Bool = false,
+                  stagedCopyInterruptedBeforePublication: Bool = false,
+                  creationRefusedBeforePublication: Bool = false,
+                  creationStoppedBeforePublication: Bool = false,
+                  creationInputsChangedBeforePublication: Bool = false,
+                  renameRefusedBeforePublication: Bool = false,
+                  renameStoppedBeforePublication: Bool = false,
+                  renamePreparationInterrupted: Bool = false,
+                  renameOriginalNameVerified: Bool = false,
                   nativeTrashMarkChanged: Bool = false,
                   nativeRegularFileTrashContract: Bool = false,
-                  nativeDirectoryTrashContract: Bool = false) {
+                  nativeDirectoryTrashContract: Bool = false, selectedTrashRestoreEntryID: Int? = nil,
+                  acknowledgement: OperationReviewAcknowledgement? = nil,
+                  locationCheck: OperationRecoveryLocationRequest? = nil) {
         self.id = id; self.operation = operation; self.createdAt = createdAt; self.state = state
         self.locations = locations; self.canUndo = canUndo; self.canRecover = canRecover
         self.canRestoreOriginalZIP = canRestoreOriginalZIP
         self.requiresManualTrashReview = requiresManualTrashReview; self.kind = kind
+        self.acknowledgement = acknowledgement
+        self.locationCheck = locationCheck
         self.zipReplacementNotStarted = zipReplacementNotStarted
+        self.transferRefusedBeforePublication = transferRefusedBeforePublication
+        self.transferStoppedBeforePublication = transferStoppedBeforePublication
+        self.transferPreparationInterrupted = transferPreparationInterrupted
+        self.stagedCopyInterruptedBeforePublication = stagedCopyInterruptedBeforePublication
+        self.creationRefusedBeforePublication = creationRefusedBeforePublication
+        self.creationStoppedBeforePublication = creationStoppedBeforePublication
+        self.creationInputsChangedBeforePublication = creationInputsChangedBeforePublication
+        self.renameRefusedBeforePublication = renameRefusedBeforePublication
+        self.renameStoppedBeforePublication = renameStoppedBeforePublication
+        self.renamePreparationInterrupted = renamePreparationInterrupted
+        self.renameOriginalNameVerified = renameOriginalNameVerified
+        self.selectedTrashRestoreEntryID = selectedTrashRestoreEntryID
         self.nativeTrashMarkChanged = nativeTrashMarkChanged
         self.nativeRegularFileTrashContract = nativeRegularFileTrashContract
         self.nativeDirectoryTrashContract = nativeDirectoryTrashContract
@@ -134,6 +199,20 @@ public enum OperationHistoryReadiness: Sendable, Equatable {
     case unavailable
 }
 
+@_spi(ApplicationOwnership)
+public enum OperationRecoveryPage: Sendable, Equatable {
+    case history, attention, dismissibleReminders
+    case historyWithAttention(keeping: Set<UUID>)
+    case record(UUID)
+}
+
+@_spi(ApplicationOwnership)
+public struct OperationRecoveryReminderBatch: Sendable {
+    public let records: Set<OperationReviewAcknowledgement>
+    public let obsolete: Set<OperationReviewAcknowledgement>
+    public let exceedsCapacity: Bool
+}
+
 public struct OperationRecoveryInspection: Sendable {
     public let records: [OperationRecoveryRecord]
     /// Unreadable, corrupt or foreign entries are preserved and require manual review.
@@ -143,14 +222,26 @@ public struct OperationRecoveryInspection: Sendable {
     public let readiness: OperationHistoryReadiness
     public let legacyArchivesPresent: Bool
     public let unfinishedCountIsComplete: Bool
+    public let currentAcknowledgements: Set<OperationReviewAcknowledgement>
+    @_spi(ApplicationOwnership) public let attentionRecords: [OperationRecoveryRecord]
+    @_spi(ApplicationOwnership) public let nextAttentionCursor: UUID?
+    @_spi(ApplicationOwnership) public let retainedSelections: [OperationRecoveryRecord]
+    @_spi(ApplicationOwnership) public let reminderBatch: OperationRecoveryReminderBatch?
 
     internal init(records: [OperationRecoveryRecord], refusedEntries: [URL], nextCursor: UUID?,
                   unfinishedCount: Int, readiness: OperationHistoryReadiness = .available(catalogVersion: 3),
-                  legacyArchivesPresent: Bool = false, unfinishedCountIsComplete: Bool = true) {
+                  legacyArchivesPresent: Bool = false, unfinishedCountIsComplete: Bool = true,
+                  currentAcknowledgements: Set<OperationReviewAcknowledgement> = [],
+                  attentionRecords: [OperationRecoveryRecord] = [], nextAttentionCursor: UUID? = nil,
+                  retainedSelections: [OperationRecoveryRecord] = [], reminderBatch: OperationRecoveryReminderBatch? = nil) {
         self.records = records; self.refusedEntries = refusedEntries; self.nextCursor = nextCursor
         self.unfinishedCount = unfinishedCount; self.readiness = readiness
         self.legacyArchivesPresent = legacyArchivesPresent
         self.unfinishedCountIsComplete = unfinishedCountIsComplete
+        self.currentAcknowledgements = currentAcknowledgements
+        self.attentionRecords = attentionRecords; self.nextAttentionCursor = nextAttentionCursor
+        self.retainedSelections = retainedSelections
+        self.reminderBatch = reminderBatch
     }
 }
 
@@ -158,13 +249,16 @@ public struct RecoverableOperationResult: Sendable {
     public let result: FileOperationResult
     public let recordID: UUID?
     public let continuation: TransferContinuation?
+    /// A transfer whose result is known even when it left some items unchanged.
+    public let transferIsSettled: Bool
     /// Sparse metadata witnesses for explicitly admitted remembered members.
     /// These grant no file access or mutation and still require fresh inspection.
     public let referenceReceipts: [MoveReferenceReceipt]
 
     public init(result: FileOperationResult, recordID: UUID?, continuation: TransferContinuation? = nil,
-                referenceReceipts: [MoveReferenceReceipt] = []) {
+                referenceReceipts: [MoveReferenceReceipt] = [], transferIsSettled: Bool = false) {
         self.result = result; self.recordID = recordID; self.continuation = continuation
         self.referenceReceipts = referenceReceipts
+        self.transferIsSettled = transferIsSettled
     }
 }

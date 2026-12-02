@@ -20,6 +20,15 @@ internal struct JournalStep: Codable, Equatable, Sendable {
     var nativeTrashMarkChanged: Bool? = nil
     /// V12 directory's complete committed descendant identity walk. No path is stored.
     var nativeTrashDirectoryDescendantIdentity: Data? = nil
+    /// V11/v12 only. A selected inverse can restore to a different name
+    /// in the recorded original folder.
+    var alternateTrashRestoreName: String? = nil
+
+    var trashRestoreDestination: URL {
+        alternateTrashRestoreName.map {
+            source.deletingLastPathComponent().appendingPathComponent($0, isDirectory: before.identity.isDirectory)
+        } ?? source
+    }
     /// V15 only: public-mark requirement observed on the fresh ZIP member.
     /// False permits an unmarked source/member without asserting mark absence.
     var publicZIPExtractionMarkRequired: Bool? = nil
@@ -36,6 +45,8 @@ internal struct JournalArea: Codable, Equatable, Sendable {
     let identity: EntrySnapshot
     // Missing in older v1 JSON/SQLite rows; never infer this proof from leftovers.
     var stagingProof: JournalStagingProof? = nil
+    /// V14–v17 only. Binds a produced output's app-private parent on cold open.
+    var privateProductionRoot: EntrySnapshot? = nil
 }
 internal struct JournalTrashIntent: Codable, Equatable, Sendable {
     let source: URL
@@ -44,6 +55,18 @@ internal struct JournalTrashIntent: Codable, Equatable, Sendable {
 }
 
 internal struct JournalRecord: Codable, Sendable {
+    static let creationRefusedStage = "creation-conflict-before-publication"
+    static let creationStoppedStage = "creation-stopped-before-publication"
+    static let creationInputsChangedStage = "creation-inputs-changed-before-publication"
+    static let transferRefusedStage = "transfer-refused-before-publication"
+    static let transferStoppedStage = "transfer-stopped-before-publication"
+    static let singlePrivateCopyStage = "single-private-file-copy-publication"
+    static let renameRefusedStage = "rename-conflict-before-publication"
+    static let renameStoppedStage = "rename-stopped-before-publication"
+    static let renameOriginalNameVerifiedStage = "rename-original-name-verified"
+    static let archivePreparationStoppedStage = "archive-update-stopped-before-replacement"
+    static let trashRestoreReviewState = "trashRestoreReview"
+
     var version: Int
     let owner: UUID
     let id: UUID
@@ -68,6 +91,76 @@ internal struct JournalRecord: Codable, Sendable {
     var ownedTrash: JournalOwnedTrashHead? = nil
     /// V16 only: closed producer purpose and the ZIP source-mark fact.
     var producedTreeV16: PublicProducedTreePurposeV16? = nil
+    /// V11/v12 only: the one Trash entry whose inverse may have been submitted.
+    var selectedTrashRestore: Int? = nil
+
+    var creationDidNotPublish: Bool {
+        guard state == "committed", Self.isCreationEndingBeforePublication(failureStage), trashIntents.isEmpty,
+              areas.count == 1, steps.allSatisfy({ $0.after == nil && $0.undone }) else { return false }
+        if Self.isPublicProduction(version) {
+            return failureStage != Self.creationInputsChangedStage && areas[0].privateProductionRoot != nil && steps.count == 1
+        }
+        guard version == 3, let proof = areas[0].stagingProof, steps.count <= 1 else { return false }
+        if operation == "New Folder" { return proof.payload.identity.isDirectory && proof.nodeCount == 1 }
+        return operation == ReceivedItemOrigin.textSaveAs.fileHistoryTitle
+            || operation == ReceivedItemOrigin.syncedTextCopy.fileHistoryTitle
+            || operation == ReceivedItemOrigin.syncedMediaCopy.fileHistoryTitle
+            || operation == ReceivedItemOrigin.diskImageCreation.fileHistoryTitle
+            || Self.isAuthoredArchiveCreation(operation)
+    }
+
+    var creationWasRefused: Bool { failureStage == Self.creationRefusedStage && creationDidNotPublish }
+    var creationWasStopped: Bool { failureStage == Self.creationStoppedStage && creationDidNotPublish }
+
+    static func isCreationEndingBeforePublication(_ stage: String?) -> Bool {
+        stage == creationRefusedStage || stage == creationStoppedStage || stage == creationInputsChangedStage
+    }
+
+    var hasSettledTransferBeforePublication: Bool {
+        version == 3 && ["Copy", "Move"].contains(operation) && state == "committed"
+            && [Self.transferRefusedStage, Self.transferStoppedStage].contains(failureStage ?? "")
+    }
+
+    var transferStoppedBeforePublication: Bool {
+        hasSettledTransferBeforePublication && failureStage == Self.transferStoppedStage
+    }
+
+    private var renameDidNotPublish: Bool {
+        version == 4 && operation == "Rename" && state == "undone" && nameRename?.phase == .notApplied
+    }
+    var renameWasRefused: Bool { renameDidNotPublish && failureStage == Self.renameRefusedStage }
+    var renameWasStopped: Bool { renameDidNotPublish && failureStage == Self.renameStoppedStage }
+    var renameOriginalNameVerified: Bool { renameDidNotPublish && failureStage == Self.renameOriginalNameVerifiedStage }
+
+    static func canCheckLocations(version: Int, operation: String, state: String, stepCount: Int) -> Bool {
+        if version == 4 { return operation == "Rename" && ["preparing", "mutating", "needsReview", "undoing"].contains(state) }
+        guard ["mutating", "needsReview", "undoing"].contains(state) else { return false }
+        if isPublicProduction(version) { return stepCount == 1 }
+        guard version == 3 else { return false }
+        if isLocalCreation(operation) || isAuthoredArchiveCreation(operation) { return stepCount == 1 }
+        return ["Copy", "Move"].contains(operation) && stepCount > 0
+    }
+
+    static func isLocalCreation(_ operation: String) -> Bool {
+        operation == "New Folder" || operation == ReceivedItemOrigin.textSaveAs.fileHistoryTitle
+            || operation == ReceivedItemOrigin.syncedTextCopy.fileHistoryTitle
+            || operation == ReceivedItemOrigin.syncedMediaCopy.fileHistoryTitle
+            || operation == ReceivedItemOrigin.diskImageCreation.fileHistoryTitle
+    }
+
+    static func isAuthoredArchiveCreation(_ operation: String) -> Bool {
+        AuthoredArchiveFormat.allCases.contains { $0.creationLabel.title == operation }
+    }
+
+    static func isPublicProduction(_ version: Int) -> Bool {
+        (14...17).contains(version)
+    }
+
+    var archivePreparationStopped: Bool {
+        ArchiveUpdateProfile.isNativeUpdate(version) && state == "committed"
+            && failureStage == Self.archivePreparationStoppedStage && steps.isEmpty && trashIntents.isEmpty
+            && areas.count == 1 && areas[0].privateProductionRoot != nil
+    }
 }
 
 /// Normalized SQLite metadata; preserved v1 snapshots remain migration evidence.
@@ -91,7 +184,7 @@ internal struct JournalStorageHooks: Sendable {
     var observedSQLiteFailureCode: (@Sendable (Int32) -> Void)? = nil
 }
 
-internal final class OperationJournal {
+package final class OperationJournal {
     let anchor: DirectoryAnchor
     let owner: UUID
     private var lockFD: Int32 = -1
@@ -105,6 +198,7 @@ internal final class OperationJournal {
     private let cancellation: OperationCancellation
     private let hooks: JournalStorageHooks
     private var refusedDirectory = false
+    static let ownerMarker = ".mac-explorer-journal-v1"
     static let maximumBytes = 4_194_304 // Legacy revision decoder only.
     static let maximumRecordBytes = 67_108_864
     static let maximumInputs = 1024
@@ -115,8 +209,12 @@ internal final class OperationJournal {
 
     init(_ url: URL, hooks: JournalStorageHooks = JournalStorageHooks(), cancellation: OperationCancellation = OperationCancellation(),
          existingGroupedSession: ProductionCopySession? = nil,
-         existingSelectionHistory: SelectionGroupHistoryIdentity? = nil) throws {
-        guard existingGroupedSession == nil || existingSelectionHistory == nil else { throw FileOperationFailure.invalidRequest }
+         existingSelectionHistory: SelectionGroupHistoryIdentity? = nil,
+         existingHistory: SelectionGroupHistoryIdentity? = nil) throws {
+        guard [existingGroupedSession != nil, existingSelectionHistory != nil, existingHistory != nil].count(where: { $0 }) <= 1 else {
+            throw FileOperationFailure.invalidRequest
+        }
+        let observedHistory = existingSelectionHistory ?? existingHistory
         selectionHistory = existingSelectionHistory
         self.cancellation = cancellation
         self.hooks = hooks
@@ -124,8 +222,8 @@ internal final class OperationJournal {
         let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
         try validateName(url.lastPathComponent)
         let created: Bool
-        if let existingSelectionHistory {
-            try existingSelectionHistory.validate(url); created = false
+        if let observedHistory {
+            try observedHistory.validate(url); created = false
         } else if let existingGroupedSession {
             guard existingGroupedSession.directory == url else { throw FileOperationFailure.invalidRequest }
             _ = try existingGroupedSession.checkedHistory(); created = false
@@ -137,7 +235,7 @@ internal final class OperationJournal {
         var attributes = stat()
         guard fstat(anchor.fd, &attributes) == 0, attributes.st_uid == geteuid(),
               attributes.st_mode & 0o077 == 0 else { throw FileOperationFailure.accessDenied }
-        let marker = ".mac-explorer-journal-v1"
+        let marker = Self.ownerMarker
         if created {
             let id = UUID()
             try Self.writeExclusive(Data(id.uuidString.utf8), name: marker, anchor: anchor)
@@ -154,9 +252,9 @@ internal final class OperationJournal {
         guard lockFD >= 0 else { throw posixFailure() }
         guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { close(lockFD); lockFD = -1; throw FileOperationFailure.unavailable }
         do {
-            if let existingSelectionHistory {
-                try hooks.selectionAfterWriterLock?()
-                try existingSelectionHistory.validateOpened(anchor: anchor, markerFD: lockFD,
+            if let observedHistory {
+                if existingSelectionHistory != nil { try hooks.selectionAfterWriterLock?() }
+                try observedHistory.validateOpened(anchor: anchor, markerFD: lockFD,
                     owner: owner, database: EntrySnapshot(parent: anchor.fd, name: SQLiteJournalStore.name))
             }
             if let existingGroupedSession {
@@ -167,11 +265,12 @@ internal final class OperationJournal {
                 // execution uses its existing catalog and never imports/upgrades.
                 didImport = true
             }
+            if existingHistory != nil { didImport = true }
             store = try SQLiteJournalStore(anchor: anchor, owner: owner, hooks: hooks, cancellation: cancellation,
-                expectedIdentity: existingSelectionHistory?.database ?? existingGroupedSession?.receipt.database,
+                expectedIdentity: observedHistory?.database ?? existingGroupedSession?.receipt.database,
                 requiresGroupedCatalog: existingGroupedSession != nil, requiresSelectionCatalog: existingSelectionHistory != nil)
-            if let existingSelectionHistory {
-                try existingSelectionHistory.validateOpened(anchor: anchor, markerFD: lockFD, owner: owner, database: store!.fileIdentity)
+            if let observedHistory {
+                try observedHistory.validateOpened(anchor: anchor, markerFD: lockFD, owner: owner, database: store!.fileIdentity)
             }
         }
         catch {
@@ -296,10 +395,12 @@ internal final class OperationJournal {
     }
 
     func beginGroupedEdit(members: [GroupedCopyManifestMember], groupSize: Int = 16,
-                          metadataPolicy: TransferMetadataPolicy = .strict) throws -> GroupedCopyEditSession {
+                          metadataPolicy: TransferMetadataPolicy = .strict,
+                          privateStage: GroupedCopyPrivateStage? = nil) throws -> GroupedCopyEditSession {
         try validateWritableCatalog()
         guard let store else { throw FileOperationFailure.recoveryUncertain }
-        return try store.beginGroupedEdit(members: members, groupSize: groupSize, metadataPolicy: metadataPolicy)
+        return try store.beginGroupedEdit(members: members, groupSize: groupSize, metadataPolicy: metadataPolicy,
+                                          privateStage: privateStage)
     }
 
     func openGroupedEdit(_ id: UUID) throws -> GroupedCopyEditSession? {
@@ -395,10 +496,7 @@ internal final class OperationJournal {
     }
 
     func inspectSummaries(after: UUID? = nil, limit: Int = 64,
-        allowNativeOriginalUpdateUndoHint: Bool = false,
-        allowNativeTARUpdateUndoHint: Bool = false,
-        allowNativeTARGzipUpdateUndoHint: Bool = false,
-        allowNativeTARBzip2UpdateUndoHint: Bool = false,
+        nativeArchiveUpdateVersions: Set<Int> = [],
         allowPublicDownloadUndoHint: Bool = false,
         allowPublicZIPExtractionUndoHint: Bool = false,
         allowPublicTARExtractionUndoHint: Bool = false,
@@ -410,10 +508,7 @@ internal final class OperationJournal {
         guard let store else { throw FileOperationFailure.recoveryUncertain }
         do {
             let page = try store.summaries(after: after, limit: limit, excluding: refusedIDs,
-                allowNativeOriginalUpdateUndoHint: allowNativeOriginalUpdateUndoHint,
-                allowNativeTARUpdateUndoHint: allowNativeTARUpdateUndoHint,
-                allowNativeTARGzipUpdateUndoHint: allowNativeTARGzipUpdateUndoHint,
-                allowNativeTARBzip2UpdateUndoHint: allowNativeTARBzip2UpdateUndoHint,
+                nativeArchiveUpdateVersions: nativeArchiveUpdateVersions,
                 allowPublicDownloadUndoHint: allowPublicDownloadUndoHint,
                 allowPublicZIPExtractionUndoHint: allowPublicZIPExtractionUndoHint,
                 allowPublicTARExtractionUndoHint: allowPublicTARExtractionUndoHint,
@@ -449,6 +544,16 @@ internal final class OperationJournal {
         for area in record.areas { metrics?.add(.validatedRows, 1); try validateArea(area, stepCount: record.steps.count) }
         for location in record.locations { metrics?.add(.validatedRows, 1); try validateLocation(location) }
         for intent in record.trashIntents { metrics?.add(.validatedRows, 1); try validateTrashIntent(intent) }
+        if record.failureStage == JournalRecord.creationStoppedStage, !record.creationWasStopped {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.failureStage == JournalRecord.creationInputsChangedStage, !record.creationDidNotPublish {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.transferStoppedBeforePublication,
+           !record.steps.allSatisfy({ $0.after != nil || $0.undone }) || !record.trashIntents.isEmpty {
+            throw FileOperationFailure.recoveryUncertain
+        }
         if ArchiveUpdateProfile.isUpdate(record.version) { try validateArchiveUpdate(record) }
         if record.version == 7 { try validateDownloadAdoption(record) }
         if record.version == 14 { try validateReceivedPublicDownload(record) }
@@ -456,7 +561,7 @@ internal final class OperationJournal {
         if record.version == 16 { try validateProducedTreeV16(record) }
         if record.version == 17 { try validatePublicTARExtraction(record) }
         try validateTrashRootAddition(record)
-        if [9, 11, 12].contains(record.version) && record.state == "committed" { try OwnedTrashPolicy.committed(record) }
+        try OwnedTrashPolicy.validateRestoreState(record)
         if [8, 10].contains(record.version) { try OwnedTrashPolicy.validate(record) }
     }
 
@@ -466,8 +571,35 @@ internal final class OperationJournal {
                              locations: record.locations.count, trashIntents: record.trashIntents.count)
         guard record.revision >= 0, record.operation.utf8.count <= 64,
               (record.failureStage?.utf8.count ?? 0) <= 64,
-              ["preparing", "mutating", "committed", "needsReview", "undoing", "undone", "cleanupReview", "cleaned", "trashDeleteReview", "trashDeleted"].contains(record.state)
+              ["preparing", "mutating", "committed", "needsReview", "undoing", "undone", "cleanupReview", "cleaned", "trashDeleteReview", "trashDeleted", JournalRecord.trashRestoreReviewState].contains(record.state),
+              (record.state == JournalRecord.trashRestoreReviewState) == (record.selectedTrashRestore != nil)
         else { throw FileOperationFailure.recoveryUncertain }
+        if let ordinal = record.selectedTrashRestore {
+            guard [11, 12].contains(record.version), record.operation == "Move to Trash",
+                  (0..<maximumTrashIntents).contains(ordinal) else { throw FileOperationFailure.recoveryUncertain }
+        }
+        if record.failureStage == JournalRecord.renameRefusedStage, !record.renameWasRefused {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.failureStage == JournalRecord.renameStoppedStage, !record.renameWasStopped {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.failureStage == JournalRecord.renameOriginalNameVerifiedStage, !record.renameOriginalNameVerified {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.failureStage == JournalRecord.singlePrivateCopyStage,
+           record.version != 3 || record.operation != "Copy" {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.failureStage == JournalRecord.transferStoppedStage,
+           record.version != 3 || !["Copy", "Move"].contains(record.operation) {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.areas.contains(where: { $0.privateProductionRoot != nil }) {
+            guard [14, 15, 16, 17].contains(record.version) || ArchiveUpdateProfile.isNativeUpdate(record.version) else {
+                throw FileOperationFailure.recoveryUncertain
+            }
+        }
         guard ([8, 10].contains(record.version)) == (record.ownedTrash != nil) else { throw FileOperationFailure.recoveryUncertain }
         guard (record.version == 16) == (record.producedTreeV16 != nil) else { throw FileOperationFailure.recoveryUncertain }
         if record.version == 8 || record.version == 10 {
@@ -676,8 +808,8 @@ internal final class OperationJournal {
         }
     }
 
-    /// A v14 projection may guard only one newly received regular file from
-    /// the owned private payload to the observed sibling destination.
+    /// A v14 projection guards one newly received regular file from
+    /// an owned production area to the observed destination.
     static func validateReceivedPublicDownload(_ record: JournalRecord) throws {
         guard record.version == 14, record.operation == "Download",
               record.areas.count <= 1, record.steps.count <= 1,
@@ -686,8 +818,7 @@ internal final class OperationJournal {
         if let step = record.steps.first {
             guard let area = record.areas.first,
                   sameURLRepresentation(step.source, area.url.appendingPathComponent("payload")),
-                  sameURLRepresentation(step.destination.deletingLastPathComponent(),
-                      area.url.deletingLastPathComponent()),
+                  producedStageCanPublish(area, step: step, record: record),
                   step.sourceParent.sameObject(as: area.identity),
                   step.before.identity.type == S_IFREG,
                   step.before.osManagedSecurityV1 == true,
@@ -696,13 +827,7 @@ internal final class OperationJournal {
                 throw FileOperationFailure.recoveryUncertain
             }
         }
-        if ["committed", "undone"].contains(record.state) {
-            guard record.areas.count == 1, record.steps.count == 1,
-                  record.steps[0].after != nil,
-                  record.steps[0].undone == (record.state == "undone") else {
-                throw FileOperationFailure.recoveryUncertain
-            }
-        }
+        try validatePublicProductionCompletion(record)
     }
 
     /// V15 binds only a selected ZIP regular file and its per-member public
@@ -715,8 +840,7 @@ internal final class OperationJournal {
         if let step = record.steps.first {
             guard let area = record.areas.first,
                   sameURLRepresentation(step.source, area.url.appendingPathComponent("payload")),
-                  sameURLRepresentation(step.destination.deletingLastPathComponent(),
-                      area.url.deletingLastPathComponent()),
+                  producedStageCanPublish(area, step: step, record: record),
                   step.sourceParent.sameObject(as: area.identity),
                   step.before.identity.type == S_IFREG,
                   step.publicZIPExtractionMarkRequired != nil,
@@ -726,13 +850,7 @@ internal final class OperationJournal {
                 throw FileOperationFailure.recoveryUncertain
             }
         }
-        if ["committed", "undone"].contains(record.state) {
-            guard record.areas.count == 1, record.steps.count == 1,
-                  record.steps[0].after != nil,
-                  record.steps[0].undone == (record.state == "undone") else {
-                throw FileOperationFailure.recoveryUncertain
-            }
-        }
+        try validatePublicProductionCompletion(record)
     }
 
     /// V17 retains v15's one-file staging topology while binding a distinct
@@ -745,8 +863,7 @@ internal final class OperationJournal {
         if let step = record.steps.first {
             guard let area = record.areas.first,
                   sameURLRepresentation(step.source, area.url.appendingPathComponent("payload")),
-                  sameURLRepresentation(step.destination.deletingLastPathComponent(),
-                      area.url.deletingLastPathComponent()),
+                  producedStageCanPublish(area, step: step, record: record),
                   step.sourceParent.sameObject(as: area.identity),
                   step.before.identity.type == S_IFREG,
                   step.publicTARExtractionMarkRequired != nil,
@@ -756,13 +873,7 @@ internal final class OperationJournal {
                 throw FileOperationFailure.recoveryUncertain
             }
         }
-        if ["committed", "undone"].contains(record.state) {
-            guard record.areas.count == 1, record.steps.count == 1,
-                  record.steps[0].after != nil,
-                  record.steps[0].undone == (record.state == "undone") else {
-                throw FileOperationFailure.recoveryUncertain
-            }
-        }
+        try validatePublicProductionCompletion(record)
     }
 
     /// A v16 record uses one whole-tree namespace step. The typed purpose
@@ -777,8 +888,7 @@ internal final class OperationJournal {
         if let step = record.steps.first {
             guard let area = record.areas.first,
                   sameURLRepresentation(step.source, area.url.appendingPathComponent("payload", isDirectory: true)),
-                  sameURLRepresentation(step.destination.deletingLastPathComponent(),
-                      area.url.deletingLastPathComponent()),
+                  producedStageCanPublish(area, step: step, record: record),
                   step.sourceParent.sameObject(as: area.identity),
                   step.before.identity.isDirectory, step.before.osManagedSecurityV1 == true,
                   let mark = step.before.publicTreeQuarantineV16,
@@ -789,13 +899,37 @@ internal final class OperationJournal {
             try mark.validateRepresentation()
             if let later = step.after?.publicTreeQuarantineV16 { try later.validateRepresentation() }
         }
-        if ["committed", "undone"].contains(record.state) {
+        try validatePublicProductionCompletion(record)
+    }
+
+    private static func validatePublicProductionCompletion(_ record: JournalRecord) throws {
+        if JournalRecord.isCreationEndingBeforePublication(record.failureStage) {
+            guard record.creationDidNotPublish else { throw FileOperationFailure.recoveryUncertain }
+        } else if ["committed", "undone"].contains(record.state) {
             guard record.areas.count == 1, record.steps.count == 1,
                   record.steps[0].after != nil,
                   record.steps[0].undone == (record.state == "undone") else {
                 throw FileOperationFailure.recoveryUncertain
             }
         }
+    }
+
+    private static func producedStageCanPublish(_ area: JournalArea, step: JournalStep, record: JournalRecord) -> Bool {
+        stageBindsToOperationParent(area, parentURL: step.destination.deletingLastPathComponent(),
+                                    parentIdentity: step.destinationParent, item: step.before.identity, record: record)
+    }
+
+    private static func stageBindsToOperationParent(_ area: JournalArea, parentURL: URL, parentIdentity: EntrySnapshot,
+                                                    item: EntrySnapshot, record: JournalRecord) -> Bool {
+        let stageParent = area.url.deletingLastPathComponent()
+        guard let root = area.privateProductionRoot else { return sameURLRepresentation(stageParent, parentURL) }
+        guard let id = recoveryAreaID(for: area.url.lastPathComponent) else { return false }
+        return root.isDirectory && root.device == area.identity.device && root.device == parentIdentity.device
+            && root.device == item.device && record.persistentVolumes != nil
+            && stageParent.lastPathComponent.hasPrefix(".") && stageParent.lastPathComponent.hasSuffix("-payloads")
+            && area.url.lastPathComponent == ".mac-explorer-recovery-" + id.uuidString
+            && !sameURLRepresentation(stageParent, parentURL)
+            && record.locations.contains(where: { sameURLRepresentation($0, area.url) })
     }
 
     /// Archive versions close the two rename topology. A display title alone must
@@ -806,6 +940,9 @@ internal final class OperationJournal {
               record.steps.count <= (ArchiveUpdateProfile.isNativeUpdate(record.version) ? 2 : 3),
               record.trashIntents.count <= (ArchiveUpdateProfile.isNativeUpdate(record.version) ? 0 : 1),
               (!ArchiveUpdateProfile.isNativeUpdate(record.version) || !["cleanupReview", "cleaned"].contains(record.state)) else {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if record.failureStage == JournalRecord.archivePreparationStoppedStage, !record.archivePreparationStopped {
             throw FileOperationFailure.recoveryUncertain
         }
         let steps = record.steps
@@ -828,7 +965,8 @@ internal final class OperationJournal {
             guard let area,
                   ArchiveUpdateProfile.acceptsSource(forward[0].source, version: record.version),
                   sameURLRepresentation(forward[0].destination, area.url.appendingPathComponent("displaced")),
-                  sameURLRepresentation(forward[0].source.deletingLastPathComponent(), area.url.deletingLastPathComponent()),
+                  stageBindsToOperationParent(area, parentURL: forward[0].source.deletingLastPathComponent(),
+                      parentIdentity: forward[0].sourceParent, item: forward[0].before.identity, record: record),
                   forward[0].before.identity.type == S_IFREG,
                   forward[0].destinationParent.sameObject(as: area.identity) else {
                 throw FileOperationFailure.recoveryUncertain
@@ -869,7 +1007,7 @@ internal final class OperationJournal {
         if record.state == "preparing" && !forward.isEmpty {
             throw FileOperationFailure.recoveryUncertain
         }
-        if record.state == "committed" {
+        if record.state == "committed", !record.archivePreparationStopped {
             guard forward.count == 2, record.areas.count == 1, record.trashIntents.isEmpty,
                   forward.allSatisfy({ $0.after != nil && !$0.undone }) else {
                 throw FileOperationFailure.recoveryUncertain
@@ -906,7 +1044,8 @@ internal final class OperationJournal {
               step.before.identity.sameObject(as: after.identity),
               step.before.identity.size == after.identity.size,
               sameURLRepresentation(step.destination, area.url.appendingPathComponent("displaced")),
-              sameURLRepresentation(step.source.deletingLastPathComponent(), area.url.deletingLastPathComponent()) else {
+              stageBindsToOperationParent(area, parentURL: step.source.deletingLastPathComponent(),
+                  parentIdentity: step.sourceParent, item: step.before.identity, record: record) else {
             return false
         }
         return true
@@ -914,11 +1053,21 @@ internal final class OperationJournal {
 
     static func validateStep(_ step: JournalStep) throws {
         guard safe(step.source), safe(step.destination) else { throw FileOperationFailure.recoveryUncertain }
+        if let name = step.alternateTrashRestoreName {
+            guard OwnedTrashRestorePlan.acceptsAlternateName(name, originalName: step.source.lastPathComponent),
+                  safe(step.trashRestoreDestination) else { throw FileOperationFailure.recoveryUncertain }
+        }
     }
 
     static func validateArea(_ area: JournalArea, stepCount: Int) throws {
         try validateLocation(area.url)
         if let proof = area.stagingProof { try proof.validate(area: area, stepCount: stepCount) }
+        if let root = area.privateProductionRoot {
+            guard area.stagingProof == nil, root.isDirectory, area.identity.isDirectory,
+                  root.device == area.identity.device, !root.sameObject(as: area.identity) else {
+                throw FileOperationFailure.recoveryUncertain
+            }
+        }
     }
 
     static func validateLocation(_ url: URL) throws {
@@ -1054,13 +1203,23 @@ internal final class OperationJournal {
     }
 
     internal static func read(name: String, anchor: DirectoryAnchor) throws -> Data {
+        try readRegularRecord(name: name, anchor: anchor, limit: maximumBytes)
+    }
+
+    package static func readPrivateRecord(name: String, anchor: DirectoryAnchor, maximumBytes limit: Int) throws -> Data {
+        try validateName(name)
+        guard (0...maximumBytes).contains(limit) else { throw FileOperationFailure.invalidRequest }
+        return try readRegularRecord(name: name, anchor: anchor, limit: limit)
+    }
+
+    private static func readRegularRecord(name: String, anchor: DirectoryAnchor, limit: Int) throws -> Data {
         let fd = openat(anchor.fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw posixFailure() }
         defer { close(fd) }
         var value = stat()
         guard fstat(fd, &value) == 0, value.st_mode & S_IFMT == S_IFREG, value.st_nlink == 1,
               value.st_uid == geteuid(), value.st_mode & 0o077 == 0,
-              value.st_size >= 0, value.st_size <= maximumBytes else { throw FileOperationFailure.recoveryUncertain }
+              value.st_size >= 0, value.st_size <= limit else { throw FileOperationFailure.recoveryUncertain }
         let before = try EntrySnapshot(fd: fd)
         var data = Data(count: Int(value.st_size))
         let received = data.withUnsafeMutableBytes { buffer -> Int in
@@ -1078,26 +1237,28 @@ internal final class OperationJournal {
         return data
     }
 
+    package static func writePrivateRecord(_ data: Data, name: String, anchor: DirectoryAnchor) throws {
+        try validateName(name)
+        try writeExclusive(data, name: name, anchor: anchor)
+    }
+
     internal static func writeExclusive(_ data: Data, name: String, anchor: DirectoryAnchor) throws {
         let temporary = ".pending-" + UUID().uuidString
         let fd = openat(anchor.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw posixFailure() }
         defer { close(fd) }
         let identity = try EntrySnapshot(fd: fd)
-        try data.withUnsafeBytes { buffer in
-            var offset = 0
-            while offset < buffer.count {
-                let amount = write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
-                if amount < 0 && errno == EINTR { continue }
-                guard amount > 0 else { throw posixFailure() }
-                offset += amount
-            }
-        }
+        try writeAllFileBytes(data, to: fd)
         guard fsync(fd) == 0 else { throw posixFailure() }
         try anchor.validate()
         guard try EntrySnapshot(parent: anchor.fd, name: temporary).sameObject(as: identity) else { throw FileOperationFailure.recoveryUncertain }
         try exclusiveRename(from: anchor.fd, name: temporary, to: anchor.fd, name: name)
         try syncDirectory(anchor)
+    }
+
+    package static func privateDirectoryEntries(in anchor: DirectoryAnchor, limit: Int) throws -> [String] {
+        try textRequirePrivateDirectory(anchor)
+        return try GroupedCopyFilesystemEvidence.children(in: anchor, cancellation: .init(), limit: limit)
     }
 }
 

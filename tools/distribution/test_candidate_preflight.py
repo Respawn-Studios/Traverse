@@ -94,6 +94,33 @@ class CandidatePreflightTests(unittest.TestCase):
         checks = {row["id"]: row["passed"] for row in p.info_checks(info, info["CFBundleIdentifier"], "developer-id")}
         self.assertFalse(checks["no_development_qualifications"])
 
+    def test_cloud_pilot_keys_are_refused_by_release_preflights(self):
+        bundle = 'com.respawnstudios.traverse'
+        info = {'CFBundleIdentifier': bundle, 'CFBundleShortVersionString': '0.4.1', 'CFBundleVersion': '119'}
+        pilots = {
+            'TraverseGoogleDriveAccountPilot': {'ClientID': 'generated', 'ClientSecret': 'generated'},
+            'TraverseGoogleDriveInstalledClientPilotID': '000-generated.apps.googleusercontent.com',
+            'TraverseGoogleDocsInsertionPilot': True,
+            'TraverseGoogleDocsReplacementPilot': False,
+            'TraverseDropboxAppFolderPilot': 'generatedappkey',
+            'TraverseDropboxPersonalPilotAppKey': 'generatedpersonalkey',
+            'TraverseOneDrivePersonalPilotClientID': '722790c5-cebe-4bd4-9dda-bf35a69c01d1',
+            'TraverseGoogleDrivePreviewClientID': '000-generated.apps.googleusercontent.com',
+            'TraverseOneDrivePreviewClientID': '722790c5-cebe-4bd4-9dda-bf35a69c01d1',
+        }
+        for channel in ('app-store', 'developer-id'):
+            ordinary = {**info, 'MacExplorerDistributionChannel': channel}
+            self.assertTrue(next(row['passed'] for row in p.info_checks(ordinary, bundle, channel)
+                                 if row['id'] == 'no_development_cloud_pilots'))
+            p.release_candidate.verify_observed(ordinary, {'version': '0.4.1', 'build': '119'})
+            for key, value in pilots.items():
+                with self.subTest(channel=channel, key=key):
+                    configured = {**ordinary, key: value}
+                    rows = p.info_checks(configured, bundle, channel)
+                    self.assertFalse(next(row['passed'] for row in rows if row['id'] == 'no_development_cloud_pilots'))
+                    with self.assertRaisesRegex(ValueError, 'Cloud pilot configuration'):
+                        p.release_candidate.verify_observed(configured, {'version': '0.4.1', 'build': '119'})
+
     def test_health_service_declaration_separates_qa_and_developer_id_product(self):
         from distribution import helper_symbols as symbols
         from distribution import remote_editor_qa

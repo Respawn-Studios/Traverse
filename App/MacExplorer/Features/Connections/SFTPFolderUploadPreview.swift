@@ -65,8 +65,8 @@ enum SFTPFolderUploadFeature {
                     .disabled(!model.valid).fixedSize().accessibilityIdentifier("sftp-folder-upload-confirm")
             }
         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(reduceMotion || !settings.motion.allows(.pages) || settings.motion.mode == .off ? nil
-                : .easeInOut(duration:0.22*settings.motion.mode.durationScale),value:model.details)
+            .animation(ToolPageMotionPolicy.detailAnimation(.disclosure, motion: settings.motion, reduceMotion: reduceMotion),
+                       value: model.details)
     }
 }
 @MainActor final class SFTPFolderUploadPreview: NSWindowController, NSWindowDelegate {

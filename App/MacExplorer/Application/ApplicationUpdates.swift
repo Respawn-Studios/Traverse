@@ -44,6 +44,7 @@ import Sparkle
     private var started = false
     private var installationAdmitted = false
     #endif
+    private(set) var confirmedInstalledBuild: UInt64?
     var requiresInvitation: Bool {
         #if DEBUG
         if let requiresInvitationForVerification { return requiresInvitationForVerification }
@@ -94,6 +95,7 @@ import Sparkle
         if settings.pendingUpdateBuild > 0 {
             let actual = UInt64(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "") ?? 0
             if actual >= settings.pendingUpdateBuild {
+                confirmedInstalledBuild = actual
                 notice = "Traverse updated successfully. See What's New for the changes."
                 ApplicationDiagnostics.shared.event(.updates,.completed,count:actual)
                 settings.pendingUpdateBuild = 0

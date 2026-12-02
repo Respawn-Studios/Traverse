@@ -14,12 +14,30 @@ extension FileOperationOutcome {
 struct OperationResultDescription {
     let result: FileOperationResult
     let recoveryAction: CopyRecoveryAction?
+    let transferIsSettled: Bool
+    let isVerifiedStopWithoutChanges: Bool
     private let hasUnconfirmedChanges: Bool
     var offersFolderAccess: Bool { result.items.contains { $0.status == .failed(.accessDenied) } }
+    var canStayInFooter: Bool {
+        transferIsSettled && result.items.allSatisfy {
+            $0.recoveryURLs.isEmpty && $0.status != .failed(.recoveryUncertain)
+        }
+    }
+    var isUnattemptedFATTransfer: Bool {
+        recoveryAction == nil && result.items.contains(where: { $0.status == .failed(.fatTransferDestinationUnsupported) })
+            && result.items.allSatisfy { $0.recoveryURLs.isEmpty && ($0.status == .notStarted || $0.status == .failed(.fatTransferDestinationUnsupported)) }
+    }
     static let folderAccessExplanation = "Choose the containing folder or drive in Traverse to allow file changes. The source and destination may each need access. If access is still denied, check the folder’s permissions and macOS privacy settings."
 
-    init(result: FileOperationResult, recoveryAction: CopyRecoveryAction? = nil) {
+    init(result: FileOperationResult, recoveryAction: CopyRecoveryAction? = nil, transferIsSettled: Bool = false) {
         self.result = result; self.recoveryAction = recoveryAction
+        let settled = transferIsSettled && recoveryAction == nil
+        self.transferIsSettled = settled
+        isVerifiedStopWithoutChanges = settled && result.disposition == .cancelled && !result.items.isEmpty
+            && result.items.allSatisfy { item in
+                guard item.recoveryURLs.isEmpty else { return false }
+                switch item.status { case .cancelled, .notStarted, .skipped: return true; default: return false }
+            }
         let attributedToItem = result.items.contains(where: \.hasRecordedUnconfirmedDestination)
         hasUnconfirmedChanges = recoveryAction == nil && !attributedToItem && result.items.contains {
             $0.role == .job && $0.status == .failed(.recoveryUncertain)
@@ -28,15 +46,20 @@ struct OperationResultDescription {
 
     var summary: String {
         if let recoveryAction { return Self.recoverySummary(recoveryAction, disposition: result.disposition) }
+        if isVerifiedStopWithoutChanges { return "Stopped before publishing to the destination." }
         if result.items.contains(where: { $0.status == .failed(.operationHistoryProtected) }),
            result.items.allSatisfy({ $0.recoveryURLs.isEmpty && ($0.status == .notStarted || $0.status == .failed(.operationHistoryProtected)) }) {
             return "Request blocked to protect Traverse’s operation history. Choose another item or destination."
+        }
+        if isUnattemptedFATTransfer {
+            return FileOperationFailure.fatTransferDestinationUnsupported.userMessage
         }
         let transfers = result.items.filter { $0.role == .transfer }
         let completed = transfers.filter { $0.status == .succeeded }.count
         let skipped = transfers.filter { $0.status == .skipped }.count
         let notStarted = transfers.filter { $0.status == .notStarted }.count
-        let unresolved = transfers.count - completed - skipped - notStarted
+        let settledFailures = transfers.compactMap(settledTitle)
+        let unresolved = transfers.count - completed - skipped - notStarted - settledFailures.count
         let retired = result.items.filter { $0.role == .mergeContainer && $0.status == .succeeded }.count
         var parts: [String] = []
         if !transfers.isEmpty {
@@ -46,12 +69,18 @@ struct OperationResultDescription {
         else if retired > 0 { parts.append("\(retired) source folder\(retired == 1 ? "" : "s") retired") }
         if skipped > 0 { parts.append("\(skipped) skipped") }
         if notStarted > 0 { parts.append("\(notStarted) not attempted") }
+        if let title = settledFailures.first {
+            parts.append(settledFailures.count == 1 ? title : "\(settledFailures.count) stopped or refused")
+        }
         if unresolved > 0 { parts.append(unresolved == 1 ? "1 needs review" : "\(unresolved) need review") }
         let retained = result.items.filter(Self.isRetainedContainer).count
         if retained > 0 { parts.append("\(retained) source folder\(retained == 1 ? "" : "s") retained") }
         let uncertainFolders = result.items.filter { $0.role == .mergeContainer && $0.status != .succeeded && !Self.isRetainedContainer($0) }.count
         if uncertainFolders > 0 { parts.append("\(uncertainFolders) folder retirement\(uncertainFolders == 1 ? "" : "s") need review") }
-        if result.items.contains(where: { $0.role == .job && $0.status != .succeeded }) {
+        let jobFailures = result.items.filter { $0.role == .job && $0.status != .succeeded }
+        let settledJobFailures = jobFailures.compactMap(settledTitle)
+        parts += settledJobFailures
+        if jobFailures.count > settledJobFailures.count {
             parts.append("operation needs review")
         }
         if parts.isEmpty { parts.append(result.disposition == .succeeded ? "Operation completed" : "No transfer items completed") }
@@ -84,15 +113,38 @@ struct OperationResultDescription {
     }
 
     func itemTitle(_ item: FileOperationOutcome) -> String {
-        Self.title(for: item, recoveryAction: recoveryAction, unconfirmedChange: isUnconfirmedChange(item))
+        settledTitle(item) ?? Self.title(for: item, recoveryAction: recoveryAction, unconfirmedChange: isUnconfirmedChange(item))
     }
 
     func itemDetails(_ item: FileOperationOutcome) -> String {
-        Self.details(for: item, recoveryAction: recoveryAction, unconfirmedChange: isUnconfirmedChange(item))
+        Self.details(for: item, recoveryAction: recoveryAction, unconfirmedChange: isUnconfirmedChange(item),
+            verifiedStop: transferIsSettled && item.role != .mergeContainer && item.status == .cancelled,
+            verifiedStorageRefusal: transferIsSettled && item.role == .transfer)
+    }
+
+    private func settledTitle(_ item: FileOperationOutcome) -> String? {
+        guard transferIsSettled, item.role != .mergeContainer else { return nil }
+        if item.status == .cancelled { return "Stopped" }
+        if item.status == .failed(.outOfSpace) { return "Insufficient space" }
+        if item.status == .failed(.quotaExceeded) { return "Storage quota reached" }
+        guard case .failed(let failure) = item.status, failure.isTransferInputRefusal else { return nil }
+        return switch failure {
+        case .sourceChanged: "Source changed"
+        case .destinationChanged: "Destination changed"
+        case .conflict: "Name already in use"
+        case .accessDenied: "Permission needed"
+        case .notFound: "Item unavailable"
+        case .operationHistoryProtected: "Operation history protected"
+        case .protectedLocation: "Location protected"
+        case .fatTransferDestinationUnsupported: "FAT destination"
+        case .cloudOperationUnsupported: "Cloud location needs another action"
+        case .copyStorageUnavailable: "Private staging unavailable"
+        default: "Transfer refused"
+        }
     }
 
     func itemNeedsAttention(_ item: FileOperationOutcome) -> Bool {
-        isUnconfirmedChange(item) || Self.needsAttention(item)
+        !isVerifiedStopWithoutChanges && (isUnconfirmedChange(item) || Self.needsAttention(item))
     }
 
     static func needsAttention(_ item: FileOperationOutcome) -> Bool {
@@ -115,12 +167,14 @@ struct OperationResultDescription {
         case .notStarted: return "Not attempted"
         case .cancelled: return "Stopped"
         case .failed(.operationHistoryProtected): return "Protected app history"
+        case .failed(.fatTransferDestinationUnsupported): return "FAT destination"
         case .failed: return "Needs review"
         }
     }
 
     static func details(for item: FileOperationOutcome, recoveryAction: CopyRecoveryAction? = nil,
-                        unconfirmedChange: Bool = false) -> String {
+                        unconfirmedChange: Bool = false, verifiedStop: Bool = false,
+                        verifiedStorageRefusal: Bool = false) -> String {
         let reason: String
         if item.role == .mergeContainer && item.status != .succeeded {
             let explanation = isRetainedContainer(item)
@@ -138,7 +192,13 @@ struct OperationResultDescription {
                 else { reason = "Completed." }
             case .skipped: reason = "Skipped by choice. This transfer unit was left untouched."
             case .notStarted: reason = "This transfer unit was not attempted. Other items may already have completed."
-            case .cancelled: reason = "Stopped before completion. Review any completed changes and retained recovery locations."
+            case .cancelled:
+                reason = verifiedStop ? "Stopped before publishing this item. Earlier completed items keep their own results."
+                    : "Stopped before completion. Review any completed changes and retained recovery locations."
+            case .failed(.outOfSpace) where verifiedStorageRefusal:
+                reason = "A required volume ran out of space before this item was published. Free some space before trying again."
+            case .failed(.quotaExceeded) where verifiedStorageRefusal:
+                reason = "The storage quota was reached before this item was published. Free some space or choose another destination."
             case .failed(let failure): reason = failure.userMessage
             }
         }
@@ -182,6 +242,7 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
     private let reveal: ((URL) -> Void)?
     private let canReveal: () -> Bool
     private let acquireRevealAccess: (URL) async -> FileAccessLifetimes?
+    private let refusedFATFolder: URL?
     private let actions: [OperationResultAction]
     private let describeItem: ((FileOperationOutcome) -> (title: String, details: String, needsAttention: Bool))?
     private var actionButtons: [NSButton] = []
@@ -195,6 +256,8 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
     private var visibleIndices: [Int] = []
 
     init(result: FileOperationResult, context: String? = nil, recoveryAction: CopyRecoveryAction? = nil,
+         transferIsSettled: Bool = false,
+         refusedFATFolder: URL? = nil,
          canReveal: @escaping () -> Bool = { true },
          acquireRevealAccess: @escaping (URL) async -> FileAccessLifetimes? = { _ in nil },
          reveal: ((URL) -> Void)? = nil,
@@ -202,12 +265,14 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
         actions: [OperationResultAction] = [],
          showLogs: (() -> Void)? = nil,
          copyText: @escaping (String) -> Void) {
-        resultDescription = OperationResultDescription(result: result, recoveryAction: recoveryAction)
+        let description = OperationResultDescription(result: result, recoveryAction: recoveryAction, transferIsSettled: transferIsSettled)
+        resultDescription = description
         self.copyText = copyText
         self.showLogs = showLogs
         self.reveal = reveal
         self.canReveal = canReveal
         self.acquireRevealAccess = acquireRevealAccess
+        self.refusedFATFolder = description.isUnattemptedFATTransfer ? refusedFATFolder : nil
         self.actions = actions
         self.describeItem = describeItem
         super.init(frame: NSRect(x: 0, y: 0, width: 650, height: 370))
@@ -222,6 +287,7 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
         let scroll = NSScrollView()
         scroll.documentView = table; scroll.hasVerticalScroller = true
         attention.target = self; attention.action = #selector(toggleAttention(_:))
+        if description.transferIsSettled { attention.title = "Show only unfinished items" }
         let hasAttention = result.items.contains(where: requiresAttention)
         attention.state = hasAttention ? .on : .off
         attention.isHidden = !hasAttention
@@ -232,7 +298,6 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
         logsButton.bezelStyle = .rounded
         logsButton.toolTip = "Review this operation’s technical steps and export its app logs for support."
         sourceButton.toolTip = "Reveal the reported source in Finder, or its nearest available parent if the source is missing or moved."
-        destinationButton.toolTip = "Reveal the reported destination in Finder, or its nearest available parent if no item is available there."
         detail.isEditable = false; detail.isSelectable = true
         detail.font = .systemFont(ofSize: 12)
         detail.textContainerInset = NSSize(width: 6, height: 6)
@@ -297,7 +362,15 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
         visibleIndices = items.indices.filter { attention.state != .on || requiresAttention(items[$0]) }
         table.reloadData()
         let retained = original.flatMap { visibleIndices.firstIndex(of: $0) }
-        if let row = retained ?? (selectFirst ? visibleIndices.indices.first : nil) {
+        let initial: Int?
+        if selectFirst, let first = visibleIndices.first, items[first].status == .notStarted {
+            initial = visibleIndices.firstIndex {
+                items[$0].role == .job && items[$0].status == .failed(.fatTransferDestinationUnsupported)
+            } ?? 0
+        } else {
+            initial = selectFirst ? visibleIndices.indices.first : nil
+        }
+        if let row = retained ?? initial {
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             table.scrollRowToVisible(row)
         } else { table.deselectAll(nil) }
@@ -323,6 +396,11 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateDetails() }
 
+    private func destinationFolder(for item: FileOperationOutcome?) -> URL? {
+        guard item?.role == .job, item?.status == .failed(.fatTransferDestinationUnsupported) else { return nil }
+        return refusedFATFolder
+    }
+
     private func updateDetails() {
         revealTask?.cancel(); revealTask = nil
         let selected = item(at: table.selectedRow)
@@ -330,7 +408,11 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
             ?? (visibleIndices.isEmpty ? "No items to display." : "Select an item to see its details.")
         copyButton.isEnabled = selected != nil
         sourceButton.isEnabled = selected?.source != nil
-        destinationButton.isEnabled = selected?.destination != nil
+        let fatFolder = destinationFolder(for: selected)
+        destinationButton.isEnabled = fatFolder != nil || selected?.destination != nil
+        destinationButton.title = fatFolder != nil ? "Reveal Destination Folder" : "Reveal Destination"
+        destinationButton.toolTip = fatFolder != nil ? "Reveal the reported FAT destination folder in Finder."
+            : "Reveal the reported destination in Finder, or its nearest available parent if no item is available there."
         for (button, action) in zip(actionButtons, actions) {
             button.isEnabled = selected.map(action.available) ?? false
         }
@@ -352,10 +434,11 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
         revealLocation(url)
     }
     @objc private func revealDestination(_ sender: Any?) {
-        guard let url = item(at: table.selectedRow)?.destination else { return }
-        revealLocation(url)
+        let selected = item(at: table.selectedRow)
+        if let directory = destinationFolder(for: selected) { revealLocation(directory, requiringExactFolder: true) }
+        else if let url = selected?.destination { revealLocation(url) }
     }
-    private func revealLocation(_ url: URL) {
+    private func revealLocation(_ url: URL, requiringExactFolder: Bool = false) {
         guard canReveal() else { return }
         if let reveal { reveal(url); return }
         revealTask?.cancel()
@@ -372,6 +455,10 @@ final class OperationResultsView: NSView, NSTableViewDataSource, NSTableViewDele
                 if let hook = self?.beforeRevealReturnsForVerification { await hook() }
                 #endif
                 guard let self, !Task.isCancelled, self.canDeliverReveal else { return }
+                if requiringExactFolder, (location?.path != url.path || location?.hasDirectoryPath != true) {
+                    self.detail.string += "\n\nThe reported destination folder is unavailable."
+                    return
+                }
                 if let location {
                     NSWorkspace.shared.activateFileViewerSelecting([location])
                     if location != url { self.detail.string += "\n\nThe reported item is unavailable. Finder was asked to reveal its nearest available parent." }
@@ -409,11 +496,11 @@ extension BrowserViewController {
         if operationHistory.selectionGroup != nil { showLastSelectionGroupResults(); return }
         if let batch = operationHistory.downloadBatch { showRemoteDownloadBatchResults(batch); return }
         guard let result = lastOperationResult else { return }
-        showOperationResultSheet(result, recoveryAction: lastRecoveryAction)
+        showOperationResultSheet(result, recoveryAction: lastRecoveryAction, transferIsSettled: operationHistory.transferIsSettled)
     }
 
     func showOperationResultSheet(_ result: FileOperationResult, queuedResult: QueuedTransferResult? = nil,
-                                  recoveryAction: CopyRecoveryAction? = nil) {
+                                  recoveryAction: CopyRecoveryAction? = nil, transferIsSettled: Bool = false) {
         guard !isBrowserSuspended, let window = view.window, window.attachedSheet == nil else { return }
         let queue = operationCoordinator.transfers
         let reviewIDAtPresentation = queue.reviewResultID
@@ -431,7 +518,9 @@ extension BrowserViewController {
         let presentedRecoveryAction: CopyRecoveryAction?
         if case .some = queuedResult { presentedRecoveryAction = nil }
         else { presentedRecoveryAction = recoveryAction }
-        alert.informativeText = OperationResultDescription(result: result, recoveryAction: presentedRecoveryAction).summary
+        let settled = queuedResult?.outcome.transferIsSettled ?? transferIsSettled
+        let description = OperationResultDescription(result: result, recoveryAction: presentedRecoveryAction, transferIsSettled: settled)
+        alert.informativeText = description.summary
         // Capture the result's own trace. A later queued job or menu action
         // must not silently substitute its logs for this reviewed operation.
         let logTrace: UUID?
@@ -445,6 +534,7 @@ extension BrowserViewController {
             }
         }
         let resultView = OperationResultsView(result: result, context: queuedResult?.contextDescription, recoveryAction: presentedRecoveryAction,
+            transferIsSettled: settled, refusedFATFolder: queuedResult?.destination,
             canReveal: { [weak self, weak window] in
                 guard let self, let window else { return false }
                 return !self.isBrowserSuspended && self.view.window === window
@@ -466,7 +556,7 @@ extension BrowserViewController {
             button.isEnabled = enabled
             actions[NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + alert.buttons.count - 1)] = action
         }
-        if OperationResultDescription(result: result).offersFolderAccess {
+        if description.offersFolderAccess {
             alert.informativeText += "\n\n" + OperationResultDescription.folderAccessExplanation
             add("Choose Folder Access…", action: .folderAccess(queuedResult?.destination ?? location.directoryURL),
                 enabled: !isReadOnlyFileSession && canRunExclusiveFileCommand)
@@ -476,7 +566,8 @@ extension BrowserViewController {
             add("Continue Remaining", action: .continuation(continuation.id), enabled: canContinueRemainingTransfer)
         }
         if let recordID {
-            add("Open Recovery", action: .recovery(recordID), enabled: !isReadOnlyFileSession && canRunExclusiveFileCommand)
+            add(settled ? "Open History" : "Open Recovery", action: .recovery(recordID),
+                enabled: !isReadOnlyFileSession && canRunExclusiveFileCommand)
         }
         if queue.state.isPaused {
             alert.informativeText += "\n\nResume Queue starts only waiting jobs. This reviewed job stays protected and is not retried or recovered."

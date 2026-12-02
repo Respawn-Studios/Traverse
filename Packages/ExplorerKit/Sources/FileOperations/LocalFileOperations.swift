@@ -1,4 +1,5 @@
 import Darwin
+import ExplorerCore
 import Foundation
 
 /// Serial, off-main local mutations. Cancellation returns only after the worker has stopped,
@@ -44,7 +45,9 @@ public final class LocalFileOperations: @unchecked Sendable {
         queue.qualityOfService = .userInitiated
     }
 
-    public func perform(_ request: FileOperationRequest, observing selection: FileOperationSelection? = nil) async -> FileOperationResult {
+    public func perform(_ request: FileOperationRequest, observing selection: FileOperationSelection? = nil,
+                        chosenCloudRoots: [URL] = []) async -> FileOperationResult {
+        let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
         let cancellation = OperationCancellation()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -54,7 +57,9 @@ public final class LocalFileOperations: @unchecked Sendable {
                         try cancellation.check()
                         let activity = try activity?()
                         defer { withExtendedLifetime(activity) {} }
-                        result = execute(request, observing: selection, cancellation: cancellation)
+                        result = try withoutMaterialization {
+                            execute(request, observing: selection, cancellation: cancellation, cloudAccess: cloud)
+                        }
                     } catch {
                         result = FileOperationResult(items: [FileOperationOutcome(source: nil, destination: nil,
                             status: operationStatus(error), recoveryURLs: [])], cancellationRequested: cancellation.isCancelled)
@@ -66,10 +71,12 @@ public final class LocalFileOperations: @unchecked Sendable {
     }
 
     /// Observational only. A clean preflight never substitutes for exclusive commit checks.
-    public func conflicts(for request: FileOperationRequest, observing selection: FileOperationSelection? = nil) async throws -> [URL] {
-        try await observe { cancellation in
+    public func conflicts(for request: FileOperationRequest, observing selection: FileOperationSelection? = nil,
+                          chosenCloudRoots: [URL] = []) async throws -> [URL] {
+        let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+        return try await observe(preventingMaterialization: true) { cancellation in
             try cancellation.check()
-            return try self.makePlans(request, observing: selection, cancellation: cancellation).compactMap { plan in
+            return try self.makePlans(request, observing: selection, cancellation: cancellation, cloudAccess: cloud).compactMap { plan in
                 try cancellation.check()
                 guard let destination = plan.destinationParent,
                       !(plan.kind == .rename && plan.source?.url == plan.destination) else { return nil }
@@ -79,8 +86,8 @@ public final class LocalFileOperations: @unchecked Sendable {
         }
     }
 
-    public func observeSelection(_ sources: [URL]) async throws -> FileOperationSelection {
-        try await observe { cancellation in
+    public func observeSelection(_ sources: [URL], preventingMaterialization: Bool = false) async throws -> FileOperationSelection {
+        try await observe(preventingMaterialization: preventingMaterialization) { cancellation in
             guard !sources.isEmpty else { throw FileOperationFailure.invalidRequest }
             let observed = try sources.map { url in
                 try cancellation.check()
@@ -91,15 +98,16 @@ public final class LocalFileOperations: @unchecked Sendable {
     }
 
     /// Captures the actual parent directory, including volume roots and explicit symlink aliases.
-    public func observeDirectory(_ directory: URL) async throws -> FileOperationSelection {
-        try await observe { cancellation in
+    public func observeDirectory(_ directory: URL, preventingMaterialization: Bool = false) async throws -> FileOperationSelection {
+        try await observe(preventingMaterialization: preventingMaterialization) { cancellation in
             try cancellation.check()
             let anchor = try DirectoryAnchor(directory)
             return FileOperationSelection(urls: [anchor.url], identities: [anchor.identity])
         }
     }
 
-    private func observe<T: Sendable>(_ action: @escaping @Sendable (OperationCancellation) throws -> T) async throws -> T {
+    private func observe<T: Sendable>(preventingMaterialization: Bool = false,
+                                      _ action: @escaping @Sendable (OperationCancellation) throws -> T) async throws -> T {
         let cancellation = OperationCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -108,7 +116,8 @@ public final class LocalFileOperations: @unchecked Sendable {
                         try cancellation.check()
                         let activity = try self.activity?()
                         defer { withExtendedLifetime(activity) {} }
-                        let result = try action(cancellation)
+                        let result = if preventingMaterialization { try withoutMaterialization { try action(cancellation) } }
+                            else { try action(cancellation) }
                         try cancellation.check()
                         continuation.resume(returning: result)
                     } catch { continuation.resume(throwing: error) }
@@ -118,12 +127,12 @@ public final class LocalFileOperations: @unchecked Sendable {
     }
 
     internal func execute(_ request: FileOperationRequest, observing selection: FileOperationSelection?, cancellation: OperationCancellation,
-                          beforeMutation: (() throws -> Void)? = nil) -> FileOperationResult {
+                          cloudAccess: OrdinaryCloudAccess? = nil, beforeMutation: (() throws -> Void)? = nil) -> FileOperationResult {
         let raw = request.inputs
         let plans: [Plan]
         do {
             try cancellation.check()
-            plans = try makePlans(request, observing: selection, cancellation: cancellation)
+            plans = try makePlans(request, observing: selection, cancellation: cancellation, cloudAccess: cloudAccess)
             hooks.afterPreflight?()
         } catch {
             let status = operationStatus(error)
@@ -147,11 +156,17 @@ public final class LocalFileOperations: @unchecked Sendable {
                 switch plan.kind {
                 case .create, .copy:
                     guard let destination = plan.destinationParent else { throw FileOperationFailure.invalidRequest }
+                    try cloudAccess?.requireDirectory(destination)
                     if plan.kind == .copy {
                         try CopyDestinationFilesystem.requireVerifiedStagingDestination(in: destination,
                             forceFATRefusal: hooks.forceFATCopyDestinationRefusal)
+                        if let source = plan.source {
+                            try cloudAccess?.requireTree(in: source.parent, name: source.name, matching: source.snapshot,
+                                cancellation: cancellation)
+                        }
                     }
                     try requireAbsent(plan.name, in: destination.fd)
+                    try cloudAccess?.requireDirectory(destination)
                     let stage = try Stage(in: destination) { recovery = [$0] }
                     staging = stage
                     let expected: [String: TreeNode]
@@ -161,9 +176,11 @@ public final class LocalFileOperations: @unchecked Sendable {
                     } else {
                         guard let source = plan.source else { throw FileOperationFailure.invalidRequest }
                         var copied: [String: TreeNode] = [:]
+                        let ordinarySource = cloudAccess.map { OrdinaryCloudSource(root: source.url, access: $0) }
                         try copyNode(sourceParent: source.parent.fd, sourceName: source.name,
                                      destinationParent: stage.fd, destinationName: "payload", relative: "",
-                                     originalDevice: source.snapshot.device, cancellation: cancellation, observations: &copied)
+                                     originalDevice: source.snapshot.device, cancellation: cancellation, observations: &copied,
+                                     ordinarySource: ordinarySource)
                         expected = copied
                     }
                     let staged = try snapshotTree(parent: stage.fd, name: "payload", cancellation: cancellation)
@@ -173,9 +190,12 @@ public final class LocalFileOperations: @unchecked Sendable {
                     try plan.validate()
                     try stage.validate(in: destination)
                     if let source = plan.source {
+                        try cloudAccess?.requireTree(in: source.parent, name: source.name, matching: source.snapshot,
+                            cancellation: cancellation)
                         let current = try snapshotTree(parent: source.parent.fd, name: source.name, cancellation: cancellation)
                         guard current == expected else { throw FileOperationFailure.sourceChanged }
                     }
+                    try cloudAccess?.requireDirectory(destination)
                     let committedIdentity = try EntrySnapshot(parent: stage.fd, name: "payload")
                     try exclusiveRename(from: stage.fd, name: "payload", to: destination.fd, name: plan.name)
                     hooks.afterCopyCommit?()
@@ -204,6 +224,13 @@ public final class LocalFileOperations: @unchecked Sendable {
                     hooks.beforeCommit?(plan.destination)
                     try cancellation.check()
                     try plan.validate()
+                    if plan.kind == .rename {
+                        try OrdinaryRenameAccess.requireLocalItem(in: source.parent, name: source.name, matching: source.snapshot)
+                    } else {
+                        try cloudAccess?.requireTree(in: source.parent, name: source.name, matching: source.snapshot,
+                            cancellation: cancellation)
+                        try cloudAccess?.requireDirectory(destination)
+                    }
                     hooks.beforeRename?()
                     try exclusiveRename(from: source.parent.fd, name: source.name, to: destination.fd, name: plan.name)
                     hooks.afterRename?()
@@ -226,6 +253,7 @@ public final class LocalFileOperations: @unchecked Sendable {
                     hooks.beforeCommit?(nil)
                     try cancellation.check()
                     try plan.validate()
+                    try cloudAccess?.requireTree(in: source.parent, name: source.name, matching: source.snapshot, cancellation: cancellation)
                     try beforeMutation?()
                     let result = try trash(source.url)
                     if let result {
@@ -256,7 +284,7 @@ public final class LocalFileOperations: @unchecked Sendable {
     }
 
     private func makePlans(_ request: FileOperationRequest, observing selection: FileOperationSelection? = nil,
-                           cancellation: OperationCancellation) throws -> [Plan] {
+                           cancellation: OperationCancellation, cloudAccess: OrdinaryCloudAccess? = nil) throws -> [Plan] {
         var guards: [String: ObservedGuard] = [:]
         if let selection {
             for (url, identity) in zip(selection.urls, selection.identities) {
@@ -267,7 +295,7 @@ public final class LocalFileOperations: @unchecked Sendable {
             }
         }
         hooks.afterObservationValidation?()
-        let plans = try preparePlans(request, cancellation: cancellation)
+        let plans = try preparePlans(request, cancellation: cancellation, cloudAccess: cloudAccess)
         let referencePaths = Set(plans.flatMap { [$0.source?.url, $0.destinationParent?.url].compactMap { $0?.path } })
         guard guards.keys.allSatisfy(referencePaths.contains) else { throw FileOperationFailure.invalidRequest }
         return try plans.map { plan in
@@ -286,19 +314,29 @@ public final class LocalFileOperations: @unchecked Sendable {
         }
     }
 
-    private func preparePlans(_ request: FileOperationRequest, cancellation: OperationCancellation) throws -> [Plan] {
+    private func preparePlans(_ request: FileOperationRequest, cancellation: OperationCancellation,
+                              cloudAccess: OrdinaryCloudAccess?) throws -> [Plan] {
         switch request {
         case .createFolder(let parent, let name):
             try validateName(name)
-            return [Plan(kind: .create, source: nil, destinationParent: try DirectoryAnchor(parent), name: name)]
+            try cloudAccess?.requirePath(parent)
+            let destination = try DirectoryAnchor(parent)
+            try cloudAccess?.requireDirectory(destination)
+            return [Plan(kind: .create, source: nil, destinationParent: destination, name: name)]
         case .rename(let source, let name):
             try validateName(name)
+            try OrdinaryRenameAccess.requireLocalParentPath(source.deletingLastPathComponent())
             let observed = try SourceObservation(source)
-            return [Plan(kind: .rename, source: observed,
-                         destinationParent: try DirectoryAnchor(observed.parentURL, resolve: false), name: name)]
+            let parent = try DirectoryAnchor(observed.parentURL, resolve: false)
+            guard parent.identity.sameObject(as: observed.parentIdentity) else { throw FileOperationFailure.sourceChanged }
+            try OrdinaryRenameAccess.requireLocalItem(in: parent, name: observed.name, matching: observed.snapshot)
+            return [Plan(kind: .rename, source: observed, destinationParent: parent, name: name)]
         case .copy(let urls, let directory), .move(let urls, let directory):
+            try cloudAccess?.requirePath(directory)
+            try urls.forEach { try cloudAccess?.requirePath($0.deletingLastPathComponent()) }
             let sources = try validatedSources(urls, cancellation: cancellation)
             let destination = try DirectoryAnchor(directory)
+            try cloudAccess?.requireDirectory(destination)
             if case .copy = request {
                 try CopyDestinationFilesystem.requireVerifiedStagingDestination(in: destination,
                     forceFATRefusal: hooks.forceFATCopyDestinationRefusal)
@@ -309,6 +347,11 @@ public final class LocalFileOperations: @unchecked Sendable {
             var targetNames: Set<String> = []
             for source in sources {
                 try cancellation.check()
+                if let cloudAccess {
+                    let parent = try DirectoryAnchor(source.parentURL, resolve: false)
+                    guard parent.identity.sameObject(as: source.parentIdentity) else { throw FileOperationFailure.sourceChanged }
+                    try cloudAccess.requireItem(in: parent, name: source.name, matching: source.snapshot)
+                }
                 let targetName = caseSensitive ? source.name : source.name.folding(
                     options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
                 guard targetNames.insert(targetName).inserted else { throw FileOperationFailure.invalidRequest }
@@ -320,14 +363,23 @@ public final class LocalFileOperations: @unchecked Sendable {
             let kind: Plan.Kind = if case .copy = request { .copy } else { .move }
             return sources.map { Plan(kind: kind, source: $0, destinationParent: destination, name: $0.name) }
         case .moveObserved(let selection, let directory):
-            let plans = try makePlans(.move(sources: selection.urls, destinationDirectory: directory), cancellation: cancellation)
+            let plans = try makePlans(.move(sources: selection.urls, destinationDirectory: directory),
+                cancellation: cancellation, cloudAccess: cloudAccess)
             guard plans.count == selection.identities.count,
                   zip(plans, selection.identities).allSatisfy({ $0.0.source?.snapshot == $0.1 }) else {
                 throw FileOperationFailure.sourceChanged
             }
             return plans
         case .trash(let urls):
-            return try validatedSources(urls, cancellation: cancellation).map { Plan(kind: .trash, source: $0, destinationParent: nil, name: $0.name) }
+            try urls.forEach { try cloudAccess?.requirePath($0.deletingLastPathComponent()) }
+            return try validatedSources(urls, cancellation: cancellation).map { source in
+                if let cloudAccess {
+                    let parent = try DirectoryAnchor(source.parentURL, resolve: false)
+                    guard parent.identity.sameObject(as: source.parentIdentity) else { throw FileOperationFailure.sourceChanged }
+                    try cloudAccess.requireTree(in: parent, name: source.name, matching: source.snapshot, cancellation: cancellation)
+                }
+                return Plan(kind: .trash, source: source, destinationParent: nil, name: source.name)
+            }
         }
     }
 }
@@ -416,17 +468,86 @@ package final class DirectoryAnchor {
             .starts(with: url.pathComponents.map { Data($0.utf8) })
     }
 
-    package init(_ input: URL, resolve: Bool = true) throws {
+    package convenience init(_ input: URL, resolve: Bool = true) throws {
         guard input.isFileURL, input.path.hasPrefix("/"), input.host == nil || input.host == "" || input.host == "localhost" else {
             throw FileOperationFailure.invalidRequest
         }
-        if resolve { url = try canonicalDirectoryURL(input) }
-        else { url = input }
-        let opened = try Self.openDescriptor(url)
+        let url = try resolve ? canonicalDirectoryURL(input) : input
+        try self.init(url: url, opened: Self.openDescriptor(url))
+    }
+
+    private init(url: URL, opened: Int32) throws {
         do {
             identity = try EntrySnapshot(fd: opened)
             fd = opened
+            self.url = url
         } catch { close(opened); throw error }
+    }
+
+    /// Resolve each child from its admitted directory, even if another tree
+    /// appears at the original path while the operation is in progress.
+    package func openDescendant(_ target: URL, requiringResident: Bool = false) throws -> DirectoryAnchor {
+        let base = url.pathComponents.map { Data($0.utf8) }
+        let path = target.pathComponents
+        guard target.isFileURL, target.host == nil || target.host == "" || target.host == "localhost",
+              path.map({ Data($0.utf8) }).starts(with: base) else { throw FileOperationFailure.invalidRequest }
+        try validate()
+        var parent = self
+        for name in path.dropFirst(base.count) {
+            try validateName(name)
+            let stated: ListedEntryIdentity?
+            if requiringResident {
+                var native = stat()
+                guard fstatat(parent.fd, name, &native, AT_SYMLINK_NOFOLLOW) == 0,
+                      native.st_mode & S_IFMT == S_IFDIR, native.st_dev == device,
+                      native.st_flags & UInt32(SF_FIRMLINK | SF_DATALESS) == 0 else {
+                    throw FileOperationFailure.destinationChanged
+                }
+                stated = ListedEntryIdentity(native)
+            } else { stated = nil }
+            let opened = openat(parent.fd, name, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard opened >= 0 else { throw posixFailure() }
+            let child = try DirectoryAnchor(url: parent.url.appendingPathComponent(name, isDirectory: true), opened: opened)
+            guard child.device == device else { throw FileOperationFailure.unsupported }
+            if let stated {
+                var native = stat()
+                guard fstat(child.fd, &native) == 0, ListedEntryIdentity(native) == stated,
+                      native.st_flags & UInt32(SF_FIRMLINK | SF_DATALESS) == 0 else {
+                    throw FileOperationFailure.destinationChanged
+                }
+            }
+            parent = child
+        }
+        return parent
+    }
+
+    package static func isCloudAncestor(_ target: URL, of current: URL, within root: URL) -> Bool {
+        guard target.isFileURL, target.query == nil, target.fragment == nil, target.user == nil, target.password == nil,
+              target.host == nil || target.host == "" || target.host == "localhost" else { return false }
+        let ancestors = target.pathComponents.map { Data($0.utf8) }
+        let scope = root.pathComponents.map { Data($0.utf8) }
+        let child = current.pathComponents.map { Data($0.utf8) }
+        return !scope.isEmpty && ancestors.starts(with: scope) && child.count > ancestors.count && child.starts(with: ancestors)
+    }
+
+    /// Step to a listed direct child or return to the current directory's parent inside this root.
+    package func openCloudNeighbor(_ target: URL, from current: DirectoryAnchor,
+                                   matching row: FileEntry?) throws -> DirectoryAnchor {
+        if let row {
+            guard row.url.path.utf8.elementsEqual(target.path.utf8),
+                  target.deletingLastPathComponent().path.utf8.elementsEqual(current.url.path.utf8),
+                  !row.isDataless else { throw FileOperationFailure.invalidRequest }
+            let child = try current.openDescendant(target)
+            var facts = stat()
+            guard fstat(child.fd, &facts) == 0, row.matchesListedDirectory(facts) else {
+                throw FileOperationFailure.destinationChanged
+            }
+            return child
+        }
+        guard target.path.utf8.elementsEqual(current.url.deletingLastPathComponent().path.utf8) else {
+            throw FileOperationFailure.invalidRequest
+        }
+        return try openDescendant(target)
     }
 
     /// Native path resolution rejects symlinks at every component. The descriptor
@@ -466,7 +587,7 @@ package final class DirectoryAnchor {
 
 private final class SourceObservation {
     let parentURL: URL
-    private let parentIdentity: EntrySnapshot
+    let parentIdentity: EntrySnapshot
     private var activeParent: DirectoryAnchor?
     var parent: DirectoryAnchor { activeParent! }
     let name: String
@@ -570,6 +691,29 @@ internal func directoryURL(for fd: Int32, matching identity: EntrySnapshot) -> U
     return url
 }
 
+internal func requireNoExtendedACL(_ fd: Int32, failure: FileOperationFailure) throws {
+    errno = 0
+    if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        var entry: acl_entry_t?
+        errno = 0
+        guard acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry) == -1, errno == EINVAL else { throw failure }
+    } else if errno != ENOENT { throw posixFailure() }
+}
+
+internal func writeAllFileBytes(_ data: Data, to fd: Int32, check: () throws -> Void = {}) throws {
+    try data.withUnsafeBytes { buffer in
+        var offset = 0
+        while offset < buffer.count {
+            try check()
+            let amount = write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+            if amount < 0 && errno == EINTR { continue }
+            guard amount > 0 else { throw posixFailure() }
+            offset += amount
+        }
+    }
+}
+
 package struct EntrySnapshot: Equatable, Sendable, Codable {
     let device: dev_t
     let inode: ino_t
@@ -583,13 +727,16 @@ package struct EntrySnapshot: Equatable, Sendable, Codable {
     let birthNanos: Int
     var type: mode_t { mode & S_IFMT }
     var isDirectory: Bool { type == S_IFDIR }
+    package var listedIdentity: ListedEntryIdentity {
+        .init(device: device, inode: inode, birthSeconds: birthSeconds, birthNanoseconds: birthNanos)
+    }
 
     package init(fd: Int32) throws {
         var value = stat()
         guard fstat(fd, &value) == 0 else { throw posixFailure() }
         self.init(value)
     }
-    init(parent: Int32, name: String) throws {
+    package init(parent: Int32, name: String) throws {
         var value = stat()
         guard fstatat(parent, name, &value, AT_SYMLINK_NOFOLLOW) == 0 else { throw posixFailure() }
         self.init(value)
@@ -599,6 +746,14 @@ package struct EntrySnapshot: Equatable, Sendable, Codable {
         modifiedSeconds = value.st_mtimespec.tv_sec; modifiedNanos = value.st_mtimespec.tv_nsec
         changedSeconds = value.st_ctimespec.tv_sec; changedNanos = value.st_ctimespec.tv_nsec
         birthSeconds = value.st_birthtimespec.tv_sec; birthNanos = value.st_birthtimespec.tv_nsec
+    }
+    /// Used only to compare cold history after the original APFS volume has been rebound.
+    /// Native descriptors and live checks still use their observed device number.
+    internal init(_ observed: Self, recordedDevice: dev_t) {
+        device = recordedDevice; inode = observed.inode; mode = observed.mode; size = observed.size
+        modifiedSeconds = observed.modifiedSeconds; modifiedNanos = observed.modifiedNanos
+        changedSeconds = observed.changedSeconds; changedNanos = observed.changedNanos
+        birthSeconds = observed.birthSeconds; birthNanos = observed.birthNanos
     }
     package func sameObject(as other: Self) -> Bool {
         device == other.device && inode == other.inode && type == other.type &&

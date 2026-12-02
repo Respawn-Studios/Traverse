@@ -81,7 +81,7 @@ import SwiftUI
         if browser.isControlledVerification { window.setFrameOrigin(NSPoint(x: -12000, y: -12000)) }
         controller = NSWindowController(window: window)
         window.delegate = self
-        window.makeKeyAndOrderFront(nil); ToolContentMotion.reveal(window.contentView!, effect: .windows); reload()
+        window.makeKeyAndOrderFront(nil); reload()
     }
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === controller?.window else { return }
@@ -114,7 +114,6 @@ import SwiftUI
 private struct FolderViewsManagementView: View {
     @ObservedObject var model: ApplicationFolderViews
     @ObservedObject var settings: BrowserSettings
-    @Environment(\.colorScheme) private var inheritedColorScheme
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack { Text("Saved Folder Views").interfaceFont(.title2.bold()); Spacer(); Button("Reload", action: model.reload).disabled(model.isBusy) }
@@ -132,7 +131,7 @@ private struct FolderViewsManagementView: View {
                                     Text("\(record.choice.mode.rawValue) · \(record.choice.sort.field.rawValue.capitalized) · \(record.choice.sort.ascending ? "Ascending" : "Descending") · \(record.choice.sort.foldersFirst ? "Folders first" : "Mixed items")")
                                         .interfaceFont(.caption).foregroundStyle(.secondary)
                                 }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                    .background(record.id == model.selected ? Color.accentColor.opacity(0.2) : .clear,
+                                    .background(record.id == model.selected ? InterfaceAccent.color.opacity(0.2) : .clear,
                                                 in: RoundedRectangle(cornerRadius: 7))
                                     .contentShape(Rectangle())
                             }.buttonStyle(.plain).id(record.id)
@@ -162,7 +161,7 @@ private struct FolderViewsManagementView: View {
             Text("Save from View → Folder View. Saved choices apply on a fresh visit; Back, Forward, restored layouts and current overrides keep their choices. No .DS_Store files are written.")
                 .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(18).frame(minWidth: 560, minHeight: 340)
-            .environment(\.colorScheme, settings.appearance == .system ? inheritedColorScheme : settings.appearance == .dark ? .dark : .light)
+            .interfaceAppearance(settings.appearance)
     }
 }
 

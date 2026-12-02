@@ -50,12 +50,14 @@ enum EditorComparisonLoadFailure: Error {
         let total: Int
         let before: String
         let after: String
+        let draftChange: EditorDraftChanges.Origin?
 
-        init(_ change: EditorComparisonChange, index: Int, total: Int) {
+        init(_ change: EditorComparisonChange, index: Int, total: Int, draftChange: EditorDraftChanges.Origin? = nil) {
             self.index = index
             self.total = total
             before = change.beforeLineLabel
             after = change.currentLineLabel
+            self.draftChange = draftChange
         }
 
         var summary: String { "Change \(index + 1) of \(total)" }
@@ -79,9 +81,10 @@ enum EditorComparisonLoadFailure: Error {
     @Published private(set) var labels: Labels
     @Published private(set) var fileIndex: Int?
     @Published private(set) var showsUnifiedDiff = false
+    var draftChangesCaption: String? { preparing ? nil : plan?.draftChanges?.caption }
     private var unifiedPlan: EditorDiffContextPlan?
     private var contextView: EditorDiffContextView?
-    private var comparisonPointSize: CGFloat
+    private var comparisonFont: NSFont
     private var comparisonScale: CGFloat
     private var returningToSplit: (side: EditorComparisonPlan.Side, selection: NSRange?)?
     private var fileList: FileList?
@@ -112,6 +115,7 @@ enum EditorComparisonLoadFailure: Error {
     #if DEBUG
     var planForVerification: EditorComparisonPlan? { plan }
     var hasWorkForVerification: Bool { delivery != nil || changeChoice != nil || closingWork != nil || diffSearch.isRunning }
+    var writeCopiedDiffForVerification: ((String) -> Bool)?
     #endif
 
     convenience init(relativeTo parent: NSWindow, settings: BrowserSettings, pointSize: CGFloat,
@@ -131,7 +135,7 @@ enum EditorComparisonLoadFailure: Error {
          files: FileList? = nil, capture: @escaping TextRead) {
         self.capture = capture
         self.labels = labels
-        comparisonPointSize = pointSize
+        comparisonFont = settings.editorPreferences.fontFamily.nativeFont(ofSize: pointSize)
         comparisonScale = settings.interfaceSize.scale
         if let files, (0..<files.count).contains(files.initialIndex) {
             fileList = files; fileIndex = files.initialIndex
@@ -167,13 +171,15 @@ enum EditorComparisonLoadFailure: Error {
             .receive(on: RunLoop.main).sink { [weak self] preferences, size in
                 guard let self, !closed, closingWork == nil else { return }
                 comparisonScale = size.scale
-                comparisonPointSize = CGFloat(preferences.basePointSize) * comparisonScale
-                contextView?.updateMetrics(pointSize: comparisonPointSize, scale: comparisonScale,
+                let pointSize = CGFloat(preferences.basePointSize) * comparisonScale
+                comparisonFont = preferences.fontFamily.nativeFont(ofSize: pointSize)
+                contextView?.updateMetrics(font: comparisonFont, scale: comparisonScale,
                     findColor: preferences.findHighlightColor.nativeColor)
                 withoutScrollFeedback {
                     for surface in [beforeSurface, currentSurface] {
-                        surface.applyEditorPreferences(preferences, pointSize: CGFloat(preferences.basePointSize) * size.scale)
+                        surface.applyEditorPreferences(preferences, pointSize: pointSize)
                     }
+                    contextView?.appearance = beforeSurface.appearance
                 }
             }
     }
@@ -191,9 +197,9 @@ enum EditorComparisonLoadFailure: Error {
     }
 
     @discardableResult func present(_ capture: EditorComparisonCapture, at change: EditorComparisonChange? = nil,
-                                    labels: Labels? = nil) -> Bool {
+                                    labels: Labels? = nil, visible: Bool = true) -> Bool {
         guard canPresentCapture else { return false }
-        showWindow(nil); window?.makeKeyAndOrderFront(nil)
+        if visible { showWindow(nil); window?.makeKeyAndOrderFront(nil) }
         prepare(realigning: nil, whitespace: .exact, captured: capture, selecting: change, labels: labels)
         return true
     }
@@ -327,8 +333,8 @@ enum EditorComparisonLoadFailure: Error {
                         withoutScrollFeedback {
                             for surface in [beforeSurface, currentSurface] {
                                 surface.install(empty)
-                                surface.textView.comparisonHighlights = []
-                                surface.textView.comparisonDetails = []
+                                surface.setComparisonHighlights([])
+                                surface.setComparisonDetails([])
                             }
                         }
                     }
@@ -371,8 +377,8 @@ enum EditorComparisonLoadFailure: Error {
                     }
                 }
             }
-            beforeSurface.textView.comparisonHighlights = prepared.changes.map(\.beforeRange)
-            currentSurface.textView.comparisonHighlights = prepared.changes.map(\.currentRange)
+            beforeSurface.setComparisonHighlights(prepared.changes.map(\.beforeRange))
+            currentSurface.setComparisonHighlights(prepared.changes.map(\.currentRange))
             comparisonWhitespace = prepared.whitespace
             plan = prepared; canNavigate = !prepared.changes.isEmpty
             updateUnifiedSource(prepared, context: output.context, changingFile: changingFile)
@@ -381,9 +387,9 @@ enum EditorComparisonLoadFailure: Error {
             if prepared.changes.isEmpty {
                 let sameFormat = prepared.before.format == prepared.current.format
                 if prepared.exactTextMatches {
-                    status = sameFormat ? "No text differences" : "Same text · Different line endings or UTF-8 byte order mark"
+                    status = sameFormat ? "No text differences" : "Same text · Different file encodings or line endings"
                 } else {
-                    status = sameFormat ? "No visible changes" : "Different line endings or UTF-8 byte order mark"
+                    status = sameFormat ? "No visible changes" : "Different file encodings or line endings"
                 }
             } else if let counts = prepared.changedLineCounts {
                 let groups = prepared.changes.count
@@ -473,8 +479,10 @@ enum EditorComparisonLoadFailure: Error {
     var unifiedDiffView: EditorDiffContextView {
         if let contextView { return contextView }
         let view = EditorDiffContextView(frame: .zero)
-        view.updateMetrics(pointSize: comparisonPointSize, scale: comparisonScale,
+        view.appearance = beforeSurface.appearance
+        view.updateMetrics(font: comparisonFont, scale: comparisonScale,
             findColor: beforeSurface.textView.findHighlightColor)
+        view.setShowsLineDetails(showsLineDetails)
         view.didSelectChange = { [weak self] selected in
             guard let self, showsUnifiedDiff, let plan, plan.changes.indices.contains(selected) else { return }
             index = selected
@@ -517,6 +525,33 @@ enum EditorComparisonLoadFailure: Error {
         restoreSplitFocus(on: side)
     }
 
+    private var canCopyUnifiedDiff: Bool {
+        canShowUnifiedDiff && changeChoice == nil && !diffSearch.isRunning && plan?.changes.isEmpty == false
+    }
+
+    @objc private func copyUnifiedDiff(_ sender: NSMenuItem) {
+        guard validateUserInterfaceItem(sender), let plan, let unifiedPlan else { return }
+        changeChoice = Task { [weak self] in
+            defer { self?.changeChoice = nil }
+            let worker = Task.detached(priority: .userInitiated) { try unifiedPlan.clipboardText(from: plan) }
+            let text = await withTaskCancellationHandler {
+                try? await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self, !closed, closingWork == nil, window?.isKeyWindow == true else { return }
+            guard let text else { status = "The text diff could not be copied."; return }
+            status = writeUnifiedDiff(text) ? "Copied unified diff." : "The text diff could not be copied."
+        }
+    }
+
+    private func writeUnifiedDiff(_ text: String) -> Bool {
+        #if DEBUG
+        if let writeCopiedDiffForVerification { return writeCopiedDiffForVerification(text) }
+        #endif
+        let clipboard = NSPasteboard.general
+        clipboard.clearContents()
+        return clipboard.setString(text, forType: .string)
+    }
+
     private func restoreSplitFocus(on side: EditorComparisonPlan.Side) {
         guard !showsUnifiedDiff, let request = returningToSplit, request.side == side, let window else { return }
         let surface = side == .before ? beforeSurface : currentSurface
@@ -534,8 +569,10 @@ enum EditorComparisonLoadFailure: Error {
               let plan, changeMap != nil else { return }
         let rows = plan.changes.enumerated().map { index, change in
             let position = ChangePosition(change, index: index, total: plan.changes.count)
+            var detail = "First \(position.before) · Second \(position.after)"
+            if let origin = plan.draftChangeOrigin(for: change) { detail += " · " + origin.caption }
             return NativeChoiceSheet<Int>.Row(title: "Change \(index + 1)",
-                detail: "First \(position.before) · Second \(position.after)", value: index)
+                detail: detail, value: index)
         }
         let preview = EditorChangeExcerpt.selectionPreview(before: (labels.left, plan.before.text),
             after: (labels.right, plan.current.text)) { (index: Int) in
@@ -564,6 +601,120 @@ enum EditorComparisonLoadFailure: Error {
 
     func canApplyChange(to side: EditorComparisonPlan.Side) -> Bool {
         plan?.application(of: index, to: side) != nil && editorChangeTarget(on: side) != nil
+    }
+
+    var hasOriginalChangesForDraft: Bool { plan?.originalChangesForDraft != nil }
+
+    var canBringOriginalChangesIntoDraft: Bool {
+        hasOriginalChangesForDraft && changeChoice == nil && editorChangeTarget(on: .current) != nil
+    }
+
+    enum DraftConflictChoice: Equatable, Sendable { case keepDraft, useOriginal }
+
+    var hasDraftConflict: Bool { plan?.conflictRegion(at: index) != nil }
+    var canReviewDraftConflict: Bool { hasDraftConflict && changeChoice == nil && editorChangeTarget(on: .current) != nil }
+
+    static func makeDraftConflictChoice(_ plan: EditorComparisonPlan, at index: Int) -> NativeChoiceSheet<DraftConflictChoice>? {
+        guard let opening = plan.openedVersion, let region = plan.conflictRegion(at: index) else { return nil }
+        let rows: [NativeChoiceSheet<DraftConflictChoice>.Row] = [
+            .init(title: "Keep Draft Text", detail: "Keep the text in this draft region.", value: .keepDraft),
+            .init(title: "Use Current Original Text", detail: "Replace this entire region in the local draft.", value: .useOriginal),
+        ]
+        let preview = NativeChoiceSheet<DraftConflictChoice>.SelectionPreview(height: 100) { _ in
+            let base = EditorChangeExcerpt.make("At Opening", source: opening.text as NSString, range: region.opened, accent: nil)
+            let original = EditorChangeExcerpt.make("Current Original", source: plan.before.text as NSString,
+                range: region.original, accent: .removed)
+            let draft = EditorChangeExcerpt.make("Draft", source: plan.current.text as NSString, range: region.draft, accent: .inserted)
+            let excerpts = NSStackView(views: [base, original, draft])
+            excerpts.orientation = .horizontal
+            excerpts.alignment = .top
+            excerpts.distribution = .fillEqually
+            excerpts.spacing = InterfaceMetrics.points(10)
+            excerpts.identifier = .init("editor-draft-conflict-excerpts")
+            return excerpts
+        }
+        return NativeChoiceSheet(title: "Review Draft Conflict", heading: "Review the Region Changed on Both Sides",
+            confirm: "Apply Choice", rows: rows, preview: preview, size: .init(width: 640, height: 310),
+            note: "A replacement changes the local editor draft and can be undone there.")
+    }
+
+    func reviewSelectedDraftConflict() {
+        guard canReviewDraftConflict, let window, window.isKeyWindow, let plan,
+              let edit = plan.useOriginalInConflict(at: index), let sheet = Self.makeDraftConflictChoice(plan, at: index) else { return }
+        let selected = index
+        changeChoice = Task { [weak self, weak window] in
+            guard let self else { return }
+            defer { changeChoice = nil }
+            guard let window, let choice = await sheet.choose(in: window), !Task.isCancelled, !closed, closingWork == nil else { return }
+            guard (window.isKeyWindow || sheet.isReturningKeyFocus), index == selected, self.plan?.snapshot == plan.snapshot,
+                  self.plan?.openedVersion?.encoded == plan.openedVersion?.encoded,
+                  self.plan?.useOriginalInConflict(at: selected) == edit,
+                  let target = editorChangeTarget(on: .current), target.editor.editableBufferIdentity == edit.editor else {
+                status = "The comparison or draft changed. Refresh the comparison to review the current text."
+                return
+            }
+            guard choice == .useOriginal else { status = "Kept the draft text."; return }
+            target.editor.focusNavigationTarget()
+            guard target.editor.editableBufferIdentity == edit.editor else {
+                status = "The draft changed. Refresh the comparison to review the current text."
+                return
+            }
+            target.editor.surface.lineCommands.applyComparedChange(edit) { [weak self] applied in
+                guard let self, !closed else { return }
+                status = applied ? "Used the original text for this region. Undo is available in the editor."
+                    : "The editor kept its text. Refresh the comparison to try again."
+            }
+        }
+    }
+
+    func bringOriginalChangesIntoDraft() {
+        guard canBringOriginalChangesIntoDraft, let plan, let summary = plan.originalChangesForDraft,
+              let window, window.isKeyWindow, let identity = plan.sourceEditors.current else { return }
+        let alert = NSAlert()
+        alert.messageText = "Bring Original-Only Changes into Draft?"
+        let count = summary.count == 1 ? "one region" : "\(summary.count) regions"
+        alert.informativeText = "Apply \(count) from the reviewed original to this editor draft. Save still controls when the local file changes."
+        if summary.conflicts == 1 {
+            alert.informativeText += " One region with different edits on both sides stays as it is."
+        } else if summary.conflicts > 1 {
+            alert.informativeText += " \(summary.conflicts) regions with different edits on both sides stay as they are."
+        }
+        alert.addButton(withTitle: "Bring Changes into Draft")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        changeChoice = Task { [weak self, weak window] in
+            guard let self else { return }
+            defer { changeChoice = nil }
+            guard let window else { return }
+            let answer = await withTaskCancellationHandler {
+                await alert.beginSheetModal(for: window)
+            } onCancel: {
+                Task { @MainActor in
+                    if window.attachedSheet === alert.window { window.endSheet(alert.window, returnCode: .cancel) }
+                }
+            }
+            guard answer == .alertFirstButtonReturn, !Task.isCancelled else { return }
+            let worker = Task.detached(priority: .userInitiated) {
+                plan.applicationOfOriginalOnlyChanges(cancelled: { Task.isCancelled })
+            }
+            let edit = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, !closed, closingWork == nil else { return }
+            guard let edit, window.isKeyWindow, self.plan?.snapshot == plan.snapshot,
+                  self.plan?.originalChangesForDraft != nil, let target = editorChangeTarget(on: .current),
+                  target.editor.editableBufferIdentity == identity else {
+                status = "The comparison or draft changed. Refresh the comparison to review the current text."
+                return
+            }
+            target.editor.focusNavigationTarget()
+            guard target.editor.editableBufferIdentity == identity else {
+                status = "The draft changed. Refresh the comparison to review the current text."
+                return
+            }
+            target.editor.surface.lineCommands.applyComparedChange(edit) { [weak self] applied in
+                guard let self, !closed else { return }
+                status = applied ? "Brought the reviewed changes into the draft. Undo is available in the editor."
+                    : "The editor kept its text. Refresh the comparison to try again."
+            }
+        }
     }
 
     var selectedIndexAction: IndexAction? { editIndexChange == nil ? nil : fileList?.indexAction }
@@ -663,7 +814,7 @@ enum EditorComparisonLoadFailure: Error {
     }
 
     private func showPosition(_ change: EditorComparisonChange, total: Int) {
-        position = .init(change, index: index, total: total)
+        position = .init(change, index: index, total: total, draftChange: plan?.draftChangeOrigin(for: change))
     }
 
     func setLinkedScrolling(_ enabled: Bool) {
@@ -673,8 +824,9 @@ enum EditorComparisonLoadFailure: Error {
     }
 
     private func updateLineDetails() {
-        beforeSurface.textView.comparisonDetails = showsLineDetails ? plan?.beforeDetails ?? [] : []
-        currentSurface.textView.comparisonDetails = showsLineDetails ? plan?.currentDetails ?? [] : []
+        beforeSurface.setComparisonDetails(showsLineDetails ? plan?.beforeDetails ?? [] : [])
+        currentSurface.setComparisonDetails(showsLineDetails ? plan?.currentDetails ?? [] : [])
+        contextView?.setShowsLineDetails(showsLineDetails)
     }
 
     private func withoutScrollFeedback(_ update: () -> Void) {
@@ -738,6 +890,7 @@ enum EditorComparisonLoadFailure: Error {
     func windowWillClose(_ notification: Notification) {
         closed = true; plan = nil; changeMap = nil; canNavigate = false
         fileList = nil; fileIndex = nil; editIndexChange = nil
+        capture = { throw CancellationError() }
         delivery?.cancel()
         changeChoice?.cancel()
         diffSearch.dismiss()
@@ -768,6 +921,8 @@ enum EditorComparisonLoadFailure: Error {
             }
             let file = section("File", [("Edit at Selected Change", #selector(editSelectedChange(_:)), "", [], self),
                 ("Apply Selected Change to Editor", #selector(applySelectedChange(_:)), "", [], self),
+                ("Bring Original-Only Changes into Draft…", #selector(bringOriginalChanges(_:)), "", [], self),
+                ("Review Draft Conflict…", #selector(reviewDraftConflict(_:)), "", [], self),
                 ("Close", #selector(NSWindow.performClose(_:)), "w", .command, window)])
             if let title = labels.refresh {
                 file.insertItem(BrowserMenus.item(title, #selector(refreshSnapshot(_:)), key: "r", target: self), at: 2)
@@ -776,6 +931,7 @@ enum EditorComparisonLoadFailure: Error {
                 file.insertItem(BrowserMenus.item(action.title, #selector(editSelectedIndexChange(_:)), target: self), at: 2)
             }
             let edit = section("Edit", [("Copy", #selector(NSText.copy(_:)), "c", .command, nil),
+                ("Copy Unified Diff", #selector(copyUnifiedDiff(_:)), "", [], self),
                 ("Select All", #selector(NSText.selectAll(_:)), "a", .command, nil)])
             EditorFindMenu.items(target: self, selector: #selector(performFind(_:)), allowsReplacement: false).forEach(edit.addItem)
             edit.addItem(EditorFindMenu.selectionItem(target: self, selector: #selector(findInSelection(_:))))
@@ -830,6 +986,7 @@ enum EditorComparisonLoadFailure: Error {
         switch item.action {
         case #selector(refreshSnapshot(_:)): return labels.refresh != nil && !preparing && !diffSearch.isRunning
         case #selector(showDiffSearch(_:)): return canShowDiffSearch
+        case #selector(copyUnifiedDiff(_:)): return canCopyUnifiedDiff
         case #selector(visitDiffSearchResult(_:)):
             guard !preparing, changeChoice == nil, let direction = EditorJumpDirection(rawValue: item.tag) else { return false }
             return diffSearch.adjacentHit(toward: direction) != nil
@@ -841,6 +998,12 @@ enum EditorComparisonLoadFailure: Error {
             let side = editorCommandSide
             (item as? NSMenuItem)?.isHidden = !hasEditorSource(side)
             return canApplyChange(to: side)
+        case #selector(bringOriginalChanges(_:)):
+            (item as? NSMenuItem)?.isHidden = !hasOriginalChangesForDraft
+            return canBringOriginalChangesIntoDraft
+        case #selector(reviewDraftConflict(_:)):
+            (item as? NSMenuItem)?.isHidden = !hasDraftConflict
+            return canReviewDraftConflict
         case #selector(editSelectedIndexChange(_:)):
             (item as? NSMenuItem)?.isHidden = selectedIndexAction == nil
             return canEditSelectedIndexChange
@@ -854,7 +1017,7 @@ enum EditorComparisonLoadFailure: Error {
             return canLinkScrolling
         case #selector(toggleLineDetails(_:)):
             (item as? NSMenuItem)?.state = showsLineDetails ? .on : .off
-            return !showsUnifiedDiff && !preparing && (plan.map { !$0.beforeDetails.isEmpty || !$0.currentDetails.isEmpty } ?? false)
+            return !preparing && (plan.map { !$0.beforeDetails.isEmpty || !$0.currentDetails.isEmpty } ?? false)
         case #selector(toggleWhitespaceMarks(_:)):
             (item as? NSMenuItem)?.state = beforeSurface.showsWhitespaceMarks ? .on : .off
             return !showsUnifiedDiff && !preparing && plan != nil
@@ -900,6 +1063,8 @@ enum EditorComparisonLoadFailure: Error {
     }
     @objc private func editSelectedChange(_ sender: Any?) { editAtChange(editorCommandSide) }
     @objc private func applySelectedChange(_ sender: Any?) { applyChange(to: editorCommandSide) }
+    @objc private func bringOriginalChanges(_ sender: Any?) { bringOriginalChangesIntoDraft() }
+    @objc private func reviewDraftConflict(_ sender: Any?) { reviewSelectedDraftConflict() }
     @objc private func visitComparedFile(_ sender: NSMenuItem) {
         if let direction = EditorJumpDirection(rawValue: sender.tag) { visitFile(direction) }
     }
@@ -1052,6 +1217,11 @@ private struct EditorComparisonContent: View {
             }
             Text(model.labels.detail)
                 .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let caption = model.draftChangesCaption {
+                Text(caption).interfaceFont(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("editor-draft-change-summary")
+            }
             HStack {
                 Button("Previous", systemImage: "chevron.up") { model.navigate(-1) }.disabled(!model.canNavigate)
                 Button("Next", systemImage: "chevron.down") { model.navigate(1) }.disabled(!model.canNavigate)
@@ -1060,12 +1230,29 @@ private struct EditorComparisonContent: View {
                         .labelStyle(.iconOnly).disabled(!model.canEditSelectedIndexChange)
                         .help(action.title)
                 }
-                Text(model.position?.text(stacked: stacksPanes, unified: model.showsUnifiedDiff) ?? "")
-                    .interfaceFont(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if let position = model.position {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(position.text(stacked: stacksPanes, unified: model.showsUnifiedDiff)).lineLimit(2)
+                        if !model.preparing, let origin = position.draftChange {
+                            Text(origin.caption).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .interfaceFont(.caption).foregroundStyle(.secondary)
+                }
                 Spacer(minLength: 0)
                 if model.changeMap != nil {
                     Button("Go to Change", systemImage: "list.number", action: model.chooseChange)
                         .labelStyle(.iconOnly).help("Go to Change (⌥F7)").disabled(!model.canNavigate)
+                }
+                if model.hasOriginalChangesForDraft {
+                    Button("Bring Original-Only Changes into Draft", systemImage: "arrow.turn.down.right", action: model.bringOriginalChangesIntoDraft)
+                        .labelStyle(.iconOnly).help("Review original-only changes for this draft")
+                        .disabled(!model.canBringOriginalChangesIntoDraft)
+                }
+                if model.hasDraftConflict {
+                    Button("Review Draft Conflict", systemImage: "arrow.left.arrow.right", action: model.reviewSelectedDraftConflict)
+                        .labelStyle(.iconOnly).help("Review this region in all three versions")
+                        .disabled(!model.canReviewDraftConflict)
                 }
                 if model.preparing { ProgressView().controlSize(.small) }
             }
@@ -1082,7 +1269,7 @@ private struct EditorComparisonContent: View {
                 EditorComparisonSurface(surface: model.unifiedDiffView)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                AdaptiveToolColumns(settings: settings, minimumWidth: 720, sizing: .viewport,
+                AdaptiveToolColumns(minimumWidth: 720, sizing: .viewport,
                     onArrangementChanged: { stacksPanes = $0 }) {
                     pane(model.labels.left, symbol: "minus.circle", side: .before, surface: model.beforeSurface)
                 } trailing: {
@@ -1213,8 +1400,9 @@ private struct EditorComparisonSurface<Content: NSView>: NSViewRepresentable {
         }
     }
 
-    static func make(_ title: String, source: NSString, range: NSRange, accent: EditorComparisonBackground.Accent) -> NSView {
-        let heading = NSTextField(labelWithString: range.length == 0 ? title : accent.sign + "  " + title)
+    static func make(_ title: String, source: NSString, range: NSRange, accent: EditorComparisonBackground.Accent?) -> NSView {
+        let prefix = range.length == 0 ? "" : accent.map { $0.sign + "  " } ?? ""
+        let heading = NSTextField(labelWithString: prefix + title)
         heading.font = InterfaceMetrics.font(11, weight: .medium); heading.textColor = .secondaryLabelColor
         heading.lineBreakMode = .byTruncatingMiddle
         heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

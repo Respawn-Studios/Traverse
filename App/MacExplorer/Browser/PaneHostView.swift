@@ -120,13 +120,15 @@ final class PaneHostView: NSView {
         !(workspace?.routeTabDrag(sender, receiver: self, phase: .perform) ?? []).isEmpty
     }
     override func concludeDragOperation(_ sender: NSDraggingInfo?) { clearSnap() }
-    func clearSnap() {
+    func clearSnap(animated: Bool = true) {
         guard proposedEdge != nil else { return }
         proposedEdge = nil // Drop authority ends before the presentation fades.
         snapSource = nil; snapSequence = nil
         snapRevision = UUID()
         let revision = snapRevision
-        guard motion.allows(.panes), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window?.isVisible == true else {
+        guard animated, motion.allows(.panes), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              window?.isVisible == true else {
+            snap.layer?.removeAllAnimations()
             snap.isHidden = true; snap.alphaValue = 1; return
         }
         NSAnimationContext.runAnimationGroup({ context in
@@ -139,6 +141,10 @@ final class PaneHostView: NSView {
             }
         })
     }
+
+    #if DEBUG
+    var isSnapVisibleForVerification: Bool { !snap.isHidden }
+    #endif
 
     func clearSnap(matching source: TabStripView, sequence: Int) {
         if snapSource === source && snapSequence == sequence { clearSnap() }
@@ -209,10 +215,6 @@ private final class PaneSnapOutlineView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) {
         let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 6, yRadius: 6)
-        NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
-        shape.fill()
-        NSColor.controlAccentColor.setStroke()
-        shape.lineWidth = 3
-        shape.stroke()
+        FileDropAppearance.draw(shape, fillsArea: true, prominent: true)
     }
 }

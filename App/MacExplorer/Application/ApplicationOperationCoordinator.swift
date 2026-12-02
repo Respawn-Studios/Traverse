@@ -26,6 +26,7 @@ final class ApplicationOperationCoordinator: ObservableObject {
     @Published private(set) var inspectionCount = 0
     private var inspections = Set<UUID>()
     @Published var copyPreviewTask: Task<Void, Never>?
+    @Published var isPreparingOperationHistory = false
     var attemptedCopyPreviewRestore = false
     private var engines: [URL: RecoverableFileOperations] = [:]
     #if DEBUG
@@ -48,6 +49,7 @@ final class ApplicationOperationCoordinator: ObservableObject {
     #endif
     private var statePreparations: [URL: PrivateStateDirectorySequence] = [:]
     let dock = OperationDockProgress()
+    let trashIndicator = TrashIndicator()
     lazy var transfers = ApplicationTransferQueue(coordinator: self)
     lazy var drives = ApplicationVolumeCoordinator(operations: self)
     @Published private(set) var volumeBarrierOwner: UUID?
@@ -71,8 +73,8 @@ final class ApplicationOperationCoordinator: ObservableObject {
 
     /// Folder URL formatting is not a reason to leave a completed transfer
     /// invisible. This refresh is presentation only; it grants no file access.
-    func reloadLocalDirectory(_ directory: URL) {
-        reloadLocalDirectories([directory], excluding: nil)
+    func reloadLocalDirectory(_ directory: URL, excluding refreshed: BrowserViewController? = nil) {
+        reloadLocalDirectories([directory], excluding: refreshed)
     }
 
     func reloadLocalDirectories(affectedBy result: FileOperationResult, includingSources: Bool = true,
@@ -197,8 +199,13 @@ final class ApplicationOperationCoordinator: ObservableObject {
             archiveQA || markedArchiveReview || NativeLocalProtectionPolicy.nativeAuthoredCreatePublicMarkAvailable
                 || TARArchiveEditingFeature.available
                 ? .sourceQualification : .held
-        let authoredUpdatePublicMark: NativeAuthoredUpdatePublicMarkPolicy = TARArchiveEditingFeature.available
-            ? .sourceQualification : .held
+        let authoredUpdatePublicMark: NativeAuthoredUpdatePublicMarkPolicy
+        if TARArchiveEditingFeature.available {
+            authoredUpdatePublicMark = AppFeatureAvailability.policy.edition == .preview
+                ? .tarSourceQualification : .sourceQualification
+        } else {
+            authoredUpdatePublicMark = .held
+        }
         // The cold signed visit needs these native policies to recognize and
         // Undo committed updates. The fixture phase still rejects forward work.
         let tarOriginalUpdate: AuthoredTAROriginalUpdatePolicy = archiveQA || TARArchiveEditingFeature.available
@@ -208,7 +215,11 @@ final class ApplicationOperationCoordinator: ObservableObject {
             ? .developmentNativeStage : .held
         let tarGzipCreate: TARGzipCreationPolicy = TARGzipCreationFeature.available ? .developmentNativeCreate : .held
         let tarBzip2Create: TARBzip2CreationPolicy = compressedTARWritable ? .developmentNativeCreate : .held
+        let tarXZCreate = TARXZCreationFeature.policy
+        let tarXZExtraction = CompressedTARFeature.xzExtractionPolicy
         let tarBzip2Update: AuthoredTARBzip2OriginalUpdatePolicy = archiveQA || compressedTARWritable
+            ? .developmentNativeStage : .held
+        let tarXZUpdate: AuthoredTAROriginalUpdatePolicy = !archiveQA && CompressedTARFeature.xzWritable
             ? .developmentNativeStage : .held
         let protectedNames = [directory.deletingLastPathComponent(),
                               directory.deletingLastPathComponent().appendingPathComponent("private-names", isDirectory: true),
@@ -275,12 +286,15 @@ final class ApplicationOperationCoordinator: ObservableObject {
                 strictPortableTARCreationPolicy: portableTAR,
                 tarGzipCreationPolicy: tarGzipCreate,
                 tarBzip2CreationPolicy: tarBzip2Create,
+                tarXZCreationPolicy: tarXZCreate,
+                tarXZExtractionPolicy: tarXZExtraction,
                 nativeAuthoredCreatePublicMarkPolicy: authoredPublicMark,
                 nativeAuthoredUpdatePublicMarkPolicy: authoredUpdatePublicMark,
                 authoredZIPOriginalUpdateNativePolicy: zipOriginalUpdate,
                 authoredTAROriginalUpdatePolicy: tarOriginalUpdate,
                 authoredTARGzipOriginalUpdatePolicy: tarGzipUpdate,
                 authoredTARBzip2OriginalUpdatePolicy: tarBzip2Update,
+                authoredTARXZOriginalUpdatePolicy: tarXZUpdate,
                 downloadAdoptionPolicy: downloadAdoption,
                 receivedDownloadPublicQuarantinePolicy: publicDownload,
                 zipOneFilePublicExtractionPolicy: zipOneFileExtraction, tarOneFilePublicExtractionPolicy: tarFile,
@@ -290,16 +304,21 @@ final class ApplicationOperationCoordinator: ObservableObject {
                 localTextRetirementPolicy: localTextRetirementPolicy)
         } else {
             engine = RecoverableFileOperations(journalDirectory: directory, protecting: protectedNames,
-                activity: ApplicationFileActivity.beginOperation, authoredZIPMetadataPolicy: zipMetadata,
+                activity: ApplicationFileActivity.beginOperation,
+                prefersPrivateTransferStorage: TraverseAccessPolicy.current == .localUser && !archiveQA,
+                authoredZIPMetadataPolicy: zipMetadata,
                 strictPortableTARCreationPolicy: portableTAR,
                 tarGzipCreationPolicy: tarGzipCreate,
                 tarBzip2CreationPolicy: tarBzip2Create,
+                tarXZCreationPolicy: tarXZCreate,
+                tarXZExtractionPolicy: tarXZExtraction,
                 nativeAuthoredCreatePublicMarkPolicy: authoredPublicMark,
                 nativeAuthoredUpdatePublicMarkPolicy: authoredUpdatePublicMark,
                 authoredZIPOriginalUpdateNativePolicy: zipOriginalUpdate,
                 authoredTAROriginalUpdatePolicy: tarOriginalUpdate,
                 authoredTARGzipOriginalUpdatePolicy: tarGzipUpdate,
                 authoredTARBzip2OriginalUpdatePolicy: tarBzip2Update,
+                authoredTARXZOriginalUpdatePolicy: tarXZUpdate,
                 downloadAdoptionPolicy: downloadAdoption, receivedDownloadPublicQuarantinePolicy: publicDownload,
                 zipOneFilePublicExtractionPolicy: zipOneFileExtraction, tarOneFilePublicExtractionPolicy: tarFile,
                 receivedFolderPublicQuarantinePolicy: receivedFolder, zipTreePublicExtractionPolicy: zipTree,
@@ -434,7 +453,9 @@ final class ApplicationOperationCoordinator: ObservableObject {
     func cancelCopyPreviewSetup(settings: BrowserSettings) {
         guard copyPreviewOwner != nil, let copyPreviewTask, !copyPreviewStopRequested else { return }
         copyPreviewStopRequested = true
-        settings.copyPreviewStatus = "Stopping setup… Waiting for the current macOS or disk request to finish."
+        let status = "Stopping… Waiting for the current macOS or disk request to finish."
+        if isPreparingOperationHistory { settings.recoveryMaintenanceStatus = status }
+        else { settings.copyPreviewStatus = status }
         copyPreviewTask.cancel()
     }
 
@@ -444,7 +465,9 @@ final class ApplicationOperationCoordinator: ObservableObject {
                 do { try await Task.sleep(for: delay) } catch { return }
                 guard let self, self.copyPreviewOwner == owner, !self.copyPreviewStopRequested else { return }
                 if self.copyPreviewAwaitingChoice { continue }
-                settings.copyPreviewStatus = "Waiting for macOS or the disk… Respond to any folder-access prompt. Cancel Setup stops after the current system request finishes."
+                let status = "Waiting for macOS or the disk… Respond to any folder-access prompt."
+                if self.isPreparingOperationHistory { settings.recoveryMaintenanceStatus = status }
+                else { settings.copyPreviewStatus = status }
                 return
             }
         }
@@ -505,7 +528,7 @@ private final class OperationDockTileView: NSView {
         NSGraphicsContext.saveGraphicsState()
         shape.addClip()
         if let fraction = presentation.boundedPercentage {
-            NSColor.systemBlue.setFill()
+            InterfaceAccent.nativeColor.setFill()
             NSRect(x: bar.minX, y: bar.minY, width: bar.width * fraction, height: bar.height).fill()
         } else {
             // Static unknown-total indication respects Reduce Motion.

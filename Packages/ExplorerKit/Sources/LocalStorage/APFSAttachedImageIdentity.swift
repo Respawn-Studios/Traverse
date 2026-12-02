@@ -1,6 +1,7 @@
 import CoreFoundation
 import Darwin
 import DiskArbitration
+import FileOperations
 import Foundation
 import IOKit
 
@@ -62,28 +63,33 @@ public struct APFSAttachedImageWitness: Sendable {
     private static func prepare(_ selected: ManagedVolume,
                                 expectedFixtureOwner: APFSVolumeFormatImageOwner?) async throws -> Self {
         try Task.checkCancellation()
-        guard selected.deviceKind == .diskImage, selected.isInternal == false,
+        guard admitsImage(selected, fixture: expectedFixtureOwner),
               selected.volumeUUID != nil, selected.mediaID != nil, selected.group != nil,
               selected.url != nil else { throw APFSVolumeFormatFailure.unsupported }
         let inspection = try await VolumeLifecycle.shared.inspect(selected)
-        let witness: Self = try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let result = Result { () throws -> Self in
-                    let data = try Self.readOnlyInfo()
-                    let witness = try Self.make(selected: selected, inspection: inspection, plist: data, probe: .live,
-                                                expectedFixtureOwner: expectedFixtureOwner)
-                    if expectedFixtureOwner == nil {
-                        try Self.checkStartupStorage(outside: witness.owner.outerMediaID)
+        let control = ReadOnlyToolChildControl()
+        let result: Result<Self, Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    let result = Result { () throws -> Self in
+                        let data = try Self.readOnlyInfo(control: control)
+                        guard !control.stopRequested else { throw CancellationError() }
+                        let witness = try Self.make(selected: selected, inspection: inspection, plist: data, probe: .live,
+                                                    expectedFixtureOwner: expectedFixtureOwner)
+                        if expectedFixtureOwner == nil {
+                            try Self.checkStartupStorage(outside: witness.owner.outerMediaID)
+                        }
+                        return witness
                     }
-                    return witness
+                    continuation.resume(returning: result)
                 }
-                continuation.resume(with: result)
             }
+        } onCancel: {
+            control.requestStop()
         }
-        // The read-only child is owned through its bounded real return even if
-        // the caller stopped waiting during the inquiry.
+        // Cancellation still joins the read-only child before returning.
         try Task.checkCancellation()
-        return witness
+        return try result.get()
     }
 
     /// These facts survive the target's expected APFS UUID replacement.
@@ -123,9 +129,18 @@ public struct APFSAttachedImageWitness: Sendable {
         sameBackingFile(owner, observed: realFile(owner.imagePath))
     }
 
+    private static func admitsImage(_ selected: ManagedVolume, fixture: APFSVolumeFormatImageOwner?) -> Bool {
+        guard selected.deviceKind == .diskImage else { return false }
+        if let internalFlag = selected.isInternal { return !internalFlag }
+        // Disk Arbitration can omit the leaf's flag on a positively
+        // identified virtual image. Only the explicit fixture can supply
+        // the additional identity proof for a missing flag.
+        return fixture?.validate() == true
+    }
+
     static func make(selected: ManagedVolume, inspection: VolumeInspection, plist: Data, probe: Probe,
                      expectedFixtureOwner: APFSVolumeFormatImageOwner? = nil) throws -> Self {
-        guard selected.deviceKind == .diskImage, selected.isInternal == false,
+        guard admitsImage(selected, fixture: expectedFixtureOwner),
               inspection.volume == selected, inspection.fields.fileSystem?.lowercased() == "apfs",
               inspection.fields.writable == true,
               inspection.deviceName.range(of: #"\Adisk[0-9]{1,6}s[0-9]{1,6}\z"#, options: .regularExpression) != nil,
@@ -245,6 +260,10 @@ public struct APFSAttachedImageWitness: Sendable {
     }
 
     private static func realFile(_ path: String) -> FileFacts? {
+        try? withoutMaterialization { backingFileFacts(path) }
+    }
+
+    private static func backingFileFacts(_ path: String) -> FileFacts? {
         let url = URL(fileURLWithPath: path)
         guard path.hasPrefix("/"), url.standardizedFileURL.path == path,
               url.pathExtension.lowercased() == "dmg" else { return nil }
@@ -256,6 +275,7 @@ public struct APFSAttachedImageWitness: Sendable {
         guard fstat(parent, &p) == 0, fstat(file, &f) == 0, fstatfs(file, &fs) == 0,
               p.st_mode & S_IFMT == S_IFDIR, f.st_mode & S_IFMT == S_IFREG,
               f.st_uid == geteuid(), f.st_nlink == 1, f.st_size > 0,
+              (p.st_flags | f.st_flags) & UInt32(SF_DATALESS | SF_FIRMLINK) == 0,
               f.st_mode & 0o200 != 0 else { return nil }
         let kind = withUnsafePointer(to: &fs.f_fstypename) {
             $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSNAMELEN)) { String(cString: $0) }
@@ -290,7 +310,7 @@ public struct APFSAttachedImageWitness: Sendable {
             mountPath: (description[kDADiskDescriptionVolumePathKey] as? URL)?.standardizedFileURL.path)
     }
 
-    private static func readOnlyInfo() throws -> Data {
+    private static func readOnlyInfo(control: ReadOnlyToolChildControl = .init()) throws -> Data {
         let child = Process(), output = Pipe()
         child.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
         child.arguments = ["info", "-plist"]
@@ -298,14 +318,15 @@ public struct APFSAttachedImageWitness: Sendable {
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
-        return try readBoundedInfo(child, output: output, seconds: 20)
+        return try readBoundedInfo(child, output: output, seconds: 20, control: control)
     }
 
     /// Package tests can exercise process lifetime with an inert child. The
     /// production entry point above fixes the executable and arguments.
-    static func readBoundedInfo(_ child: Process, output: Pipe, seconds: TimeInterval) throws -> Data {
+    static func readBoundedInfo(_ child: Process, output: Pipe, seconds: TimeInterval,
+                                control: ReadOnlyToolChildControl = .init()) throws -> Data {
+        guard !control.stopRequested else { throw CancellationError() }
         try child.run()
-        let control = ReadOnlyToolChildControl()
         control.attach(child)
         let result = NativeToolPipes.collect(child, output: output, outputLimit: 2 << 20,
             query: .init(control: control, timeout: seconds))

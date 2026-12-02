@@ -87,7 +87,11 @@ def usage() -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(); parser.add_argument('--audit', action='store_true'); parser.add_argument('--drive', action='store_true')
-    parser.add_argument('--review-copy', action='store_true'); args = parser.parse_args()
+    parser.add_argument('--review-copy', action='store_true')
+    parser.add_argument('--generated-only', action='store_true', help='Run the offscreen Drive Details APFS controls with generated readers only.')
+    args = parser.parse_args()
+    if args.generated_only and (args.drive or args.review_copy):
+        parser.error('--generated-only uses the existing offscreen Development app')
     local_directory('b04-drive-details')
     if args.audit:
         print(json.dumps(usage(), indent=2)); return 0
@@ -100,8 +104,14 @@ def main() -> int:
         (case/'evidence').mkdir(mode=0o700)
     binary = review_copy() if args.review_copy else ROOT/'.build/xcode/Build/Products/Debug/Mac Explorer.app/Contents/MacOS/Mac Explorer'
     inputs = [binary, Path(__file__).resolve(), ROOT/'App/MacExplorer/Features/Drives/DriveDetails.swift',
+        ROOT/'App/MacExplorer/Features/Drives/DriveSnapshotInventoryView.swift',
+        ROOT/'App/MacExplorer/Features/Drives/DriveAPFSSpaceView.swift',
+        ROOT/'App/MacExplorer/Application/ApplicationVolumeCoordinator.swift',
         ROOT/'App/MacExplorer/Development/Checks/DriveDetailsVerification.swift', ROOT/'App/MacExplorer/Features/Drives/DriveControls.swift',
         ROOT/'App/MacExplorer/Shared/Presentation/ToolWindowPresentation.swift', ROOT/'App/MacExplorer/App.swift',
+        ROOT/'Packages/ExplorerKit/Sources/LocalStorage/APFSSnapshotInventory.swift',
+        ROOT/'Packages/ExplorerKit/Sources/LocalStorage/APFSSpaceReport.swift',
+        ROOT/'Packages/ExplorerKit/Sources/LocalStorage/APFSVolumeTool.swift',
         ROOT/'Packages/ExplorerKit/Sources/LocalStorage/VolumeInspection.swift',
         ROOT/'Packages/ExplorerKit/Sources/LocalStorage/VolumeLifecycle.swift']
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
@@ -109,9 +119,12 @@ def main() -> int:
     env = environment(tooling=False)
     env.update(MAC_EXPLORER_STATE_ROOT=str(case/'app-state'), MAC_EXPLORER_CACHE_ROOT=str(case/'cache'), MAC_EXPLORER_TEST_ROOT=str(case))
     print(f'Generated drive-details case: {case.relative_to(ROOT)}', flush=True)
+    arguments = ['--drive-details-input'] if args.drive else ['--offscreen']
+    if args.generated_only:
+        arguments.append('--drive-details-generated-only')
     with (case/'evidence/native.log').open('xb') as output:
         result = subprocess.run([str(binary), '-ApplePersistenceIgnoreState', 'YES', '--verify-ui', '--check-drive-details',
-            '--analysis-source', str(case)] + (['--drive-details-input'] if args.drive else ['--offscreen']), cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=660 if args.drive else 45)
+            '--analysis-source', str(case)] + arguments, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=660 if args.drive else 45)
     if any(hashlib.sha256(p.read_bytes()).hexdigest() != hashes[str(p.relative_to(ROOT))] for p in inputs):
         raise RuntimeError('Drive-details inputs changed during qualification')
     if result.returncode or not (case/'evidence/native.json').is_file():

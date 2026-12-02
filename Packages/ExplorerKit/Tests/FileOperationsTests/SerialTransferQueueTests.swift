@@ -3,7 +3,8 @@ import FileOperations
 import Testing
 
 struct SerialTransferQueueTests {
-    @Test func admissionOrderSurvivesSlowPreparationAndOnlyOneJobStarts() {
+    @Test(arguments: [SerialTransferQueue.Disposition.succeeded, .completedWithIssues])
+    func admissionOrderSurvivesSlowPreparationAndOnlyOneJobStarts(disposition: SerialTransferQueue.Disposition) {
         var queue = SerialTransferQueue(maximumOutstandingJobs: 2)
         let first = UUID(), second = UUID(), overflow = UUID()
         #expect(queue.reserve(first) == true)
@@ -18,7 +19,7 @@ struct SerialTransferQueueTests {
         #expect(queue.snapshot.active?.id == first)
         #expect(queue.startNext() == nil)
         #expect(!queue.snapshot.canReserve)
-        #expect(queue.finish(first, disposition: .succeeded) == true)
+        #expect(queue.finish(first, disposition: disposition) == true)
         #expect(queue.snapshot.canReserve)
         #expect(queue.startNext() == second)
         #expect(queue.finish(second, disposition: .succeeded) == true)

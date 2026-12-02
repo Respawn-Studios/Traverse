@@ -72,7 +72,7 @@ struct NativeToolPageNavigation<ID: Hashable>: NSViewRepresentable {
         coordinator.scale = scale; coordinator.items = items
         table.rowHeight = ceil((items.contains { $0.subtitle != nil } ? 48 : 34) * scale)
         if changed { table.reloadData() }
-        coordinator.restoreSelection(in: table, animating: !changed)
+        coordinator.restoreSelection(in: table)
     }
 
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -138,20 +138,16 @@ struct NativeToolPageNavigation<ID: Hashable>: NSViewRepresentable {
                 restoreSelection(in: table)
                 return
             }
-            ToolContentMotion.crossfade(table)
             selection.wrappedValue = page
         }
-        fileprivate func restoreSelection(in table: NSTableView, animating: Bool = false) {
+        fileprivate func restoreSelection(in table: NSTableView) {
             let previous = updating
             updating = true
             defer { updating = previous }
             let row = items.firstIndex(where: { $0.id == selection.wrappedValue })
             table.allowsEmptySelection = row == nil
             if let row {
-                if table.selectedRow != row {
-                    if animating, table.selectedRow >= 0 { ToolContentMotion.crossfade(table) }
-                    table.selectRowIndexes([row], byExtendingSelection: false)
-                }
+                if table.selectedRow != row { table.selectRowIndexes([row], byExtendingSelection: false) }
             } else if table.selectedRow != -1 { table.deselectAll(nil) }
         }
     }

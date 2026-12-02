@@ -233,6 +233,8 @@ def info_checks(info,expected_bundle,expected_channel='app-store'):
         check('final_bundle_identity',bool(expected_bundle) and namespace==expected_bundle and not namespace.startswith('local.'),
             'A deliberately selected permanent bundle identity must match; development/qualification identities are not upload identities.'),
         check('portable_storage',info.get('MacExplorerStorageMode')=='portable','Portable Application Support/Caches composition is required.'),
+        check('no_development_cloud_pilots',release_candidate.shipping_cloud_pilots_absent(info),
+            'Local Cloud pilot configuration must be absent from shipping builds.'),
         check('no_development_qualifications',not any(k in ('MacExplorerDevelopmentStateRoot','MacExplorerDevelopmentCacheRoot')
             or k.startswith('MacExplorerCopyPreview') for k in info),
             'Machine state/cache paths and development Copy-preview qualifications must be absent.'),

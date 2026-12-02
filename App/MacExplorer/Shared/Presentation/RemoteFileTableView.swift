@@ -1,10 +1,10 @@
 import AppKit
 import ExplorerCore
 
-/// Native input shared by SFTP and SMB listings. Concrete row controllers own
+/// Native input shared by remote and cloud listings. Concrete row controllers own
 /// observations and command admission; this table owns only presentation/input.
 @MainActor final class RemoteFileTableView: NSTableView, NSMenuItemValidation, FileColumnSizingTable {
-    let columnSizing = FileColumnSizing()
+    let columnSizing = FileColumnSizing(managesHorizontalScroller: true)
     private let nameClick = SelectedNameClickRename()
     var nameClickRenameEnabled: (() -> Bool)?, onNameClickRename: (() -> Void)?
     private let pointerSelection = BrowserPointerSelection()

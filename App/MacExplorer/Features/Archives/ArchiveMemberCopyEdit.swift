@@ -112,7 +112,12 @@ enum ArchiveMemberCopyEdit: Sendable {
     case tar(TARMemberMutation)
 
     var formatName: String { if case .tar(let mutation) = self { mutation.formatName } else { "ZIP" } }
-    var canUpdateOriginal: Bool { if case .tar = self { TARArchiveEditingFeature.available } else { ZIPOriginalUpdateFeature.available } }
+    @MainActor var canUpdateOriginal: Bool {
+        if case .tar(let mutation) = self {
+            return !mutation.addsOneFileToXZCopy && TARArchiveEditingFeature.available && (!mutation.usesXZ || CompressedTARFeature.xzWritable)
+        }
+        return ZIPOriginalUpdateFeature.available
+    }
     var kind: Kind {
         switch self {
         case .rename: .rename; case .batchRename: .batchRename; case .remove: .remove
@@ -149,6 +154,10 @@ enum ArchiveMemberCopyEdit: Sendable {
     var isDuplicate: Bool { kind == .duplicate }
     var isMove: Bool { kind == .move }
     var isAddition: Bool { kind == .add }
+    var addsOneFileToXZCopy: Bool {
+        if case .tar(let mutation) = self { return mutation.addsOneFileToXZCopy }
+        return false
+    }
     var isNewFolder: Bool { kind == .newFolder || isGrouping }
     var isGrouping: Bool { kind == .group }
     var isNewFile: Bool { kind == .newFile }
@@ -160,7 +169,7 @@ enum ArchiveMemberCopyEdit: Sendable {
         default: nil
         }
     }
-    var available: Bool {
+    @MainActor var available: Bool {
         switch self {
         case .rename(let value): value.isDirectory ? ZIPMemberRenameFeature.directoriesAvailable : ZIPMemberRenameFeature.available
         case .remove(let value): value.folderPaths.isEmpty ? ZIPMemberRemovalFeature.available : ZIPMemberRemovalFeature.directoriesAvailable
@@ -168,7 +177,12 @@ enum ArchiveMemberCopyEdit: Sendable {
             value.folderPaths.isEmpty ? ZIPMemberRenameFeature.available : ZIPMemberRenameFeature.directoriesAvailable
         case .add: ZIPMemberAdditionFeature.available
         case .newFolder, .newFile: ZIPMemberCreationFeature.available
-        case .tar: TARArchiveEditingFeature.available && kind != .textReplacement
+        case .tar(let mutation):
+            TARArchiveEditingFeature.available && kind != .textReplacement
+                && (!mutation.usesXZ || CompressedTARFeature.xzWritable
+                    || mutation.isSingleXZFileRename && TARXZCreationFeature.offersRenameInCopy(mutation.archiveURL)
+                    || mutation.isSingleXZFileRemoval && TARXZCreationFeature.offersRemovalInCopy(mutation.archiveURL)
+                    || mutation.addsOneFileToXZCopy && TARXZCreationFeature.offersAdditionInCopy(mutation.archiveURL))
         }
     }
 }

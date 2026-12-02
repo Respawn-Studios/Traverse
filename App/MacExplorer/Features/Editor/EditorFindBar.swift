@@ -10,6 +10,7 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
     let next = NSButton()
     let replace = NSButton(title: "Replace", target: nil, action: nil)
     let replaceAll = NSButton(title: "Replace All", target: nil, action: nil)
+    let previewReplacements = NSButton(title: "Preview", target: nil, action: nil)
     let done = NSButton(title: "Done", target: nil, action: nil)
     let options = NSPopUpButton(frame: .zero, pullsDown: true)
     let count = NSTextField(labelWithString: "")
@@ -17,6 +18,7 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
     let secondRow = NSStackView()
     var onQuery: (() -> Void)?
     var onReplacement: (() -> Void)?
+    var onPreviewReplacements: (() -> Void)?
     var onCommand: ((NSTextFinder.Action) -> Void)?
     var onOptions: ((EditorFindOptions) -> Void)?
     var onSelectionScope: (() -> Void)?
@@ -56,6 +58,11 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
             button.bezelStyle = .rounded; button.target = self; button.action = #selector(command(_:)); button.tag = action.rawValue
         }
         replace.setAccessibilityIdentifier("editor-find-replace"); replaceAll.setAccessibilityIdentifier("editor-find-replace-all")
+        previewReplacements.bezelStyle = .rounded
+        previewReplacements.target = self; previewReplacements.action = #selector(preview(_:))
+        previewReplacements.setAccessibilityIdentifier("editor-find-preview-replacements")
+        previewReplacements.setAccessibilityLabel("Preview replacements")
+        previewReplacements.toolTip = "Compare the current text with all matching replacements."
         done.setAccessibilityIdentifier("editor-find-done")
         count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         count.textColor = .secondaryLabelColor
@@ -68,7 +75,7 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
         options.setAccessibilityLabel("Find options")
         let firstRow = NSStackView(views: [query, count, previous, next, options, done])
         firstRow.orientation = .horizontal; firstRow.spacing = 6; firstRow.alignment = .centerY
-        for view in [replacement, replace, replaceAll, notice] { secondRow.addArrangedSubview(view) }
+        for view in [replacement, replace, replaceAll, previewReplacements, notice] { secondRow.addArrangedSubview(view) }
         secondRow.orientation = .horizontal; secondRow.spacing = 6; secondRow.alignment = .centerY
         firstRow.translatesAutoresizingMaskIntoConstraints = false
         secondRow.translatesAutoresizingMaskIntoConstraints = false
@@ -103,7 +110,7 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
         for (constraint, base) in layoutMetrics { constraint.constant = base * scale }
         for row in rows { row.spacing = 6 * scale }
         for field in [query as NSTextField, replacement] { field.font = .systemFont(ofSize: 13 * scale) }
-        for button in [previous, next, replace, replaceAll, done, options] {
+        for button in [previous, next, replace, replaceAll, previewReplacements, done, options] {
             button.font = .systemFont(ofSize: 13 * scale)
         }
         for button in [previous, next] {
@@ -143,12 +150,14 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
     }
     func clear() {
         query.stringValue = ""; replacement.stringValue = ""; count.stringValue = ""; notice.stringValue = ""
-        onQuery = nil; onReplacement = nil; onCommand = nil; onOptions = nil; onSelectionScope = nil; onWholeDocument = nil
+        onQuery = nil; onReplacement = nil; onPreviewReplacements = nil
+        onCommand = nil; onOptions = nil; onSelectionScope = nil; onWholeDocument = nil
     }
     @objc private func command(_ sender: NSButton) {
         guard let action = NSTextFinder.Action(rawValue: sender.tag) else { return }
         onCommand?(action)
     }
+    @objc private func preview(_ sender: NSButton) { onPreviewReplacements?() }
     private func rebuildOptions() {
         let menu = NSMenu()
         menu.autoenablesItems = false

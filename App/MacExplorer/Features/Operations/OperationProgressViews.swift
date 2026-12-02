@@ -205,7 +205,7 @@ final class OperationProgressButton: NSButton {
             arc.lineCapStyle = .round
             arc.appendArc(withCenter: NSPoint(x: circle.midX, y: circle.midY), radius: diameter / 2 - 2,
                           startAngle: 90, endAngle: 90 - CGFloat(fraction) * 360, clockwise: true)
-            (presentation.stopping ? NSColor.secondaryLabelColor : NSColor.controlAccentColor).setStroke()
+            (presentation.stopping ? NSColor.secondaryLabelColor : InterfaceAccent.nativeColor).setStroke()
             arc.stroke()
         }
         let percent = presentation.percentageText as NSString
@@ -531,10 +531,10 @@ private final class OperationThroughputGraph: NSView {
         fill.line(to: NSPoint(x: plot.maxX, y: plot.minY))
         fill.line(to: NSPoint(x: plot.minX, y: plot.minY))
         fill.close()
-        NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
+        InterfaceAccent.nativeColor.withAlphaComponent(0.15).setFill()
         fill.fill()
         line.lineWidth = 1.5
-        NSColor.controlAccentColor.setStroke()
+        InterfaceAccent.nativeColor.setStroke()
         line.stroke()
     }
 }

@@ -32,6 +32,22 @@ internal struct JournalStagingProof: Codable, Equatable, Sendable {
                   volumeUUID.contains(where: { $0 != 0 }) else { throw FileOperationFailure.recoveryUncertain }
         }
     }
+
+    func requireIdentities(in anchor: DirectoryAnchor, name: String, cancellation: OperationCancellation) throws {
+        let nodes = try snapshotTree(parent: anchor.fd, name: name, cancellation: cancellation)
+        let volume: PersistentVolumeBinding?
+        if version == 2 {
+            let observed = try PersistentVolumeBinding.qualified(in: anchor)
+            guard let observed, observed.uuid == volumeUUID,
+                  nodes.values.allSatisfy({ $0.snapshot.device == observed.device }) else {
+                throw FileOperationFailure.sourceChanged
+            }
+            volume = observed
+        } else { volume = nil }
+        guard nodes.count == nodeCount, stagingIdentityDigest(nodes, persistentVolume: volume) == identityDigest else {
+            throw FileOperationFailure.sourceChanged
+        }
+    }
 }
 
 /// Bounded, operation-local receipts; descriptor copying invokes this synchronously.

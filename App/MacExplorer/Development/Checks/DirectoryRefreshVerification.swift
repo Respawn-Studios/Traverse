@@ -167,6 +167,37 @@ extension UIVerification {
         browser.refresh(nil)
         try await settled(browser)
         try require(browser.rowsByURL[manual] != nil, "Manual refresh stopped working when automatic refresh was off")
+
+        func selectListedFile(_ url: URL) throws -> FileEntry {
+            guard let index = browser.rowsByURL[url] else { throw Failure(message: "Checked rename fixture missing") }
+            browser.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            return browser.displayedEntries[index]
+        }
+        let expected = try selectListedFile(manual)
+        let renamedFile = second.appendingPathComponent("selected-rename.txt")
+        try await Task.detached { try FileManager().moveItem(at: manual, to: renamedFile) }.value
+        browser.inlineRename.preserveListedRename(from: expected, to: renamedFile)
+        browser.refreshAfterDirectoryOperation()
+        try await waitUntil("Checked rename restores its selection") {
+            !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[renamedFile] != nil
+        }
+        try require(browser.selectedURLs == [renamedFile], "Checked rename did not keep the same file selected")
+        let renamedRow = try selectListedFile(renamedFile)
+        let displaced = second.appendingPathComponent("displaced-rename.txt")
+        let replacement = second.appendingPathComponent("replaced-rename.txt")
+        try await Task.detached {
+            try FileManager().moveItem(at: renamedFile, to: displaced)
+            try Data().write(to: replacement, options: .withoutOverwriting)
+            try Data().write(to: renamedFile, options: .withoutOverwriting)
+        }.value
+        browser.inlineRename.preserveListedRename(from: renamedRow, to: replacement)
+        browser.refreshAfterDirectoryOperation()
+        try await waitUntil("Checked rename refuses a different file") {
+            !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[replacement] != nil
+        }
+        try require(browser.selectedURLs.isEmpty, "A replacement inherited the renamed file's selection")
+        checks.append("A checked provider rename's listing keeps the same native file selected and refuses replacement rows")
+
         browser.settings.autoRefreshFolders = true
         try await waitUntil("Re-enable observation") { browser.directoryObservation != nil && !browser.isLoading }
         let priorObservation = browser.directoryObservation
@@ -175,7 +206,7 @@ extension UIVerification {
         try require(browser.directoryObservation == nil && browser.isBrowserSuspended, "Closed browser retained its directory observation")
         browser.resumeBrowser()
         try await settled(browser)
-        try require(browser.rowsByURL[manual] != nil && browser.directoryObservation != nil && !browser.isBrowserSuspended,
+        try require(browser.rowsByURL[replacement] != nil && browser.directoryObservation != nil && !browser.isBrowserSuspended,
                     "Reopened browser did not resume listing and observation")
         checks.append("Auto-refresh preference, manual refresh and close/reopen observation lifecycle use real files")
         return checks

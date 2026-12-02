@@ -161,6 +161,12 @@ within 128 MiB. Each engine policy defaults to held; the qualified direct
 composition explicitly admits the supported authoring routes. Native stage
 protection and the existing cold Undo are shared with plain TAR creation.
 
+The development edition shares this writer with TAR.xz and the `.txz` alias.
+The XZ encoder writes checked LZMA2 blocks and the reader verifies the emitted
+stream within the same archive limits. Create and member Copy use the authored
+Create policy, while original edits require XZ Update admission and v21 history.
+Marked input uses the existing native stage checks for that operation.
+
 Compress/Extract shortcuts share the full workbenches and guarded operations.
 Automatic extraction uses a new sibling folder, never an implicit merge.
 `LocalAvailableName` supplies hints, not a reservation or overwrite grant.

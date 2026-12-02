@@ -170,6 +170,7 @@ import LocalStorage
             try await local(current)
             if phase == "recover" { try await coldRecovery(current) }
             else if phase == "rename-motion" {
+                try await briefOperationIndicator(current)
                 for view in [BrowserViewMode.details, .list, .icons] {
                     current.browser.setPaneViewMode(view)
                     try await wait("ordinary-new-folder-view-mode") { current.browser.presentedFileViewMode == view }
@@ -444,16 +445,51 @@ import LocalStorage
         func quietSelection() -> Bool {
             browser.usesFileIcons ? !browser.iconBrowser.emphasizesSelection : browser.table.selectionHighlightStyle == .none
         }
+        func visibleFrames() -> [String: NSRect] {
+            Dictionary(uniqueKeysWithValues: browser.fileViewsForRenameMotion().map { url, view in
+                (url.path, viewport.convert(view.bounds, from: view))
+            })
+        }
+        func reflowMatchesChangedFrames(_ previous: [String: NSRect], replacing source: URL? = nil,
+                                       with destination: URL? = nil) -> Bool {
+            let visibleBounds = viewport.bounds
+            var moved = 0
+            for (url, view) in browser.fileViewsForRenameMotion() {
+                let oldPath = url.path == destination?.path ? source?.path ?? url.path : url.path
+                let after = viewport.convert(view.bounds, from: view)
+                let shouldMove = previous[oldPath].map { before in
+                    before.size == after.size && before.intersects(visibleBounds) && after.intersects(visibleBounds)
+                        && (abs(before.minX - after.minX) >= 0.5 || abs(before.minY - after.minY) >= 0.5)
+                } ?? false
+                if shouldMove != browser.inlineRename.hasReflowForVerification(in: view) { return false }
+                if shouldMove { moved += 1 }
+            }
+            return moved > 0
+        }
+        var arrival: Task<Void, Error>?
+        defer { arrival?.cancel() }
         if test.recordsMotion {
             window.title = title
             let visible = isVisible(viewport, in: window)
             try require(visible, "new-folder-visible-browser-viewport")
             let label = "selection-group-new-folder" + clipSuffix
             let report = try await NativeMotionRecorder.record(window: window, root: test.root,
-                label: label, sampling: .diagnostic(for: window)) { try create() }
+                label: label, sampling: .diagnostic(for: window)) {
+                let previous = visibleFrames()
+                try create()
+                arrival = Task {
+                    try await wait("new-folder-entrance-and-neighbor-reflow") {
+                        let entering = browser.fileViewsForRenameMotion().filter { ToolContentMotion.hasContentEntrance(in: $0.1) }
+                        return entering.count == 1 && entering[0].0.path == created.path
+                            && ToolContentMotion.contentEntranceMoves(in: entering[0].1)
+                            && reflowMatchesChangedFrames(previous)
+                    }
+                }
+            }
             try recordClip(test, report, label: label, window: window,
                 field: viewport, fieldPresentBeforeAction: visible)
         } else { try create() }
+        try await arrival?.value
         try await wait("new-folder-created-inline-editor") {
             browser.inlineRename.field?.currentEditor() is NSTextView && browser.operationTask == nil
                 && browser.operationPreparationTask != nil && !browser.isLoading && browser.orderingTask == nil
@@ -480,15 +516,28 @@ import LocalStorage
             editor.keyDown(with: try key(window, code: 36, text: "\r"))
             try require(!originalLabel.isHidden && originalLabel.stringValue == "Canvas Renamed",
                 "new-folder-submission-keeps-the-typed-name-until-results")
-            try require(quietSelection(), "submitted-rename-does-not-emphasize-the-old-position")
+            try require(!quietSelection() && browser.selectedURLs == [selected],
+                "submitted-rename-keeps-the-selection-highlight-during-ordering")
         }
         if test.recordsMotion {
             window.title = title
             let visible = isVisible(viewport, in: window) && isVisible(field, in: window)
             try require(visible, "new-folder-visible-inline-editor")
             let label = "selection-group-new-folder-return" + clipSuffix
+            var repositioned: Task<Void, Error>?
+            defer { repositioned?.cancel() }
             let report = try await NativeMotionRecorder.record(window: window, root: test.root,
-                label: label, sampling: .diagnostic(for: window)) { try commitName() }
+                label: label, sampling: .diagnostic(for: window)) {
+                let previous = visibleFrames()
+                try commitName()
+                repositioned = Task {
+                    try await wait("new-folder-return-reflow") {
+                        browser.rowsByURL.keys.contains { $0.path == renamed.path }
+                            && reflowMatchesChangedFrames(previous, replacing: created, with: renamed)
+                    }
+                }
+            }
+            try await repositioned?.value
             try recordClip(test, report, label: label, window: window,
                 field: viewport, fieldPresentBeforeAction: visible)
         } else { try commitName() }
@@ -556,6 +605,28 @@ import LocalStorage
             && browser.lastOperationResult?.disposition == .failed,
             "occupied-rename-restores-verified-name-and-original-objects")
         test.checks.append("Ordinary New Folder keeps the typed name when Return removes the inline editor. Rename keeps the same device and inode, both browser Undos work, and an occupied name restores the verified label without altering either folder.")
+    }
+    private static func briefOperationIndicator(_ test: Context) async throws {
+        let browser = test.browser, workspace = test.owner.workspace
+        let height = workspace.footerHeight?.constant
+        let hold = Hold()
+        try require(browser.startOperationPresentation("Renaming item…", for: .rename(source: test.sources[0], name: "Held")),
+            "brief-operation-owner-admitted")
+        defer { hold.release(); browser.finishOperationPresentation() }
+        let work = Task { await hold.pause() }
+        browser.operationTask = work
+        try require(workspace.operationBrowser === browser && browser.displayedOperationPresentation != nil
+            && browser.operationIndicatorPresentation == nil && workspace.operationButton.isHidden
+            && workspace.footerHeight?.constant == height
+            && browser.commandEnabled(#selector(BrowserViewController.cancelFileOperation(_:))),
+            "brief-operation-keeps-footer-still-and-stop-command-enabled")
+        try await wait("held-rename-reveals-progress-after-delay") {
+            hold.entered && !workspace.operationButton.isHidden && workspace.operationButton.presentation != nil
+        }
+        try stopThroughProgress(test)
+        hold.release()
+        await work.value
+        test.checks.append("Quick New Folder and Rename keep the footer at its current height. A held presentation still reveals progress and its native Stop action.")
     }
     private static func stopThroughProgress(_ test: Context) throws {
         test.browser.showFileOperationDetails(nil)

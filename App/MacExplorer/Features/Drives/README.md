@@ -29,6 +29,12 @@ select a device or submit a Disk Utility operation.
 Volumes & Protection also offers a manual Disk Utility handoff for formatting
 or partitioning. It passes no selected target or command to Disk Utility.
 
+**Rename Volume…** is available for a supported mounted APFS disk image in
+local Preview and Development. `LocalStorage.APFSVolumeLabel` checks the
+selected image volume and sets the label through the held mount descriptor.
+The coordinator checks drive protection and waits for file activity to clear
+before authorizing it. This action preserves the filesystem and its contents.
+
 `LocalStorage.APFSVolumeCreation` seals one ordinary external/image APFS
 container, validates the name and observed shared space, revalidates the selected
 attachment and existing members, and reconciles the exact result. Sandboxed
@@ -42,15 +48,13 @@ and dismissal can withdraw a check only before that boundary; submitted work
 keeps its owner until the terminal result. Format also requires its exact
 drained activity token and current protection through the same component.
 
-`LocalStorage.APFSVolumeFormat` erases only one ordinary APFS member, retaining
-the container and unchanged siblings. Its generated-image v1/v2 recorder and
-independent marker checks remain as previously qualified. A v2 observed native
-completion is a durable historical outcome after zero native exit, exact
-replacement reconciliation and terminal acknowledgement. An interrupted cold
-intent remains unresolved even if the present layout looks compatible.
-Generated-image acceptance covers passive admission before creation, one Add,
-one erase of its new member, persisted submission/terminal records, sibling
-preservation, cold unresolved inspection and normal detach.
+`LocalStorage.APFSVolumeFormat` targets one APFS member and preserves the
+container and sibling volumes. The generated-image check binds its own backing
+file and device graph, adds one member, erases that member and checks the
+sibling marker. A fresh app process verifies the retained completion before
+normal detach. Recording completion requires a successful native exit,
+reconciliation of the replacement volume and acknowledgement of the terminal
+record. If the app restarts with only the intent, the outcome stays unresolved.
 
 `APFSAttachedImageWitness` and the v3 record define a separate ordinary-image
 source path. Its narrow input is an already attached, local, writable, regular
@@ -68,29 +72,33 @@ or unreadable saved job also blocks it. One private `native-drive-job-v1.json`
 slot stores the active request or latest terminal outcome, with no drive
 history or Undo. An uncertain or interrupted request stays globally blocked.
 
-The ordinary Format action is source-complete but held by an App-local false
-switch. The disabled Drives control directs people to Disk Utility. No
-ordinary-image Format action, installed behavior or physical-drive route has
-been qualified. A recorded completion does not imply secure erasure.
+The ordinary Format action stays disabled. Its attachment lookup requires
+positive read/write-image and non-system-image properties from
+`hdiutil info -plist`. The generated proof has its own exact fixture identity
+when an attachment omits those properties. Drives offers a manual Disk Utility
+handoff for ordinary formatting.
 
 ## File benchmark
 
 `DriveBenchmark.swift` uses `LocalStorage.DriveFileBenchmark` for an explicit
 folder-based workload. The core seals the chosen directory, uses one private
-scratch namespace, verifies generated data and reports cache/flush settings and
-guarded cleanup. Compact 16 MiB, Quick 64 MiB, Standard 256 MiB and Extended 1 GiB workloads have
-a cooperative 180-second ceiling. Stop, close and Quit retain the actual worker
-and access until blocking calls return and cleanup settles.
+scratch namespace, verifies generated data and reports cache and flush settings
+and guarded cleanup. Compact 16 MiB, Quick 64 MiB, Standard 256 MiB and Extended
+1 GiB workloads have a cooperative 180-second ceiling. Stop, close and Quit keep
+the worker and access until blocking calls return and cleanup settles.
 
-The application admits one exclusive workload and respects physical-group
-protection and uncertain identity. Sequential 256 KiB, 1 MiB (default) and 4 MiB
-blocks, plus fixed random 4 KiB QD1, share the same guarded file. Random
-preparation writes an extra file size outside measured phases. Normal system
-caching or a per-file `F_NOCACHE` attempt is explicit; neither clears global
-caches nor promises a cold device. Results retain the requested cache mode,
-actual bypass/flush outcome, phase rates, IOPS, block latency and bounded curves.
-They are file-workload observations, not a hardware-health score or calibrated
-raw-device benchmark.
+Use Browser Folder can select an already-listed location on the chosen drive.
+The folder picker and this shortcut both check the exact directory before Run
+becomes available. The preparation and test worker suppress automatic cloud
+downloads while they use the folder.
+
+The application admits one exclusive workload and checks physical-group
+protection and device identity. Sequential workloads offer 256 KiB, 1 MiB
+(default) and 4 MiB blocks. Random workloads use 4 KiB or 16 KiB blocks at
+queue depth one, with a file-sized preparation pass outside the timed phases.
+Normal caching and a per-file `F_NOCACHE` attempt both use the same guarded
+file. Results record the requested cache mode, actual cache and flush outcome,
+phase rates, IOPS and block latency.
 
 Measurement details also show a fixed nine-range I/O latency histogram for the
 already measured write and read block calls. The ranges double from under

@@ -33,10 +33,10 @@ struct StorageAnalysisPolicyTests {
 
     @Test func directoryPolicyMatchesEverySharedDirectoryVector() throws {
         let all = try vectors()
-        #expect(all.count == 52)
+        #expect(all.count == 59)
         #expect(all.filter { !$0.directory }.count == 5)
         let directories = all.filter(\.directory)
-        #expect(directories.count == 47)
+        #expect(directories.count == 54)
         for vector in directories {
             let url = URL(fileURLWithPath: vector.path, isDirectory: true)
             #expect(StorageAnalysisPolicy.excludes(url) == vector.excluded,

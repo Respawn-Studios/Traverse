@@ -1,5 +1,6 @@
 import CoreServices
 import Darwin
+import FileOperations
 import Foundation
 import XCTest
 @testable import LocalStorage

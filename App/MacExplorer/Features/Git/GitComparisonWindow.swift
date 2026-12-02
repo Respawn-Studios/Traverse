@@ -305,12 +305,14 @@ private extension GitTreeComparison.Basis {
                 return item
             }
             var actions = [BrowserMenus.item("Open Text Diff", #selector(openDiff(_:)), key: "\r", modifiers: [], target: self)]
-            let historySides: [GitComparisonModel.Side] = model.mode.supportsCommitInspection ? [.left, .right] : [.left]
-            actions += historySides.map { side in
-                let title = model.mode.supportsCommitInspection ? side.historyTitle : "Committed File History…"
-                let item = BrowserMenus.item(title, #selector(openFileHistory(_:)), target: self)
-                item.tag = side.rawValue
-                return item
+            if !model.mode.isSingleCommit {
+                let historySides: [GitComparisonModel.Side] = model.mode.supportsCommitInspection ? [.left, .right] : [.left]
+                actions += historySides.map { side in
+                    let title = model.mode.supportsCommitInspection ? side.historyTitle : "Committed File History…"
+                    let item = BrowserMenus.item(title, #selector(openFileHistory(_:)), target: self)
+                    item.tag = side.rawValue
+                    return item
+                }
             }
             if model.mode == .working || model.mode == .revisions {
                 actions += [BrowserMenus.item("Open Folder", #selector(enterFolder(_:)), key: "\r", modifiers: [], target: self),
@@ -403,32 +405,14 @@ private struct GitComparisonContent: View {
                 if model.busy { Button("Stop", role: .cancel, action: model.stop).keyboardShortcut(.cancelAction) }
                 else { Button(model.mode.reloadTitle, systemImage: "arrow.clockwise") { model.load() } }
             }
-            HStack(spacing: 10) {
-                if model.mode == .working, model.workingBaseline == .index {
-                    Label("Git Index", systemImage: "tray.full").interfaceFont(.callout.weight(.medium))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    GitRevisionPicker(label: model.mode.primaryRevisionLabel, selected: model.left,
-                                      choices: model.choices) { model.choose($0, for: .left) }
-                }
-                if model.mode == .working || model.mode == .index {
-                    Label(model.mode == .working ? "Working Folder" : "Git Index",
-                          systemImage: model.mode == .working ? "folder" : "tray.full").interfaceFont(.callout.weight(.medium))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if model.mode == .revisions {
-                    Button("Swap revisions", systemImage: "arrow.left.arrow.right", action: model.swap)
-                        .labelStyle(.iconOnly).help("Swap the left and right revisions")
-                        .disabled(model.left == nil || model.right == nil)
-                    GitRevisionPicker(label: "Right revision", selected: model.right, choices: model.choices) { model.choose($0, for: .right) }
-                }
-            }.disabled(model.busy)
-            if model.mode == .working {
-                ViewThatFits(in: .horizontal) {
-                    HStack { workingBaselinePicker; Spacer(minLength: 12); scopeToggle }
-                    VStack(alignment: .leading, spacing: 6) { workingBaselinePicker; scopeToggle }
-                }.disabled(model.busy)
-            } else if model.mode != .revisions || model.presentation == .commits { scopeToggle.disabled(model.busy) }
-            else { comparisonOptions }
+            if case .commit(let commit, _) = model.mode {
+                HStack {
+                    Label("Whole repository", systemImage: "arrow.triangle.branch")
+                    Spacer(minLength: 8)
+                    Text(commit.hex).monospaced().textSelection(.enabled)
+                        .lineLimit(1).truncationMode(.middle).help(commit.hex)
+                }.interfaceFont(.caption).foregroundStyle(.secondary)
+            } else { revisionOptions }
             if !model.presentations.isEmpty {
                 Picker("Git review view", selection: Binding(get: { model.presentation }, set: model.setPresentation)) {
                     ForEach(model.presentations, id: \.self) { value in Text(value.rawValue).tag(value) }
@@ -436,7 +420,7 @@ private struct GitComparisonContent: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 12) {
-                if model.presentation == .commits, model.mode == .folderHistory || model.summary != nil {
+                if model.presentation == .commits, model.mode == .folderHistory || model.mode.isSingleCommit || model.summary != nil {
                     commitRangeView()
                 } else if let folder = model.workingFolder {
                     workingFolder(folder)
@@ -448,6 +432,7 @@ private struct GitComparisonContent: View {
                     } else if summary.changes.isEmpty {
                         ContentUnavailableView(model.mode == .index ? "No staged differences in this scope" : "No changes in this folder",
                             systemImage: "checkmark.circle")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         changeList(summary)
                     }
@@ -460,8 +445,41 @@ private struct GitComparisonContent: View {
                 } else {
                     ContentUnavailableView("Git comparison", systemImage: "arrow.triangle.branch", description: Text(model.notice))
                 }
-            }.toolPageCrossfade(model.presentation.rawValue + (model.commitChanges?.entry.id.hex ?? ""), motion: settings.motion)
-        }.padding(16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .toolPageCrossfade(model.presentation.rawValue + (model.commitChanges?.entry.id.hex ?? ""), motion: settings.motion)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder private var revisionOptions: some View {
+        HStack(spacing: 10) {
+            if model.mode == .working, model.workingBaseline == .index {
+                Label("Git Index", systemImage: "tray.full").interfaceFont(.callout.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                GitRevisionPicker(label: model.mode.primaryRevisionLabel, selected: model.left,
+                                  choices: model.choices) { model.choose($0, for: .left) }
+            }
+            if model.mode == .working || model.mode == .index {
+                Label(model.mode == .working ? "Working Folder" : "Git Index",
+                      systemImage: model.mode == .working ? "folder" : "tray.full").interfaceFont(.callout.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if model.mode == .revisions {
+                Button("Swap revisions", systemImage: "arrow.left.arrow.right", action: model.swap)
+                    .labelStyle(.iconOnly).help("Swap the left and right revisions")
+                    .disabled(model.left == nil || model.right == nil)
+                GitRevisionPicker(label: "Right revision", selected: model.right, choices: model.choices) { model.choose($0, for: .right) }
+            }
+        }.disabled(model.busy)
+        if model.mode == .working {
+            ViewThatFits(in: .horizontal) {
+                HStack { workingBaselinePicker; Spacer(minLength: 12); scopeToggle }
+                VStack(alignment: .leading, spacing: 6) { workingBaselinePicker; scopeToggle }
+            }.disabled(model.busy)
+        } else if model.mode != .revisions || model.presentation == .commits { scopeToggle.disabled(model.busy) }
+        else { comparisonOptions }
     }
 
     @ViewBuilder private func commitRangeView() -> some View {
@@ -475,12 +493,13 @@ private struct GitComparisonContent: View {
             ProgressView(model.notice).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ContentUnavailableView {
-                Label("Commit history unavailable", systemImage: "arrow.triangle.branch")
+                Label(model.mode.isSingleCommit ? "Commit unavailable" : "Commit history unavailable",
+                      systemImage: "arrow.triangle.branch")
             } description: {
                 Text(model.notice)
             } actions: {
-                Button("Read Commits") {
-                    if model.mode == .folderHistory { model.load() }
+                Button(model.mode.isSingleCommit ? "Reload Commit" : "Read Commits") {
+                    if model.mode == .folderHistory || model.mode.isSingleCommit { model.load() }
                     else { model.readCommitRange() }
                 }
             }
@@ -489,7 +508,9 @@ private struct GitComparisonContent: View {
 
     @ViewBuilder private func commitDetails(_ details: GitCommitChanges) -> some View {
         HStack(spacing: 8) {
-            Button("Back to Commits", systemImage: "chevron.left", action: model.returnToCommitRange).disabled(model.busy)
+            if !model.mode.isSingleCommit {
+                Button("Back to Commits", systemImage: "chevron.left", action: model.returnToCommitRange).disabled(model.busy)
+            }
             Text(details.entry.commit.subject.isEmpty ? "Untitled commit" : details.entry.commit.subject)
                 .interfaceFont(.headline).lineLimit(1).truncationMode(.tail)
                 .help(details.entry.commit.subject)
@@ -801,7 +822,7 @@ private struct GitComparisonContent: View {
                     Button("Open Folder", systemImage: "folder") { model.enter(path) }.disabled(model.busy)
                 }
             }
-            AdaptiveToolColumns(settings: settings, minimumWidth: 640, sizing: .viewport,
+            AdaptiveToolColumns(minimumWidth: 640, sizing: .viewport,
                 onArrangementChanged: { stacksFolders = $0 }) {
                 folderPanel(folders.left, side: .left, title: labels.left,
                             differences: folders.leftDifferences)
@@ -967,7 +988,7 @@ private struct GitComparisonContent: View {
                     Button("Open Text Diff") { model.selectedChange = id; openDiff() }
                 }
                 ForEach(GitComparisonModel.Side.allCases, id: \.rawValue) { side in
-                    if let source = model.changedFileHistory(id: id, on: side) {
+                    if !model.mode.isSingleCommit, let source = model.changedFileHistory(id: id, on: side) {
                         Button(model.mode.supportsCommitInspection ? side.historyTitle : "Committed File History…") {
                             if model.changedFileHistory(id: id, on: side) == source { openHistory(source) }
                         }
@@ -1071,9 +1092,10 @@ private struct GitComparisonContent: View {
 
 @MainActor extension BrowserWorkspaceController {
     func presentGitComparison(access: GitReviewAccess, parent: NSWindow, settings: BrowserSettings,
-                              mode: GitComparisonModel.Mode = .revisions, pairedWith peer: GitReviewAccess? = nil) {
+                              mode: GitComparisonModel.Mode = .revisions, pairedWith peer: GitReviewAccess? = nil,
+                              comparingBranch branch: GitRevisionOption? = nil) {
         guard !isClosing else { return }
-        if let existing = gitComparisonWindow, existing.model.location == access.location, existing.model.mode == mode,
+        if branch == nil, let existing = gitComparisonWindow, existing.model.location == access.location, existing.model.mode == mode,
            existing.model.pairedAccess?.location == peer?.location {
             if parent.isVisible { existing.present() }
             return
@@ -1107,6 +1129,6 @@ private struct GitComparisonContent: View {
             }
         }
         if parent.isVisible { review.present() }
-        review.model.load()
+        review.model.load(comparingBranch: branch)
     }
 }

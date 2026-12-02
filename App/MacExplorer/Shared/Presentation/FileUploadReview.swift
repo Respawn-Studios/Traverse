@@ -55,7 +55,6 @@ enum FileUploadReviewPolicy: Equatable {
     @ObservedObject var model: FileUploadReviewModel
     @ObservedObject var settings: BrowserSettings
     let decide: (String?) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Upload a new file", systemImage: "arrow.up.doc").interfaceFont(.title2.weight(.semibold))
@@ -91,7 +90,6 @@ enum FileUploadReviewPolicy: Equatable {
                 Button { if model.valid { decide(model.name) } } label: { Text("Upload").interfaceFont(.callout) }
                     .keyboardShortcut(.defaultAction).disabled(!model.valid).fixedSize().accessibilityIdentifier(model.policy.identifierPrefix + "-confirm") }
         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(!reduceMotion && settings.motion.allows(.pages) ? .easeInOut(duration: 0.22 * settings.motion.mode.durationScale) : nil, value: model.details)
     }
 }
 @MainActor final class FileUploadReview: NSWindowController, NSWindowDelegate {

@@ -48,7 +48,7 @@ internal struct GroupedCopyAdmission: Sendable {
 
     static func prepare(entries: [TransferEntry], move: Bool, conflicts: [TransferConflict],
                         policy: TransferMetadataPolicy, qualification: GroupedCopyQualification,
-                        journal: URL, cancellation: OperationCancellation) throws -> Self? {
+                        journal: URL, cloudAccess: OrdinaryCloudAccess, cancellation: OperationCancellation) throws -> Self? {
         try qualification.validate(sources: entries.map(\.source), destinations: entries.map(\.destination), journal: journal)
         guard !move, conflicts.isEmpty, entries.allSatisfy({ $0.sourceIdentity.type == S_IFREG && $0.destinationIdentity == nil && $0.children == nil }) else { return nil }
         var slots: [(GroupedCopySlot, GroupedCopySlot)] = []
@@ -80,6 +80,8 @@ internal struct GroupedCopyAdmission: Sendable {
         for (index, pair) in slots.enumerated() {
             try cancellation.check()
             let parent = try GroupedCopyFilesystemEvidence.checkedParent(pair.0)
+            try cloudAccess.requireItem(in: parent, name: pair.0.name, matching: entries[index].sourceIdentity)
+            try cloudAccess.requireDirectory(GroupedCopyFilesystemEvidence.checkedParent(pair.1))
             try requireResidentRegular(parent: parent, name: pair.0.name, expected: entries[index].sourceIdentity)
             let tree = try verifiedTree(parent: parent.fd, name: pair.0.name, cancellation: cancellation, budget: budget)
             guard tree.identity == entries[index].sourceIdentity else { throw FileOperationFailure.sourceChanged }
@@ -96,12 +98,14 @@ internal struct GroupedCopyAdmission: Sendable {
         return Self(qualification: qualification, members: members, itemIDs: entries.map(\.id))
     }
 
-    func revalidate(journal: URL, cancellation: OperationCancellation) throws {
+    func revalidate(journal: URL, cloudAccess: OrdinaryCloudAccess, cancellation: OperationCancellation) throws {
         try qualification.validate(sources: members.map { $0.source.url }, destinations: members.map { $0.destination.url }, journal: journal)
         for member in members {
             try cancellation.check()
             let source = try GroupedCopyFilesystemEvidence.checkedParent(member.source)
             let destination = try GroupedCopyFilesystemEvidence.checkedParent(member.destination)
+            try cloudAccess.requireItem(in: source, name: member.source.name, matching: member.sourceTree.identity)
+            try cloudAccess.requireDirectory(destination)
             try Self.requireLocalLocation(source.url); try Self.requireLocalLocation(destination.url)
             let native = try NativeRenameEntry.observe(parent: source, name: member.source.name)
             guard native.nameBytes == member.source.nameBytes, native.identity == member.sourceTree.identity else { throw FileOperationFailure.sourceChanged }

@@ -85,9 +85,28 @@ import FileOperations
             checks.append("A child-folder row is refused without constructing a destination from its display name")
             var reviews = 0
             owner.sftpDropUpload.reviewForVerification = { _, _ in reviews += 1; return false }
+            let reviewDrop = ProcessInfo.processInfo.arguments.contains("--large-interface")
+                && !ProcessInfo.processInfo.arguments.contains("--offscreen") && CGPreflightScreenCaptureAccess()
+            let previousSize = settings.interfaceSize
+            if reviewDrop {
+                settings.interfaceSize = .init(150)
+                window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(260))
+                try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/sftp-drop-before.png"))
+            }
             let first = info(5)
             try require(normal.rows.draggingUpdated(first) == .copy && normal.rows.prepareForDragOperation(first))
+            if reviewDrop {
+                guard let highlight = normal.rows.subviews.compactMap({ $0 as? RemoteUploadDropHighlightView }).first,
+                      let caption = highlight.subviews.compactMap({ $0 as? NSTextField }).first else { throw Failure.scope }
+                try require(!highlight.isHidden && highlight.hitTest(.init(x: 32, y: 32)) == nil
+                    && caption.font?.pointSize == 19.5 && caption.stringValue == "Upload 3 items into this folder")
+                window.displayIfNeeded()
+                try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/sftp-drop-target.png"))
+                checks.append("The active drop caption scales with the interface, leaves the real drop target clickable and is captured in its pane.")
+            }
             try require(normal.rows.performDragOperation(first))
+            if reviewDrop { settings.interfaceSize = previousSize }
             try await wait { owner.sftpDropUpload.work == nil }
             try require(owner.sftpDropUpload.lastCompleted?.completed.count == 3 && reviews == 0)
             let calls = await transport.names
@@ -288,7 +307,8 @@ import FileOperations
         _ = await routed.close().value
         browser.installSFTPTab(owner)
         try await wait { owner.sealedActionSnapshot != nil }
-        let disconnect = BrowserMenus.menu(.go, target: browser).items.first { $0.title == "Disconnect This Tab" }
+        let disconnect = BrowserMenus.commandItem(#selector(BrowserViewController.disconnectCurrentConnection(_:)),
+            in: BrowserMenus.menu(.go, target: browser))
         try require(disconnect?.action == #selector(BrowserViewController.disconnectCurrentConnection(_:))
             && BrowserCommand.disconnectServer.selector == disconnect?.action
             && browser.commandEnabled(disconnect?.action))

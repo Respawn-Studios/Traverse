@@ -4,6 +4,32 @@ import Foundation
 /// One descriptor-only child lifecycle, shared by bounded and paged analysis.
 /// The owner retains access/activity until actual reaping and both pipe EOFs.
 enum ScannerWorkerProcess {
+    static let filenameQueryMode = "largest-files-by-name-v1"
+    static let directFilenameQueryMode = "largest-files-direct-by-name-v1"
+    static let combinedFilenameQueryMode = "largest-files-with-name-v1"
+    static let directCombinedFilenameQueryMode = "largest-files-direct-with-name-v1"
+    static let directRankingMode = "largest-files-direct-v1"
+    static let directFolderRankingMode = "largest-direct-folders-v1"
+    static let folderTypeRankingMode = "largest-direct-folders-by-type-v1"
+    static let folderExtensionRankingMode = "largest-direct-folders-by-extension-v1"
+    static let folderExtensionBreakdownMode = "folder-breakdown-by-extension-v1"
+    static let minimumSizeRankingMode = "largest-files-minimum-size-v1"
+    static let directMinimumSizeRankingMode = "largest-files-direct-minimum-size-v1"
+    static let sizeBreakdownMode = "size-breakdown-v1"
+    static let directSizeBreakdownMode = "size-breakdown-direct-v1"
+    static let namedSizeBreakdownMode = "size-breakdown-by-name-v1"
+    static let namedDirectSizeBreakdownMode = "size-breakdown-direct-by-name-v1"
+
+    static func usesFilenameInput(_ mode: String) -> Bool {
+        mode == filenameQueryMode || mode == directFilenameQueryMode || combinesFilenameInput(mode)
+            || mode == namedSizeBreakdownMode || mode == namedDirectSizeBreakdownMode
+    }
+    static func combinesFilenameInput(_ mode: String) -> Bool {
+        mode == combinedFilenameQueryMode || mode == directCombinedFilenameQueryMode
+    }
+    static func isSizeBreakdown(_ mode: String) -> Bool {
+        [sizeBreakdownMode, directSizeBreakdownMode, namedSizeBreakdownMode, namedDirectSizeBreakdownMode].contains(mode)
+    }
     #if DEBUG
     private final class TraversalLaunchCounter: @unchecked Sendable {
         private let lock = NSLock()
@@ -38,8 +64,13 @@ enum ScannerWorkerProcess {
         let targets = Set(descriptors.map(\.0))
         let startup = arguments.first == "--startup-result"
         let refresh = arguments.first == "--refresh-result"
+        let filenameQuery = arguments.first == "--read-result" && arguments.count >= 8 && arguments[6] == "--query"
+            && usesFilenameInput(arguments[7])
+        let validTargets = if startup || refresh { targets == [3, 4, 5, 6, 7, 8] }
+            else if filenameQuery { targets == [4, 5, 6, 7] }
+            else { targets.allSatisfy { (3...6).contains($0) } }
         guard targets.count == descriptors.count,
-              startup || refresh ? targets == Set([3, 4, 5, 6, 7, 8]) : targets.allSatisfy({ (3...6).contains($0) }) else { throw StorageScanFailure.workerUnavailable }
+              validTargets else { throw StorageScanFailure.workerUnavailable }
         for (target, descriptor) in descriptors {
             guard descriptor >= 0 else { throw StorageScanFailure.workerUnavailable }
             let copy = fcntl(descriptor, F_DUPFD_CLOEXEC, 10)
@@ -103,6 +134,34 @@ enum ScannerWorkerProcess {
         control.attach(pid)
         keepReads = true
         return (standard[0], errors[0])
+    }
+
+    /// A sealed, one-use input for the metadata reader. The query string
+    /// never becomes a command-line argument, file, environment entry or frame.
+    static func withFilenameInput<Value>(_ query: AnalysisFilenameQuery?, use: ([(Int32, Int32)]) throws -> Value) throws -> Value {
+        guard let query else { return try use([]) }
+        var descriptors: [Int32] = [-1, -1]
+        guard pipe(&descriptors) == 0 else { throw StorageScanFailure.workerUnavailable }
+        defer {
+            close(descriptors[0])
+            if descriptors[1] >= 0 { close(descriptors[1]) }
+        }
+        guard descriptors.allSatisfy({ fcntl($0, F_SETFD, FD_CLOEXEC) == 0 }) else {
+            throw StorageScanFailure.workerUnavailable
+        }
+        let data = Data(query.value.utf8)
+        // The validated request is smaller than PIPE_BUF, and this new pipe
+        // has no other producer. A short write cannot reach the child.
+        let written = data.withUnsafeBytes { bytes in
+            var result: Int
+            repeat { result = Darwin.write(descriptors[1], bytes.baseAddress, bytes.count) }
+            while result < 0 && errno == EINTR
+            return result
+        }
+        guard written == data.count else { throw StorageScanFailure.workerUnavailable }
+        close(descriptors[1])
+        descriptors[1] = -1
+        return try use([(7, descriptors[0])])
     }
 
     /// Parse bounded newline frames while the shared pump retains the child.

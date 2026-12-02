@@ -64,6 +64,66 @@ private func collect(_ session: SearchSession) async -> ([SearchMatch], SearchCo
     return (results, coverage)
 }
 
+@Test func explicitCloudSearchKeepsPlaceholdersMetadataOnlyAndScopeNarrow() async throws {
+    let fixture = try SearchFixture()
+    defer { fixture.remove() }
+    let local = try fixture.file("CloudStorage/Generated Provider/Project/Nested/Names-only.txt")
+    let sibling = try fixture.file("CloudStorage/Other Provider/Names-only.txt")
+    _ = try fixture.file("CloudStorage/Generated Provider/Project/.ssh/Names-only.txt")
+    let folder = local.deletingLastPathComponent().deletingLastPathComponent()
+    let container = fixture.root.appendingPathComponent("CloudStorage", isDirectory: true)
+    let broad = try SearchScope(root: container, includesKnownCloudMetadata: true)
+    let ordinary = try SearchScope(root: folder)
+    let explicit = try SearchScope(root: folder, showHidden: true, includesKnownCloudMetadata: true)
+    #expect(!broad.includesKnownCloudMetadata && !ordinary.includesKnownCloudMetadata && explicit.includesKnownCloudMetadata)
+    #expect(try explicit.confined(toRelativeFolder: "Nested").includesKnownCloudMetadata)
+    #expect(!(try broad.confined(toRelativeFolder: "Generated Provider")).includesKnownCloudMetadata)
+    var info = stat()
+    try #require(lstat(local.path, &info) == 0)
+    info.st_flags |= UInt32(SF_DATALESS)
+    let stub = try #require(MetadataObservation.onlineOnlyFile(local, name: local.lastPathComponent, observed: info, scope: explicit))
+    #expect(stub.url == local && stub.isDataless && stub.byteCount == info.st_size)
+    #expect(MetadataObservation.onlineOnlyFile(local, name: local.lastPathComponent, observed: info, scope: ordinary) == nil)
+    #expect(MetadataObservation.onlineOnlyFile(sibling, name: sibling.lastPathComponent, observed: info, scope: explicit) == nil)
+    info.st_mode = S_IFDIR
+    #expect(MetadataObservation.onlineOnlyFile(local, name: local.lastPathComponent, observed: info, scope: explicit) == nil)
+    let request = try SearchRequest(filename: "Names-only", kind: .file)
+    let results = await collect(LocalMetadataSearch().start(request: request, scope: explicit))
+    #expect(results.0.map(\.entry.url) == [local] && results.0.first?.entry.isDataless == false)
+    #expect(results.1?.boundaryCounts[.credentialLocation] == 1)
+}
+
+@Test func chosenCloudSearchBindsTheRootAndTheListedParents() async throws {
+    let fixture = try SearchFixture()
+    defer { fixture.remove() }
+    let file = try fixture.file("CloudStorage/Sync Root/Chosen/Needle Folder/Needle.txt")
+    _ = try fixture.file("CloudStorage/Sync Root/Sibling/Needle.txt")
+    _ = try fixture.file("CloudStorage/Sync Root/Chosen/.ssh/Needle.txt")
+    let parent = file.deletingLastPathComponent()
+    let directory = parent.deletingLastPathComponent()
+    let root = directory.deletingLastPathComponent()
+    var rootStat = stat(), directoryStat = stat(), parentStat = stat()
+    try #require(lstat(root.path, &rootStat) == 0 && lstat(directory.path, &directoryStat) == 0 && lstat(parent.path, &parentStat) == 0)
+    let boundary = CloudSearchFolder(directory: directory, identity: .init(directoryStat), root: root, rootIdentity: .init(rootStat))
+    let scope = try SearchScope(root: directory, showHidden: true, includesKnownCloudMetadata: true)
+    try #require(scope.includesKnownCloudMetadata)
+    let request = try SearchRequest(filename: "Needle")
+    let results = await collect(LocalMetadataSearch().start(request: request, scope: scope, matchingCloudFolder: boundary))
+    #expect(Set(results.0.map(\.entry.url.path)) == [file.path, parent.path])
+    #expect(results.0.first { $0.entry.kind == .directory }?.entry.matchesListedDirectory(parentStat) == true)
+    #expect(results.0.first { $0.entry.kind == .file }?.entry.listedSearchParent == ListedEntryIdentity(parentStat))
+    #expect(results.1?.boundaryCounts[.credentialLocation] == 1)
+    let foreign = try SearchScope(root: root)
+    let mismatch = await collect(LocalMetadataSearch().start(request: request, scope: foreign, matchingCloudFolder: boundary))
+    #expect(mismatch.0.isEmpty && mismatch.1?.boundaryCounts[.changedDuringSearch] == 1)
+
+    try FileManager().moveItem(at: root, to: fixture.root.appendingPathComponent("Retained Root", isDirectory: true))
+    _ = try fixture.file("CloudStorage/Sync Root/Chosen/Needle Folder/Replacement Needle.txt")
+    let replaced = await collect(LocalMetadataSearch().start(request: request, scope: scope, matchingCloudFolder: boundary))
+    #expect(replaced.0.isEmpty && replaced.1?.completion == .failed
+        && replaced.1?.boundaryCounts[.changedDuringSearch] == 1)
+}
+
 @Test func literalGrammarAndUnknownMetadataFilters() throws {
     let url = URL(fileURLWithPath: "/generated/报告 Café *?.TXT")
     let entry = FileEntry(url: url, name: url.lastPathComponent, kind: .file, byteCount: 42,
@@ -196,6 +256,17 @@ private func collect(_ session: SearchSession) async -> ([SearchMatch], SearchCo
     }
 }
 
+@Test func filenameSearchOmitsReservedRecoveryNamesButKeepsLookalikes() async throws {
+    let fixture = try SearchFixture()
+    defer { fixture.remove() }
+    let reserved = ".mac-explorer-recovery-" + UUID().uuidString
+    _ = try fixture.file(reserved + "/match.txt")
+    let ordinary = try fixture.file(reserved + "-old/match.txt")
+    let scope = try SearchScope(root: fixture.root, showHidden: true)
+    let result = await collect(LocalMetadataSearch().start(request: try SearchRequest(filename: "match", kind: .file), scope: scope))
+    #expect(result.0.map(\.entry.url) == [ordinary])
+}
+
 @Test func projectTextCandidatesCountOnlySupportedNamesAndSafeLocations() async throws {
     let fixture = try SearchFixture()
     defer { fixture.remove() }
@@ -206,7 +277,8 @@ private func collect(_ session: SearchSession) async -> ([SearchMatch], SearchCo
     let document = try fixture.file("source/README.TXT")
     let dependency = try fixture.file("source/Node_Modules/example.txt")
     _ = try fixture.file(".build/generated.txt")
-    let filenames = try SearchRequest.FilenameAllowlist(names: ["makefile", ".gitconfig"], extensions: ["txt"])
+    let supportedExtensions = (1...255).map { "source\($0)" } + ["txt"]
+    let filenames = try SearchRequest.FilenameAllowlist(names: ["makefile", ".gitconfig"], extensions: supportedExtensions)
     let request = try SearchRequest(filename: "", kind: .file, filenameAllowlist: filenames)
     let exclusions: Set<String> = ["node_modules", ".build"]
     let scope = try SearchScope(root: fixture.root, showHidden: true, excludesSensitiveText: true,
@@ -226,6 +298,9 @@ private func collect(_ session: SearchSession) async -> ([SearchMatch], SearchCo
     }
     #expect(throws: SearchValidationError.self) {
         _ = try SearchRequest.FilenameAllowlist(names: ["source/makefile"], extensions: ["txt"])
+    }
+    #expect(throws: SearchValidationError.self) {
+        _ = try SearchRequest.FilenameAllowlist(names: [], extensions: supportedExtensions + ["overflow"])
     }
     #expect(throws: SearchValidationError.self) {
         _ = try SearchScope(root: fixture.root.appendingPathComponent(".git"), excludesSensitiveText: true)
@@ -400,6 +475,7 @@ private func collect(_ session: SearchSession) async -> ([SearchMatch], SearchCo
     let result = await collect(session)
     #expect(result.0.map(\.entry.url) == [named])
     #expect(result.0.first?.source == .spotlightIndex)
+    #expect(result.0.first?.entry.listedIdentity != nil)
     #expect(result.1?.indexedCoverageUnverified == true)
     #expect(result.1?.isComplete == false)
     #expect(result.1?.boundaryCounts[.package] == 1)

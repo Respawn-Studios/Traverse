@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import ExplorerCore
 import Foundation
 
 internal struct TextNativeMetadataV2 {
@@ -101,7 +102,9 @@ internal final class TextPinnedFileV2 {
     let volumeBinding: PersistentVolumeBinding
     let witness: RevisionWitness
     let bytes: Data
-    init(_ url: URL, cancellation: OperationCancellation = .init(), matching selection: LocalTextOpenSelection? = nil) throws {
+    init(_ url: URL, cancellation: OperationCancellation = .init(), matching selection: LocalTextOpenSelection? = nil,
+         forEditing: Bool = false) throws {
+        if forEditing { try Self.requireEditablePath(url) }
         guard url.isFileURL, url == url.standardizedFileURL, url.query == nil, url.fragment == nil, url.baseURL == nil,
               url.path != "/", url.resolvingSymlinksInPath() == url else { throw FileOperationFailure.unsupported }
         try validateName(url.lastPathComponent)
@@ -113,8 +116,13 @@ internal final class TextPinnedFileV2 {
               native.device == binding.device, native.uuid == binding.uuid else { throw FileOperationFailure.unsupported }
         if let selection { try Self.validate(selection, parent: parent, name: url.lastPathComponent) }
         try preflightPrivateTextCopyEntry(parent: parent.fd, name: url.lastPathComponent)
-        let resources = try url.resourceValues(forKeys: [.isAliasFileKey, .isUbiquitousItemKey])
-        guard resources.isAliasFile == false, resources.isUbiquitousItem != true else { throw FileOperationFailure.unsupported }
+        let listed = try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent)
+        let resources = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isAliasFileKey, .isUbiquitousItemKey])
+        guard resources.isAliasFile == false else { throw FileOperationFailure.unsupported }
+        if resources.isUbiquitousItem == true {
+            throw forEditing ? FileOperationFailure.cloudTextSourceUnsupported : .unsupported
+        }
+        try parent.validate()
         volumeBinding = binding; volume = binding.uuidValue
         let descriptor = openat(parent.fd, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw posixFailure() }
@@ -123,7 +131,7 @@ internal final class TextPinnedFileV2 {
             let kind = withUnsafeBytes(of: filesystem.f_fstypename) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
             guard kind == "apfs", filesystem.f_flags & UInt32(MNT_LOCAL | MNT_RDONLY) == UInt32(MNT_LOCAL) else { throw FileOperationFailure.unsupported }
             let opened = try EntrySnapshot(fd: descriptor)
-            guard try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == opened,
+            guard try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == opened, opened == listed,
                   opened.device == binding.device, selection?.file == nil || selection?.file == opened else {
                 throw FileOperationFailure.sourceChanged
             }
@@ -136,6 +144,25 @@ internal final class TextPinnedFileV2 {
         } catch { close(descriptor); throw error }
     }
     deinit { close(fd) }
+
+    static func requireEditablePath(_ url: URL) throws {
+        if KnownCloudLocation.contains(url) { throw FileOperationFailure.cloudTextSourceUnsupported }
+    }
+
+    func validateEditableLocation() throws {
+        try Self.requireEditablePath(url)
+        try parent.validate()
+        let observed = try EntrySnapshot(fd: fd)
+        guard try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == observed else {
+            throw FileOperationFailure.sourceChanged
+        }
+        if try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem == true {
+            throw FileOperationFailure.cloudTextSourceUnsupported
+        }
+        try parent.validate()
+        guard try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == observed,
+              try EntrySnapshot(fd: fd) == observed else { throw FileOperationFailure.sourceChanged }
+    }
 
     private static func validate(_ selection: LocalTextOpenSelection, parent: DirectoryAnchor, name: String) throws {
         guard parent.identity.sameObject(as: selection.parent),

@@ -7,10 +7,25 @@ enum FileSizeText {
         return string(signed)
     }
     static func string(_ bytes: Int64) -> String {
+        string(bytes, includesActualByteCount: false)
+    }
+    static func string(_ bytes: Int64, includesActualByteCount: Bool) -> String {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         formatter.allowsNonnumericFormatting = false
+        formatter.includesActualByteCount = includesActualByteCount
         return formatter.string(fromByteCount: bytes)
+    }
+
+    static func completeTotal(of sizes: some Sequence<Int64?>) -> String? {
+        var total: Int64 = 0
+        for size in sizes {
+            guard let size, size >= 0 else { return nil }
+            let added = total.addingReportingOverflow(size)
+            guard !added.overflow else { return nil }
+            total = added.partialValue
+        }
+        return "\(string(total)) total"
     }
 }
 
@@ -74,6 +89,11 @@ protocol FileColumnSizingTable: AnyObject {
     private var defaults: [NSUserInterfaceItemIdentifier: Default] = [:]
     private var userWidths: [NSUserInterfaceItemIdentifier: CGFloat] = [:]
     private var applying = false, trackingHeader = false
+    var managesHorizontalScroller: Bool
+
+    init(managesHorizontalScroller: Bool = false) {
+        self.managesHorizontalScroller = managesHorizontalScroller
+    }
 
     func fit(_ table: NSTableView) {
         guard !applying, !trackingHeader, let scroll = table.enclosingScrollView,
@@ -124,12 +144,20 @@ protocol FileColumnSizingTable: AnyObject {
         }
         let otherWidth = others.reduce(CGFloat.zero) { $0 + $1.width }
         assign(name, userWidths[name.identifier].map { $0 * scale } ?? (viewport - otherWidth - spacing))
-        let width = max(viewport, visible.reduce(CGFloat.zero) { $0 + $1.width } + spacing)
+        let columnExtent = visible.reduce(CGFloat.zero) { $0 + $1.width } + spacing
+        let width = max(viewport, columnExtent)
         // AppKit can retain a point of document padding during clip layout.
         // Cover all columns, but do not force that harmless surplus smaller
         // on every layout pass. Keep native width/height autoresizing intact.
         let delta = width - table.frame.width
         if delta > 0.5 || delta < -1.001 { table.setFrameSize(.init(width: width, height: table.frame.height)) }
+        if managesHorizontalScroller {
+            // Wait for the fitted widths. AppKit can see transient overflow
+            // while the sidebar or pane changes the clip before this fit.
+            let pixel = 1 / (table.window?.backingScaleFactor ?? 1)
+            let needsScroller = columnExtent - viewport >= pixel
+            if scroll.hasHorizontalScroller != needsScroller { scroll.hasHorizontalScroller = needsScroller }
+        }
     }
 
     func beginHeaderInteraction(_ table: NSTableView) -> [NSUserInterfaceItemIdentifier: CGFloat]? {

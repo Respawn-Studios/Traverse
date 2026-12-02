@@ -1,5 +1,18 @@
 import Darwin
+import ExplorerCore
 import Foundation
+
+enum OrdinaryRenameAccess {
+    private static let access = OrdinaryCloudAccess(chosenCloudRoots: [], refusal: .cloudRenameUnsupported)
+
+    static func requireLocalParentPath(_ url: URL) throws {
+        try access.requirePath(url)
+    }
+
+    static func requireLocalItem(in parent: DirectoryAnchor, name: String, matching expected: EntrySnapshot) throws {
+        try withoutMaterialization { try access.requireItem(in: parent, name: name, matching: expected) }
+    }
+}
 
 internal struct JournalNameRename: Codable, Equatable, Sendable {
     enum Phase: String, Codable, Sendable {
@@ -16,6 +29,8 @@ internal struct JournalNameRename: Codable, Equatable, Sendable {
 
     var source: URL { parent.appendingPathComponent(String(decoding: oldName, as: UTF8.self)) }
     var destination: URL { parent.appendingPathComponent(String(decoding: newName, as: UTF8.self)) }
+    var canKeepNewName: Bool { phase == .forwardIntent || phase == .forwardApplied }
+    var canKeepOriginalName: Bool { phase == .prepared || phase == .forwardIntent }
 
     func validate(state: String) throws {
         try OperationJournal.validateLocation(parent)
@@ -73,6 +88,54 @@ internal struct JournalNameRename: Codable, Equatable, Sendable {
             entry.parentID == current.parentID
     }
 
+    func checkRecoveryLocations(excluding access: OrdinaryCloudAccess,
+        cancellation: OperationCancellation) throws -> OperationRecoveryLocationReport {
+        typealias Location = OperationRecoveryLocationReport.Location
+        func report(from: Location.Status, to: Location.Status,
+                    verification: OperationRecoveryLocationReport.Verification? = nil) -> OperationRecoveryLocationReport {
+            .init(from: .init(url: source, status: from, isRecoveryStorage: false),
+                  to: .init(url: destination, status: to, isRecoveryStorage: false), verification: verification)
+        }
+        do {
+            try cancellation.check(); try access.requirePath(parent)
+            let (anchor, currentVolume) = try recoveryAnchor()
+            try access.requireDirectory(anchor)
+            func observe(_ spelling: Data) throws -> NativeRenameEntry? {
+                try cancellation.check()
+                let name = String(decoding: spelling, as: UTF8.self)
+                let entry = try NativeRenameEntry.optional(parent: anchor, name: name)
+                if let entry { try access.requireItem(in: anchor, name: entry.name, matching: entry.identity) }
+                return entry
+            }
+            let old = try observe(oldName), new = try observe(newName)
+            try anchor.validate(); try validateVolume(in: anchor, currentVolume: currentVolume)
+            guard try observe(oldName) == old, try observe(newName) == new else { throw FileOperationFailure.sourceChanged }
+            try anchor.validate(); try validateVolume(in: anchor, currentVolume: currentVolume)
+
+            func status(_ current: NativeRenameEntry?, spelling: Data) -> Location.Status {
+                guard let current else { return .vacant }
+                guard matchesStored(current, currentVolume: currentVolume) else { return .differentItem }
+                guard current.nameBytes == spelling else { return .recordedItemAtAnotherSpelling }
+                return recordedItemStatus(expected: entry.identity, observed: current.identity)
+            }
+            let from = status(old, spelling: oldName), to = status(new, spelling: newName)
+            let oldAllowsKeep = from == .vacant || (from == .recordedItemAtAnotherSpelling && old?.nameBytes == newName)
+            let newAllowsKeep = to == .vacant || (to == .recordedItemAtAnotherSpelling && new?.nameBytes == oldName)
+            let verification: OperationRecoveryLocationReport.Verification?
+            if canKeepNewName && oldAllowsKeep && (to == .recordedItem || to == .recordedItemWithChangedMetadata) {
+                verification = .keepNewName
+            } else if canKeepOriginalName && newAllowsKeep && (from == .recordedItem || from == .recordedItemWithChangedMetadata) {
+                verification = .keepOriginalName
+            } else {
+                verification = nil
+            }
+            return report(from: from, to: to, verification: verification)
+        } catch {
+            try cancellation.check()
+            return report(from: .unavailable, to: .unavailable)
+        }
+    }
+
     /// Both lookups may resolve on an insensitive filesystem. Actual spelling
     /// identifies the state; object equality alone cannot grant conflict consent.
     func requireLocation(_ bytes: Data, other: Data, in parent: DirectoryAnchor,
@@ -113,13 +176,17 @@ extension RecoverableFileOperations {
         defer { if pinnedSource >= 0 { close(pinnedSource) } }
         do {
             try cancellation.check(); try validateName(name)
-            let parent = try DirectoryAnchor(source.deletingLastPathComponent())
+            let requestedParent = source.deletingLastPathComponent()
+            try OrdinaryRenameAccess.requireLocalParentPath(requestedParent)
+            let parent = try DirectoryAnchor(requestedParent)
             activeParent = parent
+            try OrdinaryRenameAccess.requireLocalParentPath(parent.url)
             let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
             try protection.requireEntry(parent: parent, name: source.lastPathComponent)
             try protection.requireEntry(parent: parent, name: name)
             guard let volume = try NativeRenameVolume.qualified(in: parent) else { return nil }
             let entry = try NativeRenameEntry.observe(parent: parent, name: source.lastPathComponent)
+            try OrdinaryRenameAccess.requireLocalItem(in: parent, name: entry.name, matching: entry.identity)
             if let selection {
                 guard selection.urls.count == selection.identities.count else { throw FileOperationFailure.invalidRequest }
                 var matchedSource = false
@@ -164,7 +231,33 @@ extension RecoverableFileOperations {
             cancellation.progress?.begin(.planning, source: guardValue.source, destination: guardValue.destination)
             try record.setNameRenamePhase(.forwardIntent); record.setState("mutating"); try store.save(record)
             hooks.afterIntent?()
-            try performNameRename(guardValue, forward: true, parent: parent, pinned: pinned, cancellation: cancellation, protection: protection)
+            var mayHaveRenamed = false
+            do {
+                try performNameRename(guardValue, forward: true, parent: parent, pinned: pinned,
+                    cancellation: cancellation, protection: protection, observeSubmission: { mayHaveRenamed = $0 })
+            } catch {
+                let status = operationStatus(error)
+                let stage: String
+                switch status {
+                case .failed(.conflict): stage = JournalRecord.renameRefusedStage
+                case .cancelled: stage = JournalRecord.renameStoppedStage
+                default: throw error
+                }
+                guard !mayHaveRenamed else { throw FileOperationFailure.recoveryUncertain }
+                // A Stop before the call or a confirmed exclusive refusal can
+                // settle only with the original pinned name still in place.
+                try parent.validate(); try volume.validate(in: parent)
+                let original = try NativeRenameEntry.observe(parent: parent, name: entry.name)
+                guard original == entry, try EntrySnapshot(fd: pinned) == entry.identity else {
+                    throw FileOperationFailure.sourceChanged
+                }
+                try OrdinaryRenameAccess.requireLocalItem(in: parent, name: entry.name, matching: entry.identity)
+                try record.setNameRenamePhase(.notApplied)
+                record.setState("undone"); record.setFailureStage(stage)
+                try store.save(record)
+                return renameResult(source: guardValue.source, destination: guardValue.destination, status: status,
+                                    id: record.id, locations: [], cancellation: cancellation, settled: true)
+            }
             try record.setNameRenamePhase(.forwardApplied); try store.save(record)
             record.setState("committed"); try store.save(record)
             return renameResult(source: guardValue.source, destination: guardValue.destination, status: .succeeded,
@@ -184,8 +277,11 @@ extension RecoverableFileOperations {
                     } else { recordID = nil } // A confirmed absent first commit has no recovery record.
                 } catch { /* Preserve the ID when the durable acknowledgement is unknown. */ }
             }
+            let status = operationStatus(error)
+            let refusedBeforeRecording = journal == nil && (status == .failed(.conflict) || status == .cancelled)
             return renameResult(source: source, destination: source.deletingLastPathComponent().appendingPathComponent(name),
-                                status: operationStatus(error), id: recordID, locations: recordID == nil ? [] : known, cancellation: cancellation)
+                status: status, id: recordID, locations: recordID == nil ? [] : known, cancellation: cancellation,
+                settled: refusedBeforeRecording)
         }
     }
 
@@ -205,6 +301,7 @@ extension RecoverableFileOperations {
                 throw FileOperationFailure.recoveryUncertain
             }
             try cancellation.check()
+            try OrdinaryRenameAccess.requireLocalParentPath(rename.parent)
             let (parent, currentVolume) = try rename.recoveryAnchor()
             activeParent = parent
             let location: JournalNameRename.Location
@@ -283,7 +380,7 @@ extension RecoverableFileOperations {
     private func performNameRename(_ rename: JournalNameRename, forward: Bool, parent: DirectoryAnchor,
                                    pinned: Int32, currentVolume: NativeRenameVolume? = nil,
                                    pinnedIdentity: EntrySnapshot? = nil, cancellation: OperationCancellation,
-                                   protection: HistoryProtection? = nil) throws {
+                                   protection: HistoryProtection? = nil, observeSubmission: ((Bool) -> Void)? = nil) throws {
         let from = forward ? rename.oldName : rename.newName, to = forward ? rename.newName : rename.oldName
         let source = forward ? rename.source : rename.destination, destination = forward ? rename.destination : rename.source
         let expectedPinned = pinnedIdentity ?? rename.entry.identity
@@ -291,19 +388,27 @@ extension RecoverableFileOperations {
             if let currentVolume { try rename.validateVolume(in: parent, currentVolume: currentVolume) }
             else { try rename.volume.validate(in: parent) }
         }
-        hooks.beforeRename?(); try hooks.beforeExclusiveRename?(source, destination)
+        try hooks.beforeExclusiveRename?(source, destination)
         try cancellation.check(); try parent.validate(); try validateVolume()
         let before = try rename.requireLocation(from, other: to, in: parent, currentVolume: currentVolume)
         guard try EntrySnapshot(fd: pinned).sameObject(as: expectedPinned),
               before.identity.sameObject(as: expectedPinned) else { throw FileOperationFailure.sourceChanged }
         try protection?.requireEntry(parent: parent, name: String(decoding: from, as: UTF8.self))
         try protection?.requireEntry(parent: parent, name: String(decoding: to, as: UTF8.self))
+        try OrdinaryRenameAccess.requireLocalItem(in: parent, name: before.name, matching: before.identity)
         cancellation.progress?.begin(.publishing, source: source, destination: destination)
         try cancellation.beginMutation()
         // A descriptor-relative pathname syscall is not atomic compare-and-rename.
         // The postcondition detects uncertainty; it never authorizes blind rollback.
-        try exclusiveRename(from: parent.fd, name: String(decoding: from, as: UTF8.self),
-                            to: parent.fd, name: String(decoding: to, as: UTF8.self))
+        hooks.beforeRename?()
+        observeSubmission?(true)
+        do {
+            try exclusiveRename(from: parent.fd, name: String(decoding: from, as: UTF8.self),
+                                to: parent.fd, name: String(decoding: to, as: UTF8.self))
+        } catch FileOperationFailure.conflict {
+            observeSubmission?(false)
+            throw FileOperationFailure.conflict
+        }
         hooks.afterRename?()
         let moved = try rename.requireLocation(to, other: from, in: parent, currentVolume: currentVolume)
         guard try EntrySnapshot(fd: pinned).sameObject(as: expectedPinned),
@@ -321,8 +426,9 @@ extension RecoverableFileOperations {
     }
 
     private func renameResult(source: URL?, destination: URL?, status: FileOperationStatus, id: UUID?,
-                              locations: [URL], cancellation: OperationCancellation) -> RecoverableOperationResult {
+                              locations: [URL], cancellation: OperationCancellation, settled: Bool = false) -> RecoverableOperationResult {
         RecoverableOperationResult(result: FileOperationResult(items: [FileOperationOutcome(source: source, destination: destination,
-            status: status, recoveryURLs: locations)], cancellationRequested: cancellation.isCancelled), recordID: id)
+            status: status, recoveryURLs: locations)], cancellationRequested: cancellation.isCancelled), recordID: id,
+            transferIsSettled: settled)
     }
 }

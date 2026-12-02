@@ -228,7 +228,7 @@ struct GateBApplicationResult: Sendable {
             let nativeWindow = value.window.window, textView = value.window.surface.textView
             let originalText = backend.initialContents.text
             nativeEdit(value, text: "Generated unsaved edit\n")
-            try await wait("actual-native-edit-not-accepted") { value.pendingEdit == nil && value.state.isDirty && !value.preparation.isDraining }
+            try await wait("actual-native-edit-not-accepted") { value.state.pendingEdit == nil && value.state.isDirty && !value.preparation.isDraining }
             let visibleText = textView.string
             try need(visibleText != originalText && textView.undoManager?.canUndo == true, "native-edit-or-undo-not-owned")
             try await wait("native-menu-positive-control-not-key") { nativeWindow?.isKeyWindow == true }
@@ -281,9 +281,9 @@ struct GateBApplicationResult: Sendable {
             checks.append("Same native window/text view/Undo reopens as Local Recovery; remote buttons and direct commands remain unavailable")
 
             textView.undoManager?.undo()
-            try await wait("native-undo-did-not-restore-original") { textView.string == originalText && value.pendingEdit == nil }
+            try await wait("native-undo-did-not-restore-original") { textView.string == originalText && value.state.pendingEdit == nil }
             textView.undoManager?.redo()
-            try await wait("native-redo-did-not-restore-detached-text") { textView.string == visibleText && value.pendingEdit == nil }
+            try await wait("native-redo-did-not-restore-detached-text") { textView.string == visibleText && value.state.pendingEdit == nil }
             checks.append("Actual native Undo and Redo preserve the detached visible buffer")
 
             // Stop during a deliberately retained chooser cannot publish even

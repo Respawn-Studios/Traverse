@@ -2,15 +2,18 @@ import AppKit
 
 @MainActor
 extension BrowserViewController {
-    /// Keep the existing status/spinner immediate, but avoid a full-canvas
-    /// announcement for a folder that is ready within a few frames.
-    func beginFolderLoadingFeedback() {
+    var folderLoadingFeedbackReady: Bool {
+        folderLoadingFeedbackDeadline.map { ContinuousClock.now >= $0 } ?? false
+    }
+
+    /// Use one delay for the canvas and footer when opening a folder.
+    func beginFolderLoadingFeedback(at initialDeadline: ContinuousClock.Instant? = nil) {
         folderLoadingFeedbackTask?.cancel(); folderLoadingFeedbackTask = nil
-        folderLoadingFeedbackDeadline = ProcessInfo.processInfo.systemUptime + 0.25
+        let deadline = initialDeadline ?? (ContinuousClock.now + InterfaceFeedback.briefDelay)
+        folderLoadingFeedbackDeadline = deadline
         guard location.directoryURL != nil else { return }
         let visit = sessionID
-        folderLoadingFeedbackTask = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        folderLoadingFeedbackTask = InterfaceFeedback.schedule(at: deadline) { [weak self] in
             guard let self, self.sessionID == visit, !self.isBrowserSuspended,
                   !self.metadataSearch.isShowingResults else { return }
             self.folderLoadingFeedbackTask = nil

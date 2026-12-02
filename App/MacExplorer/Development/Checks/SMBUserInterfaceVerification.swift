@@ -47,7 +47,7 @@ import ExplorerCore
             try await wait { owner.rows.cache.retainedCount == 3 && !owner.hasPendingPages }
             window.makeFirstResponder(owner.rows.table)
             let menu = BrowserMenus.menu(.go, target: browser)
-            try require(menu.items.first(where: { $0.action == #selector(BrowserViewController.showSMBConnections(_:)) })?.keyEquivalent == "k",
+            try require(BrowserMenus.commandItem(#selector(BrowserViewController.showSMBConnections(_:)), in: menu)?.keyEquivalent == "k",
                 "Connect command is not in the shared shortcut registry")
             browser.showSMBConnections(nil)
             guard let form = ApplicationSMBConnections.shared.verificationWindow else { throw UIVerification.Failure(message: "Ordinary Connect routing missing") }

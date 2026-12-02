@@ -20,20 +20,28 @@ extension RecoverableFileOperations {
         }
     }
 
-    internal func prepareSelectionGroup(sources: [URL], name: String) async throws -> CoreSelectionGroupPlan {
-        try await worker { cancellation in
+    internal func prepareSelectionGroup(sources: [URL], name: String,
+                                        chosenCloudRoots: [URL] = []) async throws -> CoreSelectionGroupPlan {
+        let cloudAccess = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+        return try await worker(preventingMaterialization: true) { cancellation in
             guard (1...512).contains(sources.count), let first = sources.first else { throw FileOperationFailure.invalidRequest }
             try validateName(name)
+            try cloudAccess.requirePath(first.deletingLastPathComponent())
             let parent = try DirectoryAnchor(first.deletingLastPathComponent(), resolve: false)
+            try cloudAccess.requireDirectory(parent)
             let protection = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
             try protection.requireDirectory(parent); try protection.requireEntry(parent: parent, name: name)
             guard let volume = try NativeRenameVolume.qualified(in: parent) else { throw FileOperationFailure.unsupported }
             try requireAbsent(name, in: parent.fd)
+            let budget = TraversalBudget()
             let members = try sources.map { url in
                 try cancellation.check()
                 guard url.isFileURL, url == url.standardizedFileURL, url.deletingLastPathComponent() == parent.url else { throw FileOperationFailure.invalidRequest }
                 try protection.requireEntry(parent: parent, name: url.lastPathComponent)
-                return try NativeRenameEntry.observe(parent: parent, name: url.lastPathComponent)
+                let entry = try NativeRenameEntry.observe(parent: parent, name: url.lastPathComponent)
+                try cloudAccess.requireTree(in: parent, name: entry.name, matching: entry.identity,
+                    cancellation: cancellation, budget: budget)
+                return entry
             }
             let history = try SelectionGroupHistoryIdentity(self.directory)
             let id = UUID()
@@ -42,25 +50,30 @@ extension RecoverableFileOperations {
                 areaName: ".mac-explorer-selection-" + id.uuidString, members: members).validate()
             try parent.validate(); try volume.validate(in: parent)
             return CoreSelectionGroupPlan(parent: parent.url, parentIdentity: parent.identity, volume: volume,
-                members: members, folderName: Data(name.utf8), engine: self.continuationSession, use: ContinuationUse(), history: history)
+                members: members, folderName: Data(name.utf8), engine: self.continuationSession, use: ContinuationUse(),
+                history: history, cloudAccess: cloudAccess)
         }
     }
 
     internal func performSelectionGroup(_ plan: CoreSelectionGroupPlan, progress: OperationProgressReporter? = nil) async throws -> CoreSelectionGroupOutcome {
         guard plan.engine == continuationSession else { throw FileOperationFailure.invalidRequest }
         try plan.use.claim()
-        return try await worker(progress: progress) { cancellation in
+        return try await worker(progress: progress, preventingMaterialization: true) { cancellation in
             guard let history = plan.history else { throw FileOperationFailure.invalidRequest }
             try history.validate(self.directory)
             let parent = try DirectoryAnchor(plan.parent, resolve: false)
             guard parent.identity.sameObject(as: plan.parentIdentity) else { throw FileOperationFailure.destinationChanged }
+            try plan.cloudAccess.requireDirectory(parent)
             try plan.volume.validate(in: parent)
             let protection = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
             try protection.requireDirectory(parent)
+            let budget = TraversalBudget()
             for entry in plan.members {
                 try cancellation.check(); try protection.requireEntry(parent: parent, name: entry.name)
                 let now = try NativeRenameEntry.observe(parent: parent, name: entry.name)
                 guard now == entry else { throw FileOperationFailure.sourceChanged }
+                try plan.cloudAccess.requireTree(in: parent, name: now.name, matching: now.identity,
+                    cancellation: cancellation, budget: budget)
             }
             try requireAbsent(String(decoding: plan.folderName, as: UTF8.self), in: parent.fd)
             let inspection = try OperationHistoryInspector.inspect(self.directory, cancellation: cancellation)
@@ -69,23 +82,36 @@ extension RecoverableFileOperations {
             let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation, existingSelectionHistory: history)
             try self.hooks.selectionGroup.checkpoint?("afterHistoryWriter", plan.jobID, nil)
             try protection.historyOpened(journal.anchor)
+            let storage: PrivateTransferStorage?
+            // Preserve inherited folder permissions in directories whose
+            // creation rules differ from the private app-state directory.
+            if self.prefersPrivateTransferStorage, let group = try? self.selectionPlainCreationGroup(in: parent),
+               let candidate = PrivateTransferStorage.prepare(for: parent, journal: journal, cloud: plan.cloudAccess),
+               (try? self.selectionPlainCreationGroup(in: candidate.root)) == group {
+                storage = candidate
+            } else { storage = nil }
             let id = plan.jobID, manifest = SelectionGroupManifest(owner: journal.owner, id: id, createdAt: Date(),
                 parent: plan.parent, parentIdentity: plan.parentIdentity, volume: plan.volume, folderName: plan.folderName,
-                areaName: ".mac-explorer-selection-" + id.uuidString, members: plan.members)
+                areaName: ".mac-explorer-selection-" + id.uuidString, members: plan.members,
+                privateStorage: storage.map { .init(url: $0.root.url, identity: $0.root.identity) })
             var record = try journal.beginSelectionGroup(manifest)
             do {
                 try self.selectionCheckpoint("afterManifest", record)
-                try cancellation.check(); try protection.requireEntry(parent: parent, name: manifest.areaName)
+                try cancellation.check()
+                let areaParent = try self.selectionAreaParent(record)
+                if storage == nil { try protection.requireEntry(parent: areaParent, name: manifest.areaName) }
                 try journal.validateSelectionOwnership()
-                guard mkdirat(parent.fd, manifest.areaName, 0o700) == 0 else { throw posixFailure() }
-                let area = try DirectoryAnchor(manifest.area, resolve: false)
+                try plan.cloudAccess.requireDirectory(parent)
+                try plan.cloudAccess.requireDirectory(areaParent)
+                guard mkdirat(areaParent.fd, manifest.areaName, 0o700) == 0 else { throw posixFailure() }
+                let area = try areaParent.openDescendant(manifest.area, requiringResident: true)
                 let (markerFD, markerIdentity) = try self.selectionCreateMarker(manifest, area: area)
                 defer { close(markerFD) }
                 guard mkdirat(area.fd, "candidate", 0o755) == 0 else { throw posixFailure() }
                 let candidate = try DirectoryAnchor(manifest.area.appendingPathComponent("candidate"), resolve: false)
-                try syncDirectory(candidate); try syncDirectory(area); try syncDirectory(parent)
+                try syncDirectory(candidate); try syncDirectory(area); try syncDirectory(areaParent)
                 try self.selectionCheckpoint("afterCreationBeforeReceipt", record)
-                try parent.validate(); try area.validate(); try candidate.validate()
+                try parent.validate(); try areaParent.validate(); try area.validate(); try candidate.validate()
                 let created = try NativeRenameEntry.observe(parent: area, name: "candidate")
                 guard created.identity.sameObject(as: candidate.identity),
                       try self.selectionChildren(candidate, cancellation: cancellation).isEmpty else { throw FileOperationFailure.sourceChanged }
@@ -93,11 +119,13 @@ extension RecoverableFileOperations {
                 let marker = try NativeRenameEntry.observe(parent: area, name: "owner")
                 guard marker.identity.sameObject(as: markerIdentity), try EntrySnapshot(fd: markerFD).sameObject(as: markerIdentity) else { throw FileOperationFailure.sourceChanged }
                 record = try journal.appendSelectionGroup(record, SelectionGroupEvent(kind: .created, entry: created, area: area.identity, marker: marker))
-                record = try self.selectionEdge(record, edge: .publish, journal: journal, protection: protection, cancellation: cancellation)
+                record = try self.selectionEdge(record, edge: .publish, journal: journal, protection: protection,
+                    cancellation: cancellation, cloudAccess: plan.cloudAccess)
                 cancellation.progress?.begin(.publishing, source: manifest.parent, destination: manifest.folder, items: manifest.members.count)
                 for ordinal in manifest.members.indices {
                     try cancellation.check()
-                    record = try self.selectionEdge(record, edge: .move(ordinal), journal: journal, protection: protection, cancellation: cancellation)
+                    record = try self.selectionEdge(record, edge: .move(ordinal), journal: journal, protection: protection,
+                        cancellation: cancellation, cloudAccess: plan.cloudAccess)
                     cancellation.progress?.advance(items: 1)
                 }
                 try self.selectionValidateFrontier(record, allowAdditional: false, cancellation: cancellation.draining())
@@ -248,9 +276,20 @@ extension RecoverableFileOperations {
         guard parent.identity.sameObject(as: record.manifest.parentIdentity) else { throw FileOperationFailure.destinationChanged }
         try record.manifest.volume.validate(in: parent); return parent
     }
+    internal func selectionAreaParent(_ record: SelectionGroupRecord) throws -> DirectoryAnchor {
+        let parent = try selectionParent(record)
+        guard let saved = record.manifest.privateStorage else { return parent }
+        let root = try PrivateTransferStorage.openRecordedRoot(saved.url, identity: saved.identity,
+            journalDirectory: directory, owner: record.manifest.owner, protecting: protectedLocations)
+        try record.manifest.volume.validate(in: root)
+        return root
+    }
     internal func selectionArea(_ record: SelectionGroupRecord) throws -> DirectoryAnchor {
-        let state = try record.project(), area = try DirectoryAnchor(record.manifest.area, resolve: false)
+        let state = try record.project()
+        let parent = try selectionAreaParent(record)
+        let area = try parent.openDescendant(record.manifest.area, requiringResident: true)
         guard let identity = state.area, area.identity.sameObject(as: identity) else { throw FileOperationFailure.sourceChanged }
+        if record.manifest.privateStorage != nil { try textRequirePrivateDirectory(area) }
         var st = stat()
         guard fstat(area.fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o077 == 0,
               try OperationJournal.read(name: "owner", anchor: area) == Data((record.manifest.owner.uuidString + ":" + record.manifest.id.uuidString).utf8) else { throw FileOperationFailure.recoveryUncertain }
@@ -343,8 +382,27 @@ extension RecoverableFileOperations {
     internal func selectionCheckpoint(_ stage: String, _ record: SelectionGroupRecord, _ ordinal: Int? = nil) throws {
         try hooks.selectionGroup.checkpoint?(stage, record.manifest.id, ordinal)
     }
+    private func selectionPlainCreationGroup(in parent: DirectoryAnchor) throws -> gid_t {
+        try parent.validate()
+        var facts = stat()
+        guard fstat(parent.fd, &facts) == 0, EntrySnapshot(facts).sameObject(as: parent.identity),
+              facts.st_mode & 0o2000 == 0 else { throw FileOperationFailure.unsupported }
+        try requireNoExtendedACL(parent.fd, failure: .unsupported)
+        try parent.validate()
+        return facts.st_gid
+    }
+    private func selectionProtectPair(_ pair: SelectionPair, edge: SelectionGroupEdge, record: SelectionGroupRecord,
+                                      protection: HistoryProtection) throws {
+        // A private record's area is reopened by selectionCheckPair. Only the
+        // job's candidate leaving it or retired folder entering it may cross
+        // the normal app-state protection boundary.
+        let usesPrivateStorage = record.manifest.privateStorage != nil
+        if !(usesPrivateStorage && edge == .publish) { try protection.requireEntry(parent: pair.source, name: pair.from) }
+        if !(usesPrivateStorage && edge == .retire) { try protection.requireEntry(parent: pair.destination, name: pair.to) }
+    }
     private func selectionEdge(_ old: SelectionGroupRecord, edge: SelectionGroupEdge, journal: OperationJournal,
-                               protection: HistoryProtection, cancellation: OperationCancellation) throws -> SelectionGroupRecord {
+                               protection: HistoryProtection, cancellation: OperationCancellation,
+                               cloudAccess: OrdinaryCloudAccess? = nil) throws -> SelectionGroupRecord {
         let pair = try selectionPair(old, edge: edge)
         try selectionCheckPair(old, pair: pair)
         // The whole affected frontier is an edge guard, not just a final check.
@@ -364,8 +422,8 @@ extension RecoverableFileOperations {
             let folder = try selectionFolder(old)
             guard try selectionChildren(folder, cancellation: cancellation).isEmpty else { throw FileOperationFailure.conflict }
         }
-        try cancellation.check(); try protection.requireEntry(parent: pair.source, name: pair.from)
-        try protection.requireEntry(parent: pair.destination, name: pair.to)
+        try cancellation.check()
+        try selectionProtectPair(pair, edge: edge, record: old, protection: protection)
         guard selectionObserved(old, edge: edge) == .original else { throw FileOperationFailure.sourceChanged }
         let pinned = try pinEntry(parent: pair.source.fd, name: pair.from, matching: pair.expected.identity)
         defer { close(pinned) }
@@ -376,7 +434,7 @@ extension RecoverableFileOperations {
         try selectionCheckpoint("afterIntent", intent, pair.ordinal)
         try cancellation.check(); try selectionCheckPair(intent, pair: pair)
         guard try EntrySnapshot(fd: pinned).sameObject(as: pair.expected.identity), selectionObserved(intent, edge: edge) == .original else { throw FileOperationFailure.sourceChanged }
-        try protection.requireEntry(parent: pair.source, name: pair.from); try protection.requireEntry(parent: pair.destination, name: pair.to)
+        try selectionProtectPair(pair, edge: edge, record: intent, protection: protection)
         // Intent durability and its observers must not make an earlier empty
         // observation authorize publication/retirement of a newly nonempty folder.
         if edge == .publish || edge == .retire {
@@ -387,6 +445,24 @@ extension RecoverableFileOperations {
         }
         try hooks.beforeExclusiveRename?(pair.source.url.appendingPathComponent(pair.from), pair.destination.url.appendingPathComponent(pair.to))
         try journal.validateSelectionOwnership()
+        if let cloudAccess {
+            let current = try EntrySnapshot(parent: pair.source.fd, name: pair.from)
+            guard current.sameObject(as: pair.expected.identity) else { throw FileOperationFailure.sourceChanged }
+            try cloudAccess.requireTree(in: pair.source, name: pair.from, matching: current, cancellation: cancellation)
+            try cloudAccess.requireDirectory(pair.destination)
+        }
+        try selectionCheckPair(intent, pair: pair)
+        try selectionProtectPair(pair, edge: edge, record: intent, protection: protection)
+        if edge == .publish, intent.manifest.privateStorage != nil {
+            let candidateURL = pair.source.url.appendingPathComponent(pair.from, isDirectory: true)
+            let candidate = try pair.source.openDescendant(candidateURL, requiringResident: true)
+            guard candidate.identity.sameObject(as: pair.expected.identity), candidate.identity.mode == pair.expected.identity.mode,
+                  try selectionPlainCreationGroup(in: candidate) == selectionPlainCreationGroup(in: pair.destination),
+                  try selectionChildren(candidate, cancellation: cancellation).isEmpty else { throw FileOperationFailure.sourceChanged }
+            try candidate.validate()
+        }
+        guard try EntrySnapshot(fd: pinned).sameObject(as: pair.expected.identity),
+              selectionObserved(intent, edge: edge) == .original else { throw FileOperationFailure.sourceChanged }
         try cancellation.beginMutation()
         try exclusiveRename(from: pair.source.fd, name: pair.from, to: pair.destination.fd, name: pair.to)
         try selectionCheckpoint("afterNative", intent, pair.ordinal)

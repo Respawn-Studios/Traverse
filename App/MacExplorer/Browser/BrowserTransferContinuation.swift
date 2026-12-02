@@ -14,6 +14,7 @@ extension BrowserViewController {
               let engine = recoverableFileOperations else { return }
         let conflicts = settings.conflictPreferences
         let tab = activeID, visit = sessionID
+        let admittedCloudRoots = chosenCloudRoots
         // Keep the original clipboard generation/URLs. Only the operation's
         // expected sources narrow to engine-approved remaining units. Retained
         // merge-container outcomes still prevent physical-root completion.
@@ -27,7 +28,8 @@ extension BrowserViewController {
             let access = await self.accessLifetime(for: continuation.remainingSources + [continuation.destinationDirectory])
             defer { withExtendedLifetime(access) {} }
             do {
-                let plan = try await engine.prepareContinuation(continuation, progress: self.operationProgressSink)
+                let plan = try await engine.prepareContinuation(continuation, chosenCloudRoots: admittedCloudRoots,
+                    progress: self.operationProgressSink)
                 let proposed = conflicts.choices(for: plan.conflicts)
                 var resolutions = proposed.automatic
                 if !proposed.asking.isEmpty {
@@ -44,7 +46,8 @@ extension BrowserViewController {
                     return
                 }
                 let savedNames = await self.privateNames.prepareMoveNames(plan: plan, choices: resolutions, engine: engine)
-                let outcome = await engine.perform(savedNames?.plan ?? plan, resolutions: resolutions, progress: self.operationProgressSink)
+                let outcome = await engine.perform(savedNames?.plan ?? plan, resolutions: resolutions,
+                    chosenCloudRoots: self.chosenCloudRoots, progress: self.operationProgressSink)
                 await self.privateNames.finishMoveNames(savedNames, engine: engine, result: outcome)
                 self.completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit,
                                                      moveClipboard: oldClipboard)

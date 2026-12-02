@@ -74,11 +74,15 @@ extension UIVerification {
         try await snapshot(window, to: output.appendingPathComponent("finder-path-bar.png"))
         browser.navigate(to: .directory(fixture))
         try await settled(browser)
-        let linked = browser.displayedEntries.filter { $0.kind == .symbolicLink }.map(\.url)
         let plain = fixture.appendingPathComponent("Résumé – नमस्ते – 日本語.txt")
-        let reader = QuickLookSelectionReader()
-        let eligible = try await reader.eligibleURLs([plain] + linked)
-        try require(eligible == [plain], "Quick Look eligibility followed symbolic links or lost the selected owned file")
+        let selected = browser.displayedEntries.filter { $0.url == plain || $0.kind == .symbolicLink }
+        let eligible = try await browser.fileSystem.prepareQuickLookSelection(selected)
+        try require(eligible.panelURLs == [plain] && eligible.inlineURLs.isEmpty,
+                    "Quick Look eligibility followed symbolic links or lost the selected owned file")
+        let online = FileEntry(url: plain, name: plain.lastPathComponent, kind: .file, isDataless: true)
+        let unavailable = try await browser.fileSystem.prepareQuickLookSelection([online])
+        try require(unavailable.panelURLs.isEmpty && unavailable.inlineURLs == [plain],
+                    "A cloud placeholder became a Quick Look panel URL")
         browser.table.selectRowIndexes(IndexSet(browser.displayedEntries.indices.filter { browser.displayedEntries[$0].kind == .symbolicLink }),
                                            byExtendingSelection: false)
         try require(!browser.canQuickLook && browser.quickLookSelection.isEmpty,

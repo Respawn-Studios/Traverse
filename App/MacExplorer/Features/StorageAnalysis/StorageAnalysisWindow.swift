@@ -25,7 +25,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     private var nextScopeOverridden = false
     private var policyOptionsView: NSView?
     let metadataPolicyLabel = label("Current: Standard metadata", size: 11, color: .secondaryLabelColor)
-    let expandBreakdownButton = NSButton(title: "Show Breakdown", target: nil, action: nil)
     let appStorageButton = NSButton(title: "App Storage", target: nil, action: nil)
     var onReviewAccess: (() -> Void)?
     var onClearSessionResults: (@MainActor () -> Void)?
@@ -51,15 +50,21 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     private let onAppStorage: @MainActor () -> Void
     private let spinner = NSProgressIndicator()
     private let startupDataButton = NSButton(title: "Analyze Data Volume…", target: nil, action: nil)
-    private let rowStateLabel = label("Folder rows appear after a scan finishes.", size: 12, color: .secondaryLabelColor)
-    private let explanation = NSTextField(wrappingLabelWithString:
-        "Data fork and all-fork logical sizes are distinct. Allocated bytes are observed allocation, not exclusive physical usage or reclaimable space. Folder sums count names; hard links can overlap. Partial rows are observed subtotals.")
+    private enum ResultSection: Int { case overview, largestFiles, largestFolders, folders }
+    private let resultTabs = NSSegmentedControl(labels: ["Overview", "Largest Files", "Largest Folders", "Folder Tree"],
+                                                trackingMode: .selectOne, target: nil, action: nil)
+    private var resultSection = ResultSection.overview
+    private var displayedRootPath: String?
     private let appStorageExplanation = NSTextField(wrappingLabelWithString:
         "Local app state and a separate shallow observation of the declared temporary-analysis pool. Recovery files elsewhere, developer tooling and macOS Spotlight storage are excluded. No persistent content index is created.")
     private var currentSession: UUID?
     private var rootName = "Selected folder"
     private var volumeCapacity: PropertyVolumeCapacity?
     private var startupAccounting: StartupStorageAccounting?
+    private var refreshComparison: AnalysisRefreshComparison?
+    #if DEBUG
+    var refreshComparisonForVerification: AnalysisRefreshComparison? { refreshComparison }
+    #endif
     func showStartupAccounting(_ value: StartupStorageAccounting?) {
         guard !isClosed else { return }
         startupAccounting = value; updateBreakdown()
@@ -89,8 +94,38 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     var rowPreparationHookForVerification: (@Sendable () throws -> Void)?
     var rowWorkIsDrainedForVerification: Bool { preparationTask == nil && pendingPreparation == nil }
     var pagedRowCountForVerification: Int { pagedModel?.rows.count ?? 0 }
-    var pagedReadyForVerification: Bool { pagedModel != nil && pagedModel?.loading == false }
-    var compactBreakdownForVerification: Bool { !expandBreakdownButton.isHidden && attributionHost.isHidden }
+    var pagedResultReadyForVerification: Bool { pagedModel != nil }
+    var pagedReadyForVerification: Bool { pagedModel?.hasRequestedPage == true && pagedModel?.loading == false }
+    var overviewVisibleForVerification: Bool { !attributionHost.isHidden && pagedHost.isHidden }
+    var largestFoldersVisibleForVerification: Bool { resultSection == .largestFolders && !pagedHost.isHidden }
+    func selectOverviewForVerification() { selectResult(.overview) }
+    func selectFoldersForVerification() { selectResult(.folders) }
+    func selectLargestForVerification() { selectResult(.largestFiles) }
+    func rankChartFileTypeForVerification(_ type: AnalysisFileType, metric: AnalysisLargestFileMetric) {
+        rankLargestFilesFromChart(type, metric: metric)
+    }
+    func rankOverviewFileTypeForVerification(_ type: AnalysisFileType, metric: AnalysisLargestFileMetric, viewID: UUID) {
+        rankLargestFilesFromChart(type, metric: metric, atRootOf: viewID)
+    }
+    func rankChartFolderForVerification(_ folder: UInt64, metric: AnalysisLargestFileMetric) {
+        rankLargestFolderFromChart(folder, metric: metric)
+    }
+    func rankChangedFolderForVerification(_ folder: AnalysisRefreshComparison.FolderChange, comparison: AnalysisRefreshComparison,
+                                          metric: AnalysisLargestFileMetric = .logical) {
+        rankChangedFolder(folder, comparison: comparison, metric: metric)
+    }
+    func openComparedFileForVerification(_ file: AnalysisRefreshComparison.RootFileChange, comparison: AnalysisRefreshComparison,
+                                        metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
+        actOnComparedFile(file, comparison: comparison, metric: metric, action: action)
+    }
+    func openComparedFolderForVerification(_ folder: AnalysisRefreshComparison.FolderChange, comparison: AnalysisRefreshComparison,
+                                           metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
+        actOnComparedFolder(folder, comparison: comparison, metric: metric, action: action)
+    }
+    func openComparedBranchItemForVerification(_ item: AnalysisRefreshComparison.BranchEntry, in branch: Data,
+        comparison: AnalysisRefreshComparison, metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
+        actOnComparedBranchItem(item, in: branch, comparison: comparison, metric: metric, action: action)
+    }
     var provisionalBreakdownForVerification: Bool { attributionReport?.isProvisional == true }
     var chartCanBrowseForVerification: Bool { chartDrill.canBrowse }
     var chartDrillForVerification: StorageBreakdownChartModel { chartDrill }
@@ -155,7 +190,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     private var accountingValue: StoredAnalysisValue?
     private var appComponents: [AppStorageComponent]?
     private var appStorageSupplements: [AppStorageComponent] = []
-    private var attributionHeight: NSLayoutConstraint?
     private var coverageDetail = ""
     private var coveragePopover: NSPopover?
     private var policyPopover: NSPopover?
@@ -183,13 +217,13 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         refreshButton.target = self; refreshButton.action = #selector(refresh(_:))
         stopButton.target = self; stopButton.action = #selector(stop(_:))
         coverageButton.target = self; coverageButton.action = #selector(showCoverage(_:))
-        expandBreakdownButton.target = self; expandBreakdownButton.action = #selector(expandBreakdown(_:))
-        expandBreakdownButton.isHidden = true
-        expandBreakdownButton.setAccessibilityIdentifier("storage-analysis-show-breakdown")
-        expandBreakdownButton.toolTip = "Expand the window to show the chart and storage breakdown."
+        resultTabs.target = self; resultTabs.action = #selector(selectResultTab(_:))
+        resultTabs.setAccessibilityIdentifier("storage-analysis-result-view")
+        resultTabs.setAccessibilityLabel("Analysis results")
+        resultTabs.selectedSegment = ResultSection.overview.rawValue
         coverageButton.isHidden = true
         coverageButton.setAccessibilityIdentifier("storage-analysis-coverage")
-        for button in [choose, refreshButton, stopButton, appStorage, coverageButton, expandBreakdownButton] { button.bezelStyle = .rounded }
+        for button in [choose, refreshButton, stopButton, appStorage, coverageButton] { button.bezelStyle = .rounded }
         choose.setAccessibilityIdentifier("storage-analysis-choose")
         refreshButton.setAccessibilityIdentifier("storage-analysis-refresh")
         refreshButton.toolTip = StorageScanPresentation.refreshHelp
@@ -204,7 +238,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         optionsButton.setAccessibilityIdentifier("storage-analysis-options")
         let flexibleSpace = NSView()
         flexibleSpace.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let actions = stack([choose, refreshButton, stopButton, flexibleSpace, optionsButton, accessButton, expandBreakdownButton], orientation: .horizontal)
+        let actions = stack([choose, refreshButton, stopButton, flexibleSpace, optionsButton, accessButton], orientation: .horizontal)
         actions.detachesHiddenViews = true
         includeApplicationDataButton.setAccessibilityIdentifier("storage-analysis-include-app-data")
         includeApplicationDataButton.toolTip = AnalysisMetadataPolicy.applicationDataHelp
@@ -289,38 +323,37 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         listing.drawsBackground = true; listing.backgroundColor = .controlBackgroundColor
         listing.heightAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
         listing.setContentHuggingPriority(.init(1), for: .vertical)
-        for text in [explanation, appStorageExplanation] {
-            text.font = .systemFont(ofSize: 11); text.textColor = .secondaryLabelColor
-            text.setContentHuggingPriority(.required, for: .vertical)
-        }
+        appStorageExplanation.font = .systemFont(ofSize: 11)
+        appStorageExplanation.textColor = .secondaryLabelColor
+        appStorageExplanation.setContentHuggingPriority(.required, for: .vertical)
         appStorageExplanation.isHidden = true
         // The native window owns its dimensions. A hosting view's default
         // intrinsic-size constraints can otherwise shrink the whole window to
         // EmptyView's width before a result arrives.
         attributionHost.sizingOptions = []
         attributionHost.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        attributionHost.isHidden = true
+        attributionHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        attributionHost.setContentHuggingPriority(.init(1), for: .vertical)
         pagedHost.sizingOptions = []; pagedHost.isHidden = true
         pagedHost.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
         pagedHost.setContentHuggingPriority(.init(1), for: .vertical)
-        attributionHeight = attributionHost.heightAnchor.constraint(equalToConstant: 210)
-        attributionHeight?.isActive = true
         summaryLabel.toolTip = StorageScanPresentation.sizeHelp()
-        let layout = stack([actions, scopeAndTiming, state, progressLabel, startupDataButton, summaryLabel, attributionHost, rowStateLabel,
+        let navigation = stack([resultTabs, NSView()], orientation: .horizontal)
+        let layout = stack([actions, scopeAndTiming, state, progressLabel, startupDataButton, summaryLabel, navigation, attributionHost,
                             listing, pagedHost, appStorageExplanation], orientation: .vertical, spacing: 8)
         layout.detachesHiddenViews = true
         // Only the file viewport absorbs spare height. Without an explicit
         // priority, the empty refresh placeholder and fixed header stacks tie,
         // briefly stretching the labels and moving the chart down the window.
-        for view in [actions, scopeAndTiming, state, progressLabel, summaryLabel, rowStateLabel] {
+        for view in [actions, scopeAndTiming, state, progressLabel, summaryLabel, navigation] {
             view.setContentHuggingPriority(.required, for: .vertical)
         }
         guard let content = window.contentView else { return }
         pin(layout, inside: content, inset: 16)
-        for view in [scopeAndTiming, state, progressLabel, summaryLabel, attributionHost, rowStateLabel, listing, pagedHost, appStorageExplanation] {
+        for view in [scopeAndTiming, state, progressLabel, summaryLabel, navigation, attributionHost, listing, pagedHost, appStorageExplanation] {
             view.widthAnchor.constraint(equalTo: layout.widthAnchor).isActive = true
         }
-        updateWrappingWidths()
+        updateBreakdown(); updateWrappingWidths()
         ToolWindowChrome.install(in: window)
         ToolWindowChrome.position(window, relativeTo: NSApp.mainWindow)
     }
@@ -407,7 +440,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     func showAttribution(_ report: AnalysisAttributionReport?) {
         guard !isClosed else { return }
         let firstBreakdown = attributionReport == nil && report != nil
-        if report == nil { accountingValue = nil }
+        if report == nil { accountingValue = nil; refreshComparison = nil }
         attributionReport = report
         if firstBreakdown { ToolContentMotion.crossfade(attributionHost) }
         updateBreakdown()
@@ -493,22 +526,50 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
             }
             chartDrill.onCancelLocationAction = { [weak self] result in self?.onCancelLocationAction?(result) }
         }
-        attributionHost.isHidden = attributionReport == nil && appComponentRows.isEmpty && volumeCapacity == nil && startupAccounting == nil
+        let rankingView = pagedModel?.readViewID
         attributionHost.content = AnyView(ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let startupAccounting { StartupStorageAccountingView(value: startupAccounting) }
+                else if let volumeCapacity { StorageVolumeAccountingView(value: volumeCapacity) }
                 if !appComponentRows.isEmpty { AppStorageAccountingView(rows: appComponentRows) }
-                if let attributionReport { StorageAttributionView(report: attributionReport, overview: true, drill: chartDrill, folderRootTitle: rootName) }
-                else if requestPreparing || workerActive || breakdownPreparing { StorageScanPlaceholder(working: true) }
-                if let accountingValue { StorageAccountingView(bytes: accountingValue.bytes, regularFiles: accountingValue.counts.regularFiles) }
-                if startupAccounting != nil || volumeCapacity != nil {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let startupAccounting = self.startupAccounting { StartupStorageAccountingView(value: startupAccounting) }
-                        else if let volumeCapacity = self.volumeCapacity { StorageVolumeAccountingView(value: volumeCapacity) }
-                    }.help("Drive capacity comes from macOS and includes storage the file scan may not count.")
+                if let refreshComparison {
+                    let canRank = pagedModel?.canRankFolder == true && pagedModel?.catalogID == refreshComparison.folderChanges?.catalog
+                    let canOpenLocation = !workerActive && !requestPreparing && onLocationAction != nil && chartDrill.hasCurrentLocationActions
+                        && pagedModel?.catalogID == refreshComparison.currentCatalog
+                    StorageRefreshComparisonView(comparison: refreshComparison, onRankFolder: canRank ? { [weak self] folder, metric in
+                        self?.rankChangedFolder(folder, comparison: refreshComparison, metric: metric)
+                    } : nil, onRankBranchFolder: canRank ? { [weak self] branch, folder, metric in
+                        self?.rankChangedBranchFolder(folder, in: branch, comparison: refreshComparison, metric: metric)
+                    } : nil, onOpenFile: canOpenLocation ? { [weak self] file, metric, action in
+                        self?.actOnComparedFile(file, comparison: refreshComparison, metric: metric, action: action)
+                    } : nil, onOpenFolder: canOpenLocation ? { [weak self] folder, metric, action in
+                        self?.actOnComparedFolder(folder, comparison: refreshComparison, metric: metric, action: action)
+                    } : nil, onOpenBranchItem: canOpenLocation ? { [weak self] branch, item, metric, action in
+                        self?.actOnComparedBranchItem(item, in: branch, comparison: refreshComparison, metric: metric, action: action)
+                    } : nil, onCopy: !workerActive && !requestPreparing ? { [weak self] report in
+                        self?.copyComparedReport(report, comparison: refreshComparison) == true
+                    } : nil, allowsMotion: { [weak self] in
+                        (self?.window?.contentViewController as? ToolWindowChrome)?.motion.allows(.pages) ?? false
+                    })
                 }
-            }.padding(.vertical, 4)
+                if let attributionReport {
+                    StorageAttributionView(report: attributionReport, overview: true, drill: chartDrill, folderRootTitle: rootName,
+                        onRankLargestFiles: pagedModel?.largestFileTypes.isEmpty == false ? { [weak self] type, metric in
+                            self?.rankLargestFilesFromChart(type, metric: metric)
+                        } : nil, onRankFolderFiles: pagedModel?.canRankFolder == true ? { [weak self] folder, metric in
+                            self?.rankLargestFolderFromChart(folder, metric: metric)
+                        } : nil, onRankPurposeFolder: pagedModel?.canRankFolder == true ? { [weak self] selection, metric in
+                            self?.rankPurposeFolderFromChart(selection, metric: metric)
+                        } : nil, rankableOverviewTypes: pagedModel?.largestFileTypes ?? [], onRankOverviewType: rankingView.map { viewID in
+                            { [weak self] type, metric in self?.rankLargestFilesFromChart(type, metric: metric, atRootOf: viewID) }
+                        })
+                }
+                else if requestPreparing || workerActive || breakdownPreparing { StorageScanPlaceholder(working: true) }
+                else if appComponentRows.isEmpty && volumeCapacity == nil && startupAccounting == nil { StorageScanPlaceholder(working: false) }
+                if let accountingValue { StorageAccountingView(bytes: accountingValue.bytes, regularFiles: accountingValue.counts.regularFiles) }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
         })
-        updateCompactBreakdown()
+        updateResultSection()
     }
 
     /// A request can fail admission before a scan session or update exists.
@@ -531,8 +592,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         statusLabel.stringValue = message
         progressLabel.stringValue = "Choose another folder, or review your access and try again."
         summaryLabel.stringValue = "Size observations are unavailable for this request."
-        rowStateLabel.stringValue = "No folder observation is available."
-        rowStateLabel.isHidden = false
         updateBreakdown(); updateSpinner(); updateWrappingWidths()
     }
 
@@ -550,7 +609,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         showUnavailable(presentation.title)
         progressLabel.stringValue = presentation.guidance
         summaryLabel.stringValue = ""
-        rowStateLabel.stringValue = "No scan results to display."
         updateWrappingWidths()
     }
 
@@ -561,6 +619,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     func render(root: URL?, update: StorageScanUpdate?, appStorage: Bool = false) {
         startupDataButton.isHidden = true
         guard !isClosed else { return }
+        updateDisplayedRoot(root)
         historicalStatus = nil
         requestPreparing = false
         retirePagedModel(); pagedHost.content = AnyView(EmptyView()); pagedHost.isHidden = true
@@ -605,10 +664,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
             summaryLabel.toolTip = StorageScanPresentation.sizeHelp()
         } else { summaryLabel.stringValue = "Size observations appear during scanning." }
         if let snapshot = update?.snapshot { prepare(snapshot) }
-        else {
-            rowStateLabel.stringValue = workerActive ? "Folder rows appear when the scan finishes. Live values above are observations so far." : "No folder rows to display."
-            rowStateLabel.isHidden = false
-        }
         updateBreakdown(); updateSpinner(); updateWrappingWidths()
     }
 
@@ -626,6 +681,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         isClosed = true; requestPreparing = false; workerActive = false; breakdownPreparing = false
         includeApplicationDataButton.state = .off; policyPopover?.close(); policyPopover = nil
         chartDrill.close(); attributionReport = nil; appComponents = nil; appStorageSupplements = []; accountingValue = nil
+        refreshComparison = nil
         attributionHost.content = AnyView(EmptyView()); attributionHost.isHidden = true
         retirePagedModel(); pagedHost.content = AnyView(EmptyView())
         coveragePopover?.close(); coveragePopover = nil
@@ -635,8 +691,10 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     }
 
     func renderPaged(root: URL, update: PagedStorageScanUpdate, summary: StoredAnalysisSummary? = nil,
-                     report: AnalysisAttributionReport? = nil, metadataPolicy: AnalysisMetadataPolicy = .standard) {
+                     report: AnalysisAttributionReport? = nil, metadataPolicy: AnalysisMetadataPolicy = .standard,
+                     comparison: AnalysisRefreshComparison? = nil) {
         guard !isClosed else { return }
+        updateDisplayedRoot(root)
         historicalStatus = nil
         if currentSession != update.session {
             invalidatePreparation(); retirePagedModel()
@@ -653,8 +711,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         showMetadataPolicy(update.result?.metadataPolicy ?? metadataPolicy)
         appStorageExplanation.isHidden = true; showAppComponents(nil)
         policyOptionsView?.isHidden = false
-        outlineView.enclosingScrollView?.isHidden = true
-        rowStateLabel.isHidden = true
         showScanTime(workerActive ? update.elapsed : update.result?.scanElapsed ?? update.elapsed,
             working: workerActive)
         progressLabel.stringValue = "Waiting for observations"
@@ -684,8 +740,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
             else {
                 summaryLabel.stringValue = ""
                 progressLabel.stringValue = presentation.guidance
-                rowStateLabel.stringValue = "No scan results to display."
-                rowStateLabel.isHidden = false
             }
             summaryLabel.toolTip = nil
         }
@@ -700,17 +754,13 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
                 handler(result, node, action, completion)
             }
             model.onCancelLocationAction = { [weak self] result in self?.onCancelLocationAction?(result) }
-            model.allowsPageMotion = { [weak self] in
-                (self?.window?.contentViewController as? ToolWindowChrome)?.motion.allows(.pages) ?? true
-            }
-            model.pageMotionMode = { [weak self] in (self?.window?.contentViewController as? ToolWindowChrome)?.motion.mode ?? .full }
-            pagedModel = model; pagedHost.content = AnyView(PagedAnalysisBrowser(model: model))
+            installPagedModel(model)
         }
-        pagedHost.isHidden = pagedModel == nil
         if update.workerDrained, let result = update.result, let note = StorageScanPresentation.refreshResult(result) {
             statusLabel.stringValue = note
             statusLabel.toolTip = "These are dated observations. Refresh checks for changes; Scan Every Folder checks everything."
         }
+        refreshComparison = comparison
         showAttribution(displayedReport)
         updateSpinner(); updateWrappingWidths()
     }
@@ -740,14 +790,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
             scanElapsed: presentation.metadata.scanElapsed)
         let queries = presentation.queries
         recordedQueries = queries
-        let model = PagedAnalysisBrowserModel(recordedView: queries, title: rootName)
-        model.allowsPageMotion = { [weak self] in
-            (self?.window?.contentViewController as? ToolWindowChrome)?.motion.allows(.pages) ?? true
-        }
-        model.pageMotionMode = { [weak self] in
-            (self?.window?.contentViewController as? ToolWindowChrome)?.motion.mode ?? .full
-        }
-        pagedModel = model; pagedHost.content = AnyView(PagedAnalysisBrowser(model: model)); pagedHost.isHidden = false
+        installPagedModel(PagedAnalysisBrowserModel(recordedView: queries, title: rootName))
         refreshButton.isEnabled = true
         historicalStatus = StorageScanPresentation.retainedObservation(presentation.metadata.observedThrough,
             complete: summary.complete, refresh: presentation.metadata.refreshCheckpoint)
@@ -760,6 +803,8 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
                               policy: AnalysisMetadataPolicy, coverage: AnalysisScanCoverage,
                               refreshing: Bool, scanElapsed: TimeInterval? = nil) {
         guard !isClosed else { return }
+        updateDisplayedRoot(root)
+        refreshComparison = nil
         showScanTime(scanElapsed, previous: true)
         if refreshing, workerActive, currentSession == catalogID, historicalStatus != nil {
             progressLabel.stringValue = "Refreshing with a full metadata scan…"
@@ -774,14 +819,8 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         scopeLabel.stringValue = root.path; scopeLabel.toolTip = root.path
         showMetadataPolicy(policy)
         appStorageExplanation.isHidden = true; showAppComponents(nil)
-        outlineView.enclosingScrollView?.isHidden = true; rowStateLabel.isHidden = true
         accountingValue = summary.value
-        // This static overview has no live row authority. Keep its viewport
-        // until replacement queries publish, including the interval after the
-        // worker drains but before the final report is ready.
-        pagedHost.content = AnyView(Text(refreshing ? "Updating file details…" : "Refresh for current file details.")
-            .foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity))
-        pagedHost.isHidden = false
+        pagedHost.content = AnyView(EmptyView())
         historicalStatus = StorageScanPresentation.retainedObservation(observedAt,
             complete: summary.complete, refreshing: refreshing)
         statusLabel.stringValue = historicalStatus ?? "Previous analysis"
@@ -860,7 +899,6 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
     private func prepare(_ snapshot: StorageAnalysisSnapshot) {
         pendingPreparation = PreparationRequest(generation: renderGeneration, snapshot: snapshot)
         isPreparingRows = true
-        rowStateLabel.stringValue = "Preparing folder rows…"; rowStateLabel.isHidden = false
         updateSpinner()
         pumpPreparation()
     }
@@ -895,11 +933,9 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
             }
             self.isPreparingRows = false
             self.prepared = result
-            self.rowStateLabel.stringValue = result == nil ? "Folder rows are unavailable for this observation." : ""
-            self.rowStateLabel.isHidden = result != nil
             self.outlineView.reloadData()
             if result != nil { self.outlineView.expandItem(self.folderItem(at: 0)) }
-            self.updateSpinner()
+            self.updateResultSection(); self.updateSpinner()
         }
     }
 
@@ -912,29 +948,148 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
 
     private func updateWrappingWidths() {
         let width = max(250, (window?.contentView?.bounds.width ?? 960) - 32)
-        // Keep room for the folder table at the window's minimum height. The
-        // breakdown remains scrollable instead of breaking native constraints.
-        // Reserve a usable folder viewport as well as navigation, row actions
-        // and their persistent outcome. The chart gives up space first.
-        attributionHeight?.constant = max(80, min(320, (window?.contentView?.bounds.height ?? 780) - 340))
-        updateCompactBreakdown()
-        for text in [statusLabel, summaryLabel, explanation, appStorageExplanation] {
+        for text in [statusLabel, summaryLabel, appStorageExplanation] {
             text.preferredMaxLayoutWidth = text === statusLabel ? width - 24 : width
             text.invalidateIntrinsicContentSize()
         }
     }
 
-    private func updateCompactBreakdown() {
-        let hasBreakdown = attributionReport != nil || !appComponentRows.isEmpty || volumeCapacity != nil || startupAccounting != nil
-            || requestPreparing || workerActive || breakdownPreparing
-        let compact = (window?.contentView?.bounds.height ?? 780) < 700
-        attributionHost.isHidden = !hasBreakdown || compact
-        expandBreakdownButton.isHidden = !hasBreakdown || !compact
+    private func updateDisplayedRoot(_ root: URL?) {
+        guard root?.path != displayedRootPath else { return }
+        displayedRootPath = root?.path
+        resultSection = .overview
     }
-    @objc private func expandBreakdown(_ sender: Any?) {
-        guard let window else { return }
-        window.setContentSize(.init(width: window.contentView?.bounds.width ?? 960, height: 780))
-        updateWrappingWidths()
+
+    @objc private func selectResultTab(_ sender: NSSegmentedControl) {
+        guard let section = ResultSection(rawValue: sender.selectedSegment) else { return }
+        selectResult(section)
+    }
+
+    private func selectResult(_ section: ResultSection) {
+        guard resultTabs.isEnabled(forSegment: section.rawValue) else { return }
+        if section != .largestFiles { pagedModel?.dismissFileBreakdown() }
+        resultSection = section
+        updateResultSection()
+    }
+
+    private func installPagedModel(_ model: PagedAnalysisBrowserModel) {
+        model.allowsPageMotion = { [weak self] in
+            (self?.window?.contentViewController as? ToolWindowChrome)?.motion.allows(.pages) ?? true
+        }
+        model.pageMotionMode = { [weak self] in (self?.window?.contentViewController as? ToolWindowChrome)?.motion.mode ?? .full }
+        model.onRankSelectedFolder = { [weak self, weak model] id, presentation in
+            guard let self, !isClosed, resultSection == .folders, let model, model === pagedModel,
+                  model.rankSelectedFolder(id, presentation: presentation) else { return }
+            selectResult(.largestFiles)
+        }
+        model.onOpenRankedFolder = { [weak self, weak model] in
+            guard let self, !isClosed, resultSection == .largestFolders, let model, model === pagedModel else { return }
+            selectResult(.largestFiles)
+        }
+        pagedModel = model; pagedHost.content = AnyView(PagedAnalysisBrowser(model: model))
+    }
+
+    private func rankLargestFilesFromChart(_ type: AnalysisFileType, metric: AnalysisLargestFileMetric, atRootOf expectedView: UUID? = nil) {
+        guard !isClosed, resultSection == .overview, !chartDrill.loading, !chartDrill.locationActionRunning,
+              let model = pagedModel, model.largestFileTypes.contains(type), let viewID = model.readViewID,
+              viewID == chartDrill.scopeIdentity else { return }
+        if let expectedView {
+            guard viewID == expectedView, chartDrill.levels.isEmpty else { return }
+        } else {
+            guard chartDrill.current?.target == .filtered(folder: 0, facet: .fileTypes, key: UInt64(type.rawValue)) else { return }
+        }
+        model.rankLargestFiles(of: type, metric: metric)
+        selectResult(.largestFiles)
+    }
+
+    private func rankLargestFolderFromChart(_ folder: UInt64, metric: AnalysisLargestFileMetric) {
+        guard !isClosed, resultSection == .overview, !chartDrill.loading, !chartDrill.locationActionRunning,
+              let model = pagedModel, model.canRankFolder, let viewID = model.readViewID, viewID == chartDrill.scopeIdentity,
+              let level = chartDrill.current, level.target == .folder(folder), folder != 0 else { return }
+        model.rankLargestFiles(in: folder, titled: level.title, metric: metric)
+        selectResult(.largestFiles)
+    }
+
+    private func rankPurposeFolderFromChart(_ selection: StorageBreakdownChartModel.PurposeLocationSelection,
+                                            metric: AnalysisLargestFileMetric) {
+        guard !isClosed, resultSection == .overview, !requestPreparing, !workerActive,
+              !chartDrill.loading, !chartDrill.locationActionRunning,
+              let model = pagedModel, model.canRankFolder, let viewID = model.readViewID, viewID == chartDrill.scopeIdentity,
+              model.catalogID == selection.resultID, let current = chartDrill.selectedPurposeLocation,
+              current.resultID == selection.resultID, current.levelID == selection.levelID,
+              current.location.id == selection.location.id, current.location.id != 0, !current.location.isSourceRoot else { return }
+        model.rankLargestFiles(in: current.location.id, titled: current.location.title(scopeName: rootName), metric: metric)
+        selectResult(.largestFiles)
+    }
+
+    private func rankChangedFolder(_ change: AnalysisRefreshComparison.FolderChange, comparison: AnalysisRefreshComparison,
+                                   metric: AnalysisLargestFileMetric) {
+        guard !isClosed, resultSection == .overview, !workerActive, !requestPreparing,
+              let model = pagedModel, model.canRankFolder, let changes = comparison.sizes(for: metric)?.folders,
+              model.catalogID == changes.catalog, comparison == refreshComparison,
+              changes.contains(change), let folder = change.currentFolder else { return }
+        model.rankLargestFiles(in: folder, titled: change.title, metric: metric)
+        selectResult(.largestFiles)
+    }
+
+    private func rankChangedBranchFolder(_ change: AnalysisRefreshComparison.BranchEntry, in branch: Data,
+        comparison: AnalysisRefreshComparison, metric: AnalysisLargestFileMetric) {
+        guard !isClosed, resultSection == .overview, !workerActive, !requestPreparing,
+              let model = pagedModel, model.canRankFolder, model.catalogID == comparison.currentCatalog,
+              comparison == refreshComparison, let folder = change.currentFolder,
+              comparison.branches[branch]?.ranks(for: metric)?.contains(change) == true else { return }
+        model.rankLargestFiles(in: folder, titled: change.title, metric: metric)
+        selectResult(.largestFiles)
+    }
+
+    private func actOnComparedFile(_ change: AnalysisRefreshComparison.RootFileChange, comparison: AnalysisRefreshComparison,
+                                   metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
+        guard comparison.sizes(for: metric)?.rootFileRanks.contains(change) == true, let file = change.currentFile else { return }
+        actOnComparedNode(file, comparison: comparison, action: action)
+    }
+
+    private func actOnComparedFolder(_ change: AnalysisRefreshComparison.FolderChange, comparison: AnalysisRefreshComparison,
+                                     metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
+        guard let folder = change.currentFolder,
+              comparison.sizes(for: metric)?.folders?.contains(change) == true else { return }
+        actOnComparedNode(folder, comparison: comparison, action: action)
+    }
+
+    private func actOnComparedBranchItem(_ change: AnalysisRefreshComparison.BranchEntry, in branch: Data,
+        comparison: AnalysisRefreshComparison, metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
+        guard let node = change.currentNode,
+              comparison.branches[branch]?.ranks(for: metric)?.contains(change) == true else { return }
+        actOnComparedNode(node, comparison: comparison, action: action)
+    }
+
+    private func actOnComparedNode(_ node: UInt64, comparison: AnalysisRefreshComparison, action: StoredLocationAction) {
+        guard !isClosed, resultSection == .overview, !workerActive, !requestPreparing,
+              let catalog = comparison.currentCatalog, pagedModel?.catalogID == catalog, comparison == refreshComparison else { return }
+        chartDrill.actOnComparedNode(node, catalog: catalog, action: action)
+    }
+
+    @discardableResult
+    func copyComparedReport(_ report: String, comparison: AnalysisRefreshComparison, to pasteboard: NSPasteboard = .general) -> Bool {
+        guard !isClosed, resultSection == .overview, !workerActive, !requestPreparing, comparison == refreshComparison,
+              comparison.currentCatalog.map({ pagedModel?.catalogID == $0 }) != false else { return false }
+        if case .text = BrowserClipboard.publish(report, urls: [], to: pasteboard) { return true }
+        return false
+    }
+
+    private func updateResultSection() {
+        resultTabs.setEnabled(pagedModel?.canChooseLargest == true, forSegment: ResultSection.largestFiles.rawValue)
+        resultTabs.setEnabled(pagedModel?.canRankFolder == true, forSegment: ResultSection.largestFolders.rawValue)
+        resultTabs.setEnabled(pagedModel != nil || prepared != nil, forSegment: ResultSection.folders.rawValue)
+        let visible = resultTabs.isEnabled(forSegment: resultSection.rawValue) ? resultSection : .overview
+        resultTabs.selectedSegment = visible.rawValue
+        pagedModel?.setFolderRankingVisible(visible == .largestFolders)
+        if visible == .largestFiles || visible == .folders {
+            pagedModel?.changeMode(visible == .largestFiles ? .largest : .browse)
+            pagedModel?.startIfNeeded()
+        }
+        attributionHost.isHidden = visible != .overview
+        pagedHost.isHidden = visible == .overview || pagedModel == nil
+        outlineView.enclosingScrollView?.isHidden = visible != .folders || pagedModel != nil
     }
 
     private func statusText(_ status: StorageScanStatus, drained: Bool) -> String {
@@ -996,8 +1151,8 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         } else {
             if isPreparingRows {
                 invalidatePreparation()
-                rowStateLabel.stringValue = "Folder row preparation stopped. Refresh to show rows."
-                rowStateLabel.isHidden = false
+                progressLabel.stringValue = "Folder row preparation stopped. Refresh to show rows."
+                updateResultSection()
             }
             breakdownPreparing = false
             statusLabel.stringValue = historicalStatus ?? "Stopped preparing results · scan observations retained"
@@ -1057,7 +1212,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         text.alignment = numeric ? .right : .left
         text.font = numeric ? .monospacedDigitSystemFont(ofSize: 12, weight: index == 0 ? .semibold : .regular)
             : .systemFont(ofSize: 12, weight: index == 0 ? .semibold : .regular)
-        text.textColor = id.rawValue == "status" && !folder.isComplete ? .systemOrange : .labelColor
+        text.textColor = id.rawValue == "status" && !folder.isComplete ? InterfaceStatusTone.warning.nativeTextColor : .labelColor
         switch id.rawValue {
         case "name":
             if index == 0 { text.stringValue = rootName }

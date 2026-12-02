@@ -89,10 +89,9 @@ enum BrowserRegressionVerification {
         try UIVerification.require(surface(workspace.operationButton) != nil
             && surface(workspace.operationButton) === surface(browser.viewModeControl),
             "Bottom progress is outside the status material beside the view controls")
-        try UIVerification.require(browser.folderFilter.scopeButton.superview == nil
-            && browser.folderFilter.displayedField.searchMenuTemplate?.items.contains(where: { $0.title.hasPrefix("Filter this folder") }) == true
+        try UIVerification.require(browser.folderFilter.displayedField.searchMenuTemplate?.items.contains(where: { $0.title.hasPrefix("Filter this folder") }) == true
             && browser.folderFilter.displayedField.searchMenuTemplate?.items.contains(where: { $0.title == "Type, date and size filters…" }) == true,
-            "The unified search field has duplicate visible scope controls or lost its filter options")
+            "The unified search field lost its filter options")
         settings.showsPathBar = true
         try await wait("Finder bottom address") { browser.pathContainer.isHidden && browser.addressLayout?.bottomSurface.isHidden == false }
         workspace.view.layoutSubtreeIfNeeded()

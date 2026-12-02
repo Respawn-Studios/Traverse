@@ -63,15 +63,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Reader<S> {
             Err(_) => { self.directory=None; Err(Failure::Timeout) }
         }
     }
-    async fn request(&mut self, kind: u8, field: &[u8]) -> Result<Vec<u8>> {
+    fn reserve_identifier(&mut self) -> Result<u32> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(Failure::IdentifierLimit)?;
+        Ok(id)
+    }
+    async fn request(&mut self, kind: u8, field: &[u8]) -> Result<Vec<u8>> {
+        let id = self.reserve_identifier()?;
         let body = wire::encode_request(kind,id,field)?;
         self.exchange(body).await
     }
     #[cfg(feature="remote-action-qualification")]
     async fn action_request(&mut self,kind:u8,payload:&[u8])->Result<Vec<u8>>{
-        let id=self.next_id;self.next_id=id.checked_add(1).ok_or(Failure::IdentifierLimit)?;
+        let id = self.reserve_identifier()?;
         let mut body=Vec::with_capacity(5+payload.len());body.push(kind);body.extend(id.to_be_bytes());body.extend(payload);
         self.exchange(body).await
     }
@@ -139,6 +143,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Reader<S> {
         let body=self.request(7,Self::path(path)?).await?;
         self.expected(&body,|k|k==ReplyKind::Attrs)?;
         Ok(wire::decode_attrs(&body)?)
+    }
+
+    pub fn supports_path_space(&self) -> bool { self.gate.supports_path_space() }
+
+    /// Reports the containing filesystem for an already browsed canonical path.
+    /// The caller uses a separate metadata channel so a failed check cannot
+    /// invalidate the active directory reader.
+    pub async fn path_space(&mut self, path: &str) -> Result<Option<wire::FilesystemSpace>> {
+        if self.directory.is_some() {
+            return Err(Failure::Busy);
+        }
+        if !self.supports_path_space() {
+            return Ok(None);
+        }
+        let raw_path = Self::path(path)?;
+        if !wire::exact_directory_path(raw_path) {
+            return Err(Failure::Path);
+        }
+        if self.real_path(path).await?.as_bytes() != path.as_bytes() {
+            return Ok(None);
+        }
+        let before = self.metadata(path).await?;
+        if !before.permissions.is_some_and(|mode| mode & 0o170000 == 0o040000) {
+            return Ok(None);
+        }
+        let id = self.reserve_identifier()?;
+        let reply = self.exchange(wire::encode_path_space(id, raw_path)?).await?;
+        if reply.first() == Some(&101) {
+            return Ok(None);
+        }
+        let (_, Some(space)) = wire::decode_path_space(&reply)? else { return Ok(None) };
+        if self.metadata(path).await? != before || self.real_path(path).await?.as_bytes() != path.as_bytes() {
+            return Ok(None);
+        }
+        Ok(Some(space))
     }
     #[cfg(feature="remote-action-qualification")]
     pub async fn metadata_optional(&mut self,path:&str)->Result<Option<Metadata>>{

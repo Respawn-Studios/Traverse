@@ -1,7 +1,7 @@
 import AppKit
 import Combine
-import ExplorerCore
-import LocalStorage
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import LocalStorage
 
 enum WorkspaceVolumeRefreshResult {
     case success([VolumeInfo])
@@ -20,6 +20,7 @@ final class BrowserWorkspaceController: NSViewController {
     var activeBrowser: BrowserViewController { browsers[activePaneID] ?? primaryBrowser }
     var onActiveBrowserChanged: ((BrowserViewController) -> Void)?
     let preview = BrowserInlinePreviewController()
+    private var previewOpenedForQuickLook = false
     let operationButton = OperationProgressButton(frame: .zero)
     var queuePresentation: BrowserQueuePresentationController?
     weak var operationBrowser: BrowserViewController?
@@ -75,8 +76,7 @@ final class BrowserWorkspaceController: NSViewController {
     let pathHost = NSView()
     let footerHost = NSView()
     let activeFooterHost = NSView()
-    let sidebarRestoreButton = NSButton()
-    private var sidebarControllers: [UUID: NSViewController] = [:]
+    let sidebarRestoreButton = BrowserKeyboardButton()
     private(set) var paneHosts: [UUID: PaneHostView] = [:]
     private var paneSplits: [UUID: WorkspaceSplitView] = [:]
     lazy var folderNavigation = WorkspaceFolderNavigation(workspace: self)
@@ -96,6 +96,13 @@ final class BrowserWorkspaceController: NSViewController {
     private var rootBody: NSStackView?
     private var pathHeight: NSLayoutConstraint?
     var footerHeight: NSLayoutConstraint?
+    private let statusFooterMotion = DisplayLinkedTransition()
+    private struct StatusFooterGeometry: Equatable {
+        let paneID: UUID
+        let contextHeight: CGFloat
+        let footerHeight: CGFloat
+    }
+    private var statusFooterTarget: StatusFooterGeometry?
     var operationCardBottomConstraints: [UUID: NSLayoutConstraint] = [:]
     private var subscriptions: Set<AnyCancellable> = []
     private var startedBrowsers: Set<UUID> = []
@@ -110,9 +117,15 @@ final class BrowserWorkspaceController: NSViewController {
     var queueSharedRendersForVerification = 0
     var hasPaneTransitionForVerification: Bool { paneTransition != nil }
     var hasSidebarAnimationForVerification: Bool { sidebarSplit?.isAnimating == true }
+    func minimumWorkspaceSizeForVerification(_ proposed: PaneLayout) -> NSSize {
+        workspaceMinimum(previewEnabled: preview.isEnabled, prospectiveLayout: proposed)
+    }
     var paneTransitionOriginForVerification: WorkspacePaneTransition.Origin? { paneTransition?.origin }
     var paneTransitionFramesForVerification: [UUID: WorkspacePaneTransition.Frame] { paneTransition?.frames ?? [:] }
     var paneTransitionCapturedForVerification: Set<UUID> { paneTransition?.capturedForVerification ?? [] }
+    func paneTransitionStageContainsForVerification(_ point: NSPoint) -> Bool {
+        paneTransition?.stageContainsForVerification(point) ?? false
+    }
     var paneTransitionHasOpaqueBackdropForVerification: Bool {
         paneTransition?.subviews.contains { ($0.layer?.backgroundColor?.alpha ?? 0) > 0 } ?? false
     }
@@ -123,6 +136,9 @@ final class BrowserWorkspaceController: NSViewController {
     var willStartBrowserForVerification: ((BrowserViewController) -> Void)?
     var didConstructPaneHostForVerification: ((PaneHostView, BrowserViewController) -> Void)?
     var hasInitialVolumeBootstrapForVerification: Bool { initialVolumeBootstrapTask != nil }
+    var showsSharedChromeBackdropForVerification: Bool {
+        !sharedChromeBackdrop.isHiddenOrHasHiddenAncestor && sharedChromeBackdrop.blendingMode == .behindWindow
+    }
     #endif
 
     init(primaryBrowser: BrowserViewController) {
@@ -194,7 +210,7 @@ final class BrowserWorkspaceController: NSViewController {
         pin(activeFooterHost, inside: footerHost)
         pathHeight = pathHost.heightAnchor.constraint(equalToConstant: 26).interfaceScaled
         pathHeight?.isActive = true
-        footerHeight = footerHost.heightAnchor.constraint(equalToConstant: 28).interfaceScaled
+        footerHeight = footerHost.heightAnchor.constraint(equalToConstant: InterfaceMetrics.points(28))
         footerHeight?.isActive = true
         let body = stack([content, pathHost, footerHost], orientation: .vertical, spacing: 0)
         rootBody = body
@@ -253,13 +269,13 @@ final class BrowserWorkspaceController: NSViewController {
         browser.operationHistory = primaryBrowser.operationHistory
         browser.clipboardWriter = primaryBrowser.clipboardWriter
         if browser !== primaryBrowser { browser.recoverableFileOperations = primaryBrowser.recoverableFileOperations }
+        // The first visit is still pending when split layout and focus begin
+        // presenting this pane. There is no empty result to announce yet.
+        if !browser.isViewLoaded { browser.isLoading = true }
         addChild(browser)
         _ = browser.view
         configureOperationHost(for: browser)
-        if let item = browser.splitController.splitViewItems.first, browser.splitController.splitViewItems.count > 1 {
-            sidebarControllers[browser.paneID] = item.viewController
-            browser.splitController.removeSplitViewItem(item)
-        }
+        browser.adoptWorkspaceFileSurface()
         if let body = browser.paneBody {
             for child in [browser.statusSurface].compactMap({ $0 }) {
                 body.removeArrangedSubview(child)
@@ -275,11 +291,11 @@ final class BrowserWorkspaceController: NSViewController {
         paneHosts[browser.paneID] = host
         browser.tabStrip.canDragTab = { [weak self, weak browser] id in
             guard let self, let browser else { return false }
-            return self.canChangePaneLayout && browser.tabs.contains { $0.id == id } && self.browsers.count > 1
+            return self.canChangePaneLayout && self.canTransferTab(id, from: browser) && self.browsers.count > 1
         }
         browser.tabStrip.canReceiveTab = { [weak self, weak browser] strip, id in
             guard let self, let browser, let source = self.browsers.values.first(where: { $0.tabStrip === strip }) else { return false }
-            return source !== browser && self.canChangePaneLayout && source.tabs.contains { $0.id == id }
+            return source !== browser && self.canChangePaneLayout && self.canTransferTab(id, from: source)
         }
         browser.tabStrip.onReceiveTab = { [weak self, weak browser] strip, id, before in
             guard let self, let browser, let source = self.browsers.values.first(where: { $0.tabStrip === strip }) else { return false }
@@ -334,22 +350,14 @@ final class BrowserWorkspaceController: NSViewController {
                 self.initialVolumeBootstrapFinished = true
                 if self.volumeRefreshTicket == nil {
                     self.initialVolumeBootstrapFailed = true
-                    for browser in self.browsers.values { self.applyInitialVolumeObservationHint(to: browser) }
+                    for browser in self.browsers.values where browser.isViewLoaded { browser.updateSidebarVolumes() }
                 }
                 return // Live-source failure requires an explicit retry.
             }
         }
     }
 
-    func applyInitialVolumeObservationHint(to browser: BrowserViewController) {
-        guard observedVolumes == nil, initialVolumeBootstrapFailed, browser.isViewLoaded,
-              let group = browser.sidebarRoots.first(where: { $0.title == "Locations" }) else { return }
-        let hint = SidebarNode("Locations unavailable — open This Mac and Refresh to retry",
-                               icon: "exclamationmark.triangle", children: [])
-        group.children = [hint]
-        browser.outline.reloadItem(group, reloadChildren: true)
-        browser.outline.expandItem(group)
-    }
+    var initialVolumeObservationUnavailable: Bool { observedVolumes == nil && initialVolumeBootstrapFailed }
 
     /// Request age is shared across panes. A valid per-browser token alone
     /// cannot order one pane's older result against another pane's newer one.
@@ -418,6 +426,7 @@ final class BrowserWorkspaceController: NSViewController {
     func activate(_ browser: BrowserViewController, focus: Bool = true) {
         guard browsers[browser.paneID] === browser, !browser.isBrowserSuspended else { return }
         if activePaneID != browser.paneID {
+            let previouslyActive = activeBrowser
             activeBrowser.folderSummary.cancel()
             activeBrowser.addressCompletion.cancel()
             activeBrowser.folderFilter.contextWillChange()
@@ -427,6 +436,10 @@ final class BrowserWorkspaceController: NSViewController {
             activeBrowser.metadataSearch.openContextWillChange()
             preview.endSession()
             activePaneID = browser.paneID
+            previouslyActive.updateCloudAvailabilityShortcut()
+            browser.updateCloudAvailabilityShortcut()
+            previouslyActive.gitControls.updateIndexSummaryAvailability()
+            browser.updateGitButton()
             installSharedViews()
             for (index, id) in layout.paneIDs.enumerated() {
                 paneHosts[id]?.isSplit = layout.paneIDs.count > 1
@@ -503,6 +516,7 @@ final class BrowserWorkspaceController: NSViewController {
                 if left.canCompareSelectedText(with: right) { pairAction = .compareText }
                 else if left.canCompareSelectedText(with: right, matchingName: true) { pairAction = .compareMatchingText }
                 else if dividerNameMatch(first: panes.first, second: panes.second) != nil { pairAction = .selectMatch }
+                else if left.canCompareArchiveListings(with: right) { pairAction = .compareArchiveListings }
                 else if left.canCompareCurrentFolders(with: right) { pairAction = .compare }
                 else { pairAction = nil }
                 canCompareGit = left.canCompareGitCheckout(with: right)
@@ -568,6 +582,15 @@ final class BrowserWorkspaceController: NSViewController {
 
     private func dividerCopyDestination(first: UUID, second: UUID) -> LocalPaneDestination? {
         guard let peer = dividerPeer(first: first, second: second) else { return nil }
+        if activeBrowser.offersSyncedFileCopy {
+            return activeBrowser.syncedFileCopyPeers.first { $0.pane == peer.paneID }
+        }
+        if activeBrowser.chosenICloudTextFolder != nil {
+            return activeBrowser.iCloudCopyPeers.first { $0.pane == peer.paneID }
+        }
+        if activeBrowser.currentSyncedDrive != nil { return nil }
+        if let destination = activeBrowser.iCloudPaneCopyDestinations.first(where: { $0.pane.pane == peer.paneID }),
+           activeBrowser.captureLocalFilesForICloudPaneCopy() != nil { return destination.pane }
         return activeBrowser.paneTransfers.copyDestination(in: peer.paneID)
     }
 
@@ -595,10 +618,11 @@ final class BrowserWorkspaceController: NSViewController {
         case .swap: return true
         case .balance: return abs(fraction - 0.5) > 0.001
         case .rotate: return rotatedLayout(for: id) != nil
-        case .compare, .compareText, .compareMatchingText, .compareGit:
+        case .compare, .compareArchiveListings, .compareText, .compareMatchingText, .compareGit:
             guard let panes, let left = browsers[panes.first], let right = browsers[panes.second] else { return false }
             switch action {
             case .compare: return left.canCompareCurrentFolders(with: right)
+            case .compareArchiveListings: return left.canCompareArchiveListings(with: right)
             case .compareText: return left.canCompareSelectedText(with: right)
             case .compareMatchingText: return left.canCompareSelectedText(with: right, matchingName: true)
             default: return left.canCompareGitCheckout(with: right)
@@ -620,23 +644,29 @@ final class BrowserWorkspaceController: NSViewController {
               canPerformDividerAction(action, split: id, at: hover) else { return false }
         let panes = dividerPanes(first: first, second: second, at: hover)
         var proposed = layout
+        var reparenting: [UUID] = []
         do {
             switch action {
             case .swap:
-                try proposed.swapSides(of: id)
-                preparePaneTransition(rearranging: (id, .swap))
+                guard let motion = paneRearrangement(at: id, kind: .swap, pair: hover) else { return false }
+                if let hover, [hover.first, hover.second] != [first, second] {
+                    try proposed.swapPanes(hover.first, hover.second)
+                    reparenting = [hover.first, hover.second]
+                } else { try proposed.swapSides(of: id) }
+                preparePaneTransition(rearranging: motion)
             case .balance:
                 try proposed.setFraction(0.5, for: id)
                 preparePaneTransition(only: Set(layout.paneIDs(in: id)))
             case .rotate:
-                guard let rotated = rotatedLayout(for: id) else { return false }
+                guard let rotated = rotatedLayout(for: id), let motion = paneRearrangement(at: id, kind: .direction) else { return false }
                 proposed = rotated
-                preparePaneTransition(rearranging: (id, .direction))
-            case .compare, .compareText, .compareMatchingText, .compareGit:
+                preparePaneTransition(rearranging: motion)
+            case .compare, .compareArchiveListings, .compareText, .compareMatchingText, .compareGit:
                 guard let panes, let left = browsers[panes.first], let right = browsers[panes.second] else { return false }
                 dismissPaneDividerControls()
                 switch action {
                 case .compare: return left.compareCurrentFolders(with: right)
+                case .compareArchiveListings: return left.compareArchiveListings(with: right)
                 case .compareText: return left.compareSelectedText(with: right)
                 case .compareMatchingText: return left.compareSelectedText(with: right, matchingName: true)
                 default: return left.compareGitCheckout(with: right)
@@ -654,22 +684,64 @@ final class BrowserWorkspaceController: NSViewController {
             case .copy:
                 guard let panes, let destination = dividerCopyDestination(first: panes.first, second: panes.second) else { return false }
                 dismissPaneDividerControls()
+                if activeBrowser.offersSyncedFileCopy { return activeBrowser.copySyncedFileToLocalPane(destination) }
+                if activeBrowser.chosenICloudTextFolder != nil { return activeBrowser.copyICloudFileToLocalPane(destination) }
+                if let target = activeBrowser.iCloudPaneCopyDestinations.first(where: { $0.pane == destination }),
+                   let offer = activeBrowser.captureLocalFilesForICloudPaneCopy() {
+                    return activeBrowser.copyLocalFilesToICloudPane(target, offer: offer)
+                }
                 return activeBrowser.paneTransfers.request(move: false, to: destination.pane)
             }
         } catch { return false }
-        layout = proposed
-        rebuildPaneTree()
-        recordSession()
+        publishDividerLayout(proposed, reparenting: reparenting)
         return true
+    }
+
+    private func publishDividerLayout(_ proposed: PaneLayout, reparenting: [UUID] = []) {
+        // Publish the new slots and their covering animation together. An
+        // intermediate AppKit flush can otherwise show the settled swap first.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            layout = proposed
+            rebuildPaneTree(reparenting: reparenting)
+        }
+        recordSession()
+    }
+
+    private func activePaneResize(growing: Bool) -> (id: UUID, fraction: Double)? {
+        guard canChangePaneLayout, !ApplicationFileActivity.gate.isClosed,
+              let parent = layout.parent(of: activePaneID),
+              case .split(_, _, let first, _) = parent.content,
+              let split = paneSplits[parent.id], split.superview != nil else { return nil }
+        let step = (first == activePaneID) == growing ? 0.1 : -0.1
+        return split.fraction(adjustedBy: step).map { (parent.id, $0) }
+    }
+
+    func canResizeActivePane(growing: Bool) -> Bool { activePaneResize(growing: growing) != nil }
+
+    func resizeActivePane(growing: Bool) {
+        guard let destination = activePaneResize(growing: growing) else { return }
+        var proposed = layout
+        guard (try? proposed.setFraction(destination.fraction, for: destination.id)) != nil else { return }
+        preparePaneTransition(only: Set(layout.paneIDs(in: destination.id)))
+        publishDividerLayout(proposed)
     }
 
     func selectionDidChange(in browser: BrowserViewController) {
         guard activeBrowser === browser else { return }
         preview.updateSelection(from: browser)
     }
-    func locationWillChange(in browser: BrowserViewController) {
+
+    func displayedRowsDidChange(in browser: BrowserViewController) {
+        guard activeBrowser === browser else { return }
+        preview.displayedRowsDidChange(in: browser)
+    }
+
+    func locationWillChange(in browser: BrowserViewController, recheckingPreview: Bool = false) {
         folderNavigation.locationWillChange(in: browser)
-        if activeBrowser === browser { preview.endSession() }
+        guard activeBrowser === browser else { return }
+        if recheckingPreview { preview.folderWillRefresh(from: browser) }
+        else { preview.endSession() }
     }
     func paneWillSuspend(_ browser: BrowserViewController) {
         folderNavigation.paneWillSuspend(browser.paneID)
@@ -678,7 +750,28 @@ final class BrowserWorkspaceController: NSViewController {
         paneHosts[browser.paneID]?.clearSnap()
     }
     @objc func togglePreview(_ sender: Any? = nil) {
-        if !preview.isEnabled {
+        setPreviewEnabled(!preview.isEnabled)
+    }
+
+    func showPreviewForQuickLook(from browser: BrowserViewController) {
+        guard activeBrowser === browser else { return }
+        if preview.isEnabled { preview.updateSelection(from: browser) }
+        else {
+            setPreviewEnabled(true)
+            previewOpenedForQuickLook = preview.isEnabled
+        }
+    }
+
+    func dismissPreviewOpenedForQuickLook() -> Bool {
+        guard previewOpenedForQuickLook, preview.isEnabled else { return false }
+        setPreviewEnabled(false)
+        return true
+    }
+
+    func setPreviewEnabled(_ enabled: Bool) {
+        previewOpenedForQuickLook = false
+        guard enabled != preview.isEnabled else { return }
+        if enabled {
             let requested = workspaceMinimum(previewEnabled: true)
             if let window = view.window, let screen = window.screen,
                requested.width > screen.visibleFrame.width || requested.height + (window.frame.height - window.contentLayoutRect.height) > screen.visibleFrame.height {
@@ -686,11 +779,13 @@ final class BrowserWorkspaceController: NSViewController {
                 return
             }
         }
-        preview.setEnabled(!preview.isEnabled)
-        inspectorHost.isHidden = !preview.isEnabled
-        enforceWindowMinimum(grow: preview.isEnabled)
+        let returnFocus = preview.ownsKeyboardFocus(view.window?.firstResponder)
+        preview.setEnabled(enabled)
+        inspectorHost.isHidden = !enabled
+        enforceWindowMinimum(grow: enabled)
         view.layoutSubtreeIfNeeded()
-        if preview.isEnabled { preview.updateSelection(from: activeBrowser) }
+        if enabled { preview.updateSelection(from: activeBrowser) }
+        else if returnFocus { activeBrowser.focusBrowserContent() }
     }
 
     var canToggleSidebar: Bool {
@@ -724,7 +819,7 @@ final class BrowserWorkspaceController: NSViewController {
     }
 
     private func updateSidebarRestorePresentation() {
-        let moving = sidebarSplit?.isAnimating == true
+        let moving = sidebarSplit?.presentsCollapse == true
         let visible = isSidebarCollapsed || moving
         if sidebarRestoreButton.isHidden == visible { sidebarRestoreButton.isHidden = !visible }
         sidebarRestoreButton.alphaValue = moving ? (sidebarSplit?.collapsedFraction ?? 0) : (isSidebarCollapsed ? 1 : 0)
@@ -755,6 +850,7 @@ final class BrowserWorkspaceController: NSViewController {
         layout = proposed
         browsers[peer.paneID] = peer
         attachBrowser(peer)
+        if location == nil { peer.inheritChosenCloudFolderForSplit(from: source) }
         paneTransition?.arrivingPaneID = peer.paneID
         rebuildPaneTree()
         activate(peer)
@@ -768,25 +864,17 @@ final class BrowserWorkspaceController: NSViewController {
         guard canChangePaneLayout, browsers.count > 1,
               let targetID = layout.paneIDs.first(where: { $0 != activePaneID }), let target = browsers[targetID] else { return false }
         let source = activeBrowser
-        preparePaneTransition()
+        preparePaneTransition(retiringPane: source.paneID)
         source.saveViewState(); target.saveViewState()
         target.tabs.append(contentsOf: source.tabs)
         // Close Pane retains its tabs and their live connection owners. Move
         // ownership before retirement, which closes any owners still left.
-        for (tab, owner) in source.smbTabs { target.smbTabs[tab] = owner }
-        for (tab, owner) in source.sftpTabs { target.sftpTabs[tab] = owner }
-        for (tab, owner) in source.archiveTabs { target.archiveTabs[tab] = owner; owner.rebind(to: target) }
-        for (tab, notice) in source.sftpClosedUploadNotices { target.sftpClosedUploadNotices[tab] = notice }
-        for (tab, action) in source.smbClosedUploadNotices { target.smbClosedUploadNotices[tab] = action }
-        source.sftpTabs = [:]
-        source.sftpClosedUploadNotices = [:]
-        source.smbClosedUploadNotices = [:]
-        source.smbTabs = [:]
-        source.archiveTabs = [:]
+        for tab in source.tabs { transferTabOwners(tab.id, from: source, to: target) }
         removePane(source)
         rebuildPaneTree()
         activate(target)
         target.tabStrip.update(tabs: target.tabs, activeID: target.activeID)
+        target.refreshGoogleDriveLocations()
         recordSession()
         return true
     }
@@ -800,9 +888,9 @@ final class BrowserWorkspaceController: NSViewController {
         let ids = layout.paneIDs
         let targetID = ids[sourceIndex > 0 ? sourceIndex - 1 : 1]
         guard let target = browsers[targetID] else { return false }
-        preparePaneTransition()
+        preparePaneTransition(retiringPane: source.paneID)
         source.saveViewState()
-        target.rememberClosedTab(source.tabs[0])
+        target.rememberClosedTab(source.tabs[0], syncedVisit: source.savedSyncedCloudVisits[source.tabs[0].id])
         removePane(source)
         rebuildPaneTree()
         activate(target)
@@ -810,9 +898,13 @@ final class BrowserWorkspaceController: NSViewController {
         return true
     }
 
+    private func canTransferTab(_ id: UUID, from source: BrowserViewController) -> Bool {
+        source.tabs.contains { $0.id == id } && !(source.activeID == id && source.isLoading && source.savedSyncedCloudVisits[id] != nil)
+    }
+
     func canMoveTab(_ id: UUID, from source: BrowserViewController, beside targetID: UUID, edge: PaneDropEdge) -> Bool {
         guard canChangePaneLayout, browsers[source.paneID] === source, browsers[targetID] != nil,
-              source.tabs.contains(where: { $0.id == id }), !(source.paneID == targetID && source.tabs.count == 1) else { return false }
+              canTransferTab(id, from: source), !(source.paneID == targetID && source.tabs.count == 1) else { return false }
         let movingWholePane = source.tabs.count == 1 && source.paneID != targetID
         guard movingWholePane || browsers.count < PaneLayout.maximumPanes else { return false }
         if movingWholePane {
@@ -826,6 +918,15 @@ final class BrowserWorkspaceController: NSViewController {
     @discardableResult
     func moveTab(_ id: UUID, from source: BrowserViewController, beside target: BrowserViewController,
                  edge: PaneDropEdge, dropFrame: NSRect? = nil) -> Bool {
+        guard canMoveTab(id, from: source, beside: target.paneID, edge: edge) else { explainSplitRefusal(); return false }
+        if checkSyncedTabForMove(id, from: source, to: target, then: { workspace, source, target, visit in
+            _ = workspace.moveTab(id, from: source, beside: target, edge: edge, dropFrame: dropFrame, checkedVisit: visit)
+        }) { return true }
+        return moveTab(id, from: source, beside: target, edge: edge, dropFrame: dropFrame, checkedVisit: nil)
+    }
+
+    private func moveTab(_ id: UUID, from source: BrowserViewController, beside target: BrowserViewController,
+                         edge: PaneDropEdge, dropFrame: NSRect?, checkedVisit: BrowserCloudFolderVisit?) -> Bool {
         guard canMoveTab(id, from: source, beside: target.paneID, edge: edge),
               let index = source.tabs.firstIndex(where: { $0.id == id }) else { explainSplitRefusal(); return false }
         let peer = source.tabs.count == 1 ? nil : BrowserViewController(settings: source.settings)
@@ -850,6 +951,7 @@ final class BrowserWorkspaceController: NSViewController {
             transferTabOwners(id, from: source, to: peer)
             browsers[peer.paneID] = peer
             attachBrowser(peer)
+            if let checkedVisit { peer.installCloudFolderVisit(checkedVisit) }
         }
         rebuildPaneTree()
         activate(arriving)
@@ -861,10 +963,21 @@ final class BrowserWorkspaceController: NSViewController {
     @discardableResult
     func moveTab(_ id: UUID, from source: BrowserViewController, into target: BrowserViewController, before beforeID: UUID?) -> Bool {
         guard source !== target, canChangePaneLayout, browsers[source.paneID] === source, browsers[target.paneID] === target,
+              canTransferTab(id, from: source),
+              beforeID == nil || target.tabs.contains(where: { $0.id == beforeID }) else { return false }
+        if checkSyncedTabForMove(id, from: source, to: target, then: { workspace, source, target, visit in
+            _ = workspace.moveTab(id, from: source, into: target, before: beforeID, checkedVisit: visit)
+        }) { return true }
+        return moveTab(id, from: source, into: target, before: beforeID, checkedVisit: nil)
+    }
+
+    private func moveTab(_ id: UUID, from source: BrowserViewController, into target: BrowserViewController,
+                         before beforeID: UUID?, checkedVisit: BrowserCloudFolderVisit?) -> Bool {
+        guard source !== target, canChangePaneLayout, browsers[source.paneID] === source, browsers[target.paneID] === target,
               let index = source.tabs.firstIndex(where: { $0.id == id }),
               beforeID == nil || target.tabs.contains(where: { $0.id == beforeID }) else { return false }
         let retiresSource = source.tabs.count == 1
-        if retiresSource { preparePaneTransition() }
+        if retiresSource { preparePaneTransition(retiringPane: source.paneID) }
         else { settlePaneMotion() }
         preview.endSession()
         source.saveViewState(); target.saveViewState()
@@ -874,6 +987,10 @@ final class BrowserWorkspaceController: NSViewController {
         if !retiresSource { removeTransferredTab(id, at: index, from: source) }
         transferTabOwners(id, from: source, to: target)
         target.activeID = tab.id
+        if let checkedVisit {
+            target.clearCloudFolderVisit()
+            target.installCloudFolderVisit(checkedVisit)
+        }
         if retiresSource {
             // Retirement still saves view state and releases native sessions.
             // Keep its last visit valid through that complete lifecycle.
@@ -886,9 +1003,42 @@ final class BrowserWorkspaceController: NSViewController {
         return true
     }
 
+    private func checkSyncedTabForMove(_ id: UUID, from source: BrowserViewController, to target: BrowserViewController,
+        then: @escaping @MainActor (BrowserWorkspaceController, BrowserViewController, BrowserViewController, BrowserCloudFolderVisit) -> Void) -> Bool {
+        guard let saved = source.savedSyncedCloudVisits[id],
+              let tab = source.tabs.first(where: { $0.id == id }), tab.location.directoryURL == saved.observation.url else { return false }
+        let previousLayout = layout, activePane = activePaneID, targetVisit = target.sessionID
+        source.reopenSyncedCloudVisit(saved, in: id, allowingInactivePane: true, whileCurrent: { [weak self, weak target] source in
+            guard let self, let target, self.canChangePaneLayout, self.layout == previousLayout, self.activePaneID == activePane,
+                  self.browsers[source.paneID] === source, self.browsers[target.paneID] === target, target.sessionID == targetVisit else { return false }
+            return source.tabs.contains { $0.id == id && $0.historyEntryID == tab.historyEntryID }
+                && source.savedSyncedCloudVisits[id]?.observation == saved.observation
+        }) { [weak self, weak target] source, visit in
+            guard let self, let target else { return }
+            if let visit { then(self, source, target, visit) }
+            else if source !== target, target.isActiveCommandPane {
+                target.status.stringValue = "The drive couldn’t be checked. The tab stayed in its original pane."
+            }
+        }
+        return true
+    }
+
     private func transferTabOwners(_ id: UUID, from source: BrowserViewController, to target: BrowserViewController) {
+        target.savedSyncedCloudVisits[id] = source.savedSyncedCloudVisits.removeValue(forKey: id)
         target.smbTabs[id] = source.smbTabs.removeValue(forKey: id)
         target.sftpTabs[id] = source.sftpTabs.removeValue(forKey: id)
+        target.googleDriveTabs[id] = source.googleDriveTabs.removeValue(forKey: id)
+        target.googleDriveTabs[id]?.rebind(to: target)
+        target.webDAVTabs[id] = source.webDAVTabs.removeValue(forKey: id)
+        target.webDAVTabs[id]?.rebind(to: target)
+        target.dropboxTabs[id] = source.dropboxTabs.removeValue(forKey: id)
+        target.dropboxTabs[id]?.rebind(to: target)
+        target.oneDriveTabs[id] = source.oneDriveTabs.removeValue(forKey: id)
+        target.oneDriveTabs[id]?.rebind(to: target)
+        target.seafileTabs[id] = source.seafileTabs.removeValue(forKey: id)
+        target.seafileTabs[id]?.rebind(to: target)
+        target.s3BucketTabs[id] = source.s3BucketTabs.removeValue(forKey: id)
+        target.s3BucketTabs[id]?.rebind(to: target)
         target.archiveTabs[id] = source.archiveTabs.removeValue(forKey: id)
         target.archiveTabs[id]?.rebind(to: target)
         target.sftpClosedUploadNotices[id] = source.sftpClosedUploadNotices.removeValue(forKey: id)
@@ -898,7 +1048,8 @@ final class BrowserWorkspaceController: NSViewController {
     private func removeTransferredTab(_ id: UUID, at index: Int, from source: BrowserViewController) {
         source.tabs.remove(at: index)
         if source.activeID == id {
-            source.activeID = source.tabs[min(index, source.tabs.count - 1)].id
+            let adjacent = source.tabs[min(index, source.tabs.count - 1)].id
+            source.activeID = source.tabAfterRemovingActiveTab(preferred: adjacent, at: index)
             source.loadLocation(animatingTab: true)
         } else {
             source.tabStrip.update(tabs: source.tabs, activeID: source.activeID)
@@ -908,6 +1059,9 @@ final class BrowserWorkspaceController: NSViewController {
     private func removePane(_ browser: BrowserViewController) {
         // Layout was validated and the caller has another nonempty pane.
         do { try layout.remove(browser.paneID) } catch { return }
+        if let remaining = layout.paneIDs.compactMap({ browsers[$0] }).first {
+            remaining.syncedCloudLocations.merge(browser.syncedCloudLocations, uniquingKeysWith: { current, _ in current })
+        }
         let retiredHistoryReader = browser.operationHistory.recoveryInspectionOwner == browser.paneID
         invalidateVolumeRefresh(owner: browser)
         if activePaneID == browser.paneID { preview.endSession() }
@@ -917,7 +1071,6 @@ final class BrowserWorkspaceController: NSViewController {
         browser.removeFromParent()
         browsers.removeValue(forKey: browser.paneID)
         paneHosts.removeValue(forKey: browser.paneID)
-        sidebarControllers.removeValue(forKey: browser.paneID)
         startedBrowsers.remove(browser.paneID)
         if primaryBrowser === browser, let replacement = layout.paneIDs.compactMap({ browsers[$0] }).first { primaryBrowser = replacement }
         requestInitialVolumeObservationIfNeeded()
@@ -952,7 +1105,7 @@ final class BrowserWorkspaceController: NSViewController {
             retireOperationHost(for: browser)
             browser.suspendBrowser(); browser.view.removeFromSuperview(); browser.removeFromParent()
         }
-        browsers = [:]; paneHosts = [:]; sidebarControllers = [:]; startedBrowsers = []
+        browsers = [:]; paneHosts = [:]; startedBrowsers = []
         for pane in snapshot.panes {
             let browser = BrowserViewController(settings: settings, paneID: pane.id)
             let tabs = try pane.tabs.restoredTabs()
@@ -978,11 +1131,18 @@ final class BrowserWorkspaceController: NSViewController {
         onActiveBrowserChanged?(activeBrowser)
     }
 
-    func rebuildPaneTree(animated: Bool = true) {
+    func rebuildPaneTree(animated: Bool = true, reparenting: [UUID] = []) {
         guard isViewLoaded, !reconcilingPaneTree else { return }
         reconcilingPaneTree = true
         defer { reconcilingPaneTree = false }
         dismissPaneDividerControls()
+        let focusWindow = view.window
+        let focus = reparenting.isEmpty ? nil : focusWindow?.firstResponder as? NSView
+        for id in reparenting {
+            guard let host = paneHosts[id], let split = host.superview as? NSSplitView else { continue }
+            split.removeArrangedSubview(host)
+            host.removeFromSuperview()
+        }
         var retainedSplits = Set<UUID>()
         func build(_ id: UUID, size: NSSize) -> NSView {
             guard let node = layout.node(id) else { return NSView() }
@@ -1054,9 +1214,23 @@ final class BrowserWorkspaceController: NSViewController {
             paneHosts[id]?.isActive = id == activePaneID
             paneHosts[id]?.setAccessibilityLabel("Pane \(index + 1)" + (id == activePaneID ? ", active" : ""))
         }
-        view.layoutSubtreeIfNeeded()
+        // This tree is already positioned by the native splits above. When
+        // it fits the current allocation AppKit can lay out its controls on
+        // the normal display pass, without blocking the start of the motion.
+        if !animated || view.window == nil || tree.frame != paneTreeHost.bounds {
+            view.layoutSubtreeIfNeeded()
+        }
         enforceWindowMinimum(grow: animated)
         if animated, let transition = paneTransition {
+            if !transition.retainedGrids.isEmpty {
+                view.layoutSubtreeIfNeeded()
+                for (id, capture) in transition.retainedGrids {
+                    guard let browser = browsers[id] else { continue }
+                    browser.volumeBrowser.layoutSubtreeIfNeeded()
+                    browser.volumeBrowser.playGridReflow(capture)
+                }
+                transition.retainedGrids.removeAll()
+            }
             let sides = transition.rearrangement?.sides ?? []
             let targets = Dictionary(uniqueKeysWithValues: sides.compactMap { id in paneLayoutView(id).map { (id, $0) } })
             let foreground = sides.flatMap { layout.paneIDs(in: $0) }.flatMap { id in
@@ -1070,6 +1244,9 @@ final class BrowserWorkspaceController: NSViewController {
             }
         } else {
             paneTransition?.finish(); paneTransition = nil
+        }
+        if let focus, focus.window === focusWindow, focusWindow?.firstResponder !== focus {
+            focusWindow?.makeFirstResponder(focus)
         }
     }
 
@@ -1087,35 +1264,58 @@ final class BrowserWorkspaceController: NSViewController {
         return paneHosts[id]
     }
 
+    private func paneRearrangement(at split: UUID, kind: WorkspacePaneTransition.Rearrangement.Kind,
+                                   pair: WorkspaceDividerControls.PanePair? = nil) -> WorkspacePaneTransition.Rearrangement? {
+        guard case .split(let axis, _, let first, let second)? = layout.node(split)?.content,
+              let divider = paneSplits[split] else { return nil }
+        let sides = pair.map { [$0.first, $0.second] } ?? [first, second]
+        guard let left = paneLayoutView(sides[0]), let right = paneLayoutView(sides[1]) else { return nil }
+        let exact = sides != [first, second]
+        let bounds = exact ? left.convert(left.bounds, to: paneTreeHost).union(right.convert(right.bounds, to: paneTreeHost))
+            : divider.convert(divider.bounds, to: paneTreeHost)
+        let foreground = layout.paneIDs(in: sides[0]).contains(activePaneID) ? sides[0] : sides[1]
+        return .init(kind: kind, sides: sides, foregroundSide: foreground, axis: axis, bounds: bounds, clipsToSides: exact)
+    }
+
     private func preparePaneTransition(source: BrowserViewController? = nil, tabID: UUID? = nil,
                                        edge: PaneDropEdge? = nil, dropFrame: NSRect? = nil,
                                        split: (target: UUID, layout: PaneLayout)? = nil, only: Set<UUID>? = nil,
-                                       rearranging: (split: UUID, kind: WorkspacePaneTransition.Rearrangement.Kind)? = nil) {
-        settlePaneMotion(only: rearranging.map { Set(layout.paneIDs(in: $0.split)) } ?? only)
+                                       retiringPane: UUID? = nil,
+                                       rearranging: WorkspacePaneTransition.Rearrangement? = nil) {
+        settlePaneMotion(only: rearranging.map { Set($0.sides.flatMap { layout.paneIDs(in: $0) }) } ?? only)
         guard primaryBrowser.settings.motion.allows(.panes) else { return }
         let transition = WorkspacePaneTransition()
         transition.mode = primaryBrowser.settings.motion.mode
+        func foreground(_ id: UUID) -> [NSView] {
+            guard let browser = browsers[id] else { return [] }
+            // Retained This Mac panes already move their native cards during
+            // grid reflow. An image of the old cards would cover that layout.
+            if id != retiringPane, !browser.volumeBrowser.isHidden { return [browser.volumeBrowser.driveHeading] }
+            return browser.paneTransitionForeground
+        }
         if let rearranging {
-            guard let node = layout.node(rearranging.split), case .split(let axis, _, let first, let second) = node.content,
-                  let divider = paneSplits[rearranging.split], let left = paneLayoutView(first), let right = paneLayoutView(second) else { return }
-            let foreground = layout.paneIDs(in: first).contains(activePaneID) ? first : second
-            transition.rearrangement = .init(kind: rearranging.kind, sides: [first, second],
-                foregroundSide: foreground, axis: axis, bounds: divider.convert(divider.bounds, to: paneTreeHost))
-            transition.capture([first: left, second: right], in: paneTreeHost) { side in
+            transition.rearrangement = rearranging
+            let hosts = Dictionary(uniqueKeysWithValues: rearranging.sides.compactMap { id in paneLayoutView(id).map { (id, $0) } })
+            transition.capture(hosts, in: paneTreeHost) { side in
                 layout.paneIDs(in: side).flatMap { id in
                     (browsers[id]?.paneRearrangementSnapshot ?? []) + (paneHosts[id].map { [$0.focusForeground] } ?? [])
                 }
             }
         } else if let only {
-            transition.capture(paneHosts.filter { only.contains($0.key) }, in: paneTreeHost) { browsers[$0]?.paneTransitionForeground ?? [] }
+            transition.capture(paneHosts.filter { only.contains($0.key) }, in: paneTreeHost, foreground: foreground)
         } else if let split, let edge, let host = paneHosts[split.target], splitFitsExistingFrame(host, edge: edge, proposed: split.layout) {
             // There is enough room within this leaf. Its parent allocations
             // and the surrounding workspace stay put, so only capture it.
-            transition.capture([split.target: host], in: paneTreeHost) { browsers[$0]?.paneTransitionForeground ?? [] }
+            transition.capture([split.target: host], in: paneTreeHost, foreground: foreground)
         } else {
-            transition.capture(paneHosts, in: paneTreeHost) { browsers[$0]?.paneTransitionForeground ?? [] }
+            transition.capture(paneHosts, in: paneTreeHost, foreground: foreground)
         }
-        guard !transition.frames.isEmpty else { return }
+        if rearranging == nil {
+            for (id, browser) in browsers where id != retiringPane && (only?.contains(id) ?? true) {
+                if let capture = browser.volumeBrowser.captureGridReflow() { transition.retainedGrids[id] = capture }
+            }
+        }
+        guard !transition.frames.isEmpty || !transition.retainedGrids.isEmpty else { return }
         if let source, let tabID, let edge,
            let tab = source.tabStrip.paneTransitionFrame(for: tabID, in: paneTreeHost) {
             transition.origin = .init(tab: tab, dropFrame: dropFrame, edge: edge)
@@ -1129,6 +1329,9 @@ final class BrowserWorkspaceController: NSViewController {
     }
 
     func applyMotionPreferences(_ value: BrowserMotionPreferences) {
+        if !value.allows(.panes), statusFooterMotion.isAnimating {
+            settleStatusFooter()
+        }
         if dividerControls.motion != value {
             dividerControls.motion = value
             dismissPaneDividerControls()
@@ -1150,13 +1353,12 @@ final class BrowserWorkspaceController: NSViewController {
 
     private func installSharedViews() {
         guard isViewLoaded else { return }
-        applyInitialVolumeObservationHint(to: activeBrowser)
         if let oldRow = operationButton.superview as? NSStackView { oldRow.removeArrangedSubview(operationButton) }
         operationButton.removeFromSuperview()
         if let oldRow = sidebarRestoreButton.superview as? NSStackView { oldRow.removeArrangedSubview(sidebarRestoreButton) }
         sidebarRestoreButton.removeFromSuperview()
         for host in [activeFooterHost, pathHost] { host.subviews.forEach { $0.removeFromSuperview() } }
-        sidebarSplit?.installSidebarContent(sidebarControllers[activePaneID]?.view)
+        sidebarSplit?.installSidebarContent(activeBrowser.sidebarSurface)
         if let footer = activeBrowser.statusSurface { pin(footer, inside: activeFooterHost) }
         activeBrowser.statusRow?.insertArrangedSubview(sidebarRestoreButton, at: 0)
         updateSidebarRestorePresentation()
@@ -1166,6 +1368,49 @@ final class BrowserWorkspaceController: NSViewController {
         }
         pathHost.isHidden = true
         activeBrowser.footerOperationButton.isHidden = true
+        layoutSharedStatusFooter()
+    }
+
+    func settleStatusFooter() {
+        statusFooterMotion.cancel()
+        statusFooterTarget = nil
+        layoutSharedStatusFooter()
+    }
+
+    func layoutSharedStatusFooter(animateContext: Bool = false) {
+        let showsOperation = !operationButton.isHidden
+        let browser = activeBrowser
+        let target = StatusFooterGeometry(paneID: activePaneID, contextHeight: browser.desiredStatusContextHeight,
+                                         footerHeight: browser.statusFooterHeight(showsOperation: showsOperation))
+        let motion = browser.settings.motion
+        let allowsMotion = motion.allows(.panes) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if allowsMotion, statusFooterMotion.isAnimating, statusFooterTarget == target { return }
+        let continuing = statusFooterMotion.isAnimating && statusFooterTarget?.paneID == target.paneID
+        statusFooterMotion.cancel()
+        statusFooterTarget = nil
+        let startContext = browser.displayedStatusContextHeight
+        guard (animateContext || continuing), allowsMotion, let height = footerHeight, startContext != target.contextHeight,
+              let window = viewIfLoaded?.window, window.isKeyWindow, window.isOnActiveSpace,
+              let screen = window.screen, screen.frame.intersects(window.frame), !window.inLiveResize else {
+            browser.updateStatusFooter(showsOperation: showsOperation)
+            footerHeight?.constant = target.footerHeight
+            return
+        }
+        let startHeight = height.constant
+        statusFooterTarget = target
+        statusFooterMotion.animate(in: window, duration: 0.14 * motion.mode.durationScale, startsOnFirstFrame: true) {
+            [weak self, weak browser] progress in
+            guard let self, let browser, statusFooterTarget == target, activePaneID == target.paneID else { return }
+            let context = startContext + (target.contextHeight - startContext) * progress
+            browser.updateStatusFooter(showsOperation: showsOperation, contextHeight: context)
+            height.constant = startHeight + (target.footerHeight - startHeight) * progress
+            view.layoutSubtreeIfNeeded()
+        } completion: { [weak self, weak browser] in
+            guard let self, let browser, statusFooterTarget == target, activePaneID == target.paneID else { return }
+            statusFooterTarget = nil
+            browser.updateStatusFooter(showsOperation: showsOperation)
+            height.constant = target.footerHeight
+        }
     }
 
     private func fitsSplit(beside paneID: UUID, edge: PaneDropEdge) -> Bool {
@@ -1179,7 +1424,8 @@ final class BrowserWorkspaceController: NSViewController {
         if let window = view.window, let screen = window.screen {
             let chromeHeight = window.frame.height - window.contentLayoutRect.height
             guard Self.fits(minimum: NSSize(width: minimum.width + sidebarReservation + (preview.isEnabled ? 301 : 0),
-                                           height: minimum.height + InterfaceMetrics.points(40 + (primaryBrowser.settings.showsPathBar ? 26 : 0)) + chromeHeight),
+                                           height: minimum.height + InterfaceMetrics.points(BrowserViewController.maximumStatusHeight
+                                               + (primaryBrowser.settings.showsPathBar ? 26 : 0)) + chromeHeight),
                             in: screen.visibleFrame.size) else { return false }
         }
         return Self.fits(minimum: minimum, in: paneTreeHost.bounds.size)
@@ -1197,7 +1443,8 @@ final class BrowserWorkspaceController: NSViewController {
         // Reserve the expanded operation row even while it is hidden so a job
         // starting at minimum size cannot shrink the smallest pane below its limit.
         return NSSize(width: max(820, minimum.width + sidebar + (previewEnabled ? 301 : 0)),
-                      height: max(500, minimum.height + InterfaceMetrics.points(40 + (primaryBrowser.settings.showsPathBar ? 26 : 0))))
+                      height: max(500, minimum.height + InterfaceMetrics.points(BrowserViewController.maximumStatusHeight
+                          + (primaryBrowser.settings.showsPathBar ? 26 : 0))))
     }
     private func splitFitsExistingFrame(_ host: PaneHostView, edge: PaneDropEdge, proposed: PaneLayout) -> Bool {
         guard sidebarSplit?.isAnimating != true, let window = view.window, let content = window.contentView,
@@ -1260,6 +1507,7 @@ private final class WorkspaceSplitView: NSSplitView, NSSplitViewDelegate {
     var fraction: Double
     var onFractionChanged: ((Double) -> Void)?
     private var positioning = false
+    private var trackingDivider = false
     // AppKit converts drag-image coordinates concurrently. This invariant
     // reads no view state; mutable layout and delegate work stay on MainActor.
     nonisolated override var isFlipped: Bool { true }
@@ -1278,20 +1526,31 @@ private final class WorkspaceSplitView: NSSplitView, NSSplitViewDelegate {
             ? NSRect(x: first.frame.maxX, y: bounds.minY, width: dividerThickness, height: bounds.height)
             : NSRect(x: bounds.minX, y: first.frame.maxY, width: bounds.width, height: dividerThickness)
     }
+    private var availableLength: CGFloat { max(0, (isVertical ? bounds.width : bounds.height) - dividerThickness) }
+    private var firstMinimumLength: CGFloat { isVertical ? firstMinimum.width : firstMinimum.height }
+    private var secondMinimumLength: CGFloat { isVertical ? secondMinimum.width : secondMinimum.height }
     var displayedFraction: Double? {
         guard let first = arrangedSubviews.first, arrangedSubviews.count == 2 else { return nil }
-        let available = (isVertical ? bounds.width : bounds.height) - dividerThickness
+        let available = availableLength
         guard available > 0 else { return nil }
         return min(0.9, max(0.1, Double(isVertical ? first.frame.width : first.frame.height) / available))
+    }
+    func fraction(adjustedBy step: Double) -> Double? {
+        let available = availableLength
+        guard available > 0, let current = displayedFraction else { return nil }
+        let lower = max(0.1, firstMinimumLength / available)
+        let upper = min(0.9, 1 - secondMinimumLength / available)
+        guard lower < upper else { return nil }
+        let next = min(upper, max(lower, current + step))
+        return abs(next - current) * available >= 1 ? next : nil
     }
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         let children = arrangedSubviews
         guard children.count == 2 else { return }
         positioning = true
         defer { positioning = false }
-        let available = max(0, (isVertical ? bounds.width : bounds.height) - dividerThickness)
-        let minimum = isVertical ? firstMinimum.width : firstMinimum.height
-        let other = isVertical ? secondMinimum.width : secondMinimum.height
+        let available = availableLength
+        let minimum = firstMinimumLength, other = secondMinimumLength
         let first = available >= minimum + other ? min(available - other, max(minimum, available * fraction)) : available * fraction
         if isVertical {
             children[0].frame = NSRect(x: 0, y: 0, width: first, height: bounds.height)
@@ -1302,14 +1561,29 @@ private final class WorkspaceSplitView: NSSplitView, NSSplitViewDelegate {
         }
     }
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(proposedMinimumPosition, isVertical ? firstMinimum.width : firstMinimum.height)
+        max(proposedMinimumPosition, firstMinimumLength)
     }
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        min(proposedMaximumPosition, (isVertical ? bounds.width - secondMinimum.width : bounds.height - secondMinimum.height) - dividerThickness)
+        min(proposedMaximumPosition, availableLength - secondMinimumLength)
     }
-    func splitViewDidResizeSubviews(_ notification: Notification) {
-        guard !positioning, let displayedFraction else { return }
-        fraction = displayedFraction
+    override func mouseDown(with event: NSEvent) {
+        let previous = displayedFraction
+        trackingDivider = true
+        super.mouseDown(with: event)
+        trackingDivider = false
+        recordDividerPosition(after: previous)
+    }
+    override func setPosition(_ position: CGFloat, ofDividerAt dividerIndex: Int) {
+        let previous = displayedFraction
+        super.setPosition(position, ofDividerAt: dividerIndex)
+        if !trackingDivider { recordDividerPosition(after: previous) }
+    }
+    private func recordDividerPosition(after previous: Double?) {
+        // Window layout and pane reparenting can temporarily clamp the split.
+        // Persist changes from the divider rather than those layout passes.
+        guard !positioning, let previous, let observed = displayedFraction,
+              abs(observed - previous) > 4 * max(observed.ulp, previous.ulp) else { return }
+        fraction = observed
         onFractionChanged?(fraction)
     }
 }

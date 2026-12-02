@@ -117,8 +117,9 @@ internal struct SelectionGroupHistoryIdentity: Sendable {
 }
 
 extension RecoverableFileOperations {
-    public func prepareSelectionGroup(selection: FileOperationSelection, name: String) async throws -> SelectionGroupPlan {
-        let core = try await prepareSelectionGroup(sources: selection.urls, name: name)
+    public func prepareSelectionGroup(selection: FileOperationSelection, name: String,
+                                      chosenCloudRoots: [URL] = []) async throws -> SelectionGroupPlan {
+        let core = try await prepareSelectionGroup(sources: selection.urls, name: name, chosenCloudRoots: chosenCloudRoots)
         guard core.members.count == selection.identities.count,
               zip(core.members, selection.identities).allSatisfy({ $0.0.identity == $0.1 }) else { throw FileOperationFailure.sourceChanged }
         return SelectionGroupPlan(memberCount: core.members.count,
@@ -130,9 +131,14 @@ extension RecoverableFileOperations {
         let reporter = OperationProgressReporter(jobID: plan.core.jobID, callback: progress)
         reporter.begin(.planning, items: plan.memberCount)
         let status: FileOperationStatus
-        do { status = try await performSelectionGroup(plan.core, progress: reporter).failure ?? .succeeded }
+        var locations = [plan.core.parent, plan.destination]
+        do {
+            let outcome = try await performSelectionGroup(plan.core, progress: reporter)
+            status = outcome.failure ?? .succeeded
+            locations.append(outcome.lastAcknowledged.manifest.area)
+        }
         catch { status = operationStatus(error) }
-        let result = await selectionPublicResult(id: plan.core.jobID, status: status, history: plan.core.history, locations: [plan.core.parent, plan.destination, plan.core.parent.appendingPathComponent(".mac-explorer-selection-" + plan.core.jobID.uuidString)])
+        let result = await selectionPublicResult(id: plan.core.jobID, status: status, history: plan.core.history, locations: locations)
         reporter.finish(success: result.state == .grouped && status == .succeeded); return result
     }
     public func inspectSelectionGroup(recordID: UUID,
@@ -206,7 +212,7 @@ extension RecoverableFileOperations {
                     }
                     let state = try record.project()
                     guard state.state == .cleanupPending, let target = state.cleanupTarget else { throw FileOperationFailure.recoveryUncertain }
-                    let parent = try self.selectionParent(record)
+                    let parent = try self.selectionAreaParent(record)
                     try requireAbsent(record.manifest.areaName, in: parent.fd)
                     _ = try self.selectionEmptyCustody(record, at: target, cancellation: cancellation)
                     let destination = try DirectoryAnchor(target.deletingLastPathComponent(), resolve: false)

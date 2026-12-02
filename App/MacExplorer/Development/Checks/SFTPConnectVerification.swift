@@ -357,7 +357,7 @@ import ExplorerCore
                 observedDocument = document
                 try require(document.window.surface.textView.string == "before\n")
                 insertEditorText(document, "first edit\n")
-                try await editorWait { document.pendingEdit == nil && document.state.isDirty && document.window.saveButton.isEnabled }
+                try await editorWait { document.state.pendingEdit == nil && document.state.isDirty && document.window.saveButton.isEnabled }
                 try await pressEditorSave(document)
                 try await editorWait { document.work == nil && document.message == "Saved · SFTP" }
                 try require(document.window.surface.textView.string == "before\nfirst edit\n" && !document.state.isDirty)
@@ -374,7 +374,7 @@ import ExplorerCore
                 try await waitForExternalEditorChange(location)
                 stage = "second-edit-ready"
                 insertEditorText(document, "second edit\n")
-                try await editorWait { document.pendingEdit == nil && document.state.isDirty && document.window.saveButton.isEnabled }
+                try await editorWait { document.state.pendingEdit == nil && document.state.isDirty && document.window.saveButton.isEnabled }
                 stage = "changed-source-save-outcome"
                 try await pressEditorSave(document)
                 try await editorWait { document.work == nil && document.verificationSaveTerminal }
@@ -435,7 +435,7 @@ import ExplorerCore
             // Capture before cleanup changes a connection's state. Keep this
             // bounded and input-free: no text, paths or authentication values.
             let documentState: [String: Any] = observedDocument.map { document in
-                ["pendingEdit": document.pendingEdit != nil,
+                ["pendingEdit": document.state.pendingEdit != nil,
                  "saveWorkRunning": document.work != nil,
                  "captureActive": document.state.activeCapture != nil,
                  "keyWindow": document.window.window?.isKeyWindow == true,

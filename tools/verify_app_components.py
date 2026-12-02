@@ -61,7 +61,13 @@ def main() -> int:
         (case/'reservation.json').write_text(json.dumps(dict(bytes=8*MIB, entries=128)))
         (case/'evidence').mkdir(mode=0o700)
     binary = ROOT/'.build/xcode/Build/Products/Debug/Mac Explorer.app/Contents/MacOS/Mac Explorer'
-    inputs = [binary, Path(__file__).resolve(), ROOT/'App/MacExplorer/Features/StorageAnalysis/FileProperties.swift', ROOT/'App/MacExplorer/Development/Checks/AppComponentAccountingVerification.swift']
+    inputs = [
+        binary, Path(__file__).resolve(),
+        ROOT/'App/MacExplorer/Features/StorageAnalysis/AppStorageInventory.swift',
+        ROOT/'App/MacExplorer/Features/StorageAnalysis/FileProperties.swift',
+        ROOT/'App/MacExplorer/Development/Checks/AppComponentAccountingVerification.swift',
+        ROOT/'Packages/ExplorerKit/Sources/FileOperations/PrivateTransferStorage.swift',
+    ]
     hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     (case/'evidence/provenance.json').write_text(json.dumps(hashes, sort_keys=True))
     env = environment(tooling=False)

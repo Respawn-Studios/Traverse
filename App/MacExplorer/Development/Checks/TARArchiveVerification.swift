@@ -12,7 +12,6 @@ import LocalStorage
         let deadline=ProcessInfo.processInfo.systemUptime+20
         while !value(){try require(ProcessInfo.processInfo.systemUptime<deadline, line);try await Task.sleep(for:.milliseconds(10))}
     }
-    private static func descendants(_ view:NSView)->[NSView]{[view]+view.subviews.flatMap(descendants)}
     static func run()async {
         var root:URL?,owner:BrowserWindowController?,clips=[[String:Any]](),checks=[String]()
         do{
@@ -24,6 +23,9 @@ import LocalStorage
                 && Bundle.main.bundleIdentifier=="local.macexplorer.development" && Bundle.main.bundleURL==repo.appendingPathComponent(".build/xcode/Build/Products/Debug/Mac Explorer.app"))
             root=location
             let compressed = ProcessInfo.processInfo.arguments.contains("--compressed-tar")
+            let xz = compressed && ProcessInfo.processInfo.arguments.contains("--xz-tar")
+            let primaryName = xz ? "Review.tar.xz" : compressed ? "Review.tar.gz" : "Review.tar"
+            let posterName = xz ? "Poster.psd" : "Poster.png"
             let inline = InlineArchiveFeature.available
             let offscreen = ProcessInfo.processInfo.arguments.contains("--offscreen")
             func show(_ window: NSWindow) {
@@ -33,6 +35,23 @@ import LocalStorage
             }
             func capture(_ window: NSWindow, _ name: String) async throws {
                 if !offscreen { try await GlassVerification.captureOwnedWindow(window, to: location.appendingPathComponent("evidence/" + name + ".png")) }
+            }
+            func checkHexFallback(_ preview: ArchiveTextPreviewOwner, startsWith bytes: String,
+                                  label: String, open: () -> Void) async throws {
+                open()
+                try await wait { !preview.isReading && preview.statusForVerification?.contains("could not be shown as UTF-8") == true }
+                guard let panel = preview.windowForVerification, let content = panel.contentView,
+                      let hex = UIVerification.viewTree(from: content).compactMap({ $0 as? NSButton })
+                        .first(where: { $0.accessibilityIdentifier() == "archive-preview-as-hex" }) else { throw Failure.check(#line) }
+                try require(!hex.isHidden && preview.textForVerification?.isEmpty == true)
+                try await capture(panel, label)
+                hex.performClick(nil)
+                try await wait { !preview.isReading && preview.statusForVerification?.contains("hexadecimal offsets") == true }
+                try require(preview.windowForVerification === panel && hex.isHidden
+                    && preview.textForVerification?.contains(bytes) == true)
+                panel.performClose(nil)
+                try await wait { !preview.retainsPresentation }
+                await preview.drain()
             }
             func checkImage(_ preview: ArchiveTextPreviewOwner, valid: Bool, label: String, open: () throws -> Void) async throws {
                 try require(!preview.retainsPresentation)
@@ -46,7 +65,7 @@ import LocalStorage
                 if valid {
                     preview.layoutForVerification()
                     guard let canvas = preview.imageCanvasForVerification,
-                          let zoom = descendants(canvas).compactMap({ $0 as? NSButton })
+                          let zoom = UIVerification.viewTree(from: canvas).compactMap({ $0 as? NSButton })
                             .first(where: { $0.accessibilityIdentifier() == "raster-preview-zoom-in" })
                     else { throw Failure.check(#line) }
                     try require(canvas.fitsWindow && canvas.magnification > 0)
@@ -73,6 +92,21 @@ import LocalStorage
                     try await capture(panel, label)
                 }
                 else { try require(preview.imageSizeForVerification == nil) }
+                panel.performClose(nil)
+                try await wait { !preview.retainsPresentation }
+                await preview.drain()
+            }
+            func checkPDF(_ preview: ArchiveTextPreviewOwner, table: FileTableView, label: String) async throws {
+                guard let menu = table.contextMenuProvider?(),
+                      let command = menu.items.firstIndex(where: { $0.title == "Preview PDF" }) else { throw Failure.check(#line) }
+                menu.performActionForItem(at: command)
+                try await wait { !preview.isReading && preview.windowForVerification != nil }
+                guard let panel = preview.windowForVerification, let size = preview.imageSizeForVerification else {
+                    throw Failure.check(#line)
+                }
+                try require(panel.title.hasSuffix(" — PDF Preview") && preview.statusForVerification == "Page 1 of 2"
+                    && size.width == 2 * size.height && size.width <= 2048 && preview.textForVerification?.isEmpty == true)
+                try await capture(panel, label)
                 panel.performClose(nil)
                 try await wait { !preview.retainsPresentation }
                 await preview.drain()
@@ -163,7 +197,7 @@ import LocalStorage
             browser.folderAccess=FolderAccessController(stateDirectory:nil)
             browser.recoverableFileOperations=browser.operationCoordinator.engine(at:location.appendingPathComponent("state/history"))
             browser.privateNames=ApplicationPrivateNames(directory:location.appendingPathComponent("state/names"),settings:settings)
-            let source=location.appendingPathComponent(compressed ? "source/Review.tar.gz" : "source/Review.tar")
+            let source = location.appendingPathComponent("source/" + primaryName)
             let originalDigest = try await Task.detached { SHA256.hash(data: try Data(contentsOf: source)) }.value
             browser.tabs=[.init(location:.directory(source.deletingLastPathComponent()))];browser.activeID=browser.tabs[0].id;browser.loadLocation()
             guard let main=controller.window else{throw Failure.check(#line)}
@@ -194,7 +228,14 @@ import LocalStorage
                 table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
                 try await inspect(table, archive: "Review.zip", path: "Note.txt", bytes: 4,
                     compression: "Deflate", recordedTime: 1_709_213_696, hasTimeZone: false, screenshot: "zip-member-properties")
-                guard let poster = model.visibleItems.firstIndex(where: { $0.name == "Poster.png" }) else { throw Failure.check(#line) }
+                guard let poster = model.visibleItems.firstIndex(where: { $0.name == "Poster.png" }),
+                      let broken = model.visibleItems.firstIndex(where: { $0.name == "Broken.png" }) else { throw Failure.check(#line) }
+                table.selectRowIndexes(IndexSet(integer: broken), byExtendingSelection: false)
+                main.makeKeyAndOrderFront(nil); main.makeFirstResponder(table)
+                try await checkHexFallback(model.textPreviewForVerification, startsWith: "00 FD 80 7F", label: "zip-preview-hex-fallback") {
+                    model.previewSelection(model.selection, mode: .text)
+                }
+                checks.append("An unsupported UTF-8 ZIP member offers explicit Hex preview in the same window with exact generated bytes.")
                 table.selectRowIndexes(IndexSet(integer: poster), byExtendingSelection: false)
                 main.makeKeyAndOrderFront(nil); main.makeFirstResponder(table)
                 try await checkImage(model.textPreviewForVerification, valid: true, label: "zip-member-image") {
@@ -202,6 +243,10 @@ import LocalStorage
                           let image = menu.items.firstIndex(where: { $0.title == "Preview Image" }) else { throw Failure.check(#line) }
                     menu.performActionForItem(at: image)
                 }
+                guard let guide = model.visibleItems.firstIndex(where: { $0.name == "Guide.pdf" }) else { throw Failure.check(#line) }
+                table.selectRowIndexes([guide], byExtendingSelection: false)
+                main.makeKeyAndOrderFront(nil); main.makeFirstResponder(table)
+                try await checkPDF(model.textPreviewForVerification, table: table, label: "zip-member-pdf")
                 table.deselectAll(nil)
                 try require(!browser.commandEnabled(#selector(BrowserViewController.showProperties(_:))))
                 try await verifyTypedAddress(browser: browser, capture: { try await capture(main, $0) })
@@ -238,6 +283,39 @@ import LocalStorage
                 try await wait { !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[source] != nil }
                 show(main)
                 checks.append("Current ZIP row Properties uses recorded compression and size; exact text Copy and empty-selection refusal do not open any content")
+
+                let links = source.deletingLastPathComponent().appendingPathComponent("Links.tar")
+                let linkBytesBefore = try await Task.detached { try Data(contentsOf: links) }.value
+                try require(browser.rowsByURL[links] != nil)
+                browser.setFileSelection([links]); browser.fileSelectionDidChange(); browser.openSelection(nil)
+                try await wait { browser.currentArchive?.source == links
+                    && browser.currentArchive?.hasRenderedCurrentRowsForVerification == true }
+                guard let linkedArchive = browser.currentArchive, let linksTable = linkedArchive.table,
+                      let linkModel = linkedArchive.tarModelForVerification else { throw Failure.check(#line) }
+                let examples: [(name: String, kind: ArchiveMemberObservation.Kind, target: String)] = [
+                    ("Cover link", .symbolicLink, "Artwork/" + String(repeating: "r", count: 110) + ".jpg"),
+                    ("Cover copy", .hardLink, "Cover.jpg")
+                ]
+                for example in examples {
+                    guard let row = linkModel.items.firstIndex(where: { $0.name == example.name }) else { throw Failure.check(#line) }
+                    linksTable.selectRowIndexes([row], byExtendingSelection: false)
+                    try require(linkedArchive.canOpen && !linkedArchive.canPreview && !linkModel.canExtractSelected()
+                        && !linkedArchive.canCaptureClipboardMembers(.copy) && !linkModel.allowsTextEditing)
+                    browser.openSelection(nil)
+                    try await wait { browser.listedItemPropertiesController?.window != nil }
+                    guard let properties = browser.listedItemPropertiesController, let details = properties.window,
+                          case .archive(let item) = properties.selection else { throw Failure.check(#line) }
+                    try require(item.kind == example.kind && item.linkTarget == example.target && item.logicalBytes == nil)
+                    if example.kind == .symbolicLink { try await capture(details, "tar-archive-link-properties") }
+                    properties.done()
+                    try await wait { properties.window == nil }
+                    show(main)
+                }
+                let linkBytesAfter = try await Task.detached { try Data(contentsOf: links) }.value
+                try require(linkBytesAfter == linkBytesBefore && linkModel.summary?.blockedMembers == 2)
+                browser.navigate(to: .directory(source.deletingLastPathComponent()))
+                try await wait { !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[source] != nil }
+                checks.append("Opening a symbolic or hard link in TAR shows its stored target in Properties. Preview, Extract, Copy and Edit stay unavailable for the selected links.")
             }
             browser.setFileSelection([source]);browser.fileSelectionDidChange();try require(browser.selectedTARURL==source)
             if compressed {
@@ -262,7 +340,7 @@ import LocalStorage
                 window.title="TAR Archive · generated review"
                 try await capture(window, "compressed-prepare")
                 guard let content = window.contentView,
-                      let item = descendants(content).compactMap({ $0 as? NSPopUpButton }).flatMap({ $0.itemArray })
+                      let item = UIVerification.viewTree(from: content).compactMap({ $0 as? NSPopUpButton }).flatMap({ $0.itemArray })
                         .first(where: { $0.title == "Prepare Compressed Archive" }), let action = item.action else { throw Failure.check(#line) }
                 try require((item.target as? NSMenuItemValidation)?.validateMenuItem(item) == true)
                 try await record(window, "tar-prepare") {
@@ -276,17 +354,55 @@ import LocalStorage
             }
             window.setContentSize(.init(width:large ? 1180:980,height:large ? 740:650));window.title="TAR Archive · generated review";show(window)
             try await wait{model.current && !model.busy}
-            try require(model.items.map(\.name)==["Folder","Note.txt"] && model.summary?.files==4 && model.summary?.folders==2)
-            guard let content=window.contentView,let rows=descendants(content).compactMap({$0 as? TARMetadataRows}).first else{throw Failure.check(#line)}
+            try require(model.items.map(\.name)==["Folder","Note.txt"] && model.summary?.files==5 && model.summary?.folders==2)
+            guard let content=window.contentView,let rows=UIVerification.viewTree(from: content).compactMap({$0 as? TARMetadataRows}).first else{throw Failure.check(#line)}
             // The model publishes before its coalesced AppKit table render.
             try await wait { rows.table.numberOfRows == 2 && rows.rowIDsForVerification == model.items.map(\.id) }
+            if let archive = browser.currentArchive, archive.tarModelForVerification === model {
+                if compressed {
+                    let hold = UIVerification.Pause()
+                    model.beforeOpenAccessForVerification = { await hold.wait() }
+                    defer { hold.release(); model.beforeOpenAccessForVerification = nil }
+                    archive.refresh()
+                    try require(archive.busy && !archive.showsProgressForVerification)
+                    try await wait { hold.entered && archive.showsProgressForVerification }
+                    try require(!browser.loadingIndicator.showsActivityForVerification)
+                    hold.release()
+                    try await wait { archive.hasRenderedCurrentRowsForVerification && !archive.showsProgressForVerification }
+                    checks.append("Archive activity keeps the same toolbar slot and appears only if a refresh is still running after the short delay.")
+                }
+                let check = UIVerification.viewTree(from: archive.view).compactMap { $0 as? NSPopUpButton }
+                    .compactMap { $0.menu?.item(withTitle: ArchiveActionNames.tarContentCheck) }.first
+                guard let check, let checkAction = check.action else { throw Failure.check(#line) }
+                let before = try await Task.detached {
+                    (SHA256.hash(data: try Data(contentsOf: source)), try FileManager.default
+                        .contentsOfDirectory(atPath: source.deletingLastPathComponent().path).sorted())
+                }.value
+                try require(archive.validateMenuItem(check) && NSApp.sendAction(checkAction, to: check.target, from: check))
+                try require(model.busy && !archive.validateMenuItem(check))
+                await model.drain()
+                try require(model.current && model.notice.hasPrefix(compressed ? "Compressed stream checked" : "TAR readable")
+                    && model.notice.contains("No per-file checksums"))
+                try await capture(window, "tar-content-check")
+                try require(NSApp.sendAction(checkAction, to: check.target, from: check) && model.busy)
+                archive.stop()
+                await model.drain()
+                try require(model.current && !model.busy && model.notice == "Stopped checking archive contents."
+                    && rows.table.numberOfRows == 2 && ApplicationFileActivity.gate.activeCount == 0)
+                let after = try await Task.detached {
+                    (SHA256.hash(data: try Data(contentsOf: source)), try FileManager.default
+                        .contentsOfDirectory(atPath: source.deletingLastPathComponent().path).sorted())
+                }.value
+                try require(before == after)
+                checks.append("The archive More menu checks the exact TAR, reports its available proof and stops while retaining the catalog. Source bytes and directory names are unchanged.")
+            }
             if compressed || inline { try await verifyEmbeddedShortcuts(browser: browser, table: rows.table) }
             if !offscreen {
                 try await verifyArchiveNameSelection(rows.table, browser: browser, names: model.items.map(\.name),
                     extraName: "Folder", embedded: compressed || inline)
                 try BrowserShortcutVerification.verifyArchiveContextMenu(rows.table, browser: browser, settings: model.settings, label: "TAR member table")
                 try await compareTAR(model, rows: rows, embedded: compressed || inline,
-                    screenshot: compressed ? "tar-gzip-text-diff" : "tar-archive-text-diff")
+                    screenshot: xz ? "tar-xz-text-diff" : compressed ? "tar-gzip-text-diff" : "tar-archive-text-diff")
                 checks.append("TAR keyboard and native ShowMenu actions preserve multiple selection and respect preset/custom/cleared bindings")
                 checks.append("Select by Name uses the shared native sheet for the displayed archive page, with normal typing, Return, Replace and Add.")
                 checks.append("Two archive search results open the exact member versions in the native text comparison. Browsing, normal extraction and Undo still use their ordinary owners.")
@@ -298,18 +414,18 @@ import LocalStorage
                     try await wait {
                         separate.model.current && !separate.model.busy
                             && separateWindow.contentView.map {
-                                descendants($0).contains { ($0 as? TARMetadataRows)?.table.numberOfRows == 2 }
+                                UIVerification.viewTree(from: $0).contains { ($0 as? TARMetadataRows)?.table.numberOfRows == 2 }
                             } == true
                     }
                     guard let content = separateWindow.contentView,
-                          let separateRows = descendants(content).compactMap({ $0 as? TARMetadataRows }).first else { throw Failure.check(#line) }
+                          let separateRows = UIVerification.viewTree(from: content).compactMap({ $0 as? TARMetadataRows }).first else { throw Failure.check(#line) }
                     try await wait { separateWindow.isKeyWindow }
                     try await verifyArchiveNameSelection(separateRows.table, browser: browser, names: separate.model.items.map(\.name),
                         extraName: "Folder", embedded: false)
                     try BrowserShortcutVerification.verifyArchiveContextMenu(separateRows.table, browser: browser,
                         settings: separate.model.settings, label: "Separate TAR window")
                     try await compareTAR(separate.model, rows: separateRows, embedded: false, screenshot: "tar-window-text-diff")
-                    guard let query = descendants(content).compactMap({ $0 as? NSTextField })
+                    guard let query = UIVerification.viewTree(from: content).compactMap({ $0 as? NSTextField })
                         .first(where: { $0.identifier?.rawValue == "tar-name-query" }),
                           separateWindow.makeFirstResponder(query), let nativeEditor = query.currentEditor() as? NSTextView else {
                         throw Failure.check(#line)
@@ -350,15 +466,34 @@ import LocalStorage
                 }
                 try await wait{model.current && !model.busy}
                 try require(back ? model.breadcrumbs.count==1 : model.breadcrumbs.count==2
-                    && model.items.map(\.name)==["Empty","Broken.png","Member.txt","Poster.png"])
+                    && model.items.map(\.name)==["Empty","Broken.png","Guide.pdf","Member.txt",posterName])
                 if !back {
                     try await wait { rows.rowIDsForVerification == model.items.map(\.id) }
+                    if let archive = browser.currentArchive {
+                        guard let empty = model.items.firstIndex(where: { $0.name == "Empty" }) else { throw Failure.check(#line) }
+                        rows.table.selectRowIndexes([empty], byExtendingSelection: false)
+                        model.openSelection()
+                        try await wait {
+                            model.current && !model.busy && model.breadcrumbs.count == 3 && model.items.isEmpty
+                                && UIVerification.viewTree(from: archive.view).compactMap { $0 as? NSTextField }
+                                    .contains { $0.stringValue == "No items" }
+                        }
+                        model.back()
+                        try await wait { model.current && !model.busy && model.breadcrumbs.count == 2
+                            && rows.rowIDsForVerification == model.items.map(\.id) }
+                        checks.append("An empty nested archive folder shows No items in the native footer and returns through Back.")
+                    }
                     model.previewOffscreenForVerification = offscreen
                     let preview = model.textPreviewForVerification
                     guard let broken = model.items.firstIndex(where: { $0.name == "Broken.png" }),
-                          let poster = model.items.firstIndex(where: { $0.name == "Poster.png" }) else { throw Failure.check(#line) }
+                          let poster = model.items.firstIndex(where: { $0.name == posterName }) else { throw Failure.check(#line) }
                     rows.table.selectRowIndexes(IndexSet(integer: broken), byExtendingSelection: false)
-                    try await checkImage(preview, valid: false, label: "tar-invalid-image", open: model.openSelection)
+                    try await checkImage(preview, valid: false, label: "tar-invalid-image") { model.openSelection() }
+                    show(window); window.makeFirstResponder(rows.table)
+                    try await checkHexFallback(preview, startsWith: "00 FD 80 7F", label: "tar-preview-hex-fallback") {
+                        model.previewSelection(model.selection, mode: .text)
+                    }
+                    checks.append("An unsupported UTF-8 TAR member offers explicit Hex preview in the same window with exact generated bytes.")
                     rows.table.selectRowIndexes(IndexSet(integer: poster), byExtendingSelection: false)
                     show(window); window.makeFirstResponder(rows.table)
                     try await checkImage(preview, valid: true, label: "tar-member-image") {
@@ -367,6 +502,10 @@ import LocalStorage
                             isARepeat: false, keyCode: 49) else { throw Failure.check(#line) }
                         rows.table.keyDown(with: space)
                     }
+                    guard let guide = model.items.firstIndex(where: { $0.name == "Guide.pdf" }) else { throw Failure.check(#line) }
+                    rows.table.selectRowIndexes([guide], byExtendingSelection: false)
+                    show(window); window.makeFirstResponder(rows.table)
+                    try await checkPDF(preview, table: rows.table, label: "tar-member-pdf")
                     show(window)
                 }
             }
@@ -375,7 +514,8 @@ import LocalStorage
                 try await verifyTypedAddress(browser: browser, capture: { try await capture(window, $0) })
                 checks.append("Native ZIP/TAR address editing preserves full paths, checks missing folders before navigation and supports relative folders, Back/Forward, Escape and stale-field refusal")
             }
-            checks.append("Native archive image preview checks the selected complete image without extracting it; a mislabeled image shows an error and the next Space preview succeeds")
+            checks.append("Native archive image preview checks \(posterName) without extracting it; a mislabeled image shows an error and the next Space preview succeeds")
+            checks.append("Native PDF Preview renders the first page and identifies the page count from the checked archive member")
             let clipboardHistoryCount = (compressed || inline ? 2 : 0) + (inline && !compressed && !offscreen ? 2 : 0)
             if compressed || inline {
                 try await verifyFolderPaste(owner: controller, browser: browser, model: model, rows: rows,
@@ -426,7 +566,7 @@ import LocalStorage
             guard let event=NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:.command,timestamp:ProcessInfo.processInfo.systemUptime,
                 windowNumber:window.windowNumber,context:nil,characters:"f",charactersIgnoringModifiers:"f",isARepeat:false,keyCode:3)else{throw Failure.check(#line)}
             try require(window.performKeyEquivalent(with:event))
-            guard let field=descendants(content).compactMap({$0 as? NSTextField}).first(where:{$0.placeholderString==(compressed || inline ? "Find archive names":"Find names")}),
+            guard let field=UIVerification.viewTree(from: content).compactMap({$0 as? NSTextField}).first(where:{$0.placeholderString==(compressed || inline ? "Find archive names":"Find names")}),
                   let editor=field.currentEditor()as?NSTextView else{throw Failure.check(#line)}
             model.scope = .archive;editor.selectAll(nil);editor.insertText("Member",replacementRange:.init(location:0,length:editor.string.utf16.count))
             try await wait{model.current && !model.busy && model.query=="Member" && model.items.count==1}
@@ -443,6 +583,10 @@ import LocalStorage
             checks.append("TAR Properties shares the native listed-item window, copies its recorded path and does not infer a packed size")
             try require(model.canPreviewSelected)
             model.previewOffscreenForVerification = offscreen
+            if xz {
+                try require(CompressedTARFeature.xzWritable && model.canEditSelectedText && model.canModifyMembers)
+                checks.append("The development XZ workbench offers both guarded member editing and explicit Preview.")
+            }
             model.previewSelected()
             let preview = model.textPreviewForVerification
             try await wait { !model.isPreparingPreview && !preview.isReading && preview.textForVerification == "abc" }
@@ -474,9 +618,17 @@ import LocalStorage
             guard let first=ApplicationArchiveExtraction.shared.controller else{throw Failure.check(#line)}
             try require(first.model.selectedCount==1 && first.model.tarMembers != nil && first.model.members==nil
                 && first.model.isFileExtraction && first.model.name == "Member.txt")
-            first.window?.performClose(nil);await ApplicationArchiveExtraction.shared.closeAndDrain()
+            do {
+                guard let selection = first.model.tarMembers else { throw Failure.check(#line) }
+                first.window?.performClose(nil); await ApplicationArchiveExtraction.shared.closeAndDrain()
+                let unselected = source.deletingLastPathComponent().appendingPathComponent("Unselected.tar")
+                let extraction = ApplicationArchiveExtraction.shared
+                try require(!extraction.showSelection(source: unselected, from: browser, selection: .tar(selection)))
+                extraction.show(source: unselected, from: browser, tarMembers: selection)
+                try require(extraction.controller == nil)
+            }
             try require(try await browser.recoverableFileOperations!.inspectExistingHistory().records.count == clipboardHistoryCount)
-            checks.append("Cancel before admission creates no operation history or output")
+            checks.append("Cancel and a different presented source create no operation history or output")
             try await requestExtraction();try await wait{ApplicationArchiveExtraction.shared.controller?.model.canExtract==true}
             guard let extraction=ApplicationArchiveExtraction.shared.controller,let review=extraction.window else{throw Failure.check(#line)}
             review.title="Extract TAR · generated review";show(review)
@@ -517,11 +669,11 @@ import LocalStorage
                 try require(drained && activityDrained)
                 checks.append("Actual prepared-copy retirement drains before the simulated volume barrier reopens; no device action is requested")
 
-                let damaged = location.appendingPathComponent("source/Damaged.tgz")
+                let damaged = location.appendingPathComponent(xz ? "source/Damaged.txz" : "source/Damaged.tgz")
                 try await Task.detached {
                     var data = try Data(contentsOf: source)
                     guard data.count >= 8 else { throw Failure.check(#line) }
-                    data[data.count - 8] ^= 1 // generated gzip CRC mismatch
+                    data[data.count - (xz ? 12 : 8)] ^= 1 // checksum in the XZ footer or gzip trailer
                     try data.write(to: damaged, options: .withoutOverwriting)
                 }.value
                 browser.navigate(to: .directory(source.deletingLastPathComponent()))
@@ -540,10 +692,18 @@ import LocalStorage
                 try require(await ApplicationCompressedArchives.shared.closeAndDrain())
                 let unchanged = try await browser.recoverableFileOperations!.inspectExistingHistory()
                 try require(unchanged.records.count == clipboardHistoryCount + 1)
-                checks.append("Damaged gzip refuses a current catalog, extraction and new history through the ordinary UI; failed preparation and its descriptors drain")
+                checks.append("Damaged compressed TAR refuses a current catalog, extraction and new history through the ordinary UI; failed preparation and its descriptors drain")
             }
             try await verifyDirectExtraction(browser: browser, source: source)
             checks.append("Direct whole-archive extraction prepares plain/compressed TAR in the shared workbench, preserves the source, avoids an occupied folder and Undoes the exact output")
+            if inline && !offscreen {
+                try await verifyQuickMemberExtraction(browser: browser, source: source, tarFolder: true)
+                if !compressed {
+                    let zip = source.deletingLastPathComponent().appendingPathComponent("Review.zip")
+                    try await verifyQuickMemberExtraction(browser: browser, source: zip, tarFolder: false)
+                }
+                checks.append("Extract Beside Archive uses the selected root name with a collision suffix, preserves both originals, leaves the tab in place and offers ordinary Undo")
+            }
             if compressed {
                 let bzip2 = location.appendingPathComponent("source/Review bzip2.tbz")
                 try await verifyDirectExtraction(browser: browser, source: bzip2)
@@ -555,18 +715,20 @@ import LocalStorage
                     try await wait { browser.currentArchive?.hasRenderedCurrentRowsForVerification == true
                         && browser.currentArchive?.tarModelForVerification?.current == true && browser.currentArchive?.busy == false }
                     guard let candidate = browser.currentArchive?.tarModelForVerification, let content = main.contentView,
-                          let matches = descendants(content).compactMap({ $0 as? TARMetadataRows }).first(where: { $0.window === main }) else { throw Failure.check(#line) }
+                          let matches = UIVerification.viewTree(from: content).compactMap({ $0 as? TARMetadataRows }).first(where: { $0.window === main }) else { throw Failure.check(#line) }
                     try await compareTAR(candidate, rows: matches, embedded: true, screenshot: "tar-bzip2-text-diff")
                     checks.append("A prepared bzip2 TAR alias opens the exact same two text members through the native comparison.")
                 }
             }
             if inline && !offscreen {
-                try await verifyInactivePaneClipboard(owner: controller, root: location, board: board, compressed: compressed)
+                try await verifyInactivePaneClipboard(owner: controller, root: location, board: board,
+                    compressed: compressed, primaryName: primaryName)
                 checks.append("Closing a pane moves its inactive copied archive tab without reopening it; explicit navigation survives pending pane startup, and Paste from the surviving local pane delivers exact bytes with ordinary Undo")
             }
             try require(ApplicationFileActivity.gate.activeCount==0 && browser.operationTask==nil && browser.operationPreparationTask==nil)
             try write(["passed":true,"checks":checks,"clips":clips,"interfacePercent":settings.interfaceSize.percent,"activityAfter":0,
-                "metadataOnlyDefault":true,"compressedPreparedExplicitly":compressed,"explicitPreview":true,"explicitExtraction":true,
+                "metadataOnlyDefault":true,"compressedPreparedExplicitly":compressed,"archiveName": primaryName,
+                "explicitPreview":true,"explicitExtraction":true,
                 "offscreenFunctionalFlow":offscreen,"visualInspection":!offscreen,"physicalPointer":false,"osGrantAcceptance":false,"networkRequests":0,"keychainCalls":0],root:location)
         }catch{
             var line:UInt=0;if case let Failure.check(value)=error{line=value}
@@ -609,6 +771,70 @@ import LocalStorage
                 && !FileManager().fileExists(atPath: destination.path)
         }.value
         try require(inverse.result.disposition == .succeeded && unchanged)
+    }
+
+    private static func verifyQuickMemberExtraction(browser: BrowserViewController, source: URL,
+                                                      tarFolder: Bool) async throws {
+        let parent = source.deletingLastPathComponent()
+        let name = tarFolder ? "Folder" : "Note.txt"
+        let occupied = parent.appendingPathComponent(name, isDirectory: tarFolder)
+        let output = parent.appendingPathComponent(tarFolder ? "Folder 2" : "Note 2.txt", isDirectory: tarFolder)
+        let blocker = tarFolder ? occupied.appendingPathComponent("Keep.txt") : occupied
+        let marker = Data("Keep this sibling".utf8)
+        let before = try await Task.detached {
+            if tarFolder { try FileManager().createDirectory(at: occupied, withIntermediateDirectories: false) }
+            try marker.write(to: blocker, options: .withoutOverwriting)
+            return SHA256.hash(data: try Data(contentsOf: source))
+        }.value
+        browser.navigate(to: .directory(parent))
+        try await wait { !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[source] != nil }
+        browser.setFileSelection([source]); browser.fileSelectionDidChange(); browser.openSelection(nil)
+        if tarFolder && TARBrowserModel.isCompressed(source) && !CompressedArchiveOpenFeature.available {
+            try await wait { browser.currentArchive?.tarModelForVerification?.requiresPreparation == true }
+            browser.currentArchive?.tarModelForVerification?.prepareCompressed()
+        }
+        try await wait { browser.currentArchive?.current == true && browser.currentArchive?.busy == false
+            && browser.currentArchive?.hasRenderedCurrentRowsForVerification == true }
+        guard let archive = browser.currentArchive, let table = archive.table, let window = table.window,
+              let row = archive.tarModelForVerification?.items.firstIndex(where: { $0.name == name })
+                ?? archive.zipModelForVerification?.visibleItems.firstIndex(where: { $0.name == name }) else { throw Failure.check(#line) }
+        let location = browser.location, tab = browser.activeID, previousID = browser.lastRecoveryRecordID
+        window.makeKeyAndOrderFront(nil); try require(window.makeFirstResponder(table))
+        table.selectRowIndexes([row], byExtendingSelection: false)
+        guard let menu = table.contextMenuProvider?(),
+              let item = menu.item(withTitle: ArchiveActionNames.quickMemberExtraction), let action = item.action else {
+            throw Failure.check(#line)
+        }
+        let mainAction = #selector(BrowserViewController.extractArchiveDirect(_:))
+        let mainItem = BrowserMenus.item("Extract to New Folder", mainAction, target: browser)
+        try require(menu.item(withTitle: "Extract Selected…") != nil && browser.validateMenuItem(mainItem)
+            && mainItem.title == item.title)
+        try require(tarFolder ? NSApp.sendAction(action, to: item.target, from: item)
+            : NSApp.sendAction(mainAction, to: browser, from: mainItem))
+        try await wait { browser.lastRecoveryRecordID != nil && browser.lastRecoveryRecordID != previousID && browser.operationTask == nil }
+        try require(browser.lastOperationResult?.disposition == .succeeded && browser.location == location
+            && browser.activeID == tab && browser.currentArchive === archive)
+        guard let id = browser.lastRecoveryRecordID else { throw Failure.check(#line) }
+        try await wait { ApplicationArchiveExtraction.shared.canAcceptPreparedSelection }
+        try require(try await Task.detached {
+            let body = tarFolder ? output.appendingPathComponent("Member.txt") : output
+            return try Data(contentsOf: body) == Data((tarFolder ? "abc" : "note").utf8)
+                && (!tarFolder || FileManager().contentsOfDirectory(atPath: output.appendingPathComponent("Empty").path).isEmpty)
+                && Data(contentsOf: blocker) == marker && SHA256.hash(data: Data(contentsOf: source)) == before
+        }.value)
+        window.makeKeyAndOrderFront(nil); try require(window.makeFirstResponder(table))
+        try await wait { browser.canUndoFileOperation && browser.recoveryRecords.contains { $0.id == id && $0.canUndo } }
+        browser.undoFileOperation(nil)
+        try await wait { browser.operationTask == nil && browser.operationPreparationTask == nil
+            && browser.recoveryRecords.contains { $0.id == id && $0.state == "undone" } }
+        try require(browser.lastRecoveryRecordID == id && browser.lastOperationResult?.disposition == .succeeded)
+        try require(try await Task.detached {
+            try !FileManager().fileExists(atPath: output.path) && Data(contentsOf: blocker) == marker
+                && SHA256.hash(data: Data(contentsOf: source)) == before
+        }.value)
+        try require(browser.activeID == tab && browser.location == location)
+        browser.navigate(to: .directory(parent))
+        try await wait { !browser.isLoading && browser.orderingTask == nil }
     }
 
     private static func verifyTypedAddress(browser: BrowserViewController,
@@ -847,7 +1073,7 @@ import LocalStorage
         try await wait { browser.clipboardState.scopedItem?.archiveWindowOwner === clipboard && ready() }
     }
     private static func verifyInactivePaneClipboard(owner: BrowserWindowController, root: URL, board: NSPasteboard,
-                                                   compressed: Bool) async throws {
+                                                   compressed: Bool, primaryName: String) async throws {
         let workspace = owner.workspace
         guard let window = owner.window else { throw Failure.check(#line) }
         let logger = DiagnosticRecorder(directory: root.appendingPathComponent("state/inactive-paste-diagnostics"),
@@ -857,7 +1083,7 @@ import LocalStorage
         defer { ApplicationDiagnostics.shared.configureForVerification(previousRecorder) }
         do {
         let cases: [(label: String, source: String)] = compressed
-            ? [("gzip", "Review.tar.gz"), ("bzip2", "Review bzip2.tbz")]
+            ? [(primaryName.hasSuffix(".xz") ? "xz" : "gzip", primaryName), ("bzip2", "Review bzip2.tbz")]
             : [("zip", "Review.zip"), ("tar", "Review.tar")]
         for item in cases {
             var browser = workspace.activeBrowser

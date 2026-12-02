@@ -45,7 +45,6 @@ enum SFTPInteractiveFeature { static let available = true }
 @MainActor private struct SFTPInteractiveForm: View {
     @ObservedObject var model: SFTPInteractiveModel
     @ObservedObject var settings: BrowserSettings
-    @Environment(\.colorScheme) private var systemColorScheme
     @FocusState private var focused: Int?
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
@@ -103,7 +102,7 @@ enum SFTPInteractiveFeature { static let available = true }
             }
         }.padding(22)
             .toolPageCrossfade(model.challenge.id,motion:settings.motion)
-            .environment(\.colorScheme,settings.appearance == .system ? systemColorScheme : settings.appearance == .dark ? .dark : .light)
+            .interfaceAppearance(settings.appearance)
             .onAppear { focused = model.challenge.prompts.isEmpty ? nil : 0 }
             .onChange(of:model.challenge.id) { _,_ in focused = model.challenge.prompts.isEmpty ? nil : 0 }
             .task { while !Task.isCancelled && model.phase != .ended { model.tick(); try? await Task.sleep(for:.milliseconds(250)) } }

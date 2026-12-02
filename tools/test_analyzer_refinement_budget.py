@@ -4,7 +4,6 @@
 No test artifacts or file bodies are created; fake directory facts exercise
 credit eligibility. Existing fixture/evidence and tooling inventories remain.
 """
-import importlib.util
 import os
 from pathlib import Path
 import stat
@@ -49,7 +48,7 @@ class EvidenceCreditTests(unittest.TestCase):
             Entry(".json", 100, stat.S_IFDIR), Entry(".json", 0)), 0)
 
     def test_credit_never_changes_the_fixture_and_tooling_limits(self):
-        self.assertEqual(budget.EXTRA_EVIDENCE_BYTES, 16 << 20)
+        self.assertEqual(budget.EXTRA_EVIDENCE_BYTES, 24 << 20)
         self.assertEqual(budget.LIMITS, {"entries": 220_000, "logical": 1 << 30, "allocated": 2 << 30})
         self.assertEqual(budget.PRE_EXTENSION_UI, "ui-20261017T193513.860162Z")
 
@@ -58,9 +57,10 @@ class EvidenceCreditTests(unittest.TestCase):
         self.assertLess(budget.ANALYSIS_REUSE_ENTRIES, 32)
 
     def test_full_scope_amendment_preserves_original_corpus_and_legacy_session_limits(self):
-        self.assertEqual(budget.effective_limits(), {"entries": 222472, "logical": 1 << 30,
+        self.assertEqual(budget.effective_limits(), {"entries": 238_856, "logical": (1 << 30) + (32 << 20),
             "allocated": 12 << 30, "tooling": 3 << 30})
-        self.assertEqual(budget.LIMITS["entries"], 220000)
+        self.assertEqual(budget.LIMITS["entries"], 220_000)
+        self.assertEqual(budget.LIMITS["logical"], 1 << 30)
         self.assertEqual(budget.SQLITE_SESSION_BYTES, 32 << 20)
         self.assertEqual(budget.FREE_SPACE_FLOOR, 8 << 30)
 
@@ -82,9 +82,9 @@ class EvidenceCreditTests(unittest.TestCase):
             with self.assertRaises(ValueError): budget.sqlite_session_credit([value])
 
     def test_store_allowance_is_separate_from_source_and_evidence_bytes(self):
-        self.assertEqual((budget.SQLITE_STORE_BYTES, budget.SQLITE_SESSION_BYTES), (8 << 30,32 << 20))
-        self.assertEqual(budget.EXTRA_EVIDENCE_BYTES,16 << 20)
-        self.assertEqual(budget.effective_limits()["logical"], 1 << 30)
+        self.assertEqual((budget.SQLITE_STORE_BYTES, budget.SQLITE_SESSION_BYTES), (8 << 30, 32 << 20))
+        self.assertEqual(budget.EXTRA_EVIDENCE_BYTES, 24 << 20)
+        self.assertEqual(budget.effective_limits()["logical"] - budget.LIMITS["logical"], 32 << 20)
 
     def test_large_session_is_admitted_only_with_explicit_full_scope_limit(self):
         files = [Entry("", (2 << 30) - (12 << 20), name="result.sqlite"),
@@ -123,8 +123,8 @@ class EvidenceCreditTests(unittest.TestCase):
                      Node('operations-v2.sqlite',mode=stat.S_IFREG|0o600,size=1,links=2),
                      Node('operations-v2.sqlite',mode=stat.S_IFREG|0o600,size=(1<<20)+1)]:
             with self.assertRaises(ValueError): credit(item)
-        self.assertEqual(budget.SELECTED_TRASH_STATE_BYTES,1<<20)
-        self.assertEqual(budget.effective_limits()['logical'],1<<30)
+        self.assertEqual(budget.SELECTED_TRASH_STATE_BYTES, 1 << 20)
+        self.assertEqual(budget.effective_limits()["logical"] - budget.LIMITS["logical"], 32 << 20)
 
 
 if __name__ == "__main__": unittest.main()

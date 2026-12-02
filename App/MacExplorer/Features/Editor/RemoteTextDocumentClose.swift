@@ -110,7 +110,7 @@ import FileOperations
         case .readyToCloseBuffer, .pending, .needsReview:
             reopenAfterIncompleteClose(); return false
         }
-        closed = true; pendingEdit = nil; copying = nil; capturePresentationGeneration = nil
+        closed = true; copying = nil
         unappliedSave = nil; window.surface.clearPrivatePresentation()
         window.retainPresentationDuringClose = false
         didClose?(id)

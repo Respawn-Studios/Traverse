@@ -1,7 +1,7 @@
 import AppKit
 import ExplorerCore
 import FileOperations
-@_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
 
 enum PaneTransferFeature {
     static let enabled = true
@@ -16,6 +16,37 @@ enum PaneTransferFeature {
 
 @MainActor extension BrowserViewController {
     var canTransferToOtherPane: Bool { paneTransfers.canRequest }
+    var copyToOtherPaneTitle: String {
+        if isDropboxLocation, currentDropboxTab?.canCopyToOneDrivePane == true { return "Copy to OneDrive Pane…" }
+        if isDropboxLocation, let owner = currentDropboxTab, owner.canCopyToNextcloudPane { return owner.copyToNextcloudPaneTitle }
+        if isWebDAVLocation, let owner = currentWebDAVTab, owner.canCopyToNextcloudPane { return owner.copyToNextcloudPaneTitle }
+        if isWebDAVLocation, currentWebDAVTab?.canCopyToOwnCloudPane == true { return "Copy to ownCloud Server Pane…" }
+        if isWebDAVLocation, let owner = currentWebDAVTab, owner.canCopyToOneDrivePane { return owner.copyToOneDrivePaneTitle }
+        if isWebDAVLocation, currentWebDAVTab?.canCopyToAmazonS3Pane == true { return "Copy to Amazon S3 Pane…" }
+        if isWebDAVLocation, let owner = currentWebDAVTab, owner.canCopyToDropboxPane { return owner.copyToDropboxPaneTitle }
+        if isWebDAVLocation, currentWebDAVTab?.canCopyFolderToGoogleDrivePane == true { return "Copy Folder to Google Drive Pane…" }
+        if isOneDriveLocation, let owner = currentOneDriveTab, owner.canCopyToGoogleDrivePane { return owner.copyToGoogleDrivePaneTitle }
+        if isOneDriveLocation, currentOneDriveTab?.canCopyToDropboxPane == true { return "Copy to Dropbox Pane…" }
+        if isOneDriveLocation, let owner = currentOneDriveTab, owner.canCopyToNextcloudPane { return owner.copyToNextcloudPaneTitle }
+        if isOneDriveLocation, let owner = currentOneDriveTab, owner.canCopyToOneDrivePane { return owner.copyToOneDrivePaneTitle }
+        if isSeafileLocation, let owner = currentSeafileTab, owner.canCopyToSeafilePane { return owner.copyToSeafilePaneTitle }
+        if isS3BucketLocation, currentS3BucketTab?.canCopyToS3Pane == true { return "Copy to Amazon S3 Pane…" }
+        if isS3BucketLocation, currentS3BucketTab?.canCopyToNextcloudPane == true { return "Copy to Nextcloud Pane…" }
+        if isDropboxLocation, let owner = currentDropboxTab { return owner.localPaneCopyTitle }
+        if isWebDAVLocation, let owner = currentWebDAVTab { return owner.localPaneCopyTitle }
+        if isOneDriveLocation, let owner = currentOneDriveTab { return owner.localPaneCopyTitle }
+        if isSeafileLocation, let owner = currentSeafileTab { return owner.localPaneCopyTitle }
+        if isS3BucketLocation, let owner = currentS3BucketTab { return owner.localPaneCopyTitle }
+        if isGoogleDriveLocation, let owner = currentGoogleDriveTab, owner.canCopyToOneDrivePane { return owner.copyToOneDrivePaneTitle }
+        if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyFolderToNextcloudPane == true { return "Copy Folder to Nextcloud Pane…" }
+        if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyFolderToLocalPane == true { return "Copy Folder to Local Pane…" }
+        if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyFilesToLocalPane == true { return "Copy to Local Pane…" }
+        if isDropboxLocation || isWebDAVLocation || isOneDriveLocation || isSeafileLocation || isS3BucketLocation { return "Copy to Local Pane…" }
+        if offersSyncedFileCopy { return syncedFileCopyTitle }
+        if chosenICloudTextFolder != nil { return "Copy iCloud File to Other Pane…" }
+        return "Copy to Other Pane"
+    }
+
     var canCopyToOtherPane: Bool {
         guard !isBrowserSuspended, view.window != nil, view.window?.attachedSheet == nil,
               !(view.window?.firstResponder is NSTextView), canRunExclusiveFileCommand else { return false }
@@ -27,15 +58,92 @@ enum PaneTransferFeature {
             guard let owner = smbTabs[activeID], owner.rows.onDownloadToPane != nil else { return false }
             return owner.rows.paneDownloadAllowed?() == true
         }
+        if isGoogleDriveLocation {
+            return currentGoogleDriveTab?.canCopyToOneDrivePane == true || currentGoogleDriveTab?.canCopyFolderToNextcloudPane == true
+                || currentGoogleDriveTab?.canCopyFolderToLocalPane == true || currentGoogleDriveTab?.canCopyFilesToLocalPane == true
+        }
+        if isDropboxLocation {
+            return currentDropboxTab?.canCopyToOneDrivePane == true || currentDropboxTab?.canCopyToNextcloudPane == true
+                || currentDropboxTab?.canCopyToLocalPane == true
+        }
+        if isWebDAVLocation {
+            return currentWebDAVTab?.canCopyToNextcloudPane == true || currentWebDAVTab?.canCopyToOwnCloudPane == true
+                || currentWebDAVTab?.canCopyToOneDrivePane == true
+                || currentWebDAVTab?.canCopyToAmazonS3Pane == true || currentWebDAVTab?.canCopyToDropboxPane == true
+                || currentWebDAVTab?.canCopyFolderToGoogleDrivePane == true
+                || currentWebDAVTab?.canCopyToLocalPane == true
+        }
+        if isOneDriveLocation {
+            return currentOneDriveTab?.canCopyToGoogleDrivePane == true || currentOneDriveTab?.canCopyToDropboxPane == true
+                || currentOneDriveTab?.canCopyToNextcloudPane == true
+                || currentOneDriveTab?.canCopyToOneDrivePane == true || currentOneDriveTab?.canCopyToLocalPane == true
+        }
+        if isSeafileLocation {
+            return currentSeafileTab?.canCopyToSeafilePane == true || currentSeafileTab?.canCopyToLocalPane == true
+        }
+        if isS3BucketLocation {
+            return currentS3BucketTab?.canCopyToS3Pane == true || currentS3BucketTab?.canCopyToNextcloudPane == true
+                || currentS3BucketTab?.canCopyToLocalPane == true
+        }
+        if offersSyncedFileCopy { return !syncedFileCopyPeers.isEmpty }
+        if chosenICloudTextFolder != nil { return !iCloudCopyPeers.isEmpty }
+        if currentSyncedDrive != nil { return false }
         return paneTransfers.canRequest || sftpPaneUpload.canRequest || paneTransfers.canUploadFilesToSMBPane
+            || paneTransfers.canUploadFilesToCloudPane
+            || (!iCloudPaneCopyDestinations.isEmpty && captureLocalFilesForICloudPaneCopy() != nil)
     }
     @objc func copyToOtherPane(_ sender: Any?) {
         guard canCopyToOtherPane else { return }
         if isSFTPLocation { sftpTabs[activeID]?.rows.onDownloadToPane?() }
         else if isSMBLocation { smbTabs[activeID]?.rows.onDownloadToPane?() }
+        else if let owner = currentGoogleDriveTab, isGoogleDriveLocation {
+            if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
+            else if owner.canCopyFolderToNextcloudPane { owner.copyFolderToNextcloudPane() }
+            else if owner.canCopyFolderToLocalPane { owner.copyFolderToLocalPane() }
+            else { owner.downloadToPane() }
+        }
+        else if let owner = currentDropboxTab, isDropboxLocation {
+            if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
+            else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
+            else { owner.copyToLocalPane() }
+        }
+        else if let owner = currentWebDAVTab, isWebDAVLocation {
+            if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
+            else if owner.canCopyToOwnCloudPane { owner.copyToOwnCloudPane() }
+            else if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
+            else if owner.canCopyToAmazonS3Pane { owner.copyToAmazonS3Pane() }
+            else if owner.canCopyToDropboxPane { owner.copyToDropboxPane() }
+            else if owner.canCopyFolderToGoogleDrivePane { owner.copyFolderToGoogleDrivePane() }
+            else { owner.copyToLocalPane() }
+        }
+        else if let owner = currentOneDriveTab, isOneDriveLocation {
+            if owner.canCopyToGoogleDrivePane { owner.copyToGoogleDrivePane() }
+            else if owner.canCopyToDropboxPane { owner.copyToDropboxPane() }
+            else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
+            else if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
+            else { owner.copyToLocalPane() }
+        }
+        else if let owner = currentSeafileTab, isSeafileLocation {
+            if owner.canCopyToSeafilePane { owner.copyToSeafilePane() }
+            else { owner.copyToLocalPane() }
+        }
+        else if let owner = currentS3BucketTab, isS3BucketLocation {
+            if owner.canCopyToS3Pane { owner.copyToS3Pane() }
+            else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
+            else { owner.copyToLocalPane() }
+        }
+        else if offersSyncedFileCopy { copySyncedFileToLocalPane() }
+        else if chosenICloudTextFolder != nil { copyICloudFileToLocalPane() }
         else { paneTransfers.requestCopy() }
     }
-    @objc func moveToOtherPane(_ sender: Any?) { paneTransfers.request(move: true) }
+    @objc func moveToOtherPane(_ sender: Any?) {
+        if isGoogleDriveLocation { currentGoogleDriveTab?.moveSelectedItemToOtherPane(); return }
+        if isDropboxLocation { currentDropboxTab?.moveToDropboxPane(); return }
+        if isOneDriveLocation { currentOneDriveTab?.moveToOneDrivePane(); return }
+        if isWebDAVLocation { currentWebDAVTab?.moveToWebDAVPane(); return }
+        if chosenICloudTextFolder != nil { moveICloudFileToPane(); return }
+        paneTransfers.request(move: true)
+    }
 }
 
 /// Native intent capture only. The shared queue owns access, fresh observations,
@@ -75,6 +183,7 @@ enum PaneTransferFeature {
         guard PaneTransferFeature.available, menu == nil, let browser,
             browser.canAdmitTransfer, browser.recoverableFileOperations != nil,
             (1...1_024).contains(browser.selectedItemCount),
+            !browser.ordinaryOperationRequiresFinder(browser.selectedURLs),
             !(browser.view.window?.firstResponder is NSTextView),
             let workspace = browser.workspace, !workspace.isClosing,
             workspace.browsers[browser.paneID] === browser
@@ -85,6 +194,12 @@ enum PaneTransferFeature {
     var canUploadFilesToSMBPane: Bool {
         guard menu == nil, let browser, let source = selectedSMBSource(browser) else { return false }
         return smbPeers(browser).contains { !source.hasFolders || $0.browser.smbUpload.acceptsFolders(from: $0.owner) }
+    }
+
+    var canUploadFilesToCloudPane: Bool {
+        guard menu == nil, let browser, let window = browser.viewIfLoaded?.window,
+              !CloudLocalPaneUpload.available(from: browser, in: window).isEmpty else { return false }
+        return browser.captureLocalFilesForPaneCopy(upTo: CloudUploadGroupReport.maximumFiles) != nil
     }
 
     private func selectedSMBSource(_ browser: BrowserViewController) -> LocalPaneUploadSelection? {
@@ -122,18 +237,34 @@ enum PaneTransferFeature {
         peer.browser.smbUpload.request(from: peer.owner, selectedGroup: source)
     }
 
-    /// One native choice across local, SFTP and selected-file SMB destinations.
+    /// One native choice across local, server and checked cloud destinations.
     /// Each existing owner still admits, revalidates and performs its operation.
     func requestCopy() {
         guard menu == nil, let browser else { return }
         let remote = browser.sftpPaneUpload.destinations
         let smbSource = selectedSMBSource(browser)
         let smb = smbSource.map { source in smbPeers(browser).filter { !source.hasFolders || $0.browser.smbUpload.acceptsFolders(from: $0.owner) } } ?? []
-        if remote.isEmpty && smb.isEmpty { request(move: false); return }
-        let local = canRequest ? LocalPaneDestination.available(from: browser, excluding: browser.location.directoryURL) : []
-        if local.isEmpty && smb.isEmpty { browser.sftpPaneUpload.request(); return }
-        if local.isEmpty && remote.isEmpty && smb.count == 1, let source = smbSource {
-            admitSMB(source, to: smb[0]); return
+        let iCloudOffer = browser.captureLocalFilesForICloudPaneCopy()
+        let iCloud = iCloudOffer == nil ? [] : browser.iCloudPaneCopyDestinations
+        let cloudOffer = browser.captureLocalFilesForPaneCopy(upTo: CloudUploadGroupReport.maximumFiles)
+        let cloud = if let window = browser.viewIfLoaded?.window, cloudOffer != nil {
+            CloudLocalPaneUpload.available(from: browser, in: window)
+        } else { [CloudLocalPaneUpload]() }
+        if remote.isEmpty && smb.isEmpty && iCloud.isEmpty && cloud.isEmpty { request(move: false); return }
+        let local = eligiblePeers()
+        if local.isEmpty && iCloud.isEmpty && cloud.isEmpty {
+            if smb.isEmpty { browser.sftpPaneUpload.request(); return }
+            if remote.isEmpty && smb.count == 1, let source = smbSource { admitSMB(source, to: smb[0]); return }
+        }
+        if local.isEmpty && remote.isEmpty && smb.isEmpty {
+            if iCloud.isEmpty, cloud.count == 1, let cloudOffer, let window = browser.viewIfLoaded?.window {
+                cloud[0].admit(cloudOffer, from: browser, in: window)
+                return
+            }
+            if cloud.isEmpty, iCloud.count == 1, let iCloudOffer {
+                browser.copyLocalFilesToICloudPane(iCloud[0], offer: iCloudOffer)
+                return
+            }
         }
         guard let engine = browser.recoverableFileOperations, let directory = browser.location.directoryURL,
               let workspace = browser.workspace else { return }
@@ -159,6 +290,18 @@ enum PaneTransferFeature {
             item.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)
             item.toolTip = "Upload the selection to this SMB folder. Existing names are kept."
         }
+        for peer in iCloud {
+            let item = offered.addItem(withTitle: "Copy to iCloud · " + peer.pane.title, action: #selector(choose(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = peer.pane.pane
+            item.image = NSImage(systemSymbolName: "icloud", accessibilityDescription: nil)
+            item.toolTip = "Review a new iCloud copy. The local files stay in place."
+        }
+        for peer in cloud {
+            let item = offered.addItem(withTitle: "Upload to " + peer.title, action: #selector(choose(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = peer.pane
+            item.image = NSImage(systemSymbolName: "cloud", accessibilityDescription: nil)
+            item.toolTip = "Review new copies in this folder. The local files stay in place."
+        }
         menu = offered; chosen = nil
         #if DEBUG
         if let presentForVerification { presentForVerification(offered) }
@@ -177,6 +320,11 @@ enum PaneTransferFeature {
         if let peer = local.first(where: { $0.pane == selected }) { admit(intent, to: peer) }
         else if let peer = remote.first(where: { $0.pane == selected }) { browser.sftpPaneUpload.request(to: peer) }
         else if let peer = smb.first(where: { $0.pane == selected }), let source = smbSource { admitSMB(source, to: peer) }
+        else if let peer = iCloud.first(where: { $0.pane.pane == selected }), let iCloudOffer {
+            browser.copyLocalFilesToICloudPane(peer, offer: iCloudOffer)
+        } else if let peer = cloud.first(where: { $0.pane == selected }), let cloudOffer, let window = browser.viewIfLoaded?.window {
+            peer.admit(cloudOffer, from: browser, in: window)
+        }
     }
 
     @discardableResult
@@ -223,6 +371,7 @@ enum PaneTransferFeature {
     private func peers(in workspace: BrowserWorkspaceController, from source: BrowserViewController) -> [Peer] {
         guard source.workspace === workspace, let current = source.location.directoryURL else { return [] }
         return LocalPaneDestination.available(from: source, excluding: current)
+            .filter { !source.ordinaryOperationRequiresFinder([$0.directory]) }
     }
 
     @discardableResult

@@ -361,7 +361,7 @@ internal final class PreparedZIPCopyEdit: AuthoredZIPFileProducer, Sendable {
 
     init(_ intent: ZIPCopyEditIntent,
          check: @Sendable () throws -> Void, hooks: ZIPCreationHooks = .init(),
-         updateOriginal: Bool = false) throws {
+         updateOriginal: Bool = false, chosenCloudRoots: [URL] = []) throws {
         switch intent {
         case .rename(let member, let newBaseName):
             guard Self.validBaseName(newBaseName), newBaseName != member.currentName else {
@@ -450,7 +450,8 @@ internal final class PreparedZIPCopyEdit: AuthoredZIPFileProducer, Sendable {
             // roots. Descendants and folder roots never authorize a merge.
             var additions: ZIPCreationInventory?
             if case .add(let selection, let sources, _, .replaceFiles) = intent {
-                additions = try ZIPCreationInventory(sources, prefix: selection.virtualFolder, check: checkpoint)
+                additions = try ZIPCreationInventory(sources, prefix: selection.virtualFolder,
+                    chosenCloudRoots: chosenCloudRoots, check: checkpoint)
             }
             let replacing = Set(additions?.roots.filter { !$0.isDirectory }.map { Data($0.archivePath.utf8) } ?? [])
             let manifest = try Self.manifest(length: UInt64(source.observed.size), intent: intent,
@@ -465,7 +466,8 @@ internal final class PreparedZIPCopyEdit: AuthoredZIPFileProducer, Sendable {
             if additions == nil, case .add(let selection, let sources, _, let collisions) = intent {
                 let names = collisions == .keepBoth
                     ? try Self.occupiedChildren(of: selection.virtualFolder, manifest: manifest, check: checkpoint) : nil
-                additions = try ZIPCreationInventory(sources, prefix: selection.virtualFolder, reserving: names, check: checkpoint)
+                additions = try ZIPCreationInventory(sources, prefix: selection.virtualFolder, reserving: names,
+                    chosenCloudRoots: chosenCloudRoots, check: checkpoint)
             }
             let combined = try Self.combinedPreview(manifest, additions: additions,
                 newMember: member, check: checkpoint)

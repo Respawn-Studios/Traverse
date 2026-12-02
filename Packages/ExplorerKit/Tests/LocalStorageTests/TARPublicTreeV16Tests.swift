@@ -141,6 +141,77 @@ private struct PublicTARTreeFixture {
 }
 
 final class TARPublicTreeV16Tests: XCTestCase, @unchecked Sendable {
+    func testPrivateTARTreeLateConflictIsHistoryWithoutUndo() async throws {
+        let fixture = try PublicTARTreeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let state = fixture.root.appendingPathComponent("Private", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let journal = state.appendingPathComponent("history", isDirectory: true)
+        func engine(_ hooks: RecoveryHooks = .init()) -> RecoverableFileOperations {
+            .init(journalDirectory: journal, hooks: hooks, protecting: [state], prefersPrivateTransferStorage: true,
+                tarTreePublicExtractionPolicy: .sourceQualification)
+        }
+        var hooks = RecoveryHooks()
+        let canary = Data("Existing directory contents".utf8)
+        hooks.beforeExclusiveRename = { _, target in
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+            try canary.write(to: target.appendingPathComponent("Keep.txt"), options: .withoutOverwriting)
+        }
+        let warm = engine(hooks)
+        let (plan, _) = try await fixture.preparedPlan(warm)
+        let result = await warm.performArchiveExtraction(plan)
+        let id = try XCTUnwrap(result.recordID)
+        XCTAssertEqual(result.result.items.first?.status, .failed(.conflict))
+        XCTAssertEqual(result.result.items.first?.recoveryURLs, [])
+        let cold = engine()
+        let history = try await cold.inspectExistingHistory()
+        let record = try XCTUnwrap(history.records.first { $0.id == id })
+        XCTAssertEqual(record.state, "committed")
+        XCTAssertTrue(record.creationRefusedBeforePublication)
+        XCTAssertFalse(record.canUndo || record.canRecover)
+        let rejected = await cold.undo(recordID: id)
+        XCTAssertNotEqual(rejected.result.disposition, .succeeded)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.parent.path), [plan.destination.lastPathComponent])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: plan.destination.path), ["Keep.txt"])
+        XCTAssertEqual(try Data(contentsOf: plan.destination.appendingPathComponent("Keep.txt")), canary)
+    }
+
+    func testPrivateTARTreeStoppedBeforePublicationIsHistoryWithoutUndo() async throws {
+        let fixture = try PublicTARTreeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let state = fixture.root.appendingPathComponent("Private", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700])
+        let journal = state.appendingPathComponent("history", isDirectory: true)
+        func engine(_ hooks: RecoveryHooks = .init()) -> RecoverableFileOperations {
+            .init(journalDirectory: journal, hooks: hooks, protecting: [state], prefersPrivateTransferStorage: true,
+                tarTreePublicExtractionPolicy: .sourceQualification)
+        }
+        var hooks = RecoveryHooks()
+        hooks.beforeExclusiveRename = { _, _ in throw CancellationError() }
+        let warm = engine(hooks)
+        let (plan, _) = try await fixture.preparedPlan(warm)
+        let result = await warm.performArchiveExtraction(plan)
+        let id = try XCTUnwrap(result.recordID)
+        XCTAssertEqual(result.result.items.first?.status, .cancelled)
+        XCTAssertEqual(result.result.items.first?.recoveryURLs, [])
+        let cold = engine()
+        let history = try await cold.inspectExistingHistory()
+        let shown = try XCTUnwrap(history.records.first { $0.id == id })
+        XCTAssertEqual(shown.state, "committed")
+        XCTAssertTrue(shown.creationStoppedBeforePublication)
+        XCTAssertFalse(shown.canUndo || shown.canRecover)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.parent.path), [])
+        let record = try XCTUnwrap(OperationJournal(journal).inspectRecord(id))
+        let stage = try XCTUnwrap(record.steps.first?.source)
+        let file = stage.appendingPathComponent("Folder/Report.txt")
+        XCTAssertEqual(try Data(contentsOf: file), Data("Fixture".utf8))
+        XCTAssertNotNil(try file.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+        XCTAssertEqual(record.steps.first?.undone, true)
+    }
+
     func testSignedPromiseProfileAdmitsGeneratedFolderAndColdUndo() async throws {
         let f = try PublicTARTreeFixture(signedFixture: true)
         let original = Data(SHA256.hash(data: try Data(contentsOf: f.source)))

@@ -10,6 +10,7 @@ extension BrowserViewController {
         guard let completed = queue.results.first(where: { $0.id == id }) else { return }
         let displayed = queue.reviewResult ?? completed
         lastOperationResult = displayed.outcome.result
+        operationHistory.transferIsSettled = displayed.outcome.transferIsSettled
         operationHistory.diagnosticTrace = displayed.diagnosticTrace
         lastTransferContinuation = displayed.engine === recoverableFileOperations ? displayed.outcome.continuation : nil
         continuationMoveClipboard = displayed.clipboard
@@ -18,10 +19,10 @@ extension BrowserViewController {
         else { validateNavigationButtons() }
         if let presenter = operationResultPresenter { presenter(completed.outcome.result); return }
         if completed.id != displayed.id, completed.outcome.result.disposition == .succeeded {
-            let summary = OperationResultDescription(result: completed.outcome.result).summary
+            let summary = completed.resultDescription.summary
             status.stringValue = "Latest transfer: \(summary) · Another transfer needs attention"
         } else {
-            status.stringValue = OperationResultDescription(result: displayed.outcome.result).summary
+            status.stringValue = displayed.resultDescription.summary
         }
         #if DEBUG
         queuedTransferStatusPresentedForVerification?(completed.id, status.stringValue)

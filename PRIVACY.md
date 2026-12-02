@@ -20,6 +20,42 @@ preferences, remembered locations, analyses and recovery data stay in the
 selected app data location. Traverse has no background file-content index or
 cloud inference.
 
+Cloud availability comes from macOS. **Download from iCloud** and **Get Latest
+Version** ask macOS to fetch the files you select through your configured iCloud
+account. **Reveal in Finder** hands off the selected locations to Finder.
+Development builds can also create or copy items into a chosen iCloud folder
+and rename or move eligible items there. Traverse can stage new file data and
+keep a private local record to check an interrupted operation. macOS handles
+iCloud sync and supplies the status Traverse displays.
+
+Development builds with Google Drive let you sign in through Google's browser
+flow. You can share specific files or folders, or open My Drive when the build
+has that connection configured and you grant access. The My Drive connection
+checks Google's account identifier and shows its display name and reported
+storage when Google supplies those fields. These details stay in memory.
+Traverse uses names, identifiers, folder locations, permissions, versions, sizes
+and available checksums to list Drive items and check the actions you choose.
+It reads file contents for explicit snapshots, previews, comparisons, downloads
+and editable local copies. Create, copy, upload, rename, move, Trash and Restore
+requests go directly from your Mac to Google. A local file upload also sends
+the selected bytes. Google applies the destination folder's sharing rules when
+items are created, copied or moved there. In Development builds with Google Docs
+editing enabled, a reviewed edit sends the changed text and document revision
+directly to Google.
+
+Traverse holds the access token in memory for the session. If you choose
+**Keep me signed in**, Traverse stores the My Drive refresh credential in
+your macOS login Keychain and uses it for that exact app client and account.
+**Sign Out on This Mac** clears that saved sign-in. Private activity records can
+retain an account binding, item and folder identifiers, names, versions and
+checksums to check an uncertain action. Use **Review** to verify or forget a
+record, and **Disconnect** to end the live session. Local copies you
+save stay in the location you choose. You can revoke Traverse's access in your
+[Google Account connections](https://myaccount.google.com/connections).
+Traverse handles information from Google Workspace under the
+[Google Workspace User Data and Developer Policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy),
+including its Limited Use requirements.
+
 Open With and Compare Files hand the selected paths to another local app.
 Open Terminal Here hands off the current folder. Those apps use their own
 settings, permissions and privacy policies.

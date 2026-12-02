@@ -88,11 +88,11 @@ import StorageAnalysis
             clips.append(DevelopmentMotionVerification.clip("data-type-back", report: back, field: nil, window: window))
             try await wait { drill.levels.isEmpty && chart.frames.count == 1 && !chart.isAnimating }
             owner.model.openFullAnalysis()
-            try await wait { coordinator.toolWindow?.pagedReadyForVerification == true }
+            try await wait { coordinator.toolWindow?.pagedResultReadyForVerification == true }
             guard let tool = coordinator.toolWindow, let fullWindow = tool.window else { throw Failure.scope }
             fullWindow.title = "Storage Analysis · generated review · data classification"
             fullWindow.setContentSize(.init(width: large ? 1100 : 960, height: 700)); fullWindow.makeKeyAndOrderFront(nil)
-            if tool.compactBreakdownForVerification { tool.expandBreakdownButton.performClick(nil) }
+            tool.selectOverviewForVerification()
             try await wait { StorageDimensionalChartProbe.latest?.window === fullWindow }
             guard let full = StorageDimensionalChartProbe.latest else { throw Failure.scope }
             try await wait { full.frames.count == 1 && !full.isAnimating }

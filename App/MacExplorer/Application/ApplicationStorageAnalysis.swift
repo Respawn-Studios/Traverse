@@ -519,14 +519,9 @@ final class ApplicationStorageAnalysis {
         return true
     }
 
-    private func prepareChangedFolderRefresh(root: URL, policy: AnalysisMetadataPolicy, scanEveryFolder: Bool) -> Bool {
-        guard !scanEveryFolder, scopeSettings?.analysisRefreshesChangedFolders != false,
-              canUpdateChangedFolders(root: root, metadataPolicy: policy) else { return false }
-        if recordedObservation == nil, let presentation = recordedAnalyses.current,
-           let summary = lastPagedSummary, let report = attribution {
-            recordedObservation = .init(presentation: presentation, summary: summary, report: report)
-        }
-        return true
+    private func shouldUpdateChangedFolders(root: URL, policy: AnalysisMetadataPolicy, scanEveryFolder: Bool) -> Bool {
+        !scanEveryFolder && scopeSettings?.analysisRefreshesChangedFolders != false
+            && canUpdateChangedFolders(root: root, metadataPolicy: policy)
     }
 
     private func refresh(scanEveryFolder: Bool = false) {
@@ -535,7 +530,7 @@ final class ApplicationStorageAnalysis {
         // Consume the next request's scope before deciding on reuse. A newly
         // selected application-data scope must never reuse the standard result.
         let policy = currentIsAppState ? AnalysisMetadataPolicy.standard : takeToolScope(for: currentRoot)
-        let changes = prepareChangedFolderRefresh(root: currentRoot, policy: policy, scanEveryFolder: scanEveryFolder)
+        let changes = shouldUpdateChangedFolders(root: currentRoot, policy: policy, scanEveryFolder: scanEveryFolder)
         beginExplicit(root: currentRoot, appState: currentIsAppState, metadataPolicy: policy,
             access: currentAccess, forceRefresh: true, updatingChanges: changes)
     }
@@ -564,13 +559,18 @@ final class ApplicationStorageAnalysis {
             return false
         }
         let policy = metadataPolicy
-        let priorSaved = forceRefresh && currentRoot?.standardizedFileURL == root.standardizedFileURL
-            && currentMetadataPolicy == policy ? recordedObservation : nil
+        let sameRefreshScope = forceRefresh && currentMetadataPolicy == policy
+            && currentRoot?.standardizedFileURL.path.utf8.elementsEqual(root.standardizedFileURL.path.utf8) == true
+        let priorSaved: ApplicationRecordedAnalysis.Prepared? = if sameRefreshScope, let recordedObservation {
+            recordedObservation
+        } else if sameRefreshScope, let presentation = recordedAnalyses.current,
+                  let summary = lastPagedSummary, let report = attribution {
+            .init(presentation: presentation, summary: summary, report: report)
+        } else { nil }
         let keepsPreviousConsumer = updatingChanges && priorSaved != nil
         updatingRecordedChanges = updatingChanges
         if !keepsPreviousConsumer { recordedAnalyses.revokeCurrent(); recordedObservation = nil }
-        let prior = forceRefresh && currentRoot?.standardizedFileURL == root.standardizedFileURL
-            && currentMetadataPolicy == policy ? displayedObservation : nil
+        let prior = sameRefreshScope ? displayedObservation : nil
         startupFallback = nil
         propertyCallback?(.waiting("Stopped · another explicit analysis was requested."), nil)
         if explicitOwner != owner { retirePropertyQueries() }
@@ -627,7 +627,7 @@ final class ApplicationStorageAnalysis {
                            access: @escaping @MainActor () async -> any Sendable,
                            drainQueries: (@MainActor () async -> Void)? = nil,
                            onChange: @escaping (FolderSummaryValue, AnalysisAttributionReport?) -> Void) {
-        let changes = prepareChangedFolderRefresh(root: root, policy: metadataPolicy, scanEveryFolder: scanEveryFolder)
+        let changes = shouldUpdateChangedFolders(root: root, policy: metadataPolicy, scanEveryFolder: scanEveryFolder)
         beginExplicit(root: root, appState: false, metadataPolicy: metadataPolicy, access: access, owner: owner,
             forceRefresh: true, updatingChanges: changes, drainQueries: drainQueries, onChange: onChange)
     }
@@ -1584,6 +1584,11 @@ final class ApplicationStorageAnalysis {
                 preparingSharedPool = false
             }
             guard acceptsAnalysisDemand, generation == token, !stopping, !Task.isCancelled else { return }
+            let previousFolders: AnalysisRefreshComparison.TopLevelSizes?
+            if updatingChanges, explicitOwner == nil, let prior = refreshRecordedObservation {
+                previousFolders = try? await AnalysisRefreshComparison.TopLevelSizes.read(from: prior.presentation.queries)
+                guard acceptsAnalysisDemand, generation == token, !stopping, !Task.isCancelled else { return }
+            } else { previousFolders = nil }
             if keepsRecordedAnalyses, startup == nil {
                 do {
                     try configureRecordedAnalyses()
@@ -1652,6 +1657,22 @@ final class ApplicationStorageAnalysis {
                     }
                     self.lastPagedUpdate = update
                     if update.workerDrained { self.updatingRecordedChanges = false }
+                    var branchSnapshot: AnalysisRefreshComparison.BranchSnapshot?
+                    if updatingChanges, update.workerDrained, update.status == .completed, !self.stopping,
+                       let prior = self.refreshRecordedObservation, let previousFolders, let result = update.result,
+                       prior.presentation.metadata.recordedSingleRoot?.path.utf8.elementsEqual(root.path.utf8) == true,
+                       prior.presentation.metadata.metadataPolicy == result.metadataPolicy,
+                       result.refreshBaselineID == nil || result.refreshBaselineID == previousFolders.catalog,
+                       AnalysisRefreshComparison.isComparable(prior.coverage), AnalysisRefreshComparison.isComparable(update.coverage) {
+                        // Adoption retires the old query consumer. Hold only
+                        // the compared values after both catalog reads drain.
+                        await session.waitUntilDrained()
+                        if self.acceptsAnalysisDemand, self.generation == token, !self.stopping, !Task.isCancelled {
+                            branchSnapshot = await AnalysisRefreshComparison.BranchSnapshot.read(prior: previousFolders,
+                                from: prior.presentation.queries, to: result)
+                        }
+                        guard self.acceptsAnalysisDemand, self.generation == token, !Task.isCancelled else { continue }
+                    }
                     if update.workerDrained, let admitted = pendingAdmission {
                         if self.keepsRecordedAnalyses, let result = update.result,
                            update.status == .completed || update.status == .partial {
@@ -1678,7 +1699,8 @@ final class ApplicationStorageAnalysis {
                         self.showRecordedObservation(saved, root: root, refreshing: !update.workerDrained, queryAvailable: false)
                         if update.workerDrained, let result = update.result,
                            update.status == .completed || update.status == .partial {
-                            self.presentPaged(result, root: root, update: update, token: token)
+                            self.presentPaged(result, root: root, update: update, token: token,
+                                previousFolders: previousFolders, branchSnapshot: branchSnapshot)
                         }
                         continue
                     }
@@ -1718,7 +1740,9 @@ final class ApplicationStorageAnalysis {
         }
     }
 
-    private func presentPaged(_ result: StorageAnalysisResult, root: URL, update: PagedStorageScanUpdate, token: UUID) {
+    private func presentPaged(_ result: StorageAnalysisResult, root: URL, update: PagedStorageScanUpdate, token: UUID,
+        previousFolders: AnalysisRefreshComparison.TopLevelSizes? = nil,
+        branchSnapshot: AnalysisRefreshComparison.BranchSnapshot? = nil) {
         guard acceptsAnalysisDemand, generation == token, pagedPresentation == nil else { return }
         #if DEBUG
         pagedProjectionAdmissionForSessionReuseVerification?(result)
@@ -1736,17 +1760,33 @@ final class ApplicationStorageAnalysis {
                 let summary = try await result.summary()
                 let report = try await result.attribution(scopeName: root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent, summary: summary)
                 guard let self, self.acceptsAnalysisDemand, self.generation == token, !Task.isCancelled else { return }
-                self.lastPagedSummary = summary; self.attribution = report
                 // Display ownership is independent of optional reopen caching.
                 // Even capacity zero or a refused insert must retain Refresh fallback.
                 let observation: SessionAnalysisObservation?
                 if !self.currentIsAppState, !update.isStartupPair, let report {
                     observation = try? SessionAnalysisObservation(root: root, update: update, summary: summary, report: report, observedAt: Date())
                 } else { observation = nil }
+                var comparison: AnalysisRefreshComparison?
+                if self.explicitOwner == nil, let prior = self.refreshRecordedObservation,
+                   self.comparesRecordedScope(prior.presentation.metadata, to: result) {
+                    comparison = .init(from: prior.summary, priorReport: prior.report, to: summary, report: report,
+                          date: prior.presentation.metadata.observedThrough, previousCoverage: prior.coverage, coverage: update.coverage)
+                    if comparison != nil, let previousFolders, previousFolders.catalog == prior.presentation.metadata.catalogID {
+                        let current: AnalysisRefreshComparison.TopLevelSizes?
+                        if let branchSnapshot, branchSnapshot.current.catalog == result.id { current = branchSnapshot.current }
+                        else { current = try? await AnalysisRefreshComparison.TopLevelSizes.read(from: result) }
+                        if let current { comparison?.compareTopLevelItems(from: previousFolders, to: current, branchSnapshot: branchSnapshot) }
+                    }
+                }
+                guard self.acceptsAnalysisDemand, self.generation == token, !Task.isCancelled else { return }
+                self.lastPagedSummary = summary; self.attribution = report
                 self.refreshPreviousObservation = nil; self.refreshRecordedObservation = nil
                 self.recordedObservation = nil; self.displayedObservation = observation; self.sessionPresentationIsPrevious = false
                 ApplicationDiagnostics.shared.event(.analysisQuery, .completed, trace: token)
-                if self.explicitOwner == nil { self.toolWindow?.renderPaged(root: root, update: update, summary: summary, report: report, metadataPolicy: result.metadataPolicy) }
+                if self.explicitOwner == nil {
+                    self.toolWindow?.renderPaged(root: root, update: update, summary: summary, report: report,
+                                                 metadataPolicy: result.metadataPolicy, comparison: comparison)
+                }
                 else { self.propertyCallback?(self.pagedSummary(update, observed: summary, running: false), report) }
                 await self.retainSessionObservation(observation, token: token)
             } catch {
@@ -1762,6 +1802,15 @@ final class ApplicationStorageAnalysis {
                 }
             }
         }
+    }
+
+    private func comparesRecordedScope(_ previous: RecordedAnalysisMetadata, to result: StorageAnalysisResult) -> Bool {
+        if let baseline = result.refreshBaselineID {
+            return result.refreshCheckpoint?.isIncremental == true && previous.catalogID == baseline
+        }
+        guard let current = recordedAnalyses.current?.metadata, current.catalogID == result.id,
+              current.catalogID != previous.catalogID else { return false }
+        return current.coversSameFolder(as: previous)
     }
 
     private func retainSessionObservation(_ observation: SessionAnalysisObservation?, token: UUID) async {

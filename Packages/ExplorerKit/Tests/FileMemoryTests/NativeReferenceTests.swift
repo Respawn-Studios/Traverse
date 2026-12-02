@@ -3,6 +3,23 @@ import Foundation
 import Testing
 @testable import FileMemory
 
+@Test func rememberedLocationRefusesRecognizedCloudPathsBeforeResolvingBookmarks() async throws {
+    let reader = NativeDocumentReferenceReader(activity: nil)
+    for component in ["CloudStorage", "cloudstorage", "MOBILE DOCUMENTS", "fileProvider"] {
+        let url = URL(fileURLWithPath: "/Generated/\(component)/Provider/Example.txt")
+        // A deliberately invalid bookmark makes a premature native resolution
+        // observable without creating a provider file or calling that service.
+        let stored = try NativeDocumentReference(kind: .file, scope: .locatorOnly, volume: UUID(),
+            document: 1, path: url.path, bookmark: Data([0]))
+        await #expect(throws: RememberedReferenceFailure.unsupported) {
+            _ = try await reader.resolve(stored, cancellation: .init())
+        }
+        await #expect(throws: RememberedReferenceFailure.unsupported) {
+            _ = try await reader.access(stored, cancellation: .init())
+        }
+    }
+}
+
 /// Initial native evidence control. Generated files only; no private catalog or
 /// source body enters the reference reader. Receipts contain numeric metadata.
 @Test func b07NativeEvidenceProbe() async throws {

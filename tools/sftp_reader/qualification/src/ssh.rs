@@ -401,6 +401,25 @@ impl Verified {
     pub fn check_open(&self)->Result<()>{
         if !self.authenticated||self.handle.as_ref().ok_or(Failure::Closed)?.is_closed(){return Err(Failure::Closed)}Ok(())
     }
+
+    pub async fn observe_path_space(&self, path: &str) -> Option<crate::wire::FilesystemSpace> {
+        self.check_open().ok()?;
+        let handle = self.handle.as_ref()?;
+        let deadline = self.deadline.min(Duration::from_secs(5));
+        let end = tokio::time::Instant::now() + deadline;
+        let channel = tokio::time::timeout_at(end, handle.channel_open_session()).await.ok()?.ok()?;
+        if !matches!(tokio::time::timeout_at(end, channel.request_subsystem(true, "sftp")).await, Ok(Ok(()))) {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            return None;
+        }
+        let mut reader = crate::reader::Reader::new(channel.into_stream(), deadline);
+        let result = tokio::time::timeout_at(end, async {
+            reader.initialize().await?;
+            reader.path_space(path).await
+        }).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), reader.close()).await;
+        result.ok().and_then(|observed| observed.ok()).flatten()
+    }
     /// Experimental requested body read. One mutable borrow owns the entire
     /// channel lifetime; the metadata reader and its opcode gate stay separate.
     /// The worker must still drain this SSH connection/runtime on cancellation.

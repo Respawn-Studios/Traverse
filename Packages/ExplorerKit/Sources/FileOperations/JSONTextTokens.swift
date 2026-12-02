@@ -17,33 +17,37 @@ public enum JSONTextTokens {
         public let comment: Bool
     }
 
-    public static func next(_ input: [UInt8], cursor: inout Int, allowsComments: Bool) throws -> Token? {
-        while cursor < input.count && isSpace(input[cursor]) {
-            if cursor & 1023 == 0 { try Task.checkCancellation() }
-            cursor += 1
+    public static func next(_ input: [UInt8], cursor: inout Int, allowsComments: Bool, allowsJSON5: Bool = false,
+                            cancelled: () -> Bool = { Task.isCancelled }) throws -> Token? {
+        while cursor < input.count {
+            if cursor & 1023 == 0, cancelled() { throw CancellationError() }
+            let width = spaceWidth(input, at: cursor, allowsJSON5: allowsJSON5)
+            guard width > 0 else { break }
+            cursor += width
         }
         guard cursor < input.count else { return nil }
         let start = cursor
         let first = input[cursor]
         cursor += 1
         if isSymbol(first) { return .init(range: start..<cursor, kind: .symbol(first)) }
-        if first == 34 {
+        if first == 34 || allowsJSON5 && first == 39 {
             var escaped = false
             while cursor < input.count {
-                if cursor & 1023 == 0 { try Task.checkCancellation() }
+                if cursor & 1023 == 0, cancelled() { throw CancellationError() }
                 let value = input[cursor]
                 cursor += 1
                 if escaped { escaped = false }
                 else if value == 92 { escaped = true }
-                else if value == 34 { return .init(range: start..<cursor, kind: .value) }
+                else if value == first { return .init(range: start..<cursor, kind: .value) }
             }
             throw Incomplete(offset: start, comment: false)
         }
         if allowsComments && first == 47 && cursor < input.count {
             if input[cursor] == 47 {
                 cursor += 1
-                while cursor < input.count && input[cursor] != 10 && input[cursor] != 13 {
-                    if cursor & 1023 == 0 { try Task.checkCancellation() }
+                while cursor < input.count && input[cursor] != 10 && input[cursor] != 13
+                    && (!allowsJSON5 || !startsUnicodeLineBreak(input, at: cursor)) {
+                    if cursor & 1023 == 0, cancelled() { throw CancellationError() }
                     cursor += 1
                 }
                 return .init(range: start..<cursor, kind: .lineComment)
@@ -51,7 +55,7 @@ public enum JSONTextTokens {
             if input[cursor] == 42 {
                 cursor += 1
                 while cursor < input.count {
-                    if cursor & 1023 == 0 { try Task.checkCancellation() }
+                    if cursor & 1023 == 0, cancelled() { throw CancellationError() }
                     if input[cursor] == 42 && cursor + 1 < input.count && input[cursor + 1] == 47 {
                         cursor += 2
                         return .init(range: start..<cursor, kind: .blockComment)
@@ -61,8 +65,9 @@ public enum JSONTextTokens {
                 throw Incomplete(offset: start, comment: true)
             }
         }
-        while cursor < input.count && !isSpace(input[cursor]) && !isSymbol(input[cursor]) {
-            if cursor & 1023 == 0 { try Task.checkCancellation() }
+        while cursor < input.count && !isSymbol(input[cursor])
+            && spaceWidth(input, at: cursor, allowsJSON5: allowsJSON5) == 0 {
+            if cursor & 1023 == 0, cancelled() { throw CancellationError() }
             if allowsComments && input[cursor] == 47 && cursor + 1 < input.count
                 && (input[cursor + 1] == 47 || input[cursor + 1] == 42) { break }
             cursor += 1
@@ -70,32 +75,26 @@ public enum JSONTextTokens {
         return .init(range: start..<cursor, kind: .value)
     }
 
-    /// A same-length strict JSON view for callers that validate with Foundation.
-    public static func foundationBytes(_ input: [UInt8], allowsComments: Bool) throws -> [UInt8] {
-        guard allowsComments else { return input }
-        var result = input
-        var cursor = 0
-        while let token = try next(input, cursor: &cursor, allowsComments: true) {
-            try Task.checkCancellation()
-            if token.kind == .lineComment || token.kind == .blockComment {
-                for index in token.range where input[index] != 10 && input[index] != 13 { result[index] = 32 }
-            }
-        }
-        cursor = 0
-        var previous: Kind?
-        while let token = try next(result, cursor: &cursor, allowsComments: false) {
-            try Task.checkCancellation()
-            if token.kind == .symbol(44), previous == .value || previous == .symbol(125) || previous == .symbol(93) {
-                var following = cursor
-                if let end = try next(result, cursor: &following, allowsComments: false),
-                   end.kind == .symbol(125) || end.kind == .symbol(93) { result[token.range.lowerBound] = 32 }
-            }
-            previous = token.kind
-        }
-        return result
+    private static func startsUnicodeLineBreak(_ bytes: [UInt8], at index: Int) -> Bool {
+        index + 2 < bytes.count && bytes[index] == 0xe2 && bytes[index + 1] == 0x80
+            && (bytes[index + 2] == 0xa8 || bytes[index + 2] == 0xa9)
     }
 
-    private static func isSpace(_ byte: UInt8) -> Bool { byte == 32 || byte == 9 || byte == 10 || byte == 13 }
+    private static func spaceWidth(_ bytes: [UInt8], at index: Int, allowsJSON5: Bool) -> Int {
+        let first = bytes[index]
+        if first == 32 || first == 9 || first == 10 || first == 13 { return 1 }
+        guard allowsJSON5 else { return 0 }
+        if first == 11 || first == 12 { return 1 }
+        if first == 0xc2, index + 1 < bytes.count, bytes[index + 1] == 0xa0 { return 2 }
+        guard first >= 0xe0, index + 2 < bytes.count else { return 0 }
+        let second = bytes[index + 1], third = bytes[index + 2]
+        switch (first, second, third) {
+        case (0xe1, 0x9a, 0x80), (0xe1, 0xa0, 0x8e), (0xe2, 0x80, 0x80...0x8a),
+             (0xe2, 0x80, 0xa8...0xa9), (0xe2, 0x80, 0xaf), (0xe2, 0x81, 0x9f),
+             (0xe3, 0x80, 0x80), (0xef, 0xbb, 0xbf): return 3
+        default: return 0
+        }
+    }
     private static func isSymbol(_ byte: UInt8) -> Bool {
         switch byte {
         case 123, 125, 91, 93, 44, 58: true

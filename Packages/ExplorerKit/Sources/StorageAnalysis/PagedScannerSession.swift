@@ -385,7 +385,8 @@ extension StorageScanner {
             let result = StorageAnalysisResult(id: id, files: files, workerURL: workerURL, activityGate: activityGate,
                 rowOrder: rowOrder, policyBinding: policyBinding, locationSources: locationSources,
                 scopeIsCurrent: { watch?.isChanged != true }, refreshCheckpoint: refresh,
-                refreshFallbackReason: fullFallback, scanElapsed: ProcessInfo.processInfo.systemUptime - began)
+                refreshFallbackReason: fullFallback, refreshBaselineID: actualIncremental ? refreshInput?.baseline.catalogID : nil,
+                scanElapsed: ProcessInfo.processInfo.systemUptime - began)
             let peak = try terminal["peak_rss"].map { try storedNumber($0) }
             if let retainedCapture, !control.cancelled, reason != "cancelled", watch?.isChanged != true,
                let helperBefore, let observedFrom,

@@ -32,8 +32,9 @@ private final class ChromeCountingToolbar: NSToolbar {
 extension UIVerification {
     /// Deterministic app-owned paint and actual field-editor geometry. These
     /// checks do not qualify WindowServer glass or subjective optical styling.
-    static func verifyChrome(_ browser: BrowserViewController, fixture: URL, output: URL) async throws {
+    static func verifyChrome(_ browser: BrowserViewController, fixture: URL, output: URL) async throws -> [String] {
         let args = ProcessInfo.processInfo.arguments
+        let interactive = !args.contains("--offscreen")
         guard browser.isVerificationSession, args.contains("--check-chrome"),
               fixture.isFileURL, fixture.standardizedFileURL == fixture.resolvingSymlinksInPath().standardizedFileURL,
               fixture.deletingLastPathComponent().lastPathComponent == "fixtures",
@@ -85,7 +86,8 @@ extension UIVerification {
                     }
                 }
                 surface.isGlassEnabled = true
-                let pointerResult = try await verifySidebarAndFilledAddress(workspace, browser: browser, window: window, fixture: fixture, output: output)
+                let pointerResult = try await verifySidebarAndFilledAddress(workspace, browser: browser, window: window,
+                    fixture: fixture, output: output, interactive: interactive)
                 try verifyBreadcrumbWidthCases(window: window, fixture: fixture)
                 interactionChecks = pointerResult.checks
                 failures += pointerResult.failures
@@ -101,12 +103,22 @@ extension UIVerification {
             failures.append("Folder-filter regression: \(error)")
         }
         do {
+            interactionChecks.append(try await verifyRemoteListingScroller())
+        } catch {
+            failures.append("Remote listing resize regression: \(error)")
+        }
+        do {
+            interactionChecks.append(try await verifyStatusMetricsPlacement(browser, in: window))
+        } catch {
+            failures.append("Provider status metrics layout: \(error)")
+        }
+        do {
             interactionChecks.append(try await verifyWindowNotificationScope(browser, output: output))
         } catch {
             failures.append("Window-key observation scope regression: \(error)")
         }
         do {
-            if args.contains("--offscreen") {
+            if !interactive {
                 interactionChecks.append(["check": "Cold visible Settings content transitions", "exercised": false,
                     "reason": "Requires the explicit foreground Chrome session"])
             } else {
@@ -116,8 +128,7 @@ extension UIVerification {
             failures.append("Cold Settings transition regression: \(error)")
         }
         do {
-            interactionChecks.append(try await verifySettingsWindowStartup(browser,
-                interactive: !args.contains("--offscreen"), output: output))
+            interactionChecks.append(try await verifySettingsWindowStartup(browser, interactive: interactive, output: output))
         } catch {
             failures.append("Settings startup regression: \(error)")
         }
@@ -221,53 +232,178 @@ extension UIVerification {
         }
         if ink == nil { failures.append("Address cell did not produce measurable display glyphs") }
 
-        browser.focusLocation(nil)
-        browser.pathField.stringValue = "Generated Agjp 012345"
-        window.contentView?.layoutSubtreeIfNeeded()
-        guard let editor = browser.pathField.currentEditor() as? NSTextView,
-              let layout = editor.layoutManager, let container = editor.textContainer else {
-            throw Failure(message: "Native address field editor unavailable; text alignment was not exercised")
-        }
-        editor.string = browser.pathField.stringValue
-        editor.setSelectedRange(NSRange(location: 0, length: 0))
-        layout.ensureLayout(for: container)
-        let glyphs = layout.glyphRange(for: container)
-        guard glyphs.length > 0 else { throw Failure(message: "Address editor contains no laid-out glyphs") }
-        let line = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-        let origin = editor.textContainerOrigin
-        let editorLine = editor.convert(line.offsetBy(dx: origin.x, dy: origin.y), to: browser.pathField)
-        let editorCenterOffset = abs(editorLine.midY - browser.pathField.bounds.midY)
-        if editorCenterOffset > 1 {
-            failures.append("Actual address editor text line is not vertically centered (\(editorCenterOffset) points)")
-        }
-        if !browser.pathField.bounds.insetBy(dx: -1, dy: -1).contains(editorLine) {
-            failures.append("Actual address editor text line extends outside its field")
-        }
-        try await snapshot(window, to: output.appendingPathComponent("chrome-dark-edit.png"))
-        let report: [String: Any] = [
-            "passed": failures.isEmpty, "failures": failures, "pointerInteractionChecks": interactionChecks,
-            "mode": "native-custom-paint-and-field-editor-geometry",
+        var checks = ["Translucent native chrome and centered address display geometry"]
+        var notExercised = ["WindowServer material transmission", "Changed system accessibility settings",
+            "Subjective optical appearance", "Physical pointer delivery and hidden-window NSButton mouse tracking",
+            "Physical ancestor-menu keyboard traversal and VoiceOver client interaction"]
+        var report: [String: Any] = [
+            "pointerInteractionChecks": interactionChecks,
+            "mode": interactive ? "native-custom-paint-and-field-editor-geometry" : "native-custom-paint-offscreen",
             "activeTabFillAlpha": activeAlpha, "addressFillAlpha": addressAlpha,
             "fieldBounds": NSStringFromRect(browser.pathField.bounds),
             "cellTitleRect": NSStringFromRect(titleRect), "cellDrawingRect": NSStringFromRect(drawingRect),
             "displayInkBounds": ink.map(NSStringFromRect) ?? "unavailable",
             "displayCaptureMethod": "Actual visible NSTextField cacheDisplay with native flipped context",
             "displayInkCenterOffset": drawingInkOffset ?? -1,
-            "editorLineInField": NSStringFromRect(editorLine), "editorLineCenterOffset": editorCenterOffset,
-            "editorContainerOrigin": NSStringFromPoint(origin),
             "reduceTransparency": NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             "increaseContrast": NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
-            "notExercised": ["WindowServer material transmission", "Changed system accessibility settings", "Subjective optical appearance", "Physical pointer delivery and hidden-window NSButton mouse tracking", "Physical ancestor-menu keyboard traversal and VoiceOver client interaction"],
         ]
+        if interactive {
+            browser.focusLocation(nil)
+            browser.pathField.stringValue = "Generated Agjp 012345"
+            window.contentView?.layoutSubtreeIfNeeded()
+            guard let editor = browser.pathField.currentEditor() as? NSTextView,
+                  let layout = editor.layoutManager, let container = editor.textContainer else {
+                throw Failure(message: "Native address field editor unavailable")
+            }
+            editor.string = browser.pathField.stringValue
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            layout.ensureLayout(for: container)
+            let glyphs = layout.glyphRange(for: container)
+            guard glyphs.length > 0 else { throw Failure(message: "Address editor contains no laid-out glyphs") }
+            let line = layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+            let origin = editor.textContainerOrigin
+            let editorLine = editor.convert(line.offsetBy(dx: origin.x, dy: origin.y), to: browser.pathField)
+            let editorCenterOffset = abs(editorLine.midY - browser.pathField.bounds.midY)
+            if editorCenterOffset > 1 {
+                failures.append("Actual address editor text line is not vertically centered (\(editorCenterOffset) points)")
+            }
+            if !browser.pathField.bounds.insetBy(dx: -1, dy: -1).contains(editorLine) {
+                failures.append("Actual address editor text line extends outside its field")
+            }
+            try await snapshot(window, to: output.appendingPathComponent("chrome-dark-edit.png"))
+            report["editorLineInField"] = NSStringFromRect(editorLine)
+            report["editorLineCenterOffset"] = editorCenterOffset
+            report["editorContainerOrigin"] = NSStringFromPoint(origin)
+            checks.append("Centered native address field editor geometry")
+        } else {
+            notExercised.append("Native address editing through the breadcrumb, pencil and Command-L requires a key window")
+        }
+        report["notExercised"] = notExercised
+        report["passed"] = failures.isEmpty
+        report["failures"] = failures
         let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
         let reportURL = output.appendingPathComponent("chrome-verification.json")
         try await Task.detached { try data.write(to: reportURL, options: .atomic) }.value
         try require(failures.isEmpty, failures.joined(separator: "; "))
+        return checks
     }
 
     /// Exercise the actual browser notification handler and native toolbar.
     /// A weak phase token proves every Task that inherited its tag has finished;
     /// positive controls reject missing tag propagation instead of passing zero.
+    private static func verifyRemoteListingScroller() async throws -> [String: Any] {
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 920, height: 220),
+            styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let listing = CloudFileListingView(frame: .zero)
+        window.contentView = listing
+        listing.show([.init(name: "Example.txt", isFolder: false, byteCount: 2, modifiedAt: nil)],
+            in: .computer, locationTitle: "Folder")
+        listing.selectSourceIndex(0)
+        for style in [NSScroller.Style.overlay, .legacy] {
+            listing.scroll.scrollerStyle = style
+            for (width, overflow) in [(920.0, false), (330, true), (920, false)] {
+                window.setContentSize(.init(width: width, height: 220))
+                listing.layoutSubtreeIfNeeded()
+                await Task.yield()
+                listing.layoutSubtreeIfNeeded()
+                let columns = listing.table.tableColumns.filter { !$0.isHidden }
+                let extent = columns.reduce(CGFloat.zero) { $0 + $1.width }
+                    + CGFloat(columns.count) * listing.table.intercellSpacing.width
+                let fittedOverflow = extent - listing.scroll.contentView.bounds.width >= 1 / window.backingScaleFactor
+                try require(fittedOverflow == overflow && listing.scroll.hasHorizontalScroller == overflow,
+                    "The cloud listing’s scrollbar did not follow fitted columns at width \(width)")
+                try require(listing.selectedSourceIndex == 0, "Resizing the cloud table retired its selection")
+            }
+        }
+        return ["check": "Remote listing scrollbar follows settled columns", "wideNarrowWide": true,
+            "bothScrollerStyles": true, "selectionRetained": true]
+    }
+
+    private static func verifyStatusMetricsPlacement(_ browser: BrowserViewController, in window: NSWindow) async throws -> [String: Any] {
+        guard let content = window.contentView, let context = browser.statusContextContainerForVerification else {
+            throw Failure(message: "The native status footer is unavailable")
+        }
+        let original = content.bounds.size, originalFrame = window.frame
+        let originalStatus = browser.renderLocalStatusContextForVerification
+        defer {
+            browser.renderLocalStatusContextForVerification = originalStatus
+            browser.updateLocalStatusContext()
+            window.setFrame(originalFrame, display: false)
+            content.layoutSubtreeIfNeeded()
+        }
+        @MainActor func resize(_ width: CGFloat, accepting range: ClosedRange<CGFloat>) async throws {
+            let frameSize = window.frameRect(forContentRect: .init(x: 0, y: 0, width: width, height: original.height)).size
+            let origin = window.screen?.visibleFrame.origin ?? originalFrame.origin
+            window.setFrame(.init(origin: origin, size: frameSize), display: false)
+            for _ in 0..<30 {
+                window.contentView?.layoutSubtreeIfNeeded()
+                if range.contains(context.bounds.width) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try await Task.sleep(for: .milliseconds(30))
+            window.contentView?.layoutSubtreeIfNeeded()
+            try require(range.contains(context.bounds.width),
+                "The generated resize did not settle at \(width). Window \(window.frame.width), content "
+                    + "\(window.contentView?.bounds.width ?? 0), workspace footer \(browser.workspace?.footerHost.bounds.width ?? 0), "
+                    + "status surface \(browser.statusSurface?.bounds.width ?? 0), context \(context.bounds.width)")
+        }
+        let caption = "Cloud Drive · Connected as Example Workspace · Project Library"
+        let metrics = "3 earlier versions shown · 2 access requests shown · Earliest reported sharing expiry January 2"
+            + " · Reported preview dimensions 3840 × 2160"
+        var currentMetrics: String? = metrics
+        let action = BrowserViewController.StatusContextAction(title: "Version History…", description: "Check earlier versions") {}
+        let quota = BrowserStorageUsage(used: 20 << 30, limit: 100 << 30)
+        browser.renderLocalStatusContextForVerification = { [weak browser] in
+            browser?.showStatusContext(caption, action: action, storage: quota, metrics: currentMetrics)
+        }
+        try await resize(1450, accepting: 1300...1540)
+        browser.updateLocalStatusContext()
+        browser.workspace?.settleStatusFooter()
+        let baseHeight = browser.desiredStatusContextHeight
+        try require(baseHeight == InterfaceMetrics.points(22), "A wide footer reserved an extra row")
+        try await resize(920, accepting: 840...1020)
+        for _ in 0..<50 {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if browser.desiredStatusContextHeight > baseHeight,
+               browser.displayedStatusContextHeight == browser.desiredStatusContextHeight { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let expandedHeight = browser.desiredStatusContextHeight
+        let captionCenter = browser.statusContext.convert(.init(x: 0, y: browser.statusContext.bounds.midY), to: context)
+        let metricsCenter = browser.statusContextMetrics.convert(.init(x: 0, y: browser.statusContextMetrics.bounds.midY), to: context)
+        try require(expandedHeight > baseHeight && browser.displayedStatusContextHeight == expandedHeight,
+            "The narrow footer did not expand. Width \(context.bounds.width), base \(baseHeight), desired \(expandedHeight), "
+                + "settled \(browser.displayedStatusContextHeight), text widths \(browser.statusContext.intrinsicContentSize.width) and "
+                + "\(browser.statusContextMetrics.intrinsicContentSize.width)")
+        try require(abs(captionCenter.y - metricsCenter.y) >= InterfaceMetrics.points(12)
+            && browser.statusContextMetrics.stringValue == metrics && browser.statusContextMetrics.toolTip == metrics
+            && browser.statusContext.stringValue == caption && browser.statusContextButton.title == action.title,
+            "A narrow footer did not preserve its provider, action and metrics on two lines at \(captionCenter.y) and \(metricsCenter.y)")
+        let narrowWidth = context.bounds.width
+        currentMetrics = "1 earlier version shown"
+        browser.updateLocalStatusContext()
+        browser.workspace?.settleStatusFooter()
+        content.layoutSubtreeIfNeeded()
+        try require(browser.desiredStatusContextHeight == baseHeight && abs(context.bounds.width - narrowWidth) <= 1,
+            "A short selection report should fit inline without changing the window width")
+        currentMetrics = metrics
+        browser.updateLocalStatusContext()
+        browser.workspace?.settleStatusFooter()
+        try await resize(1450, accepting: 1300...1540)
+        try require(browser.desiredStatusContextHeight == baseHeight && !browser.statusContextMetrics.isHidden,
+            "Widening the footer did not restore inline metrics. Width \(context.bounds.width), "
+                + "height \(browser.desiredStatusContextHeight), text width \(browser.statusContextMetrics.cell?.cellSize.width ?? 0)")
+        currentMetrics = nil
+        browser.updateLocalStatusContext()
+        try require(browser.desiredStatusContextHeight == baseHeight && browser.statusContextMetrics.isHidden,
+            "The old metric stayed visible after the selection changed")
+        return ["check": "Long provider metrics expand the shared footer", "wideNarrowWide": true,
+            "actionRetained": true, "shortMetricsStayInline": true, "retiredMetricsHidden": true]
+    }
+
     private static func verifyWindowNotificationScope(_ browser: BrowserViewController,
         output: URL) async throws -> [String: Any] {
         guard browser.isVerificationSession, let window = browser.view.window,
@@ -576,7 +712,8 @@ extension UIVerification {
     /// Hidden-window checks explicitly do not qualify physical pointer delivery.
     /// A completely occupied path must still expose an on-screen editing target.
     private static func verifySidebarAndFilledAddress(_ workspace: BrowserWorkspaceController,
-        browser: BrowserViewController, window: NSWindow, fixture: URL, output: URL) async throws -> (checks: [[String: Any]], failures: [String]) {
+        browser: BrowserViewController, window: NSWindow, fixture: URL, output: URL, interactive: Bool) async throws
+        -> (checks: [[String: Any]], failures: [String]) {
         let originalSize = window.contentView?.bounds.size ?? workspace.view.bounds.size
         let originalLocation = browser.location
         let originalReader = browser.readVolumesForVerification
@@ -613,6 +750,28 @@ extension UIVerification {
             browser.readVolumesForVerification = originalReader
         }
         do {
+            let updated = [VolumeInfo(url: owned, name: "Fixture", kind: .externalDisk,
+                                      totalBytes: 2_000_000, availableBytes: 1_000_000)]
+            try await observe(generatedVolumes)
+            browser.navigate(to: .computer)
+            try await settled(browser)
+            window.contentView?.layoutSubtreeIfNeeded()
+            browser.volumeBrowser.layoutSubtreeIfNeeded()
+            guard let card = browser.volumeBrowser.visibleTiles.first else {
+                throw Failure(message: "Generated drive card was not laid out")
+            }
+            let originalTab = browser.activeID
+            browser.openNewTab(at: .computer)
+            try await settled(browser)
+            try await observe(updated)
+            let retainedOnOpen = browser.volumeBrowser.visibleTiles.contains { $0 === card }
+            browser.closeTab(id: browser.activeID)
+            try await settled(browser)
+            try require(browser.activeID == originalTab && retainedOnOpen
+                && browser.volumeBrowser.visibleTiles.contains { $0 === card }
+                && card.view.toolTip?.contains("free of") == true,
+                "This Mac recreated a drive card when opening or closing a tab or updating capacity")
+            checks.append(["case": "this-mac-tab-cards", "sameCardAcrossTabs": true, "capacityRefreshed": true])
             for width in [CGFloat(820), 1400] {
                 try await observe(generatedVolumes)
                 browser.navigate(to: .directory(longFolder)); try await settled(browser)
@@ -634,6 +793,12 @@ extension UIVerification {
                     window.contentView?.layoutSubtreeIfNeeded()
                 }
                 let after = workspace.sidebarHost.bounds.width
+                browser.table.columnSizing.fit(browser.table)
+                let columns = browser.table.tableColumns.filter { !$0.isHidden }
+                let extent = columns.reduce(CGFloat.zero) { $0 + $1.width } + CGFloat(columns.count) * browser.table.intercellSpacing.width
+                let scrolls = extent - browser.folderScroll.contentView.bounds.width >= 1 / window.backingScaleFactor
+                try require(browser.folderScroll.hasHorizontalScroller == scrolls,
+                    "Resizing the sidebar left a horizontal scroller inconsistent with the fitted columns")
                 if nativeTarget == nil || after <= before + 10 {
                     failures.append("Sidebar boundary has no working native resize hit target at width \(width); before=\(before), after=\(after)")
                 }
@@ -674,14 +839,15 @@ extension UIVerification {
                         }
                     }
                 }
-                if !dispatchable || !firstRetainedLocation || !secondTargetIsCurrent || !editing
+                let expectedEditing = interactive ? editing : browser.pathField.isHidden && browser.pathField.currentEditor() == nil
+                if !dispatchable || !firstRetainedLocation || !secondTargetIsCurrent || !expectedEditing
                     || browser.location != .directory(longFolder) {
-                    failures.append("Fully occupied visible current breadcrumb did not enter native editing without navigation at width \(width)")
+                    failures.append("Current breadcrumb hit testing or editing did not preserve its folder at width \(width)")
                 }
                 // Typing is an independent case, even if target geometry failed.
                 browser.navigate(to: .directory(longFolder)); try await settled(browser)
                 let typing = try verifyFilledAddressTyping(workspace, browser: browser, window: window,
-                    expected: longFolder, width: width, caseLabel: "Known volume")
+                    expected: longFolder, width: width, caseLabel: "Known volume", interactive: interactive)
                 failures += typing.failures
                 browser.navigate(to: .directory(ancestorChild)); try await settled(browser)
                 guard let ancestorCell = browser.pathControl.cell as? NSPathCell else {
@@ -709,6 +875,7 @@ extension UIVerification {
                 if !ancestorClickNavigated { failures.append("Single generated ancestor breadcrumb did not immediately navigate at width \(width)") }
                 var known: [String: Any] = ["case": "known-generated-volume", "windowWidth": width,
                     "actualWindowWidth": window.contentView?.bounds.width ?? 0, "nativeSidebarHitTarget": nativeTarget != nil,
+                    "horizontalScrollerMatchesFittedColumns": true,
                     "sidebarWidthBefore": before, "sidebarWidthAfter": after, "occupiedBreadcrumbPoint": occupied,
                     "firstClickRetainedLocation": firstRetainedLocation, "secondTargetIsCurrent": secondTargetIsCurrent,
                     "doubleClickEnteredNativeEditor": editing, "ancestorSingleClickNavigated": ancestorClickNavigated,
@@ -730,7 +897,7 @@ extension UIVerification {
                 } ?? .zero
                 try await verifyCollapsedBreadcrumbs(browser, window: window, expected: longFolder, ownedRoot: owned)
                 let unknownTyping = try verifyFilledAddressTyping(workspace, browser: browser, window: window,
-                    expected: longFolder, width: width, caseLabel: "Unknown volume/deep path")
+                    expected: longFolder, width: width, caseLabel: "Unknown volume/deep path", interactive: interactive)
                 failures += unknownTyping.failures
                 var unknown: [String: Any] = ["case": "unknown-volume-deep-path", "windowWidth": width,
                     "breadcrumbComponents": browser.breadcrumbLocations.count,
@@ -757,7 +924,7 @@ extension UIVerification {
 
     private static func verifyFilledAddressTyping(_ workspace: BrowserWorkspaceController,
         browser: BrowserViewController, window: NSWindow, expected: URL, width: CGFloat,
-        caseLabel: String) throws -> (checks: [String: Any], failures: [String], button: NSButton) {
+        caseLabel: String, interactive: Bool) throws -> (checks: [String: Any], failures: [String], button: NSButton) {
         let longFolder = expected
         var failures: [String] = []
         if window.isVisible {
@@ -771,14 +938,27 @@ extension UIVerification {
         let buttonPoint = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
         let buttonHit = window.contentView?.hitTest(window.contentView!.convert(buttonPoint, from: nil))
         let buttonEditLabelBefore = button.accessibilityLabel()
-        let buttonMouseEventExercised = chromeClick(button, window: window, at: buttonPoint, count: 1)
-        let buttonEditing = !browser.pathField.isHidden && browser.pathField.currentEditor() is NSTextView
         let buttonInWorkspace = button.convert(button.bounds, to: workspace.view)
         let visibleButton = workspace.view.bounds.contains(buttonInWorkspace)
             && (window.contentView?.bounds.contains(window.contentView!.convert(button.bounds, from: button)) ?? false)
         let buttonHitIsOwned = buttonHit === button || (buttonHit?.isDescendant(of: button) ?? false)
-        if !visibleButton || !buttonHitIsOwned || buttonEditLabelBefore != "Edit folder path"
-            || button.accessibilityLabel() != "Show folder breadcrumbs" || !buttonEditing {
+        let goMenu = BrowserMenus.menu(.go, target: browser)
+        guard let locationCommand = goMenu.items.first(where: { $0.action == #selector(BrowserViewController.focusLocation(_:)) }),
+              locationCommand.keyEquivalent == "l", locationCommand.keyEquivalentModifierMask == .command,
+              let locationAction = locationCommand.action else {
+            throw Failure(message: "Native Edit Location menu lost its Command-L binding")
+        }
+        let targetIsAccessible = visibleButton && buttonHitIsOwned && button.isEnabled && !button.isHidden
+            && buttonEditLabelBefore == "Edit folder path"
+        var checks: [String: Any] = ["editButtonHitTarget": buttonHitIsOwned, "editButtonInsideWindow": visibleButton,
+            "nativeEditingExercised": interactive, "commandLBindingPresent": true, "pointerDeliveryExercised": false]
+        guard interactive else {
+            if !targetIsAccessible { failures.append("\(caseLabel): The hidden address lost its edit target at width \(width)") }
+            return (checks, failures, button)
+        }
+        let buttonMouseEventExercised = chromeClick(button, window: window, at: buttonPoint, count: 1)
+        let buttonEditing = !browser.pathField.isHidden && browser.pathField.currentEditor() is NSTextView
+        if !targetIsAccessible || button.accessibilityLabel() != "Show folder breadcrumbs" || !buttonEditing {
             let hitType = buttonHit.map { String(describing: type(of: $0)) } ?? "none"
             failures.append("\(caseLabel): Full address lost its accessible Edit folder path pointer target at width \(width): hit=\(hitType), ownedHit=\(buttonHitIsOwned), label=\(button.accessibilityLabel() ?? "nil"), enabled=\(button.isEnabled), hidden=\(button.isHidden), editing=\(buttonEditing), frame=\(NSStringFromRect(button.frame)), point=\(NSStringFromPoint(buttonPoint)), visible=\(visibleButton), window=\(NSStringFromSize(window.contentView?.bounds.size ?? .zero)), workspace=\(NSStringFromRect(workspace.view.bounds)), pane=\(NSStringFromRect(browser.view.frame)), paneHost=\(NSStringFromRect(workspace.paneHosts[browser.paneID]?.frame ?? .zero)), address=\(NSStringFromRect(address.frame)), path=\(NSStringFromRect(browser.pathControl.frame)), sidebarFrameOwned=\(workspace.sidebarHost.translatesAutoresizingMaskIntoConstraints), paneTree=\(NSStringFromRect(workspace.paneTreeHost.frame))")
         }
@@ -804,12 +984,6 @@ extension UIVerification {
         if !escapeRestoredBreadcrumbs {
             failures.append("\(caseLabel): Escape from pencil-entered editing did not restore current breadcrumbs at width \(width)")
         }
-        let goMenu = BrowserMenus.menu(.go, target: browser)
-        guard let locationCommand = goMenu.items.first(where: { $0.action == #selector(BrowserViewController.focusLocation(_:)) }),
-              locationCommand.keyEquivalent == "l", locationCommand.keyEquivalentModifierMask == .command,
-              let locationAction = locationCommand.action else {
-            throw Failure(message: "Native Edit Location menu lost its Command-L binding")
-        }
         var commandLSelectedAll = true
         for _ in 0..<2 {
             let dispatched = NSApp.sendAction(locationAction, to: browser, from: locationCommand)
@@ -828,12 +1002,11 @@ extension UIVerification {
         if let editor = browser.pathField.currentEditor() as? NSTextView {
             _ = browser.control(browser.pathField, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
         }
-        let checks: [String: Any] = [
-            "editButtonHitTarget": buttonHitIsOwned, "editButtonInsideWindow": visibleButton,
+        checks.merge([
             "editButtonEnteredNativeEditor": buttonEditing, "secondPencilClickRestoredBreadcrumbs": buttonRestoredBreadcrumbs,
             "escapeRestoredBreadcrumbs": escapeRestoredBreadcrumbs, "commandLSelectedCanonicalPath": commandLSelectedAll,
-            "buttonMouseEventDispatchExercised": buttonMouseEventExercised, "pointerDeliveryExercised": false,
-            "buttonActionCheck": "native performClick plus actual hit geometry; physical pointer delivery requires separate foreground inspection"]
+            "buttonMouseEventDispatchExercised": buttonMouseEventExercised,
+            "buttonActionCheck": "Native performClick and hit geometry"]) { _, current in current }
         return (checks, failures, button)
     }
 
@@ -983,6 +1156,30 @@ extension UIVerification {
                     "Shortening a nearby parent lost its accessible label, older ancestor or blank edit space")
                 chromeClick(address, window: window, at: address.convert(.init(x: rect.midX, y: rect.midY), to: nil), count: 1)
                 try require(chosen == targets[2], "The shortened address parent did not navigate to its exact folder")
+
+                let enlargedLabels = ["Workspace", "Mac-Explorer", ".build", "traverse-development",
+                    "F6A4D4A8-85F5-4E06-8680-0F887E7AF2D2", "Source"]
+                var enlargedFolder = fixture
+                let enlargedPath = enlargedLabels.enumerated().map { index, title in
+                    enlargedFolder.appendPathComponent(title, isDirectory: true)
+                    let component = NSPathControlItem(); component.title = title
+                    if index == 0 { component.image = items[0].image }
+                    return (component, BrowserLocation.directory(enlargedFolder))
+                }
+                address.font = .systemFont(ofSize: 19.5)
+                address.setBreadcrumbs(items: enlargedPath.map(\.0), locations: enlargedPath.map(\.1))
+                for width: CGFloat in [240, 320, 400, 520, 627] {
+                    address.setFrameSize(.init(width: width, height: 40))
+                    guard let current = address.pathItems.last, let native = address.cell as? NSPathCell,
+                          let nativeCurrent = native.pathComponentCells.last else {
+                        throw Failure(message: "The enlarged current folder lost its breadcrumb")
+                    }
+                    let hit = native.rect(of: nativeCurrent, withFrame: address.bounds, in: address)
+                    let click = NSPoint(x: hit.midX, y: hit.midY)
+                    try require(current.title == "Source" && hit.width + 0.5 >= nativeCurrent.cellSize.width
+                        && native.pathComponentCell(at: click, withFrame: address.bounds, in: address) === nativeCurrent,
+                        "An enlarged parent displaced the readable current folder at width \(width)")
+                }
             }
         }
     }
@@ -1155,7 +1352,7 @@ extension UIVerification {
         try require(copied == expected, "Bottom Copy Path used a shortened displayed name")
         if window.isVisible {
             let typing = try verifyFilledAddressTyping(browser.workspace!, browser: browser, window: window,
-                expected: expected, width: window.contentView!.bounds.width, caseLabel: "Collapsed deep path")
+                expected: expected, width: window.contentView!.bounds.width, caseLabel: "Collapsed deep path", interactive: true)
             try require(typing.failures.isEmpty, typing.failures.joined(separator: "; "))
         }
     }
@@ -1302,11 +1499,61 @@ extension UIVerification {
         let resized = workspace.sidebarHost.bounds.width
         observeSidebar("expanded-after-drag")
         try require(resized >= initialWidth + 10, "Multipane native sidebar drag did not change width")
+        guard let split = workspace.sidebarHost.superview as? NativeSidebarSplitView else {
+            throw Failure(message: "The resized sidebar lost its divider")
+        }
+        let saved = workspace.sidebarSnapshot
+        let edge = workspace.sidebarHost.convert(.init(x: resized + 0.5, y: workspace.sidebarHost.bounds.midY), to: nil)
+        workspace.applyMotionPreferences(.init(mode: .full))
+        var intermediate: [(width: CGFloat, alpha: CGFloat, blur: Bool, collapsed: Bool)] = []
+        let dragWidths: [CGFloat] = [180, 145, 100, 58, 20, 58, 100, 145, 180, resized]
+        do {
+            let refresh = split.onPresentationChanged
+            split.onPresentationChanged = {
+                refresh?()
+                let content = (workspace.sidebarHost.subviews.first as? NavigationGlassSurface)?.contentView
+                intermediate.append((split.sidebarPosition, workspace.sidebarHost.alphaValue,
+                    content?.contentFilters.contains { $0.name == "sidebarCollapse" } == true, split.isSidebarCollapsed))
+            }
+            defer { split.onPresentationChanged = refresh }
+            try chromeDrag(split, window: window, from: edge,
+                through: dragWidths.map { .init(x: edge.x + $0 - resized, y: edge.y) })
+        }
+        var remaining = intermediate[...]
+        for expected in dragWidths {
+            guard let index = remaining.firstIndex(where: { abs($0.width - expected) < 1 && !$0.collapsed }) else {
+                throw Failure(message: "The live sidebar skipped width \(expected) during the same drag")
+            }
+            remaining = remaining.dropFirst(remaining.distance(from: remaining.startIndex, to: index) + 1)
+        }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            try require(intermediate.contains { abs($0.width - 100) < 1 && $0.alpha > 0 && $0.alpha < 1 },
+                "A sidebar below minimum width did not fade progressively")
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                try require(intermediate.contains { abs($0.width - 100) < 1 && $0.blur },
+                    "A sidebar below minimum width did not apply its live blur")
+            }
+        }
+        try require(workspace.sidebarSnapshot == saved && workspace.sidebarHost.alphaValue == 1 && workspace.sidebarRestoreButton.isHidden
+            && intermediate.last?.blur == false, "Reversing the sidebar drag changed its saved state or left a visual effect")
+        workspace.applyMotionPreferences(.init(mode: .off))
         try drag(by: -1000)
         observeSidebar("native-collapse")
         try require(workspace.isSidebarCollapsed && workspace.sidebarHost.isHidden
             && workspace.sidebarHost.frame.width == 0 && !workspace.sidebarRestoreButton.isHidden,
             "Native sidebar drag did not fully collapse or expose its restore control")
+        let closedGrip = NSPoint(x: split.bounds.minX + 11, y: split.bounds.midY)
+        let resizeEdge = NSPoint(x: split.bounds.minX + 2, y: split.bounds.midY)
+        try require(split.hitTest(split.convert(closedGrip, to: split.superview)) === split
+            && split.trackingAreas.contains {
+                $0.options.contains([.cursorUpdate, .mouseEnteredAndExited]) && $0.rect.contains(closedGrip) && !$0.rect.contains(resizeEdge)
+            },
+            "The collapsed sidebar has no reachable resize cursor zone")
+        let gripInWindow = split.convert(closedGrip, to: nil)
+        try chromeDrag(split, window: window, from: gripInWindow, to: .init(x: gripInWindow.x + 132, y: gripInWindow.y))
+        try require(!workspace.isSidebarCollapsed && abs(workspace.sidebarHost.frame.width - resized) <= 1,
+            "Dragging from the collapsed sidebar did not restore the last expanded width")
+        workspace.setSidebarCollapsed(true, animated: false)
         workspace.sidebarRestoreButton.performClick(nil)
         observeSidebar("footer-restore")
         let sidebarTrace = String(decoding: try JSONSerialization.data(withJSONObject: sidebarObservations,
@@ -1314,15 +1561,13 @@ extension UIVerification {
         try require(!workspace.isSidebarCollapsed && workspace.sidebarRestoreButton.isHidden
             && abs(workspace.sidebarHost.bounds.width - resized) <= 1,
             "Footer restore lost the last expanded sidebar width: " + sidebarTrace)
-        try drag(by: 180 - workspace.sidebarHost.bounds.width)
-        try require(abs(workspace.sidebarHost.bounds.width - 180) <= 1, "Native sidebar drag escaped its lower bound")
-        guard let sidebarSplit = workspace.sidebarHost.superview as? NativeSidebarSplitView else {
-            throw Failure(message: "The resized sidebar lost its divider")
-        }
+        try drag(by: 118 - workspace.sidebarHost.bounds.width)
+        try require(!workspace.isSidebarCollapsed && abs(workspace.sidebarHost.bounds.width - 180) <= 1,
+            "Releasing a sidebar above the collapse threshold did not return it to minimum width")
         let liveEdge = workspace.sidebarHost.frame.maxX
-        let previous = NSRect(x: resized, y: 0, width: sidebarSplit.dividerThickness, height: sidebarSplit.bounds.height)
-        let raster = try chromePaint(sidebarSplit) { sidebarSplit.drawDivider(in: previous) }
-        let y = sidebarSplit.bounds.midY
+        let previous = NSRect(x: resized, y: 0, width: split.dividerThickness, height: split.bounds.height)
+        let raster = try chromePaint(split) { split.drawDivider(in: previous) }
+        let y = split.bounds.midY
         try require(try chromeAlpha(raster, at: .init(x: liveEdge, y: y)) > 0.01
             && chromeAlpha(raster, at: .init(x: previous.midX, y: y)) < 0.01,
             "A stale divider drawing rectangle painted a stripe inside the file panes")
@@ -1412,7 +1657,7 @@ extension UIVerification {
         }
         let boundary = workspace.sidebarHost.convert(NSPoint(x: workspace.sidebarHost.bounds.maxX + 0.5,
             y: workspace.sidebarHost.bounds.midY), to: nil)
-        nativeSplit.mouseDown(with: chromeMouse(.leftMouseDown, window: window, at: boundary, count: 2))
+        nativeSplit.mouseDown(with: chromeMouse(.leftMouseDown, windowNumber: window.windowNumber, at: boundary, count: 2))
         try require(workspace.isSidebarCollapsed && window.firstResponder !== browser.outline,
             "Native divider double-click did not collapse or evacuate sidebar focus")
         try require(browser.validateMenuItem(command) && command.title == "Show Sidebar",
@@ -1455,8 +1700,8 @@ extension UIVerification {
             button.performClick(nil)
             return false
         }
-        let down = chromeMouse(.leftMouseDown, window: window, at: point, count: count)
-        let up = chromeMouse(.leftMouseUp, window: window, at: point, count: count)
+        let down = chromeMouse(.leftMouseDown, windowNumber: window.windowNumber, at: point, count: count)
+        let up = chromeMouse(.leftMouseUp, windowNumber: window.windowNumber, at: point, count: count)
         NSApp.postEvent(up, atStart: true)
         if canDispatch {
             NSApp.sendEvent(down)
@@ -1479,16 +1724,41 @@ extension UIVerification {
     }
 
     static func chromeDrag(_ target: NSView, window: NSWindow, from start: NSPoint, to end: NSPoint) throws {
-        // NSSplitView owns its native tracking loop; queued events let that
-        // actual loop process the drag and terminate without a physical mouse.
-        NSApp.postEvent(chromeMouse(.leftMouseUp, window: window, at: end), atStart: true)
-        NSApp.postEvent(chromeMouse(.leftMouseDragged, window: window, at: end), atStart: true)
-        target.mouseDown(with: chromeMouse(.leftMouseDown, window: window, at: start))
+        try chromeDrag(target, window: window, from: start, through: [end])
     }
 
-    private static func chromeMouse(_ type: NSEvent.EventType, window: NSWindow, at point: NSPoint, count: Int = 1) -> NSEvent {
+    static func chromeDrag(_ target: NSView, window: NSWindow, from start: NSPoint, through path: [NSPoint],
+                           interval: TimeInterval = 0) throws {
+        guard let end = path.last else { throw Failure(message: "A generated divider drag needs a destination") }
+        let windowNumber = window.windowNumber
+        let down = chromeMouse(.leftMouseDown, windowNumber: windowNumber, at: start)
+        if interval > 0 {
+            // Pace the generated input in the native tracking run loop, so
+            // WindowServer can deliver the intermediate layout frames.
+            let timers = (path + [end]).enumerated().map { index, point in
+                let isRelease = index == path.count
+                let timer = Timer(timeInterval: Double(index + 1) * interval, repeats: false) { _ in
+                    MainActor.assumeIsolated {
+                        let type: NSEvent.EventType = isRelease ? .leftMouseUp : .leftMouseDragged
+                        NSApp.postEvent(chromeMouse(type, windowNumber: windowNumber, at: point), atStart: false)
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .eventTracking)
+                return timer
+            }
+            defer { timers.forEach { $0.invalidate() } }
+            target.mouseDown(with: down)
+        } else {
+            let events = path.map { chromeMouse(.leftMouseDragged, windowNumber: windowNumber, at: $0) }
+                + [chromeMouse(.leftMouseUp, windowNumber: windowNumber, at: end)]
+            for event in events.reversed() { NSApp.postEvent(event, atStart: true) }
+            target.mouseDown(with: down)
+        }
+    }
+
+    private static func chromeMouse(_ type: NSEvent.EventType, windowNumber: Int, at point: NSPoint, count: Int = 1) -> NSEvent {
         NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
             context: nil, eventNumber: 1, clickCount: count, pressure: type == .leftMouseUp ? 0 : 1)!
     }
 

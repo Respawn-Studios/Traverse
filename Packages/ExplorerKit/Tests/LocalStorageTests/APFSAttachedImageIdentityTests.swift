@@ -23,9 +23,9 @@ struct APFSAttachedImageIdentityTests {
     }
     private let targetID = UUID(uuidString: "00000000-0000-0000-0000-000000000301")!
 
-    private func selection() -> ManagedVolume {
+    private func selection(isInternal: Bool? = false) -> ManagedVolume {
         .init(id: UUID(), name: "Erase Me", url: URL(fileURLWithPath: "/Volumes/Generated"),
-              isInternal: false, canMount: false, canUnmount: true, canEject: true,
+              isInternal: isInternal, canMount: false, canUnmount: true, canEject: true,
               fileSystemID: 30, group: 44, deviceKind: .diskImage, mediaID: 45, volumeUUID: targetID)
     }
     private func inspection(_ selected: ManagedVolume) -> VolumeInspection {
@@ -185,6 +185,18 @@ struct APFSAttachedImageIdentityTests {
         let witness = try APFSAttachedImageWitness.make(selected: selected, inspection: inspection(selected), plist: observed,
             probe: probe, expectedFixtureOwner: owner)
         #expect(witness.owner == owner && witness.targetCurrentFast())
+        let unspecified = selection(isInternal: nil)
+        let internalVolume = selection(isInternal: true)
+        #expect(try APFSAttachedImageWitness.make(selected: unspecified, inspection: inspection(unspecified),
+            plist: observed, probe: probe, expectedFixtureOwner: owner).owner == owner)
+        #expect(throws: APFSVolumeFormatFailure.unsupported) {
+            try APFSAttachedImageWitness.make(selected: unspecified, inspection: inspection(unspecified),
+                plist: observed, probe: probe)
+        }
+        #expect(throws: APFSVolumeFormatFailure.unsupported) {
+            try APFSAttachedImageWitness.make(selected: internalVolume, inspection: inspection(internalVolume),
+                plist: observed, probe: probe, expectedFixtureOwner: owner)
+        }
         #expect(throws: APFSVolumeFormatFailure.changed) {
             try APFSAttachedImageWitness.make(selected: selected, inspection: inspection(selected), plist: observed, probe: probe)
         }
@@ -230,6 +242,30 @@ struct APFSAttachedImageIdentityTests {
         let bytes = try APFSAttachedImageWitness.readBoundedInfo(child, output: output, seconds: 2)
         #expect(String(decoding: bytes, as: UTF8.self) == "inert\n")
         #expect(!child.isRunning && child.terminationStatus == 0)
+    }
+
+    @Test func stoppedAttachmentInquiryUsesItsCallerControl() throws {
+        let child = Process(), output = Pipe()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["5"]
+        child.standardOutput = output
+        child.standardError = FileHandle.nullDevice
+        child.standardInput = FileHandle.nullDevice
+        let control = ReadOnlyToolChildControl()
+        DispatchQueue.global(qos: .utility).async {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            while !child.isRunning && ProcessInfo.processInfo.systemUptime < deadline { usleep(10_000) }
+            control.requestStop()
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        #expect(throws: APFSVolumeFormatFailure.unavailable) {
+            _ = try APFSAttachedImageWitness.readBoundedInfo(child, output: output, seconds: 20, control: control)
+        }
+        #expect(!child.isRunning && control.stopRequested && ProcessInfo.processInfo.systemUptime - start < 4)
+        let unused = Process()
+        #expect(throws: CancellationError.self) {
+            _ = try APFSAttachedImageWitness.readBoundedInfo(unused, output: Pipe(), seconds: 20, control: control)
+        }
     }
 
     @Test func stoppedQueryReapsItsChildAfterBothStreamsClose() throws {

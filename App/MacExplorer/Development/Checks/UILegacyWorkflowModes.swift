@@ -22,7 +22,7 @@ import StorageAnalysis
                 }
                 if args.contains("--check-git") {
                     state.checks += try await WorkspaceNavigationVerification.run(in: URL(fileURLWithPath: declared),
-                        gitOnly: true, gitIndexOnly: args.contains("--git-index-only")).checks
+                        gitOnly: true, gitIndexOnly: args.contains("--git-index-only"), gitCommitOnly: args.contains("--git-commit-only")).checks
                 } else if args.contains("--check-analysis") {
                     if ProcessInfo.processInfo.environment["MAC_EXPLORER_ANALYSIS_SCALE_ONLY"] == "1" {
                         state.checks += try await StorageAnalysisScaleVerification.run(coordinator: .shared, output: output)
@@ -53,7 +53,7 @@ import StorageAnalysis
                 }
                 try requireControlledWindowsHidden("focused workflow checks")
                 try require(before == (try await Task.detached { try fixtureSnapshot(root) }.value), "Focused checks changed original listing fixture")
-                let gitMode = args.contains("--git-index-only") ? "git-index" : "git-review"
+                let gitMode = args.contains("--git-index-only") ? "git-index" : args.contains("--git-commit-only") ? "git-whole-commit" : "git-review"
                 let mode = args.contains("--check-git") ? gitMode : args.contains("--check-analysis") ? "storage-analysis" : args.contains("--check-address") ? "address-completion" : args.contains("--check-drag-tracking") ? "drag-tracking-regression" : args.contains("--check-queue") ? "queue-regression" : args.contains("--check-tabs") ? "tabs-regression" : args.contains("--check-polish") ? "daily-polish-regression" : args.contains("--qualify-search-index") ? "live-search-index" : args.contains("--profile-rename") ? "rename-profile" : "rename-regression"
                 let report: [String: Any] = ["passed": true, "mode": mode, "checks": state.checks,
                     "notExercised": ["Owner physical pointer/keyboard delivery", "Personal-file mutation"]]
@@ -70,8 +70,12 @@ import StorageAnalysis
         let output = context.admitted.fixture.output
             if args.contains("--check-sidebar") {
                 if args.contains("--layout-matrix") { try await verifyLayoutMatrix(browser, output: output) }
-                else { try await verifySidebarLayout(browser, output: output) }
-                try JSONSerialization.data(withJSONObject: ["passed": true, "mode": "sidebar-native-geometry"], options: [.prettyPrinted])
+                else {
+                    try await verifySidebarLayout(browser, output: output)
+                    try verifyStandaloneSidebar()
+                }
+                try JSONSerialization.data(withJSONObject: ["passed": true, "mode": "sidebar-native-geometry",
+                    "standaloneToggleAndWorkspaceAdoption": !args.contains("--layout-matrix")], options: [.prettyPrinted])
                     .write(to: output.appendingPathComponent("ui-verification.json"), options: .atomic)
                 NSApplication.shared.terminate(nil)
                 return true
@@ -98,8 +102,9 @@ import StorageAnalysis
         let args = context.admitted.args
         let root = context.admitted.fixture.root, output = context.admitted.fixture.output
             if args.contains("--check-chrome") {
-                try await verifyChrome(browser, fixture: root, output: output)
-                let report: [String: Any] = ["passed": true, "mode": "chrome-regression", "checks": ["Translucent native chrome and centered address display/editor geometry"]]
+                let checks = try await verifyChrome(browser, fixture: root, output: output)
+                try requireControlledWindowsHidden("verifyChrome")
+                let report: [String: Any] = ["passed": true, "mode": "chrome-regression", "checks": checks]
                 try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
                     .write(to: output.appendingPathComponent("ui-verification.json"), options: .withoutOverwriting)
                 NSApplication.shared.terminate(nil)
@@ -109,35 +114,114 @@ import StorageAnalysis
     }
 
     static func legacySubstantialMode(_ context: UILegacyWorkflowContext) async throws -> Bool {
-        let browser = context.admitted.windowController.browser
         let args = context.admitted.args
+        let isSubstantial = args.contains("--check-substantial")
+        let isPreview = args.contains("--check-preview")
+        let isSearch = args.contains("--check-search")
+        guard isSubstantial || isPreview || isSearch else { return false }
+        guard let declared = ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"] else {
+            throw Failure(message: "The generated workflow fixture root is unavailable.")
+        }
+        let testRoot = URL(fileURLWithPath: declared, isDirectory: true)
         let root = context.admitted.fixture.root, output = context.admitted.fixture.output
         let state = context.admitted.state
-        let before = context.before
-            if args.contains("--check-substantial") {
-                guard let declared = ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"] else { throw Failure(message: "Substantial fixture root is not configured") }
-                let testRoot = URL(fileURLWithPath: declared, isDirectory: true)
-                state.checks += try await SnapshotIntegrityVerification.run(in: testRoot)
-                state.checks += try await WorkspacePersistenceVerification.run(in: testRoot)
-                state.checks += try await BehaviorPinsVerification.run(in: testRoot)
-                state.checks += try await BrowserShortcutVerification.run(browser, fixture: root, output: output,
-                    interactive: !args.contains("--offscreen"))
-                state.checks += try await InlinePreviewVerification.run(in: testRoot, renderKnownFixtures: !args.contains("--offscreen"))
-                state.checks += try await WorkspaceNavigationVerification.run(in: testRoot).checks
-                state.checks += try await WorkspaceTransferVerification.run(in: testRoot)
-                state.checks += try await SearchFoundationVerification.run(in: testRoot)
-                try requireControlledWindowsHidden("substantial workflows")
-                try require(before == (try await Task.detached { try fixtureSnapshot(root) }.value), "Substantial checks changed original listing fixture")
-                let offscreen = args.contains("--offscreen")
-                var limits = ["Personal-file or Mac-wide index query", "New protected-folder consent", "Native preview of personal files", "WindowServer material transmission", "Physical edge drag by a human"]
-                if offscreen { limits.append("Native address editing in an ordered window") }
-                let report: [String: Any] = ["passed": true, "mode": offscreen ? "substantial-controlled" : "substantial-foreground",
-                    "checks": state.checks, "notExercised": limits]
-                try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("ui-verification.json"), options: .withoutOverwriting)
-                NSApplication.shared.terminate(nil)
-                return true
+        let offscreen = args.contains("--offscreen")
+        if isSubstantial {
+            if let count = context.admitted.fixture.metadata?["plainFileCount"] as? Int, count >= 100_000 {
+                try await verifyLargeDirectoryResponse(context.admitted.windowController.browser, root: root, count: count, output: output)
+                state.checks.append("The browser stays responsive while listing and sorting a large folder, then retires a partial listing on navigation")
             }
-        return false
+            state.checks += try await SnapshotIntegrityVerification.run(in: testRoot)
+            state.checks += try await WorkspacePersistenceVerification.run(in: testRoot)
+            state.checks += try await BehaviorPinsVerification.run(in: testRoot)
+            state.checks += try await BrowserShortcutVerification.run(context.admitted.windowController.browser,
+                fixture: root, output: output, interactive: !offscreen)
+        }
+        if isSubstantial || isPreview {
+            state.checks += try await InlinePreviewVerification.run(in: testRoot, renderKnownFixtures: !offscreen,
+                evidence: isPreview ? output : nil)
+        }
+        if isSubstantial {
+            state.checks += try await WorkspaceNavigationVerification.run(in: testRoot).checks
+            state.checks += try await WorkspaceTransferVerification.run(in: testRoot)
+        }
+        if isSubstantial || isSearch { state.checks += try await SearchFoundationVerification.run(in: testRoot) }
+        let family = isSearch ? "search" : isPreview ? "preview" : "substantial"
+        try requireControlledWindowsHidden(family + " workflows")
+        try require(context.before == (try await Task.detached { try fixtureSnapshot(root) }.value),
+                    "Verification changed original listing fixture")
+        var limits = ["Personal-file or Mac-wide index query", "New protected-folder consent", "Native preview of personal files",
+                      "WindowServer material transmission", "Physical edge drag by a human"]
+        if offscreen { limits.append("Native address editing in an ordered window") }
+        let report: [String: Any] = ["passed": true, "mode": family + (offscreen ? "-controlled" : "-foreground"),
+            "checks": state.checks, "notExercised": limits]
+        try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            .write(to: output.appendingPathComponent("ui-verification.json"), options: .withoutOverwriting)
+        NSApplication.shared.terminate(nil)
+        return true
+    }
+
+    private static func verifyLargeDirectoryResponse(_ browser: BrowserViewController, root: URL, count: Int, output: URL) async throws {
+        @MainActor final class Heartbeat {
+            private var previous = ProcessInfo.processInfo.systemUptime
+            private(set) var longestGap = 0.0
+            private(set) var ticks = 0
+
+            func sample() {
+                let now = ProcessInfo.processInfo.systemUptime
+                longestGap = max(longestGap, now - previous)
+                previous = now
+                ticks += 1
+            }
+        }
+        let heartbeat = Heartbeat()
+        let timer = Timer(timeInterval: 0.016, repeats: true) { _ in
+            MainActor.assumeIsolated { heartbeat.sample() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        defer { timer.invalidate() }
+        try await waitUntil("Large-directory heartbeat started") { heartbeat.ticks > 0 }
+
+        let first = root.appendingPathComponent("Item 000000.txt")
+        let last = root.appendingPathComponent(String(format: "Item %06d.txt", count - 1))
+        let listingBegan = ProcessInfo.processInfo.systemUptime
+        browser.navigate(to: .directory(root))
+        try await settled(browser)
+        guard browser.rawEntries.count >= count, let firstRow = browser.rowsByURL[first], let lastRow = browser.rowsByURL[last] else {
+            throw Failure(message: "The complete large directory did not reach the displayed listing")
+        }
+        let listingTime = ProcessInfo.processInfo.systemUptime - listingBegan
+        let sortBegan = ProcessInfo.processInfo.systemUptime
+        browser.toggleAscending(nil)
+        try await settled(browser)
+        guard let reversedFirst = browser.rowsByURL[first], let reversedLast = browser.rowsByURL[last],
+              (firstRow < lastRow) != (reversedFirst < reversedLast) else {
+            throw Failure(message: "The large directory did not apply the sort change")
+        }
+        let sortTime = ProcessInfo.processInfo.systemUptime - sortBegan
+        browser.toggleAscending(nil)
+        try await settled(browser)
+
+        browser.loadLocation()
+        try await waitUntil("An active large-directory listing can be interrupted") {
+            browser.isLoading && !browser.rawEntries.isEmpty
+        }
+        let small = root.appendingPathComponent("Folder A", isDirectory: true)
+        let navigationBegan = ProcessInfo.processInfo.systemUptime
+        browser.navigate(to: .directory(small))
+        try await settled(browser)
+        try require(browser.location == .directory(small) && browser.displayedEntries.count == 1 && browser.rowsByURL[first] == nil,
+                    "An abandoned large-directory listing leaked rows into the next visit")
+        let navigationTime = ProcessInfo.processInfo.systemUptime - navigationBegan
+        try await Task.sleep(for: .milliseconds(40))
+        let longestGap = heartbeat.longestGap * 1000
+        let passed = heartbeat.ticks >= 10 && longestGap < 400
+        let report: [String: Any] = ["passed": passed, "fixtureFiles": count, "heartbeatSamples": heartbeat.ticks,
+            "longestMainRunLoopGapMilliseconds": longestGap, "completeListingMilliseconds": listingTime * 1000,
+            "sortChangeMilliseconds": sortTime * 1000, "navigationAfterCancelMilliseconds": navigationTime * 1000]
+        try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            .write(to: output.appendingPathComponent("large-directory-responsiveness.json"), options: .withoutOverwriting)
+        try require(passed, "The large directory stalled the main run loop for \(Int(longestGap)) ms (\(heartbeat.ticks) samples)")
     }
 
     static func legacyWorkspaceMode(_ context: UILegacyWorkflowContext) async throws -> Bool {

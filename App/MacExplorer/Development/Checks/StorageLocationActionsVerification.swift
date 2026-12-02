@@ -150,6 +150,8 @@ private final class LocationCheckHold: @unchecked Sendable {
         try require(coordinator.openFullAnalysis(owner: owner, root: root), "Full-analysis handoff refused")
         stage = "table rows"
         guard let tool = coordinator.toolWindow else { throw StorageScanFailure.invalidOutput }
+        try await wait("Analysis is available") { tool.pagedModelForVerification != nil }
+        tool.selectFoldersForVerification()
         try await wait("Actual paged native table") { tool.pagedReadyForVerification && StoredAnalysisTableProbe.latest?.window === tool.window }
         guard let model = tool.pagedModelForVerification else { throw UIVerification.Failure(message: "Missing page model") }
         guard let folder = model.rows.first(where: { $0.title == "Folder" }),

@@ -156,6 +156,7 @@ pub enum Command{
     JumpCredentials{nonce:[u8;16],authentication:JumpAuthentication},
     JumpAnswers{nonce:[u8;16],round:u8,answers:Zeroizing<Vec<String>>},
     Directory{generation:[u8;16],path:String},Next([u8;16]),Page(Page),Stop,DirectoryRecovery,
+    CheckSpace{request:[u8;16],generation:[u8;16],read:i64,revision:i64,count:i64,folders:i64},
     #[cfg(feature="download-qualification")]Download{request:[u8;16],generation:[u8;16],observation:i64},
     #[cfg(feature="folder-download-qualification")]PrepareFolder{request:[u8;16],generation:[u8;16],read:i64,revision:i64,observation:i64},
     #[cfg(feature="folder-download-qualification")]ReceiveFolder{request:[u8;16]},
@@ -335,6 +336,16 @@ impl Decoder{
                 let state=c.u8()?;let query=std::str::from_utf8(c.field(2048)?).map_err(|_|Failure::Field)?;
                 if read<=0||folders>count||state>3||query.is_empty()||query.contains('\0'){return Err(Failure::Field)}
                 Command::Find(Find{request,generation,read,revision,count,folders,state,query:query.to_owned()})
+            },
+            33 if self.mode.catalog() && self.session.is_some() => {
+                let request = c.token()?;
+                let generation = c.token()?;
+                let read = i64::try_from(c.u64()?).map_err(|_| Failure::Field)?;
+                let revision = i64::try_from(c.u64()?).map_err(|_| Failure::Field)?;
+                let count = i64::try_from(c.u64()?).map_err(|_| Failure::Field)?;
+                let folders = i64::try_from(c.u64()?).map_err(|_| Failure::Field)?;
+                if read <= 0 || revision <= 0 || folders > count { return Err(Failure::Field); }
+                Command::CheckSpace { request, generation, read, revision, count, folders }
             },
             #[cfg(feature="folder-download-qualification")]
             32 if self.mode.catalog()&&self.session.is_some()=>{

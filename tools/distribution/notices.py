@@ -2,6 +2,7 @@
 """Deterministic notices from the pinned offline graph; no source downloads."""
 from __future__ import annotations
 import argparse
+import base64
 import hashlib
 from html.parser import HTMLParser
 import io
@@ -200,6 +201,24 @@ def crash_reporter_component():
     return dict(name='PLCrashReporter',version='1.12.2',declaredLicense='MIT AND Apache-2.0 AND BSD-2-Clause',
                 notices=sources,graphs=['app'],upstreamCommit=COMMIT,sourceManifestSHA256=PROVENANCE_SHA256),texts
 
+def exfat_upcase_attribution():
+    source = 'Packages/ExplorerKit/Sources/FileOperations/ExFATUpcaseTable.swift'
+    swift = read(REPO / source, 16_384).decode('utf-8')
+    literal = re.search(r'Data\(base64Encoded: """\n([A-Za-z0-9+/=\n ]+)\n    """', swift)
+    if literal is None:
+        raise RuntimeError('The exFAT up-case table could not be found in its attributed source')
+    table = base64.b64decode(''.join(literal[1].split()), validate=True)
+    digest = sha(table)
+    if len(table) != 5_836 or digest != '8344f27a410a16df14ad98decde32b48c4db0b8e7fa8b9dc4394b58ced972f11':
+        raise RuntimeError('The exFAT up-case table differs from the attributed data')
+    reference = 'https://learn.microsoft.com/windows/win32/fileio/exfat-specification#7251-recommended-up-case-table'
+    text = ('\n\nexFAT recommended up-case table\n'
+            'Copyright Microsoft Corporation and contributors.\n'
+            'Table 25 of the exFAT file system specification, encoded as little-endian bytes.\n'
+            f'{reference}\n'
+            'Creative Commons Attribution 4.0 International. https://creativecommons.org/licenses/by/4.0/\n')
+    return text, dict(name='exFAT up-case table', source=source, upstream=reference, license='CC-BY-4.0', sha256=digest)
+
 def build():
     verify()
     spec=importlib.util.spec_from_file_location('macexplorer_sftp_notice_packet',REPO/'tools/ssh_profiles/packet.py')
@@ -229,6 +248,8 @@ def build():
         shared=[c['name']+' '+c['version'] for c in components if any(n['sha256']==digest for n in c['notices'])]
         body+='\n\nNotice '+str(numbers[digest])+'\n'+'-'*72+'\nApplies to: '+', '.join(shared)+'\n\n'+text.rstrip()+'\n'
     body+='\n\nRust standard-library copyright and third-party notices\n'+'-'*72+'\n'+standardText
+    attribution, data_notice = exfat_upcase_attribution()
+    body += attribution
     body+='\nThe system SQLite, zlib and Apple frameworks are dynamically supplied by macOS, not bundled copies.\n'
     # The displayed bundle is canonical text; hashes of original published
     # notice bytes remain in the component provenance alongside this output hash.
@@ -236,7 +257,7 @@ def build():
     if len(document)>4<<20:raise RuntimeError('Bundled notice bound exceeded')
     manifest=dict(version=1,targets=list(TARGETS),lockSHA256=sha(lock),dependencyGraphs=locks,
         rustToolchainManifestSHA256=sha(read(REPO/'tools/rust-toolchain.json',65536)),
-        rustLibraryCopyrightSHA256=sha(standard),components=components,noticeSHA256=sha(document),
+        rustLibraryCopyrightSHA256=sha(standard),components=components,dataNotices=[data_notice],noticeSHA256=sha(document),
         includesBuildDependencies=True,localAbsolutePathsIncluded=False,generatedNetworkRequests=0)
     if read(LOCK)!=lock or any(sha(read(REPO/item['path']))!=item['sha256'] for item in locks):raise RuntimeError('Dependency lock changed during notice preparation')
     return document,(json.dumps(manifest,sort_keys=True,indent=2)+'\n').encode()

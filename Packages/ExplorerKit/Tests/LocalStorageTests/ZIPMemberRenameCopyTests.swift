@@ -382,6 +382,40 @@ final class ZIPMemberRenameCopyTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: f.archive), Data("external change".utf8))
     }
 
+    func testArchiveEditsRefuseChosenCloudOriginalAndNestedAdditionBeforeHistory() async throws {
+        let fixture = try Fixture()
+        try Self.pythonZIP.write(to: fixture.archive, options: .withoutOverwriting)
+        let member = try await fixture.member()
+        let archive = try await fixture.service.observeSelection([fixture.archive], preventingMaterialization: true)
+        let cloudArchive = archive.excludingCloudRootsFromArchiveWrites([fixture.root])
+        do {
+            _ = try await fixture.service.prepareZIPMemberRenameOriginal(member, to: "Changed.txt", observing: cloudArchive)
+            XCTFail("Original Update must refuse a chosen sync folder")
+        } catch { XCTAssertEqual(error as? FileOperationFailure, .cloudOperationUnsupported) }
+        do {
+            _ = try await fixture.service.prepareZIPMemberRenameCopy(member, to: "Changed.txt", outputName: "Copy.zip",
+                observing: cloudArchive)
+            XCTFail("An edited archive copy must refuse a chosen sync folder")
+        } catch { XCTAssertEqual(error as? FileOperationFailure, .cloudOperationUnsupported) }
+
+        let child = fixture.folder.appendingPathComponent("Sync", isDirectory: true)
+        try FileManager().createDirectory(at: child, withIntermediateDirectories: false)
+        try Data("generated".utf8).write(to: child.appendingPathComponent("Item.txt"), options: .withoutOverwriting)
+        let session = try await ZIPArchiveReader().open(fixture.archive)
+        let destination = try await session.selectionForMemberAddition(session.root)
+        await session.close()
+        let folder = try await fixture.service.observeSelection([fixture.folder], preventingMaterialization: true)
+            .excludingCloudRootsFromArchiveWrites([child])
+        do {
+            _ = try await fixture.service.prepareZIPMemberAdditionOriginal(destination, sources: [fixture.folder],
+                observing: archive.combining(folder))
+            XCTFail("A nested chosen sync folder must be excluded from additions")
+        } catch { XCTAssertEqual(error as? FileOperationFailure, .cloudOperationUnsupported) }
+        XCTAssertEqual(try Data(contentsOf: fixture.archive), Self.pythonZIP)
+        XCTAssertFalse(FileManager().fileExists(atPath: fixture.root.appendingPathComponent("Copy.zip").path))
+        XCTAssertFalse(FileManager().fileExists(atPath: fixture.root.appendingPathComponent("journal").path))
+    }
+
     func testAddFromDifferentParentsIntoImplicitFolderPreservesOriginalThenColdUndo() async throws {
         let f = try Fixture()
         try Self.pythonZIP.write(to: f.archive, options: .withoutOverwriting)
@@ -3597,7 +3631,8 @@ final class ZIPMemberRenameCopyTests: XCTestCase {
         var earlierV13 = firstRecord
         earlierV13.steps[0].archiveOriginalRetainedQualified = nil
         XCTAssertNoThrow(try OperationJournal.validate(earlierV13))
-        guard case .archiveNativeUpdateV13? = try OperationJournal(history).inspectCatalogRecord(firstID) else {
+        guard case .nativeArchiveUpdate(let catalog)? = try OperationJournal(history).inspectCatalogRecord(firstID),
+              catalog.version == 13 else {
             return XCTFail("Native Original Update lost its distinct catalog protocol")
         }
         let firstRetention = try await service.retentionRecord(recordID: firstID)
@@ -3641,7 +3676,7 @@ final class ZIPMemberRenameCopyTests: XCTestCase {
         XCTAssertFalse(undoneRetention.canCleanup)
     }
 
-    func testNativeOriginalUpdateV13RefusesMarkedSourceWithoutNativeStageMark() async throws {
+    func testNativeOriginalUpdateV13TARMarkPolicyDoesNotAdmitMarkedZIP() async throws {
         let f = try Fixture()
         try Self.pythonZIP.write(to: f.archive, options: .withoutOverwriting)
         guard chmod(f.archive.path, 0o644) == 0 else { throw FileOperationFailure.ioFailure }
@@ -3652,6 +3687,7 @@ final class ZIPMemberRenameCopyTests: XCTestCase {
         }
         let history = f.root.appendingPathComponent("journal")
         let service = RecoverableFileOperations(journalDirectory: history,
+            nativeAuthoredUpdatePublicMarkPolicy: .tarSourceQualification,
             authoredZIPOriginalUpdateNativePolicy: .qualifiedNativeStage)
         let member = try await f.member()
         let selection = try await service.observeSelection([f.archive])

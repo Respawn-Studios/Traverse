@@ -39,6 +39,29 @@ final class TARCompressedPreparationTests: XCTestCase {
         XCTAssertNil(TARCompressedSpoolStorage.admittedAllocation(blocks: -1))
         XCTAssertEqual(TARCompressedDecoder.maximumBytes * 4, 512 << 20)
     }
+
+    func testContentCheckReusesThePreparedProofForEveryGzipMember() async throws {
+        let (source, cache) = try fixture()
+        let raw = archive(), split = raw.count / 2
+        let compressed = try gzip(raw.prefix(split)) + gzip(raw.suffix(from: split))
+        try compressed.write(to: source, options: .atomic)
+        let gate = FileActivityGate()
+        let pool = TARCompressedPreparationPool(cacheDirectory: cache, activity: gate)
+        let reader = TARArchiveReader(activity: gate, compressedPool: pool)
+        let session = try await reader.prepareCompressed(source)
+        let usage = pool.usage
+        let report = try await reader.checkContents(in: session)
+        XCTAssertTrue(report.verifiedCompression)
+        XCTAssertEqual(report.archiveBytes, UInt64(compressed.count))
+        XCTAssertEqual(report.tarBytes, UInt64(raw.count))
+        XCTAssertEqual(pool.usage.entryCount, usage.entryCount)
+        XCTAssertEqual(try Data(contentsOf: source), compressed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), [])
+        await session.close()
+        let drained = await pool.closeAndDrain()
+        XCTAssertTrue(drained)
+        XCTAssertEqual(gate.activeCount, 0)
+    }
     private final class PreparationBarrier: @unchecked Sendable {
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
@@ -318,10 +341,40 @@ final class TARCompressedPreparationTests: XCTestCase {
         XCTAssertEqual(pool.usage.reservedBytes, 128 << 20)
         await a.close()
         XCTAssertEqual(b.summary.files, 1)
+        let deferred = await pool.closeAndDrain()
+        XCTAssertFalse(deferred)
         await b.close()
         let drained = await pool.closeAndDrain()
         XCTAssertTrue(drained)
         XCTAssertEqual(pool.usage.entryCount, 0)
+    }
+
+    func testDeferredCloseRetiresTheHeldCopyAndCanResume() async throws {
+        let (source, cache) = try fixture()
+        let gate = FileActivityGate()
+        let pool = TARCompressedPreparationPool(cacheDirectory: cache, activity: gate)
+        let reader = TARArchiveReader(activity: gate, compressedPool: pool)
+        let held = try await reader.prepareCompressed(source)
+        let prematureClose = await pool.closeAndDrain()
+        XCTAssertFalse(prematureClose)
+        XCTAssertEqual(pool.usage.entryCount, 1)
+
+        await held.close()
+        let drained = await pool.drain()
+        XCTAssertTrue(drained)
+        XCTAssertEqual(gate.activeCount, 0)
+        pool.resumeAfterQuiescence()
+        let reopened = try await reader.prepareCompressed(source)
+        XCTAssertEqual(reopened.summary.files, 1)
+        await reopened.close()
+
+        let closed = await pool.closeAndDrain()
+        XCTAssertTrue(closed)
+        pool.resumeAfterQuiescence()
+        do {
+            _ = try await reader.prepareCompressed(source)
+            XCTFail("A fully closed pool must stay closed")
+        } catch TARArchiveFailure.busy { }
     }
 
     func testCompressedExtractionUsesOriginalSourceAndUndoAfterSpoolRetires() async throws {

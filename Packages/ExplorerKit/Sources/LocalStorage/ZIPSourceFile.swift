@@ -1,6 +1,7 @@
 import Darwin
 #if !SFTP_PARENT_STANDALONE
 import ExplorerCore
+import FileOperations
 #endif
 import Foundation
 
@@ -16,21 +17,44 @@ internal final class PinnedLocalFileSource {
     let descriptor: Int32
     private let metadata: Int32
     let observed: Stamp
-    init(_ url: URL, excluding roots: [URL] = []) throws {
+    convenience init(_ url: URL, excluding roots: [URL] = []) throws {
+        guard !url.pathComponents.contains(where: { ["cloudstorage", "mobile documents"].contains($0.lowercased()) }),
+              !roots.contains(where: { $0.path == "/" || url.path == $0.path || url.path.hasPrefix($0.path + "/") })
+        else { throw ZIPArchiveFailure.unavailable }
+        try self.init(url, openDescriptor: { Darwin.open(url.path, $0 | O_NOFOLLOW_ANY) }) { _ in
+            let facts = try url.resourceValues(forKeys: [.isUbiquitousItemKey])
+            guard facts.isUbiquitousItem != true else { throw ZIPArchiveFailure.unavailable }
+        }
+    }
+
+    #if !SFTP_PARENT_STANDALONE
+    /// The explicit reader already proved a local, resident file. Keep that
+    /// same directory and file observation through the content read.
+    convenience init(pinnedAt url: URL, in parent: DirectoryAnchor, expecting identity: EntrySnapshot) throws {
+        guard url.deletingLastPathComponent().path.utf8.elementsEqual(parent.url.path.utf8) else {
+            throw ZIPArchiveFailure.changed
+        }
+        let name = url.lastPathComponent
+        try self.init(url, openDescriptor: { Darwin.openat(parent.fd, name, $0 | O_NOFOLLOW) }) { metadata in
+            try parent.validate()
+            guard try EntrySnapshot(fd: metadata) == identity else { throw ZIPArchiveFailure.changed }
+        }
+    }
+    #endif
+
+    private init(_ url: URL, openDescriptor: (Int32) -> Int32,
+                 validateMetadata: (Int32) throws -> Void) throws {
         guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost",
               url.path.hasPrefix("/"), url.path == url.standardizedFileURL.path,
-              !url.path.utf8.contains(0), !AutomaticMetadataPolicy.excludes(url),
-              !url.pathComponents.contains(where: { ["cloudstorage", "mobile documents"].contains($0.lowercased()) }),
-              !roots.contains(where: { $0.path == "/" || url.path == $0.path || url.path.hasPrefix($0.path + "/") }) else { throw ZIPArchiveFailure.unavailable }
-        let metadata = Darwin.open(url.path, O_EVTONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
+              !url.path.utf8.contains(0), !AutomaticMetadataPolicy.excludes(url) else { throw ZIPArchiveFailure.unavailable }
+        let metadata = openDescriptor(O_EVTONLY | O_NONBLOCK | O_CLOEXEC)
         guard metadata >= 0 else { throw ZIPArchiveFailure.unavailable }
         var accepted = false; defer { if !accepted { close(metadata) } }
         let observed = try Self.stamp(metadata)
         var filesystem = statfs()
         guard fstatfs(metadata, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else { throw ZIPArchiveFailure.unsupported }
-        let facts = try url.resourceValues(forKeys: [.isUbiquitousItemKey])
-        guard facts.isUbiquitousItem != true else { throw ZIPArchiveFailure.unavailable }
-        let descriptor = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
+        try validateMetadata(metadata)
+        let descriptor = openDescriptor(O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw ZIPArchiveFailure.unavailable }
         defer { if !accepted { close(descriptor) } }
         guard try Self.stamp(descriptor) == observed else { throw ZIPArchiveFailure.changed }
@@ -74,7 +98,11 @@ internal final class PinnedLocalFileSource {
     /// probe is submitted by each serial presentation pump; cancellation joins it.
     static func isCurrentObservation(at url: URL, observed: Stamp) async -> Bool {
         let probe = Task.detached(priority: .userInitiated) {
+            #if !SFTP_PARENT_STANDALONE
+            try withoutMaterialization { try matchesCurrentObservation(at: url, observed: observed) }
+            #else
             try matchesCurrentObservation(at: url, observed: observed)
+            #endif
         }
         return await withTaskCancellationHandler {
             (try? await probe.value) ?? false

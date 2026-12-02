@@ -12,7 +12,8 @@ internal enum TARCompressedDecoder {
         let compressedBytes: UInt64
         let decodedBytes: UInt64
         let members: UInt64
-        let peakCodecHeap: UInt64
+        /// The native XZ stream does not expose allocator measurements.
+        let peakCodecHeap: UInt64?
     }
 
     final class Cancellation: @unchecked Sendable {
@@ -36,12 +37,15 @@ internal enum TARCompressedDecoder {
 
     static func expand(input: Int32, output: Int32, codec: TARCompressedCodec = .gzip, cancellation: Cancellation) throws -> Outcome {
         let context = Unmanaged.passUnretained(cancellation).toOpaque()
-        let expand = codec == .gzip ? tr_gzip_expand_fd : tr_bzip2_expand_fd
-        let result = expand(input, output, maximumBytes, maximumBytes, maximumMembers,
-            { raw in
-                guard let raw else { return 1 }
-                return Unmanaged<Cancellation>.fromOpaque(raw).takeUnretainedValue().poll()
-            }, context)
+        let poll: tr_codec_cancel = { raw in
+            guard let raw else { return 1 }
+            return Unmanaged<Cancellation>.fromOpaque(raw).takeUnretainedValue().poll()
+        }
+        let result = switch codec {
+        case .gzip: tr_gzip_expand_fd(input, output, maximumBytes, maximumBytes, maximumMembers, poll, context)
+        case .bzip2: tr_bzip2_expand_fd(input, output, maximumBytes, maximumBytes, maximumMembers, poll, context)
+        case .xz: tr_xz_expand_fd(input, output, maximumBytes, maximumBytes, poll, context)
+        }
         withExtendedLifetime(cancellation) { }
         switch result.status {
         case 0:
@@ -51,11 +55,12 @@ internal enum TARCompressedDecoder {
                 throw TARArchiveFailure.unavailable
             }
             return .init(compressedBytes: result.consumed_bytes, decodedBytes: result.written_bytes,
-                members: result.members, peakCodecHeap: result.heap_peak_bytes)
+                members: result.members, peakCodecHeap: codec == .xz ? nil : result.heap_peak_bytes)
         case 2, 3: throw TARArchiveFailure.malformed
         case 4, 9: throw TARArchiveFailure.limited
         case 5: throw cancellation.failure
         case 7, 8: throw TARArchiveFailure.changed
+        case 11: throw TARArchiveFailure.unsupported
         default: throw TARArchiveFailure.unavailable
         }
     }

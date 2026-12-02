@@ -1,13 +1,26 @@
 # Shared presentation
 
 ToolWindowPresentation.swift owns window allocation, chrome, placement and tool
-motion. Appearance.swift owns semantic materials; InterfaceSizing.swift owns the
-app-wide sizing/settings binding. BrowserMotionPreferences.swift owns motion
+motion. Appearance.swift supplies semantic materials and the same appearance
+choice to AppKit windows and SwiftUI. InterfaceSizing.swift owns the app-wide
+sizing and settings binding. BrowserMotionPreferences.swift owns motion
 policy. Reuse these from feature controllers; no file-operation authority belongs
 here.
 
+`InterfaceAccent` supplies the app accent to AppKit drawings and SwiftUI
+views. Use it for custom selection cues, active controls and primary chart
+series. Native selections keep their platform treatment. `InterfaceStatusTone`
+supplies adaptive status colors. Combine a status color with text or a symbol.
+Syntax colors, comparison series and explicit user color choices have their
+own presentation roles.
+
+`InterfaceFeedback.swift` shares the short loading delay. Native owners
+schedule visibility in their existing control slot. SwiftUI archive reviews
+use `DelayedActivityIndicator` to keep the header steady. Each operation owns
+its Stop action and status text.
+
 DisplayLinkedTransition.swift advances short changes to actual native geometry,
-shared by sidebar movement and connection-window resizing. Cancellation discards
+including sidebar movement, Editor Preview and connection-window resizing. Cancellation discards
 old callbacks; a feature still decides the settled state and motion preference.
 NativeForegroundSnapshot.swift captures bounded visible rows/cards for folder
 and pane transitions. Keep native Glass/material containers live instead of
@@ -51,10 +64,9 @@ bringing an existing window forward must preserve its user-selected frame.
 Hidden-to-visible presentations share a short native window fade, including the
 titlebar and material. It retains no window picture. Showing a visible window or cancelling its close does not replay
 the entrance. Opening and closing retain independent motion preferences.
-Interface-size changes use the same native content crossfade once per visible
-window. Text keeps its actual requested size and native controls keep focus;
-there is no bitmap enlargement or replacement control tree. Reduced/Off motion
-and system Reduce Motion govern this transition too.
+Interface-size changes reveal the updated layout once per visible window.
+Text uses the selected size and native controls keep focus. Reduced and Off
+motion and system Reduce Motion govern this transition too.
 The native editor's finishClose is feature-owned teardown after its Save/discard
 decision and worker drain. It uses direct close so document owners receive the
 native didClose acknowledgement before releasing or retiring the text buffer;
@@ -71,12 +83,10 @@ geometry, including enlarged text. It contains no command catalog, callbacks
 that write files, stored queries or history. Each feature still owns context,
 focus, menu validation, dispatch and dismissal.
 
-AdaptiveToolColumns.swift keeps the same child views during column/row changes.
-Its first measurement and a changed interface scale adopt the measured layout
-and parent callback without a second reflow animation; interface sizing already
-owns that transition. Width-only reflows keep the same children and follow the
-shared Full/Reduced/Off timing policy, also used by editor comparison heights.
-This avoids new panels animating from an unmeasured narrow arrangement.
+`AdaptiveToolColumns.swift` keeps the same child views during column and row
+changes. Intrinsic controls measure and place their children in the same
+layout pass, so labels and controls occupy their final space together. During
+an interface size change the shared window transition handles motion.
 Tool-page replacement can use
 the existing native compositor crossfade without animating text geometry.
 Use one main effect for each change. A comparison that scrolls into place should
@@ -85,17 +95,21 @@ moving labels stay readable.
 
 Interface sizing settles the current page before revealing the resized layout.
 Appearance and motion changes settle those same page hosts. Settings, Help and
-Drives keep the incoming native form and retire the outgoing form immediately
-when a preference change interrupts a fade. Live forms and compositor page
-fades share the same timing and respect Reduce Motion. ToolContentMotion
+Drives fade through a compositor handoff that keeps the forms readable.
+The source list keeps AppKit’s single-selection highlight. ToolContentMotion
 recognizes its own compositor animations by a private marker at
-`kCATransition`. Native form hosts settle only their own AppKit opacity
-properties, so unrelated animations can finish.
+`kCATransition` and removes only the properties it owns, so unrelated
+animations can finish.
 
-Window-sized tools place their forms above a real AppKit Glass backdrop on
-macOS 26 and later. The form stays on the window's current appearance during
-a theme change. Small navigation controls can still embed content inside the
-glass effect and follow its adaptive appearance.
+Use `ToolPageMotionPolicy.detailAnimation` for SwiftUI disclosures, changing
+values and progress tracks. It uses the selected effect and motion speed,
+including system Reduce Motion. Views using the common disclosure style
+already animate the disclosure and can keep the containing form steady.
+
+Window-sized tools keep their forms above the material. Switching Glass and
+Solid replaces the backdrop while the same form, text selection and current
+field editor stay mounted. Small navigation controls can embed content inside
+the glass effect on macOS 26 and later and follow its adaptive appearance.
 
 FileKindText.swift and FileOpeningSymbol.swift share filename-kind labels and
 finite native-opening image variants across local/server rows. Cues follow the

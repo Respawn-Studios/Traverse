@@ -1,6 +1,6 @@
 import AppKit
 import ExplorerCore
-import LocalStorage
+@_spi(ApplicationOwnership) import LocalStorage
 
 extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { displayedEntries.count }
@@ -45,7 +45,7 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
 
     func decorateFilenameCell(_ cell: FileNameCellView, for entry: FileEntry, opening: FileOpeningAppearance, cut: Bool) {
         let git = gitControls.badge(for: entry)
-        cell.showCutMarker(cut); cell.showGitBadge(git)
+        cell.showCutMarker(cut); cell.showNameBadge(git?.text)
         let details = ([cut ? "Cut: ready to move when pasted" : nil, opening.explanation].compactMap { $0 }) + (git?.details ?? [])
         let text = cell.textField?.stringValue ?? entry.name
         if metadataSearch.isShowingResults {
@@ -99,7 +99,11 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             SidebarNode("Documents", location: .directory(home.appendingPathComponent("Documents", isDirectory: true)), icon: "doc"),
             SidebarNode("Downloads", location: .directory(home.appendingPathComponent("Downloads", isDirectory: true)), icon: "arrow.down.circle")
         ] } ?? []
-        let favorites = sidebarLayoutPlaces(unorderedFavorites)
+        var favorites = sidebarLayoutPlaces(unorderedFavorites)
+        if OwnedTrashFeature.browseAvailable {
+            favorites.append(SidebarNode("Trash", icon: "trash", children: [],
+                                         detail: "Restore items moved to Trash with Traverse", action: .openTrash))
+        }
         let remembered = sidebarLayoutRemembered(rememberedFolderSidebar.group(for: rememberedFolders))
         sidebarRoots = [
             sidebarLayout.bindRoot(SidebarNode("This Mac", location: .computer, icon: "desktopcomputer", children: []), to: .computer),
@@ -113,7 +117,6 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         presentConnectedLocations(connectedLocationSnapshot, rebuilding: true)
         if !rememberedFolders.isEmpty { sidebarRoots.append(remembered) }
         updateSidebarVolumes()
-        workspace?.applyInitialVolumeObservationHint(to: self)
         sidebarLayoutOrderRoots()
         outline.reloadData()
         sidebarLayout.restoreExpansion()
@@ -128,7 +131,70 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             SidebarNode(volume.name, location: .directory(volume.url),
                         icon: volume.kind == .network ? "network" : volume.kind == .internalDisk ? "internaldrive" : "externaldrive")
         }
-        group.children = sidebarLayoutVolumes(observedNodes)
+        let driveApp = ApplicationGoogleDrive.shared
+        let oneDriveApp = ApplicationOneDrive.shared
+        let dropboxApp = ApplicationDropbox.shared
+        let webDAVApp = ApplicationWebDAV.shared
+        let seafileApp = ApplicationSeafile.shared
+        let s3App = ApplicationS3Bucket.shared
+        if !isControlledVerification {
+            driveApp.loadSavedShortcutIfNeeded()
+            oneDriveApp.loadSavedShortcutIfNeeded()
+            dropboxApp.loadSavedShortcutsIfNeeded()
+            webDAVApp.loadSavedShortcutsIfNeeded()
+            seafileApp.loadSavedShortcutIfNeeded()
+        }
+        if !isVerificationSession { s3App.loadSavedShortcutsIfNeeded() }
+        let savedDriveRows = driveApp.savedShortcuts.map { shortcut in
+            SidebarNode(shortcut.nickname ?? "Google Drive", icon: "cloud", children: [],
+                detail: "Google Drive · Saved sign-in", action: .openSavedGoogleDrive(shortcut))
+        }
+        let savedOneDriveRows = oneDriveApp.savedShortcuts.map { shortcut in
+            SidebarNode(shortcut.nickname ?? "OneDrive", icon: "cloud.fill", children: [],
+                        detail: "OneDrive · Saved sign-in", action: .openSavedOneDrive(shortcut))
+        }
+        let savedDropboxRows = dropboxApp.savedShortcuts.map { shortcut in
+            let title = shortcut.access == .appFolder ? "Dropbox App Folder" : "Personal Dropbox"
+            return SidebarNode(shortcut.nickname ?? title, icon: "tray.full", children: [],
+                detail: title + " · Saved sign-in", action: .openSavedDropbox(shortcut))
+        }
+        let savedWebDAVRows = webDAVApp.savedShortcuts.map { shortcut in
+            let provider = shortcut.provider
+            return SidebarNode(shortcut.nickname ?? provider.name, icon: "cloud", children: [],
+                detail: provider.name + " · Saved sign-in", action: .openSavedWebDAV(shortcut))
+        }
+        let savedSeafileRows = seafileApp.savedShortcuts.map { shortcut in
+            SidebarNode(shortcut.nickname ?? "Seafile", icon: "cloud", children: [],
+                        detail: "Seafile · Saved sign-in", action: .openSavedSeafile(shortcut))
+        }
+        let savedS3Rows = s3App.savedShortcuts.map { shortcut in
+            let provider = shortcut.provider.service.name
+            return SidebarNode(shortcut.nickname ?? provider, icon: "externaldrive", children: [],
+                detail: provider + " · Saved connection", action: .openSavedS3(shortcut))
+        }
+        let driveRows = googleDriveLocationRows(hidingSaved: Set(driveApp.savedShortcuts.map(\.id)))
+        let cloudRows = savedDriveRows + savedOneDriveRows + savedDropboxRows + savedWebDAVRows + savedSeafileRows + savedS3Rows + driveRows
+            + cloudStorageLocationRows(hidingSavedOneDrive: Set(oneDriveApp.savedShortcuts.map(\.id)),
+                hidingSavedDropbox: dropboxApp.savedShortcuts, hidingSavedWebDAV: webDAVApp.savedShortcuts,
+                hidingSavedSeafile: seafileApp.savedShortcuts, hidingSavedS3: s3App.savedShortcuts)
+        volumeBrowser.updateCloudConnections(cloudRows.compactMap { row in
+            let target: BrowserCloudConnectionTile.Target?
+            switch row.action {
+            case .openSavedGoogleDrive(let shortcut): target = .savedGoogleDrive(shortcut)
+            case .openSavedOneDrive(let shortcut): target = .savedOneDrive(shortcut)
+            case .openSavedDropbox(let shortcut): target = .savedDropbox(shortcut)
+            case .openSavedWebDAV(let shortcut): target = .savedWebDAV(shortcut)
+            case .openSavedSeafile(let shortcut): target = .savedSeafile(shortcut)
+            case .openSavedS3(let shortcut): target = .savedS3(shortcut)
+            default: target = row.location.map(BrowserCloudConnectionTile.Target.live)
+            }
+            return target.map { BrowserCloudConnectionTile(target: $0, name: row.title,
+                detail: row.detail ?? "Connected", syncedDrive: row.syncedDrive) }
+        })
+        let unavailable = workspace?.initialVolumeObservationUnavailable == true
+            ? [SidebarNode("Locations unavailable — open This Mac and Refresh to retry",
+                           icon: "exclamationmark.triangle", children: [])] : []
+        group.children = sidebarLayoutVolumes(observedNodes) + unavailable + cloudRows
         outline.reloadItem(group, reloadChildren: true)
         sidebarLayout.restoreExpansion()
     }
@@ -169,6 +235,16 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
     }
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
         guard let node = item as? SidebarNode else { return false }
+        switch node.action {
+        case .openTrash: return canShowOwnedTrash
+        case .openSavedGoogleDrive: return canOpenGoogleDrive
+        case .openSavedOneDrive: return canConnectOneDrive
+        case .openSavedDropbox: return canConnectDropbox
+        case .openSavedWebDAV: return canConnectWebDAV
+        case .openSavedSeafile: return canConnectSeafile
+        case .openSavedS3: return canConnectS3Bucket
+        case nil: break
+        }
         return node.location != nil || node.connectionTarget != nil || node.serverBookmark != nil
             || node.remotePin != nil || rememberedFolderSidebar.referenceID(for: node) != nil
     }
@@ -195,24 +271,51 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             : "Eject is not available for this drive. Open Drives to see its supported actions."
         cell.eject.setAccessibilityLabel("Eject " + node.title)
         cell.eject.setAccessibilityHelp(cell.eject.toolTip)
-        cell.imageView?.image = symbol(node.icon, node.title)
-        cell.imageView?.contentTintColor = .secondaryLabelColor
+        let trashStatus = node.action == .openTrash ? operationCoordinator.trashIndicator.status : .off
+        let provider: BrowserProviderMark? = switch node.action {
+        case .openSavedGoogleDrive: .googleDrive
+        case .openSavedOneDrive: .oneDrive
+        case .openSavedDropbox: .dropbox
+        case .openSavedWebDAV(let shortcut): .webDAV(shortcut.provider)
+        case .openSavedSeafile: .seafile
+        case .openSavedS3(let shortcut): .objectStorage(shortcut.provider.service)
+        default: node.syncedDrive.map(BrowserProviderMark.synced) ?? node.location.flatMap(BrowserProviderMark.forLocation)
+        }
+        cell.imageView?.image = node.action == .openTrash ? TrashIndicator.images[trashStatus.level]
+            : provider?.image(maximumSize: 15) ?? symbol(node.icon, node.title)
+        cell.imageView?.contentTintColor = cell.imageView?.image?.isTemplate == false ? nil : .secondaryLabelColor
         cell.configureConnecting(node.serverBookmark.map { savedServerLocations.connectingPhase(for: $0) != nil } ?? false,
             animated: settings.motion.allows(.pages))
         cell.textField?.stringValue = node.title
+        cell.textField?.toolTip = node.title
         if let id = pinnedSidebar.id(for: node) {
             let state = pinsController.availability[id] == .unavailable ? "Unavailable; select to retry" : "Path shortcut; access checked when opened"
-            cell.setAccessibilityLabel(node.title + ", " + state)
-            cell.toolTip = state
+            let description = [node.detail, state].compactMap { $0 }.joined(separator: " · ")
+            cell.setAccessibilityLabel(node.title + ", " + description)
+            cell.toolTip = description
         } else {
-            cell.setAccessibilityLabel(node.title + (node.detail.map { ", " + $0 } ?? ""))
-            cell.toolTip = node.detail ?? (node.location == nil ? node.title : nil)
+            let detail = trashStatus.detail ?? node.detail
+            cell.setAccessibilityLabel(node.title + (detail.map { ", " + $0 } ?? ""))
+            cell.toolTip = detail ?? (node.location == nil ? node.title : nil)
         }
         return sidebarLayoutView(cell, for: node)
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !updatingSidebarSelection, outline.selectedRow >= 0, let node = outline.item(atRow: outline.selectedRow) as? SidebarNode else { return }
+        if let action = node.action {
+            switch action {
+            case .openTrash: showOwnedTrash(nil)
+            case .openSavedGoogleDrive(let shortcut): ApplicationGoogleDrive.shared.openSaved(shortcut, from: self)
+            case .openSavedOneDrive(let shortcut): ApplicationOneDrive.shared.openSaved(shortcut, from: self)
+            case .openSavedDropbox(let shortcut): ApplicationDropbox.shared.openSaved(shortcut, from: self)
+            case .openSavedWebDAV(let shortcut): ApplicationWebDAV.shared.openSaved(shortcut, from: self)
+            case .openSavedSeafile(let shortcut): ApplicationSeafile.shared.openSaved(shortcut, from: self)
+            case .openSavedS3(let shortcut): ApplicationS3Bucket.shared.openSaved(shortcut, from: self)
+            }
+            syncSidebarSelection()
+            return
+        }
         if let connection = node.connectionTarget { focusConnectedLocation(connection); return }
         if let saved = node.serverBookmark { openSavedServer(saved); return }
         if let id = node.remotePin { openRemotePin(id); return }
@@ -221,6 +324,13 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             return
         }
         guard let location = node.location else { return }
+        if case .googleDrive(let root) = location { focusGoogleDriveLocation(root); return }
+        if location.isLiveCloudStorageRoute { focusCloudStorageLocation(location); return }
+        if let url = location.directoryURL, isSyncedCloudLocation(url),
+           let group = outline.parent(forItem: node) as? SidebarNode, sidebarLayout.section(for: group) == .locations {
+            if !focusCloudStorageLocation(location) { syncSidebarSelection() }
+            return
+        }
         navigate(to: location)
     }
 
@@ -229,9 +339,36 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         updatingSidebarSelection = true
         defer { updatingSidebarSelection = false }
         func matches(_ node: SidebarNode) -> Bool {
+            if case .openSavedGoogleDrive(let shortcut) = node.action, let tab = currentGoogleDriveTab, tab.isConnected {
+                return tab.savedConnectionID == shortcut.id
+            }
+            if case .openSavedOneDrive(let shortcut) = node.action, let tab = currentOneDriveTab, tab.isConnected {
+                return tab.savedConnectionID == shortcut.id
+            }
+            if case .openSavedDropbox(let shortcut) = node.action, let tab = currentDropboxTab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
+            if case .openSavedWebDAV(let shortcut) = node.action, let tab = currentWebDAVTab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
+            if case .openSavedSeafile(let shortcut) = node.action, let tab = currentSeafileTab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
+            if case .openSavedS3(let shortcut) = node.action, let tab = currentS3BucketTab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
             if let id = node.remotePin, let pin = remotePins.collection.pins.first(where: { $0.id == id }), let target = currentRemoteBookmark {
                 return pin.target.kind == target.kind && pin.target.serverID == target.serverID
                     && pin.target.binding == target.binding && pin.target.relativeToHome == target.relativeToHome && pin.target.components == target.components
+            }
+            if case .googleDrive(let root) = node.location, case .googleDrive(let folder) = location {
+                return root.browserID == folder.browserID
+            }
+            if let root = node.location, root.isLiveCloudStorageRoute { return root.sharesCloudConnection(with: location) }
+            if let root = node.location?.directoryURL, root == cloudAvailabilityFolder?.observation?.rootURL,
+               isSyncedCloudLocation(root),
+               let group = outline.parent(forItem: node) as? SidebarNode, sidebarLayout.section(for: group) == .locations {
+                return true
             }
             if node.location == location { return true }
             guard let id = rememberedFolderSidebar.referenceID(for: node),

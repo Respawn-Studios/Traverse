@@ -8,9 +8,37 @@ import LocalStorage
 extension BrowserViewController {
     private static let iconThumbnailReader = LocalFileSystem(maximumConcurrentReads: 2, activityGate: ApplicationFileActivity.gate)
     var usesFileIcons: Bool { presentedFileViewMode == .icons }
-    var remoteTable: RemoteFileTableView? { isSMBLocation ? smbTabs[activeID]?.rows.table : isSFTPLocation ? sftpTabs[activeID]?.rows.table : nil }
-    var remoteScroll: NSScrollView? { isSMBLocation ? smbTabs[activeID]?.rows.scroll : isSFTPLocation ? sftpTabs[activeID]?.rows.scroll : nil }
-    var activeFileView: NSView { if isArchiveLocation { return (currentArchive?.table as NSView?) ?? archiveHost }; if isRemoteLocation { return (remoteTable as NSView?) ?? (isSFTPLocation ? sftpHost : smbHost) }; return usesFileIcons ? iconBrowser.collectionView : table }
+    var remoteTable: RemoteFileTableView? {
+        if isGoogleDriveLocation { return currentGoogleDriveTab?.table }
+        if isWebDAVLocation { return currentWebDAVTab?.table }
+        if isDropboxLocation { return currentDropboxTab?.table }
+        if isOneDriveLocation { return currentOneDriveTab?.table }
+        if isSeafileLocation { return currentSeafileTab?.table }
+        if isS3BucketLocation { return currentS3BucketTab?.table }
+        return isSMBLocation ? smbTabs[activeID]?.rows.table : isSFTPLocation ? sftpTabs[activeID]?.rows.table : nil
+    }
+    var remoteScroll: NSScrollView? {
+        if isGoogleDriveLocation { return currentGoogleDriveTab?.scroll }
+        if isWebDAVLocation { return currentWebDAVTab?.scroll }
+        if isDropboxLocation { return currentDropboxTab?.scroll }
+        if isOneDriveLocation { return currentOneDriveTab?.scroll }
+        if isSeafileLocation { return currentSeafileTab?.scroll }
+        if isS3BucketLocation { return currentS3BucketTab?.scroll }
+        return isSMBLocation ? smbTabs[activeID]?.rows.scroll : isSFTPLocation ? sftpTabs[activeID]?.rows.scroll : nil
+    }
+    var activeFileView: NSView {
+        if isArchiveLocation { return (currentArchive?.table as NSView?) ?? archiveHost }
+        if isRemoteLocation {
+            if let remoteTable { return remoteTable }
+            if isWebDAVLocation { return webDAVHost }
+            if isDropboxLocation { return dropboxHost }
+            if isOneDriveLocation { return oneDriveHost }
+            if isSeafileLocation { return seafileHost }
+            if isS3BucketLocation { return s3BucketHost }
+            return isGoogleDriveLocation ? googleDriveHost : isSFTPLocation ? sftpHost : smbHost
+        }
+        return usesFileIcons ? iconBrowser.collectionView : table
+    }
     var activeFileScrollView: NSScrollView { if isArchiveLocation { return currentArchive?.scroll ?? folderScroll }; if isRemoteLocation { return remoteScroll ?? folderScroll }; return usesFileIcons ? iconBrowser.scrollView : folderScroll }
     var visibleFileEntries: [FileEntry] {
         guard !isRemoteLocation, !isArchiveLocation else { return [] }
@@ -32,10 +60,19 @@ extension BrowserViewController {
         iconBrowser.gitBadgeForEntry = { [weak self] entry in self?.gitControls.badge(for: entry) }
         iconBrowser.thumbnails.load = { [weak self] entry, folder in
             guard let self, !self.isBrowserSuspended, !Task.isCancelled else { return nil }
+            let visit = self.sessionID
+            let initialCloudRoots = self.chosenCloudRoots
+            guard !KnownCloudLocation.contains(folder, including: initialCloudRoots) else { return nil }
             let access = await self.accessLifetime(for: [entry.url])
-            guard !self.isBrowserSuspended, !Task.isCancelled,
+            let cloudRoots = initialCloudRoots + self.chosenCloudRoots
+            guard !self.isBrowserSuspended, !Task.isCancelled, self.sessionID == visit,
+                  !KnownCloudLocation.contains(folder, including: cloudRoots),
                   !TraverseAccessPolicy.requiresFolderSelection || access.covers(entry.url) else { return nil }
-            return try await Self.iconThumbnailReader.thumbnail(for: entry, in: folder, retaining: access)
+            let image = try await Self.iconThumbnailReader.thumbnail(for: entry, in: folder, excludingCloudRoots: cloudRoots,
+                retaining: access)
+            guard !self.isBrowserSuspended, self.sessionID == visit,
+                  !KnownCloudLocation.contains(folder, including: self.chosenCloudRoots) else { return nil }
+            return image
         }
         iconBrowser.onAccessibleActivation = { [weak self] in self?.prepareAccessibleBrowsingInteraction() ?? false }
         let collection = iconBrowser.collectionView
@@ -77,9 +114,35 @@ extension BrowserViewController {
         workspace?.selectionDidChange(in: self)
     }
 
+    /// Refresh the checked row without leaving its folder or search, or
+    /// revoking the inspector's selection. The normal ordering path reorders.
+    func acceptAvailablePreviewEntry(_ entry: FileEntry, replacing expected: FileEntry) -> Bool {
+        guard !isLoading, !isBrowserSuspended, !inlineRename.isEditing,
+              entry.url == expected.url, entry.kind == .file, !entry.isDataless,
+              let index = rawEntries.firstIndex(of: expected),
+              let row = rowsByURL[entry.url], displayedEntries.indices.contains(row), displayedEntries[row] == expected else { return false }
+        if metadataSearch.isShowingResults {
+            guard metadataSearch.acceptAvailableCloudResult(entry, replacing: expected) else { return false }
+        } else {
+            guard location.directoryURL?.path == entry.url.deletingLastPathComponent().path else { return false }
+        }
+        if entry != expected {
+            rawEntries[index] = entry
+            displayedEntries[row] = entry
+            requestOrdering()
+        }
+        return true
+    }
+
     func updateFilePresentationVisibility() {
         defer { updateIconThumbnailScope() }
         archiveHost.isHidden = !isArchiveLocation
+        googleDriveHost.isHidden = !isGoogleDriveLocation
+        webDAVHost.isHidden = !isWebDAVLocation
+        dropboxHost.isHidden = !isDropboxLocation
+        oneDriveHost.isHidden = !isOneDriveLocation
+        seafileHost.isHidden = !isSeafileLocation
+        s3BucketHost.isHidden = !isS3BucketLocation
         smbHost.isHidden = !isSMBLocation; sftpHost.isHidden = !isSFTPLocation
         if isRemoteLocation || isArchiveLocation { folderScroll.isHidden = true; table.marquee?.setVisible(false); iconBrowser.isHidden = true; volumeBrowser.isHidden = true; canvasTransition?.stageIncomingForeground(); return }
         let folder = !showsComputerVolumes
@@ -97,6 +160,7 @@ extension BrowserViewController {
             column.isHidden = !metadataSearch.isShowingResults
         }
         inlineRename.prepareForRender()
+        defer { inlineRename.finishRender() }
         selectionGroupDraft.contextChanged()
         let previous = updatingSelection
         updatingSelection = true
@@ -132,12 +196,15 @@ extension BrowserViewController {
     }
 
     private func updateIconThumbnailScope() {
-        let scope: FileIconThumbnails.Scope?
-        if settings.showsFileThumbnails, !isBrowserSuspended, !isReadOnlyFileSession, !isLoading,
-           !iconBrowser.isHidden, !metadataSearch.isShowingResults, case .directory(let folder) = location {
-            scope = .init(folder: folder, visit: sessionID)
-        } else { scope = nil }
-        iconBrowser.updateThumbnailScope(scope)
+        guard settings.showsFileThumbnails, !isBrowserSuspended, !isReadOnlyFileSession,
+              !iconBrowser.isHidden, !metadataSearch.isShowingResults, case .directory(let folder) = location,
+              !KnownCloudLocation.contains(folder, including: chosenCloudRoots) else {
+            iconBrowser.updateThumbnailScope(nil)
+            return
+        }
+        if isLoading && isBackgroundRefreshing { iconBrowser.thumbnails.pause(); return }
+        let scope: FileIconThumbnails.Scope? = isLoading ? nil : .init(folder: folder, visit: sessionID)
+        iconBrowser.updateThumbnailScope(scope, retainingImages: isBackgroundRefreshing)
     }
 
     func setFileSelection(_ urls: Set<URL>) {

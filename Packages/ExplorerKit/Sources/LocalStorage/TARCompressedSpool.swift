@@ -1,6 +1,26 @@
 import CryptoKit
 import Darwin
 import Foundation
+@_spi(ArchiveProduction) import FileOperations
+
+extension ArchiveFilePublication {
+    /// Compare compressed bytes before admitting this specific publication to
+    /// the decode pool. Normal archive opening already uses its own stamp.
+    internal func verifyPackedSource(_ source: PinnedLocalFileSource, check: () throws -> Void) throws {
+        try requireIdentity(of: source.descriptor, at: source.url)
+        let size = UInt64(source.observed.size)
+        var digest = SHA256(), offset: UInt64 = 0
+        while offset < size {
+            try check()
+            let count = Int(min(65_536, size - offset))
+            digest.update(data: try source.read(offset, count, maximum: 65_536, check: check))
+            offset += UInt64(count)
+        }
+        guard Data(digest.finalize()) == contentSHA256 else { throw FileOperationFailure.sourceChanged }
+        try source.validate()
+        try requireIdentity(of: source.descriptor, at: source.url)
+    }
+}
 
 internal struct TARCompressedOriginalProof: Equatable, Sendable {
     enum Security: Equatable, Sendable {

@@ -10,7 +10,7 @@ import LocalStorage
 
 /// Hashes only transient generated-file security observations. The native
 /// quarantine and provenance bytes never enter a report or operation history.
-private struct ArchiveCreationMarkState: Equatable, Sendable {
+struct ArchiveCreationMarkState: Codable, Equatable, Sendable {
     let quarantineSHA256: String?
     let provenanceSHA256: String?
     let publiclyMarked: Bool
@@ -53,11 +53,12 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let base = repo.appendingPathComponent(".build/traverse-development")
         let prefix = ["--verify-ui", "--check-zip-creation", "--analysis-source", root.path]
-        let zip = prefix + ["--offscreen", "--marked-source-create"]
-        let tar = prefix + ["--create-tar", "--offscreen", "--marked-source-create"]
+        let suffix = ["--offscreen", "--marked-source-create"]
+        let create = args.last == "--archive-create-cold-undo" ? Array(args.dropLast()) : args
         let format: String
-        if args == zip || args == zip + ["--archive-create-cold-undo"] { format = "zip" }
-        else if args == tar || args == tar + ["--archive-create-cold-undo"] { format = "tar" }
+        if create == prefix + suffix { format = "zip" }
+        else if create == prefix + ["--create-tar"] + suffix { format = "tar" }
+        else if create == prefix + ["--create-tar", "--xz-tar"] + suffix { format = "tar.xz" }
         else { return false }
         guard root.resolvingSymlinksInPath() == root,
               root.deletingLastPathComponent() == base,
@@ -652,6 +653,9 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
                     SHA256.hash(data: try Data(contentsOf: readOnlySource)) == digest
                 }.value, "Read-only archive Copy preserves its exact original bytes")
                 checks.append("Read-only Python wheel opens through the browser, refuses Cut, and passes file/folder Paste, changed-board/conflict refusal and Undo without changing its source")
+                stage = "zip-package-browse"
+                try await verifyZIPPackages(original: original, parent: readOnlySource.deletingLastPathComponent(), browser: browser)
+                checks.append("ZIP-based app, extension, developer, map and document packages preserve ordinary Open, offer Browse Archive and Copy, and keep member edits unavailable")
             }
             if updating && !adding && !removing && !renamingFolder && !newFolder && !clipboardTransfer {
                 stage = "referenced-original"
@@ -708,6 +712,39 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         await ApplicationArchiveExtraction.shared.closeAndDrain()
         await ApplicationArchiveCreation.shared.closeAndDrain(); await ArchiveTabCatalogPool.shared.closeAndDrain()
         owner?.suspendBrowsing(); await owner?.flushSession(); owner?.window?.close(); NSApp.terminate(nil)
+    }
+
+    private static func verifyZIPPackages(original: URL, parent: URL, browser: BrowserViewController) async throws {
+        let open = browser.defaultOpenForVerification
+        var opened: URL?
+        browser.defaultOpenForVerification = { opened = $0; return true }
+        defer { browser.defaultOpenForVerification = open }
+        let digest = try await contentSHA256(original)
+        for name in ["Android Library.aar", "Library.nupkg", "Editor Extension.vsix", "Android App.apk",
+                     "iOS App.ipa", "Firefox Extension.xpi", "Map.kmz", "Document.docx", "Workbook.xlsx",
+                     "Slides.pptx", "Open Document.odt", "Open Workbook.ods", "Open Slides.odp"] {
+            let source = parent.appendingPathComponent(name)
+            try await Task.detached { try FileManager().copyItem(at: original, to: source) }.value
+            browser.navigate(to: .directory(parent))
+            try await wait { !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[source] != nil }
+            browser.setFileSelection([source]); browser.fileSelectionDidChange()
+            try UIVerification.require(browser.selectedZIPURL == source, "The package did not offer Browse Archive")
+            opened = nil
+            browser.openSelection(nil)
+            try UIVerification.require(opened == source && browser.location == .directory(parent),
+                "Ordinary Open intercepted a package's default application")
+            browser.browseZIP(nil)
+            try await wait { browser.currentArchive?.hasRenderedCurrentRowsForVerification == true && browser.currentArchive?.busy == false }
+            guard let archive = browser.currentArchive, let model = archive.zipModelForVerification, let table = archive.table,
+                  let row = model.visibleItems.firstIndex(where: { $0.name == "Top.txt" }) else {
+                throw UIVerification.Failure(message: "The package did not show its ZIP members")
+            }
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            try UIVerification.require(archive.canCaptureClipboardMembers(.copy) && !archive.canCaptureClipboardMembers(.move)
+                && !archive.canRenameInCopy && !archive.canCreateFile && !archive.canAddCopiedFiles,
+                "The package did not keep its read-only member commands")
+            try UIVerification.require(try await contentSHA256(source) == digest, "Browsing changed the selected package")
+        }
     }
 
     private static func verifyPasteOutsideZIP(_ owner: BrowserWindowController, origin: BrowserViewController,
@@ -875,17 +912,19 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         let tar = args.contains("--create-tar")
         let gzip = args.contains("--gzip-tar")
         let bzip2 = args.contains("--bzip2-tar")
-        let compressed = gzip || bzip2
-        try UIVerification.require(!(gzip && bzip2), "One TAR codec profile")
-        try UIVerification.require(!compressed || tar && !args.contains("--marked-source-create"), "Compressed creation has its separate development route")
+        let xz = args.contains("--xz-tar")
+        let compressed = gzip || bzip2 || xz
+        try UIVerification.require([gzip, bzip2, xz].filter { $0 }.count <= 1, "One TAR codec profile")
+        let format: ArchiveCreationFormat = xz ? .tarXZ : bzip2 ? .tarBzip2 : gzip ? .tarGzip : tar ? .tar : .zip
+        let markedSource = args.contains("--marked-source-create")
+        try UIVerification.require(!compressed || tar && (!markedSource || xz), "Compressed creation has its separate development route")
         let source = root.appendingPathComponent("source/Input"), sources = [source.appendingPathComponent("Folder"), source.appendingPathComponent("Root.txt")]
         let journal = root.appendingPathComponent("state/operation-recovery")
-        let markedSource = args.contains("--marked-source-create")
         let coldUndo = args.contains("--archive-create-cold-undo")
         try UIVerification.require(!coldUndo || markedSource, "Cold archive Undo requires the marked generated route")
         if markedSource {
             try UIVerification.require(markedSourceCaseAdmitted(at: journal), "Marked archive creation requires its exact generated App route")
-            if coldUndo { return try await runMarkedColdUndo(root: root, browser: browser, tar: tar, source: source, sources: sources, journal: journal) }
+            if coldUndo { return try await runMarkedColdUndo(root: root, browser: browser, format: format, source: source, sources: sources, journal: journal) }
         }
         let sourceMark: ArchiveCreationMarkState?
         if markedSource { sourceMark = try await Task.detached { try markGeneratedSource(sources[1]) }.value }
@@ -909,29 +948,33 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
             try UIVerification.require(browser.canCreateZIP && browser.commandEnabled(#selector(BrowserViewController.createZIP(_:))), "Native creation selection is not eligible")
             browser.createZIP(nil)
             guard let controller = ApplicationArchiveCreation.shared.controller else { throw UIVerification.Failure(message: "ZIP creation review missing") }
-            try await wait { !controller.model.isPreparing && controller.model.plan != nil }
+            let model = controller.model
+            func checkPreview(suffix: String, stage: String) async throws {
+                try await wait { !model.previewIsPendingForVerification }
+                try UIVerification.require(model.name.hasSuffix(suffix) && model.plan?.destination.lastPathComponent == model.name,
+                    stage + ": " + model.notice)
+            }
+            try await checkPreview(suffix: ".zip", stage: "Initial Create preview")
             if tar {
-                try UIVerification.require(controller.model.offersOutputFormats, "Current development TAR creation is explicit")
-                controller.model.chooseOutputFormat(bzip2 ? .tarBzip2 : gzip ? .tarGzip : .tar)
-                let suffix = bzip2 ? ".tar.bz2" : gzip ? ".tar.gz" : ".tar"
-                try await wait { !controller.model.isPreparing && controller.model.plan?.destination.lastPathComponent.hasSuffix(suffix) == true }
-                try UIVerification.require(controller.model.name.hasSuffix(suffix) && controller.model.createTitle == (bzip2 ? "Create TAR.bz2" : gzip ? "Create TAR.gz" : "Create TAR"),
-                    "Format choice updates the suggested name and native primary action")
+                try UIVerification.require(model.offersOutputFormats, "Current development TAR creation is explicit")
+                model.chooseOutputFormat(format)
+                let suffix = "." + format.rawValue
+                try await checkPreview(suffix: suffix, stage: "Selected format Create preview")
+                try UIVerification.require(model.createTitle == "Create " + format.displayName, "Format choice updates the native primary action")
                 if compressed {
-                    let alias = bzip2 ? ".tbz" : ".tgz"
-                    let stem = String(controller.model.name.dropLast(suffix.count))
-                    controller.model.name = stem + alias
-                    try await wait { !controller.model.isPreparing
-                        && controller.model.plan?.destination.lastPathComponent == stem + alias }
-                    try UIVerification.require(controller.model.name == stem + alias,
+                    let alias = xz ? ".txz" : bzip2 ? ".tbz" : ".tgz"
+                    let stem = String(model.name.dropLast(suffix.count))
+                    model.name = stem + alias
+                    try await checkPreview(suffix: alias, stage: "Compressed TAR alias Create preview")
+                    try UIVerification.require(model.name == stem + alias,
                         "An explicit compressed-TAR alias keeps its complete filename")
-                    controller.model.chooseOutputFormat(.zip)
-                    try await wait { !controller.model.isPreparing && controller.model.plan?.destination.pathExtension == "zip" }
-                    try UIVerification.require(controller.model.name == stem + ".zip",
+                    model.chooseOutputFormat(.zip)
+                    try await checkPreview(suffix: ".zip", stage: "ZIP Create preview after changing the format")
+                    try UIVerification.require(model.name == stem + ".zip",
                         "Changing an aliased compressed TAR back to ZIP replaces the complete old suffix")
-                    controller.model.chooseOutputFormat(bzip2 ? .tarBzip2 : .tarGzip)
-                    controller.model.tarCompression = bzip2 ? .bzip2Fast : .gzipFast
-                    try await wait { !controller.model.isPreparing && controller.model.plan?.destination.lastPathComponent.hasSuffix(suffix) == true }
+                    model.chooseOutputFormat(format)
+                    if !xz { model.tarCompression = bzip2 ? .bzip2Fast : .gzipFast }
+                    try await checkPreview(suffix: suffix, stage: "Restored compressed TAR Create preview")
                 }
             }
             return controller
@@ -948,6 +991,18 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         try UIVerification.require((controller.window?.contentLayoutRect.height ?? 0) >= 480, "Creation controls were compressed by the chrome fitting size")
         try UIVerification.require(plan.files == (scale ? 10 : 4) && plan.folders == 2
             && plan.logicalBytes == (scale ? 16 * 1_024 * 1_024 + 14 : 256 * 1_024 + 14), "Native creation preview lost members or totals")
+        let draft = "Unsubmitted generated path"
+        let listingVisit = browser.sessionID
+        var fieldEditor: NSTextView?
+        if !scale && !drive && browser.isControlledVerification, let host = browser.view.window {
+            host.makeKeyAndOrderFront(nil)
+            browser.focusLocation(nil)
+            guard let editor = browser.pathField.currentEditor() as? NSTextView else {
+                throw UIVerification.Failure(message: "Could not open the generated address draft")
+            }
+            editor.insertText(draft, replacementRange: .init(location: 0, length: editor.string.utf16.count))
+            fieldEditor = editor
+        }
         let baseline = resident(), heartbeat = Heartbeat()
         heartbeat.start(); try await Task.sleep(for: .milliseconds(25))
         let began = ProcessInfo.processInfo.systemUptime
@@ -963,6 +1018,14 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         guard let result = model.outcome, let id = result.recordID else { throw UIVerification.Failure(message: "Created ZIP result missing") }
         try UIVerification.require(result.result.disposition == .succeeded && model.canUndo && browser.view.window?.attachedSheet == nil,
             "Native creation did not finish with quiet exact Undo")
+        if let fieldEditor {
+            await browser.directoryRefreshTask?.value
+            try UIVerification.require(browser.sessionID == listingVisit && browser.pathField.currentEditor() === fieldEditor
+                && fieldEditor.string == draft && sources.allSatisfy { browser.rowsByURL[$0] != nil },
+                "Completing archive creation replaced an active address draft or its visible listing")
+            browser.cancelLocationEditing()
+            try await wait { !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[plan.destination] != nil }
+        }
         if tar {
             let pool: TARCompressedPreparationPool?
             let reader: TARArchiveReader
@@ -970,20 +1033,22 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
                 let cache = root.appendingPathComponent("state/gzip-create-verification")
                 try await Task.detached { try FileManager().createDirectory(at: cache, withIntermediateDirectories: false,
                     attributes: [.posixPermissions: 0o700]) }.value
-                pool = TARCompressedPreparationPool(cacheDirectory: cache, activity: .init())
+                pool = TARCompressedPreparationPool(cacheDirectory: cache, activity: .init(), allowsXZ: xz)
                 reader = TARArchiveReader(compressedPool: pool)
             } else { pool = nil; reader = TARArchiveReader() }
             let checked = try await (compressed ? reader.prepareCompressed(plan.destination) : reader.open(plan.destination))
             try UIVerification.require(checked.summary.files == plan.files && checked.summary.folders == plan.folders
                 && checked.summary.logicalBytes == plan.logicalBytes, "Published TAR agrees with the reviewed source totals")
             await checked.close()
-            if let pool { try UIVerification.require(await pool.closeAndDrain(), "gzip creation verification spool drains") }
+            if let pool { try UIVerification.require(await pool.closeAndDrain(), "Compressed TAR creation verification spool drains") }
         } else {
             let checked = try await ZIPArchiveReader().checkContents(plan.destination)
             try UIVerification.require(checked.files == plan.files && checked.folders == plan.folders && checked.decodedBytes == plan.logicalBytes,
                 "Published ZIP differs from the reviewed source totals")
         }
-        try await Task.detached { try FileManager().copyItem(at: plan.destination, to: root.appendingPathComponent(bzip2 ? "evidence/Created.tar.bz2" : gzip ? "evidence/Created.tar.gz" : tar ? "evidence/Created.tar" : "evidence/Created.zip")) }.value
+        try await Task.detached {
+            try FileManager().copyItem(at: plan.destination, to: root.appendingPathComponent("evidence/Created." + format.rawValue))
+        }.value
         if let sourceMark {
             let observedSource = try await Task.detached { try ArchiveCreationMarkState.observe(sources[1]) }.value
             let observedOutput = try await Task.detached { try ArchiveCreationMarkState.observe(plan.destination) }.value
@@ -998,7 +1063,7 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
             await ApplicationArchiveCreation.shared.closeAndDrain()
             try await wait { ApplicationFileActivity.gate.activeCount == 0 && browser.operationCoordinator.inspectionCount == 0 }
             try UIVerification.require(try await hashes(sources) == before, "Marked archive Create changed its generated sources")
-            return ["passed": true, "markedSource": true, "format": tar ? "tar" : "zip",
+            return ["passed": true, "markedSource": true, "format": format.rawValue,
                 "coldUndoPending": true, "recordID": id.uuidString,
                 "outputName": plan.destination.lastPathComponent, "outputSHA256": outputSHA256,
                 "outputQuarantineSHA256": outputQuarantine,
@@ -1027,7 +1092,7 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         }
         try await wait { !model.isRunning && model.undoOutcome != nil && browser.operationTask == nil }
         try UIVerification.require(model.undoOutcome?.result.disposition == .succeeded && !FileManager().fileExists(atPath: plan.destination.path), "Native creation Undo failed")
-        if !drive { try await wait { browser.location.directoryURL == source && !browser.isLoading } }
+        if !drive { try await wait { browser.location.directoryURL == source && !browser.isLoading && browser.rowsByURL[plan.destination] == nil } }
         await ApplicationArchiveCreation.shared.closeAndDrain()
         var stopDrain: Double = 0
         if !scale && !drive {
@@ -1088,12 +1153,12 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         }
         let directActions = !scale && !drive && !tar
             ? try await runDirectActions(browser: browser, source: sources[1], engine: engine,
-                markedSource: markedSource) : false
+                markedSource: markedSource, cache: root.appendingPathComponent("cache", isDirectory: true)) : false
         try await wait { ApplicationFileActivity.gate.activeCount == 0 && browser.operationCoordinator.inspectionCount == 0 }
         try UIVerification.require(try await hashes(sources) == before, "ZIP creation or Undo changed the sources")
         let peak = peakResident(), added = peak > baseline ? peak - baseline : 0
         return ["passed": !scale || elapsed <= 10_000 && added <= 96 * 1_024 * 1_024 && heartbeat.count >= 2 && heartbeat.p95 <= 40,
-            "format": bzip2 ? "tar.bz2" : gzip ? "tar.gz" : tar ? "tar" : "zip",
+            "format": format.rawValue,
             "scale": scale, "files": plan.files, "folders": plan.folders, "decodedBytes": plan.logicalBytes,
             "creationMilliseconds": elapsed, "baselineRSS": baseline, "peakRSS": peak, "addedRSS": added, "forwardPeakRSS": forwardPeak,
             "heartbeatP95Milliseconds": heartbeat.p95, "heartbeatWorstMilliseconds": heartbeat.worst, "heartbeatSamples": heartbeat.count,
@@ -1109,7 +1174,8 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
     /// Reuses the ordinary commands and both workbenches. Existing destinations
     /// exercise Keep Both; the actual producers still own exclusive publication.
     private static func runDirectActions(browser: BrowserViewController, source: URL,
-                                         engine: RecoverableFileOperations, markedSource: Bool) async throws -> Bool {
+                                         engine: RecoverableFileOperations, markedSource: Bool,
+                                         cache: URL) async throws -> Bool {
         try verifyQuickCompressionPreferences(browser.settings)
         let parent = source.deletingLastPathComponent()
         let occupiedZIP = parent.appendingPathComponent(source.lastPathComponent + ".zip")
@@ -1171,8 +1237,69 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
             "Direct archive Undo changed an existing destination or failed")
         if !markedSource {
             try await verifyQuickTARFormats(browser: browser, source: source, engine: engine, marker: marker)
+            ApplicationCompressedArchives.shared.cacheDirectoryForVerification = cache
+            try await verifyQuickExtractionKeepsTheMatchingRoot(browser: browser, parent: parent, engine: engine)
         }
         return true
+    }
+
+    private static func verifyQuickExtractionKeepsTheMatchingRoot(browser: BrowserViewController, parent: URL,
+                                                                   engine: RecoverableFileOperations) async throws {
+        let input = parent.appendingPathComponent("Single Archive Folder", isDirectory: true)
+        let empty = input.appendingPathComponent("Empty", isDirectory: true)
+        let filename = "Report.txt", payload = Data("Generated archive root\n".utf8)
+        try await Task.detached {
+            try FileManager().createDirectory(at: empty, withIntermediateDirectories: true)
+            try payload.write(to: input.appendingPathComponent(filename), options: .withoutOverwriting)
+        }.value
+        defer { browser.settings.quickCompressionFormat = .zip }
+        let output = parent.appendingPathComponent(input.lastPathComponent + " 2", isDirectory: true)
+        for format in [ArchiveCreationFormat.zip, .tarXZ] {
+            browser.settings.quickCompressionFormat = format
+            browser.navigate(to: .directory(parent))
+            try await wait(detail: { "Matching root input did not list for " + format.displayName }) {
+                !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[input] != nil
+            }
+            browser.reloadFileRows(preserving: [input]); browser.compressSelection(nil)
+            guard let creation = ApplicationArchiveCreation.shared.controller else {
+                throw UIVerification.Failure(message: "Matching archive root did not compress")
+            }
+            try await wait(detail: { "Matching root compression: " + creation.model.notice }) {
+                creation.model.outcome != nil && !creation.model.isRunning
+            }
+            let createdID = try requireID(creation.model.outcome)
+            let archive = parent.appendingPathComponent(creation.model.name)
+            let digest = try await contentSHA256(archive)
+            await ApplicationArchiveCreation.shared.closeAndDrain()
+            browser.loadLocation()
+            try await wait(detail: { "Matching root archive did not list for " + format.displayName }) {
+                !browser.isLoading && browser.orderingTask == nil && browser.rowsByURL[archive] != nil
+            }
+            browser.reloadFileRows(preserving: [archive]); browser.extractArchiveDirect(nil)
+            guard let extraction = ApplicationArchiveExtraction.shared.controller else {
+                throw UIVerification.Failure(message: "Matching archive root did not reach extraction")
+            }
+            try await wait(detail: { "Matching root extraction for " + format.displayName + ": " + extraction.model.notice }) {
+                extraction.model.outcome != nil && !extraction.model.isRunning
+            }
+            let extractedID = try requireID(extraction.model.outcome)
+            await ApplicationArchiveExtraction.shared.closeAndDrain()
+            let exact = try await Task.detached {
+                let members = try FileManager().contentsOfDirectory(atPath: output.path)
+                let empty = try FileManager().contentsOfDirectory(atPath: output.appendingPathComponent("Empty").path).isEmpty
+                let content = try Data(contentsOf: output.appendingPathComponent(filename))
+                return Set(members) == [filename, "Empty"] && empty && content == payload
+            }.value
+            let archiveMatches = try await contentSHA256(archive) == digest
+            try UIVerification.require(exact && archiveMatches,
+                "Quick extraction duplicated the root, lost a member or changed its source")
+            let extractUndo = await engine.undo(recordID: extractedID)
+            let createUndo = await engine.undo(recordID: createdID)
+            try UIVerification.require(extractUndo.result.disposition == .succeeded && createUndo.result.disposition == .succeeded
+                && !FileManager().fileExists(atPath: output.path) && !FileManager().fileExists(atPath: archive.path)
+                && (try Data(contentsOf: input.appendingPathComponent(filename))) == payload,
+                "Quick extraction Undo changed the existing folder or left its new copy")
+        }
     }
 
     private static func verifyQuickCompressionPreferences(_ settings: BrowserSettings) throws {
@@ -1212,7 +1339,7 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         let settings = browser.settings
         defer { settings.quickCompressionFormat = .zip }
         let parent = source.deletingLastPathComponent()
-        for format in [ArchiveCreationFormat.tar, .tarGzip, .tarBzip2] {
+        for format in [ArchiveCreationFormat.tar, .tarGzip, .tarBzip2, .tarXZ] {
             try UIVerification.require(format.availableForQuickAction, "Quick TAR format was unavailable in Development")
             settings.quickCompressionFormat = format
             let occupied = parent.appendingPathComponent(source.lastPathComponent + "." + format.rawValue)
@@ -1251,6 +1378,7 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
             case .tar: prefix.count == 262 && Data(prefix[257..<262]) == Data("ustar".utf8)
             case .tarGzip: prefix.starts(with: Data([0x1f, 0x8b]))
             case .tarBzip2: prefix.starts(with: Data("BZh".utf8))
+            case .tarXZ: prefix.starts(with: Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0, 0, 1]))
             case .zip: false
             }
             try UIVerification.require(creation.model.outputFormat == format
@@ -1265,17 +1393,17 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         }
     }
 
-    private static func runMarkedColdUndo(root: URL, browser: BrowserViewController, tar: Bool,
+    private static func runMarkedColdUndo(root: URL, browser: BrowserViewController, format: ArchiveCreationFormat,
                                           source: URL, sources: [URL], journal: URL) async throws -> [String: Any] {
         let warmURL = root.appendingPathComponent("evidence/marked-create.json")
         guard let warm = try JSONSerialization.jsonObject(with: Data(contentsOf: warmURL)) as? [String: Any],
               warm["passed"] as? Bool == true, warm["markedSource"] as? Bool == true,
               warm["coldUndoPending"] as? Bool == true,
-              warm["format"] as? String == (tar ? "tar" : "zip"),
+              warm["format"] as? String == format.rawValue,
               let recordText = warm["recordID"] as? String, let recordID = UUID(uuidString: recordText),
               let outputName = warm["outputName"] as? String, !outputName.isEmpty,
               !outputName.contains("/"), outputName != ".", outputName != "..",
-              outputName.hasSuffix(tar ? ".tar" : ".zip") else {
+              outputName.hasSuffix("." + format.rawValue) else {
             throw UIVerification.Failure(message: "Cold archive Undo requires its exact warm Create receipt")
         }
         let output = source.appendingPathComponent(outputName)
@@ -1298,7 +1426,7 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         browser.recoverableFileOperations = engine; defer { browser.recoverableFileOperations = previous }
         let existing = try await engine.inspectExistingHistory()
         try UIVerification.require(existing.records.contains { $0.id == recordID && $0.state == "committed"
-            && $0.canUndo && $0.operation == (tar ? "Create TAR" : "Create ZIP")
+            && $0.canUndo && $0.operation == "Create " + format.displayName
             && $0.locations.contains(output) }, "Cold App engine did not recognize the committed archive")
         let undone = await engine.undo(recordID: recordID)
         try UIVerification.require(undone.result.disposition == .succeeded
@@ -1310,13 +1438,13 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
         let finalBodies = try await hashes(sources)
         try UIVerification.require(finalSource == sourceMark && finalBodies == before,
             "Cold App archive Undo changed its generated source")
-        return ["passed": true, "markedSource": true, "format": tar ? "tar" : "zip",
+        return ["passed": true, "markedSource": true, "format": format.rawValue,
             "coldUndoSucceeded": true, "sourceMarkUnchanged": true, "sourceBodiesUnchanged": true,
             "outputRemoved": true, "recordUndone": true, "ordinaryAppCreate": true,
             "notExercised": ["Installed signed archive policy", "Personal sources", "Device removal"]]
     }
 
-    nonisolated private static func markGeneratedSource(_ url: URL) throws -> ArchiveCreationMarkState {
+    nonisolated static func markGeneratedSource(_ url: URL) throws -> ArchiveCreationMarkState {
         let before = try ArchiveCreationMarkState.observe(url)
         guard before.quarantineSHA256 == nil else { throw FileOperationFailure.invalidRequest }
         var values = URLResourceValues()
@@ -1369,10 +1497,11 @@ private struct ArchiveCreationMarkState: Equatable, Sendable {
             return result
         }.value
     }
-    private static func wait(seconds: Double = 30, _ condition: () -> Bool) async throws {
+    private static func wait(seconds: Double = 30, detail: () -> String = { "Native creation did not settle" },
+                             _ condition: () -> Bool) async throws {
         let end = ProcessInfo.processInfo.systemUptime + seconds
         while !condition(), ProcessInfo.processInfo.systemUptime < end { try await Task.sleep(for: .milliseconds(8)) }
-        try UIVerification.require(condition(), "Native creation did not settle")
+        if !condition() { throw UIVerification.Failure(message: detail()) }
     }
     @MainActor private final class Heartbeat {
         private var task: Task<Void, Never>?, intervals: [Double] = []

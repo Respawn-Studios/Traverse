@@ -61,9 +61,11 @@ internal struct ZIPCreationInventory: Sendable {
     let files: Int, folders: Int, logical: UInt64
     let hasMarkedSource: Bool
     private let allowNativeMarkedSources: Bool
+    private let chosenCloudRoots: [URL]
     init(_ sources: [URL], prefix: String = "", allowNativeMarkedSources: Bool = false, reserving existingNames: Set<String>? = nil,
-         check: () throws -> Void) throws {
+         singleRegularFile: Bool = false, chosenCloudRoots: [URL] = [], check: () throws -> Void) throws {
         guard !sources.isEmpty, sources.count <= 512, Set(sources).count == sources.count,
+              !singleRegularFile || sources.count == 1,
               prefix.isEmpty || !prefix.hasPrefix("/") && !prefix.hasSuffix("/")
                 && prefix.split(separator: "/", omittingEmptySubsequences: false).allSatisfy({ Self.validName(String($0)) }) else { throw ZIPCreationFailure.unsupportedSource }
         var parents: [URL: ZIPInputStamp] = [:]
@@ -73,18 +75,18 @@ internal struct ZIPCreationInventory: Sendable {
         func visit(_ fd: Int32, path: String, url: URL, depth: Int, device: Int32) throws {
             try check()
             guard depth <= 63, nodes.count < 19_999, path.utf8.count <= 4_096,
-                  url.path.utf8.count < PATH_MAX, !AutomaticMetadataPolicy.excludes(url),
-                  !url.pathComponents.contains(where: { ["cloudstorage", "mobile documents"].contains($0.lowercased()) }) else { throw ZIPCreationFailure.limitOrPrivacy }
+                  url.path.utf8.count < PATH_MAX, !AutomaticMetadataPolicy.excludes(url) else { throw ZIPCreationFailure.limitOrPrivacy }
             let before = try ZIPInputStamp(fd)
             guard before.device == device, [S_IFDIR, S_IFREG].contains(before.mode & S_IFMT),
                   before.flags & UInt32(SF_DATALESS) == 0, before.directory || before.links == 1,
                   before.directory || before.size >= 0 && before.size <= 256 * 1_024 * 1_024 else { throw ZIPCreationFailure.unsupportedSource }
+            let cloud = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isUbiquitousItemKey])
+            guard cloud.isUbiquitousItem != true else { throw ZIPCreationFailure.unsupportedSource }
+            guard try ZIPInputStamp(fd) == before else { throw ZIPCreationFailure.sourceChanged }
             let security = try ZIPSourceSecurity.creationInputWitness(fd, url: url,
                 allowingNativeMark: allowNativeMarkedSources)
             let resource = fgetxattr(fd, "com.apple.ResourceFork", nil, 0, 0, 0)
             guard resource == 0 || resource == -1 && errno == ENOATTR else { throw ZIPCreationFailure.resourceFork }
-            let cloud = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isUbiquitousItemKey])
-            guard cloud.isUbiquitousItem != true else { throw ZIPCreationFailure.unsupportedSource }
             if before.directory { folders += 1 }
             else {
                 files += 1
@@ -100,9 +102,11 @@ internal struct ZIPCreationInventory: Sendable {
                 guard try ZIPInputStamp(listing) == before else { throw ZIPCreationFailure.sourceChanged }
                 for name in try Self.names(listing, check: check) {
                     try check()
+                    let childURL = url.appendingPathComponent(name)
+                    try Self.requireOrdinaryPath(childURL, roots: chosenCloudRoots)
                     let child = openat(listing, name, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
                     guard child >= 0 else { throw Self.failure() }; defer { close(child) }
-                    try visit(child, path: path + "/" + name, url: url.appendingPathComponent(name), depth: depth + 1, device: device)
+                    try visit(child, path: path + "/" + name, url: childURL, depth: depth + 1, device: device)
                     try Self.requireEntry(listing, name: name, expected: try ZIPInputStamp(child))
                 }
                 guard try ZIPInputStamp(listing) == before else { throw ZIPCreationFailure.sourceChanged }
@@ -114,6 +118,7 @@ internal struct ZIPCreationInventory: Sendable {
         let incomingNames = reservations == nil ? [] : Set(sources.map { ZIPNameReservations.key($0.lastPathComponent) })
         for source in sources {
             try check(); let name = source.lastPathComponent
+            try Self.requireOrdinaryPath(source, roots: chosenCloudRoots)
             guard Self.validName(name) else { throw ZIPCreationFailure.unsupportedSource }
             if reservations == nil, !seenNames.insert(name).inserted { throw ZIPArchiveFailure.ambiguousNames }
             let parent = source.deletingLastPathComponent()
@@ -125,6 +130,11 @@ internal struct ZIPCreationInventory: Sendable {
             let fd = openat(anchor, name, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard fd >= 0 else { throw Self.failure() }; defer { close(fd) }
             let stamp = try ZIPInputStamp(fd)
+            if singleRegularFile {
+                var volume = statfs()
+                guard stamp.mode & S_IFMT == S_IFREG, fstatfs(fd, &volume) == 0,
+                      volume.f_flags & UInt32(MNT_LOCAL) != 0 else { throw ZIPCreationFailure.unsupportedSource }
+            }
             let archiveName = try reservations?.name(for: name, isDirectory: stamp.directory,
                 keepOriginal: true, pending: incomingNames, check: check) ?? name
             guard Self.validName(archiveName) else { throw ZIPCreationFailure.unsupportedSource }
@@ -142,14 +152,19 @@ internal struct ZIPCreationInventory: Sendable {
         self.nodes = nodes; self.files = files; self.folders = folders; logical = total
         self.hasMarkedSource = nodes.contains { $0.security.marked }
         self.allowNativeMarkedSources = allowNativeMarkedSources
+        self.chosenCloudRoots = chosenCloudRoots
         try validate(check: check)
     }
     func open(_ node: Node, forReading: Bool = false, check: () throws -> Void) throws -> Int32 {
         try check()
+        try Self.requireOrdinaryPath(node.url, roots: chosenCloudRoots)
         let fd = Darwin.open(node.url.path, O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw Self.failure() }
         do {
             guard try ZIPInputStamp(fd) == node.stamp else { throw ZIPCreationFailure.sourceChanged }
+            let values = try URL(fileURLWithPath: node.url.path).resourceValues(forKeys: [.isUbiquitousItemKey])
+            guard try ZIPInputStamp(fd) == node.stamp else { throw ZIPCreationFailure.sourceChanged }
+            guard values.isUbiquitousItem != true else { throw FileOperationFailure.cloudOperationUnsupported }
             if forReading {
                 let data = Darwin.open(node.url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
                 guard data >= 0 else { throw Self.failure() }
@@ -160,6 +175,9 @@ internal struct ZIPCreationInventory: Sendable {
             }
             return fd
         } catch { close(fd); throw error }
+    }
+    private static func requireOrdinaryPath(_ url: URL, roots: [URL]) throws {
+        if KnownCloudLocation.contains(url, including: roots) { throw FileOperationFailure.cloudOperationUnsupported }
     }
     func validate(check: () throws -> Void) throws {
         try check()

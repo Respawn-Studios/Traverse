@@ -2,22 +2,25 @@
 import AppKit
 import Darwin
 import ExplorerCore
+import LocalStorage
 
-private actor HeldInlinePreviewReader: InlinePreviewSelectionReading {
+actor HeldInlinePreviewReader: InlinePreviewSelectionReading {
     struct Snapshot: Sendable { let started: Int, active: Int, maximum: Int }
     private var holding = true, failing = false, started = 0, active = 0, maximum = 0
+    private var result: InlineFilePreview?
     private var waiting: [CheckedContinuation<Void, Never>] = []
-    func prepare(_ entry: FileEntry) async throws -> InlinePreviewSelectionReader.Decision {
+    func prepareInlinePreview(_ entry: FileEntry, asSourceText: Bool, retaining lifetime: (any Sendable)?) async throws -> InlineFilePreview {
         let lease = try ApplicationFileActivity.gate.begin()
         started += 1; active += 1; maximum = max(maximum, active)
-        defer { active -= 1; withExtendedLifetime(lease) {} }
+        defer { active -= 1; withExtendedLifetime((lease, lifetime)) {} }
         if holding { await withCheckedContinuation { waiting.append($0) } }
         try Task.checkCancellation()
         if failing { throw FileActivityError.capacity }
-        return .metadataOnly("Generated held-reader result: " + entry.name)
+        return result ?? .metadataOnly("Generated held-reader result: " + entry.name)
     }
-    func release(failing: Bool = false) {
+    func release(failing: Bool = false, returning result: InlineFilePreview? = nil) {
         holding = false; self.failing = failing
+        self.result = result
         let captured = waiting; waiting.removeAll()
         captured.forEach { $0.resume() }
     }

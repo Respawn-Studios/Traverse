@@ -3,6 +3,62 @@ import XCTest
 @_spi(Qualification) @testable import LocalStorage
 
 final class SMBBrowserProtocolTests: XCTestCase {
+    func testShareCapacityIsBoundToTheCompleteCurrentRead() throws {
+        var peer = Peer()
+        var decoder = SMBBrowserDecoder(session: peer.session, requireEncryption: true)
+        _ = try decoder.consume(peer.line("connected encrypted share-capacity-v1"))
+        let read = try begin(&decoder, &peer)
+        let request = UUID()
+        XCTAssertThrowsError(try decoder.requestShareCapacity(request, expecting: XCTUnwrap(decoder.snapshot)))
+        try finish(read, &decoder, &peer)
+        let snapshot = try XCTUnwrap(decoder.snapshot)
+        XCTAssertEqual(try decoder.requestShareCapacity(request, expecting: snapshot),
+            "SHARE_CAPACITY \(request.uuidString) 1 \(read.id.uuidString)\n")
+        XCTAssertThrowsError(try decoder.navigate(components: []))
+        XCTAssertThrowsError(try decoder.request(SMBDirectoryPageRequest(snapshot: snapshot, offset: 0)))
+        for fields in ["\(UUID().uuidString) 1 3 5", "\(request.uuidString) 2 3 5",
+                       "\(request.uuidString) 1 9 5", "\(request.uuidString) 1 0 0",
+                       "\(request.uuidString) 1 - extra"] {
+            var rejected = decoder, other = peer
+            XCTAssertThrowsError(try rejected.consume(other.line("shareCapacity " + fields)))
+        }
+        guard case .shareCapacity(request, let capacity) = try decoder.consume(
+            peer.line("shareCapacity \(request.uuidString) 1 8589934592 17179869184")
+        ) else { return XCTFail("Missing correlated share capacity") }
+        XCTAssertEqual(capacity?.availableBytes, 8 << 30)
+        XCTAssertEqual(capacity?.totalBytes, 16 << 30)
+        var counts = [String](repeating: "0", count: 19)
+        counts[16] = "2"
+        var forgedDecoder = decoder, forgedPeer = peer
+        XCTAssertThrowsError(try forgedDecoder.consume(forgedPeer.line("profile " + counts.joined(separator: ","))))
+        counts[16] = "1"
+        var drainingDecoder = decoder, drainingPeer = peer
+        XCTAssertNoThrow(try drainingDecoder.consume(drainingPeer.line("profile " + counts.joined(separator: ","))))
+        XCTAssertNoThrow(try decoder.navigate(components: [SMBRemoteName("Folder")]))
+        XCTAssertThrowsError(try decoder.requestShareCapacity(UUID(), expecting: snapshot))
+    }
+
+    func testShareCapacityRefusalRetiresOnlyThatRequestAndOlderHelpersKeepBrowsing() throws {
+        var peer = Peer()
+        var decoder = try connect(&peer)
+        XCTAssertFalse(decoder.supportsShareCapacity)
+        let read = try begin(&decoder, &peer)
+        try finish(read, &decoder, &peer)
+        XCTAssertThrowsError(try decoder.requestShareCapacity(UUID(), expecting: XCTUnwrap(decoder.snapshot)))
+        XCTAssertNoThrow(try decoder.request(SMBDirectoryPageRequest(snapshot: XCTUnwrap(decoder.snapshot), offset: 0)))
+
+        peer = Peer()
+        decoder = SMBBrowserDecoder(session: peer.session, requireEncryption: false)
+        _ = try decoder.consume(peer.line("connected signed share-capacity-v1"))
+        let next = try begin(&decoder, &peer)
+        try finish(next, &decoder, &peer)
+        let request = UUID(), snapshot = try XCTUnwrap(decoder.snapshot)
+        _ = try decoder.requestShareCapacity(request, expecting: snapshot)
+        guard case .shareCapacity(request, nil) = try decoder.consume(peer.line("shareCapacity \(request.uuidString) 1 -"))
+        else { return XCTFail("Expected one unavailable result") }
+        XCTAssertNoThrow(try decoder.request(SMBDirectoryPageRequest(snapshot: snapshot, offset: 0)))
+    }
+
     func testOriginalEditCannotInterleaveWithFindOrFolderSize() throws {
         for first in 0...2 {
             var peer = Peer(); peer.magic = "MEXSMBU1"

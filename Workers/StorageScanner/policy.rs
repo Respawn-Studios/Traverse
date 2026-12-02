@@ -59,12 +59,22 @@ fn private_container(name:&[u8])->bool {
     let name=name.strip_prefix(b"group.").unwrap_or(name);
     FAMILIES.iter().any(|p|name==*p || name.strip_prefix(*p).is_some_and(|s|s.starts_with(b".")))
 }
+
+fn private_operation_storage(component: &[u8]) -> bool {
+    let Some(suffix) = component.strip_prefix(b".traverse-copy-storage-")
+        .or_else(|| component.strip_prefix(b".mac-explorer-recovery-"))
+        .or_else(|| component.strip_prefix(b".traverse-copy-setup-")) else { return false; };
+    suffix.len() == 36 && suffix.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) { *byte == b'-' } else { byte.is_ascii_hexdigit() }
+    })
+}
+
 fn excludes_folded(path:&[u8],directory:bool,profile:Profile)->bool{
     let parts: Vec<&[u8]> = path.split(|b| *b == b'/').filter(|p| !p.is_empty()).collect();
     const COMPONENTS: &[&[u8]] = &[b".ssh", b".gnupg", b".aws", b".azure", b".kube", b".netrc",
         b".npmrc", b".pypirc", b"keychains", b"credentials", b"secrets", b".trash", b".trashes",
         b"cloudstorage", b"mobile documents"];
-    if parts.iter().enumerate().any(|(i, part)| COMPONENTS.contains(part)
+    if parts.iter().enumerate().any(|(i, part)| COMPONENTS.contains(part) || private_operation_storage(part)
         || ((directory || i + 1 < parts.len()) && part.ends_with(b".photoslibrary"))) { return true; }
     if !path.starts_with(b"/") { return false; }
     if parts.first().is_some_and(|p| [b"network".as_slice(), b"net", b".vol"].contains(p)) { return true; }

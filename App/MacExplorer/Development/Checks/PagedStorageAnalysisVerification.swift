@@ -33,7 +33,7 @@ enum PagedStorageAnalysisVerification {
             "Completed Properties retained a preparing state")
         let id = coordinator.pagedResultForVerification?.id
         properties.model.openFullAnalysis()
-        try await wait("Completed Properties full handoff") { coordinator.toolWindow?.pagedReadyForVerification == true }
+        try await wait("Completed Properties full handoff") { coordinator.toolWindow?.pagedResultReadyForVerification == true }
         let handedOff = properties.model.analysisValue
         try UIVerification.require(handedOff?.isRunning == false && handedOff?.message.contains("Continues") == true
             && coordinator.pagedResultForVerification?.id == id, "Completed handoff retained preparing or rescanned")
@@ -103,7 +103,7 @@ enum PagedStorageAnalysisVerification {
         try UIVerification.require(properties.model.analysisValue?.counts?.total == 100000 && access.calls == shallowAccessCalls + 1,
             "Properties lost its broader request summary")
         properties.model.openFullAnalysis()
-        try await wait("Policy-preserving full handoff") { coordinator.toolWindow?.pagedReadyForVerification == true }
+        try await wait("Policy-preserving full handoff") { coordinator.toolWindow?.pagedResultReadyForVerification == true }
         guard let tool = coordinator.toolWindow, let native = tool.window, let content = native.contentView else { throw StorageScanFailure.invalidOutput }
         try UIVerification.require(try current(.applicationData).0 == first.0 && access.calls == shallowAccessCalls + 1
             && tool.includeApplicationDataButton.state == .off && tool.includeApplicationDataButton.isEnabled
@@ -130,12 +130,14 @@ enum PagedStorageAnalysisVerification {
         native.setContentSize(.init(width: 740, height: 448)); content.layoutSubtreeIfNeeded()
         try UIVerification.require(content.bounds.contains(tool.includeApplicationDataButton.convert(tool.includeApplicationDataButton.bounds, to: content))
             && content.bounds.contains(tool.metadataPolicyLabel.convert(tool.metadataPolicyLabel.bounds, to: content))
-            && tool.compactBreakdownForVerification, "Compact tool window clipped controls or a partial chart")
+            && tool.overviewVisibleForVerification, "Compact tool window clipped controls or hid the overview")
         let compactCapture = captureRoot.appendingPathComponent("policy-compact-" + UUID().uuidString + ".png")
         try await UIVerification.snapshot(native, to: compactCapture)
-        tool.expandBreakdownButton.performClick(nil)
-        try UIVerification.require(!tool.compactBreakdownForVerification && content.bounds.height >= 650
-            && !coordinator.hasWork && access.calls == shallowAccessCalls + 2, "Showing the compact chart rescanned or failed to expand")
+        tool.selectFoldersForVerification()
+        try UIVerification.require(!tool.overviewVisibleForVerification, "Folders did not use the results area")
+        tool.selectOverviewForVerification()
+        try UIVerification.require(tool.overviewVisibleForVerification
+            && !coordinator.hasWork && access.calls == shallowAccessCalls + 2, "Returning to the overview started a scan")
         tool.refreshButton.performClick(nil)
         try UIVerification.require(coordinator.currentMetadataPolicy == .standard && tool.includeApplicationDataButton.state == .off,
             "A new Refresh silently retained the broader policy")
@@ -144,7 +146,7 @@ enum PagedStorageAnalysisVerification {
         try UIVerification.require(third.0 != second.0 && third.1 == first.1 && access.calls == shallowAccessCalls + 3
             && tool.metadataPolicyLabel.stringValue.contains(AnalysisMetadataPolicy.standard.title), "Standard refresh changed coverage or retained a broader label")
         properties.model.openFullAnalysis()
-        try UIVerification.require(properties.model.analysisValue?.message.contains("Choose Analyze Again") == true
+        try UIVerification.require(properties.model.analysisValue?.message.contains("Choose " + properties.model.storageScanActionTitle) == true
             && coordinator.currentMetadataPolicy == .standard && access.calls == shallowAccessCalls + 3,
             "Stale Properties silently handed off a result with another policy")
         properties.model.includeApplicationData = true; properties.update(urls: [root])
@@ -155,7 +157,7 @@ enum PagedStorageAnalysisVerification {
         try await wait("Unavailable app-state reset/drain") { !coordinator.hasWork }
         try UIVerification.require(coordinator.currentRoot == nil && coordinator.currentMetadataPolicy == .standard
             && !tool.includeApplicationDataButton.isEnabled && tool.includeApplicationDataButton.state == .off
-            && !tool.pagedReadyForVerification && tool.pagedRowCountForVerification == 0,
+            && !tool.pagedResultReadyForVerification && tool.pagedRowCountForVerification == 0,
             "Unavailable app-owned state retained a previous scope or pending choice")
         tool.setRequestPolicy(.standard, available: false)
         tool.includeApplicationDataButton.state = .on
@@ -200,6 +202,8 @@ enum PagedStorageAnalysisVerification {
                 "Actual drive Properties coverage/summary gate failed; entries=\(summary.value.counts.total); classification=\(summary.classificationReady); gap=\(String(describing: terminal.coverage.terminalReason))")
             let presentedAt = ProcessInfo.processInfo.systemUptime
             try UIVerification.require(result.metadataPolicy == policy && coordinator.openFullAnalysis(owner: owner, root: root, metadataPolicy: policy), "Startup full-analysis scope/handoff refused")
+            try await wait("Startup stored result") { coordinator.toolWindow?.pagedResultReadyForVerification == true }
+            coordinator.toolWindow?.selectFoldersForVerification()
             try await wait("Startup stored native page") { coordinator.toolWindow?.pagedReadyForVerification == true }
             try UIVerification.require(coordinator.pagedResultForVerification?.id == result.id && accessCalls == 1
                 && coordinator.activePagedSession == nil && coordinator.toolWindow?.preparedFolderCount == 0
@@ -434,7 +438,7 @@ enum PagedStorageAnalysisVerification {
             try UIVerification.require(reported?.counts?.total == 100000 && reported?.isComplete == true && sawPrefix && prefixSafe,
                 "Properties lost its stored summary")
             try UIVerification.require(coordinator.openFullAnalysis(owner: owner, root: root), "Stored handoff refused")
-            try await UIVerification.waitUntil("Handed-off stored native page") { coordinator.toolWindow?.pagedReadyForVerification == true }
+            try await UIVerification.waitUntil("Handed-off stored analysis") { coordinator.toolWindow?.pagedResultReadyForVerification == true }
             try UIVerification.require(coordinator.pagedResultForVerification?.id == result.id && accessCalls == 1
                 && coordinator.activePagedSession == nil && coordinator.toolWindow?.preparedFolderCount == 0,
                 "Properties handoff rescanned, reacquired access or rebuilt the full tree")
@@ -485,6 +489,7 @@ enum PagedStorageAnalysisVerification {
                 let summary = try await result.summary()
                 try UIVerification.require(!summary.complete && summary.value.counts.total > 0, "Quota result was not an honest committed prefix")
                 retainedClosedBrowser = PagedAnalysisBrowserModel(result: result, title: "Generated retained closed view")
+                retainedClosedBrowser?.start()
                 retainedClosedBrowser?.close()
                 await result.waitUntilReadersDrained()
             }
@@ -607,6 +612,7 @@ enum PagedStorageAnalysisVerification {
             entries = summary.value.counts.total; workerPeak = terminal.workerPeakResidentBytes ?? 0; finalComplete = summary.complete
             memoryStages["after_attribution"] = resources()
             window.renderPaged(root: root, update: terminal, summary: summary, report: report)
+            window.selectFoldersForVerification()
             try await UIVerification.waitUntil("First bounded native page") { window.pagedReadyForVerification }
             try UIVerification.require(window.pagedRowCountForVerification <= 256 && window.preparedFolderCount == 0,
                 "Paged UI rebuilt a complete snapshot or exceeded its visible-page bound")

@@ -86,8 +86,11 @@ extension BrowserCommand {
     var isPresentedInBuild: Bool {
         if self == .openTrash { return OwnedTrashFeature.browseAvailable }
         if self == .copyOnServer { return SMBRemoteActionFeature.copiesAvailable }
+        if self == .copyLocalFilesToICloud { return ApplicationLocalTextEditors.iCloudFolderCommandsAvailable }
+        if self == .copyLocalFolderToICloud { return ApplicationLocalTextEditors.iCloudCopiesAvailable }
         return self != .moveOnServer || SMBRemoteActionFeature.movesAvailable || SFTPRemoteActionFeature.movesAvailable
     }
+
     var selector: Selector {
         switch self {
         case .selectionMenu: #selector(BrowserViewController.showKeyboardContextMenu(_:))
@@ -114,6 +117,8 @@ extension BrowserCommand {
         case .moveToPane: #selector(BrowserViewController.moveToOtherPane(_:))
         case .moveOnServer: #selector(BrowserViewController.moveServerSelection(_:))
         case .copyOnServer: #selector(BrowserViewController.copyServerSelection(_:))
+        case .copyLocalFilesToICloud: #selector(BrowserViewController.uploadLocalFileToICloud(_:))
+        case .copyLocalFolderToICloud: #selector(BrowserViewController.uploadLocalFolderToICloud(_:))
         case .saveFolderView: #selector(BrowserViewController.saveFolderView(_:))
         case .applyFolderView: #selector(BrowserViewController.applySavedFolderView(_:))
         case .forgetFolderView: #selector(BrowserViewController.forgetFolderView(_:))
@@ -181,6 +186,8 @@ extension BrowserCommand {
         case .nextPane: #selector(BrowserViewController.focusOtherPane(_:))
         case .swapPaneSides: #selector(BrowserViewController.swapPaneSides(_:))
         case .balancePaneSizes: #selector(BrowserViewController.balancePaneSizes(_:))
+        case .enlargePane: #selector(BrowserViewController.enlargePane(_:))
+        case .shrinkPane: #selector(BrowserViewController.shrinkPane(_:))
         case .rotatePaneSplit: #selector(BrowserViewController.rotatePaneSplit(_:))
         case .linkPaneNavigation: #selector(BrowserViewController.toggleLinkedPaneNavigation(_:))
         case .selectMatchingPaneItem: #selector(BrowserViewController.selectMatchingPaneItem(_:))
@@ -225,6 +232,15 @@ extension BrowserCommand {
         default: return item.action.flatMap { commandBySelector[$0] }
         }
     }
+
+    var availableFromInlinePreview: Bool {
+        switch self {
+        case .nextFocus, .previousFocus, .nextPane, .nextTab, .previousTab, .newTab, .closeTab,
+             .reopenTab, .back, .forward, .previewPane, .findCommand, .editText, .enlargePane, .shrinkPane:
+            true
+        default: false
+        }
+    }
     private static let commandBySelector: [Selector: BrowserCommand] = {
         var values: [Selector: BrowserCommand] = [:]
         for action in allCases where action.tabIndex == nil && ![.details, .list, .icons].contains(action) { values[action.selector] = action }
@@ -234,9 +250,24 @@ extension BrowserCommand {
 
 @MainActor
 extension BrowserViewController {
+    var inlinePreviewOwnsFocus: Bool {
+        workspace?.preview.ownsKeyboardFocus(viewIfLoaded?.window?.firstResponder) == true
+    }
+
+    func canPerformFromInlinePreview(_ command: BrowserCommand) -> Bool {
+        command == .filter ? workspace?.preview.canFindFocusedSource == true : command.availableFromInlinePreview
+    }
+
     func routeBrowserShortcut(_ event: NSEvent) -> Bool {
         guard isActiveCommandPane, hasFileCommandFocus, !isBrowserSuspended, view.window?.attachedSheet == nil,
               NSApplication.shared.modalWindow == nil, let shortcut = BrowserShortcut(event) else { return false }
+        if inlinePreviewOwnsFocus {
+            guard let action = settings.shortcutMap.resolve(shortcut, fileSurface: false), canPerformFromInlinePreview(action),
+                  !SystemShortcutSnapshot.shared.conflicts(event),
+                  !BrowserShortcutMenus.hasUserOverride(action, in: NSApplication.shared.mainMenu) else { return false }
+            if commandEnabled(action.selector) { NSApp.sendAction(action.selector, to: self, from: nil) }
+            return true
+        }
         let editing = view.window?.firstResponder is NSTextView
         if editing {
             if (view.window?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
@@ -265,7 +296,7 @@ extension BrowserViewController {
         if let action = settings.shortcutMap.resolve(shortcut, fileSurface: fileSurface) {
             guard !BrowserShortcutMenus.hasUserOverride(action, in: NSApplication.shared.mainMenu) else { return false }
             if !event.isARepeat || action.allowsRepeat {
-                if action == .trash, isRemoteLocation {
+                if action == .trash, isRemoteLocation, !isGoogleDriveLocation {
                     if commandEnabled(#selector(deleteRemoteFilePermanently(_:))) { deleteRemoteFilePermanently(nil) }
                     return true // Remote Delete always asks; it never becomes a local Trash request.
                 }
@@ -288,7 +319,10 @@ extension BrowserViewController {
         if let feedback = transferFeedback { _ = clipboardState.dismiss(feedbackID: feedback.id); renderTransferFeedback() }
     }
     @objc func selectAllBrowserFiles(_ sender: Any?) {
-        if isRemoteLocation { selectAllLoadedRemoteItems(sender) }
+        if let drive = currentGoogleDriveTab { drive.table.selectAll(sender) }
+        else if let nextcloud = currentWebDAVTab { nextcloud.table.selectAll(sender) }
+        else if let dropbox = currentDropboxTab { dropbox.table.selectAll(sender) }
+        else if isRemoteLocation { selectAllLoadedRemoteItems(sender) }
         else if showsComputerVolumes { volumeBrowser.selectAll() } else { selectAllFiles() }
     }
     private func browserFieldOwnsEditor(_ responder: NSResponder?) -> Bool {
@@ -334,6 +368,7 @@ final class BrowserShortcutMenus: NSObject, NSMenuDelegate {
     }
     static func refresh(_ menu: NSMenu?, browser: BrowserViewController) {
         guard let menu else { return }
+        let previewing = browser.inlinePreviewOwnsFocus
         let editing = NSApplication.shared.keyWindow?.firstResponder is NSTextView
         let responder = browser.viewIfLoaded?.window?.firstResponder
         let fileSurface = !editing && (responder === browser.activeFileView || responder === browser.volumeBrowser.collectionView)
@@ -343,13 +378,18 @@ final class BrowserShortcutMenus: NSObject, NSMenuDelegate {
         for item in menu.items {
             if item.identifier == BrowserMenus.gitSectionIdentifier { item.isHidden = !browser.gitControls.isAvailable }
             if let action = BrowserCommand.command(for: item) {
+                if action == .copyLocalFilesToICloud || action == .copyLocalFolderToICloud {
+                    item.isHidden = browser.chosenICloudTextFolder == nil
+                }
                 // Standalone archive tables own their selection commands.
                 // Embedded tables still validate through the active browser.
                 let archiveCommand = action == .selectionMenu || action == .selectByName
                 if archiveCommand { item.target = archive ?? browser }
                 let shortcuts = archiveCommand ? (archive?.keyboardContextSettings?.shortcutMap ?? map) : map
                 let nativeText: [BrowserCommand: String] = [.copy: "c", .cut: "x", .paste: "v", .undo: "z", .selectAll: "a"]
-                if action == .undo, item.action == action.selector {
+                if previewing, item.action == action.selector, !browser.canPerformFromInlinePreview(action) {
+                    item.keyEquivalent = ""
+                } else if action == .undo, item.action == action.selector {
                     // Edit → Undo owns the shortcut and follows the responder
                     // chain into either the file surface or native text. The
                     // explicit File command is available by menu action only.

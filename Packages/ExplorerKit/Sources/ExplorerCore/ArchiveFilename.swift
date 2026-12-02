@@ -22,7 +22,11 @@ public struct ArchiveFilename: Sendable, Hashable {
         ("tar.xz", .tarXZ), ("txz", .tarXZ),
         ("tar.zst", .tarZstandard), ("tzst", .tarZstandard),
         ("tar", .tar), ("zip", .zip), ("jar", .jar),
-        ("cbz", .zipPackage), ("epub", .zipPackage), ("whl", .zipPackage)
+        ("cbz", .zipPackage), ("epub", .zipPackage), ("whl", .zipPackage),
+        ("aar", .zipPackage), ("nupkg", .zipPackage), ("vsix", .zipPackage),
+        ("apk", .zipPackage), ("ipa", .zipPackage), ("xpi", .zipPackage), ("kmz", .zipPackage),
+        ("docx", .zipPackage), ("xlsx", .zipPackage), ("pptx", .zipPackage),
+        ("odt", .zipPackage), ("ods", .zipPackage), ("odp", .zipPackage)
     ]
 
     public init?(_ filename: String) {
@@ -34,5 +38,20 @@ public struct ArchiveFilename: Sendable, Hashable {
     public static func removingExtension(from filename: String) -> String? {
         guard let value = Self(filename) else { return nil }
         return String(filename.dropLast(value.matchedExtension.count + 1))
+    }
+
+    public enum StandaloneCompression: String, Sendable {
+        case gzip = "gz"
+        case bzip2 = "bz2"
+        case xz
+        case brotli = "br"
+    }
+
+    public static func standaloneCompression(for filename: String) -> (name: String, format: StandaloneCompression)? {
+        guard Self(filename) == nil, let dot = filename.lastIndex(of: "."), dot > filename.startIndex,
+              let format = StandaloneCompression(rawValue: filename[filename.index(after: dot)...].lowercased()) else { return nil }
+        let name = String(filename[..<dot])
+        if format == .brotli && Self(name) != nil { return nil }
+        return (name, format)
     }
 }

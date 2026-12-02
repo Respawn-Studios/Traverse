@@ -11,7 +11,7 @@ import ExplorerCore
         func read(_ urls: [URL]) async throws -> FilePropertiesReport {
             .init(selectedCount:1,observations:[.init(id:0,url:urls[0],kind:"Drive",byteCount:nil,createdAt:nil,modifiedAt:nil,accessedAt:nil,
                 mode:0o700,ownerID:nil,groupID:nil,isSymbolicLink:false,isDirectory:true,isImmutable:false,isVolumeReadOnly:false,failure:nil,
-                volumeCapacity:.init(capacity:1_000_000_000_000,available:400_000_000_000,free:420_000_000_000,observedAt:Date(),reportedUsed:nil))])
+                volumeCapacity:.observed(blocks:1_000_000_000_000,available:400_000_000_000,blockSize:1,freeBlocks:420_000_000_000))])
         }
     }
     private static func value(_ object: NSObject, _ name: String) -> Any? {

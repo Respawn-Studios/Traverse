@@ -1,5 +1,6 @@
 import AppKit
 import ExplorerCore
+@_spi(ApplicationOwnership) import LocalStorage
 
 @MainActor
 enum BrowserMenus {
@@ -35,7 +36,7 @@ enum BrowserMenus {
     }
 
     static func newFolderItem(target: BrowserViewController, named: Bool = false, shortcut: Bool = false) -> NSMenuItem {
-        let needsName = named || target.isRemoteLocation || target.isArchiveLocation
+        let needsName = named || target.isRemoteLocation || target.isArchiveLocation || target.isS3BucketLocation
         let entry = item(needsName ? "New Folder…" : "New Folder", #selector(BrowserViewController.createFolder(_:)),
                          key: shortcut ? "n" : "", modifiers: [.command, .shift], target: target)
         if named { entry.representedObject = "named-local-folder" }
@@ -60,6 +61,238 @@ enum BrowserMenus {
         }
     }
 
+    static func locationsMenu(target: BrowserViewController) -> NSMenu {
+        let menu = NSMenu(title: "Locations")
+        let open = item("Open Cloud Folder…", #selector(BrowserViewController.openCloudFolder(_:)), target: target)
+        open.isEnabled = target.canOpenCloudFolder
+        menu.addItem(open)
+        if target.showsCloudConnectionChooser {
+            let connect = item("Connect to Cloud Storage…", #selector(BrowserViewController.openCloudConnectionChooser(_:)), target: target)
+            connect.isEnabled = target.canOpenCloudConnectionChooser
+            menu.addItem(connect)
+        }
+        return menu
+    }
+
+    private static func addConnections(to menu: NSMenu, target: BrowserViewController) {
+        addSection("Connections", to: menu) { section in
+            section.addItem(item("Add Network Connection…", #selector(BrowserViewController.addNetworkConnection(_:)), target: target))
+            if SMBConnectionFeature.ordinaryEnabled {
+                section.addItem(item("Connect to Server…", #selector(BrowserViewController.showSMBConnections(_:)), key: "k", target: target))
+            }
+            if target.showsCloudConnectionChooser {
+                section.addItem(item("Connect to Cloud Storage…", #selector(BrowserViewController.openCloudConnectionChooser(_:)), target: target))
+            }
+            section.addItem(item("Open Cloud Folder…", #selector(BrowserViewController.openCloudFolder(_:)),
+                key: "i", modifiers: [.command, .shift], target: target))
+            if target.isRemoteLocation, SMBConnectionFeature.ordinaryEnabled {
+                section.addItem(.separator())
+                section.addItem(item("Current Connection Properties…", #selector(BrowserViewController.showCurrentConnectionProperties(_:)), target: target))
+                section.addItem(item("Disconnect This Tab", #selector(BrowserViewController.disconnectCurrentConnection(_:)), target: target))
+                section.addItem(item("Reconnect This Tab", #selector(BrowserViewController.reconnectFromConnectionStatus(_:)), target: target))
+            }
+            if SMBConnectionFeature.ordinaryEnabled {
+                addSection("Connection Activity", to: section) { activity in
+                    activity.addItem(item("SMB…", #selector(BrowserViewController.showSMBConnectionActivity(_:)), target: target))
+                    if SFTPConnectionFeature.ordinaryEnabled {
+                        activity.addItem(item("SFTP…", #selector(BrowserViewController.showSFTPConnectionActivity(_:)), target: target))
+                    }
+                }
+            }
+        }
+    }
+
+    private static func addDiskImageTools(to menu: NSMenu, target: BrowserViewController) {
+        guard BlankDiskImageCreation.available, target.location.directoryURL != nil else { return }
+        addSection("Disk Image", to: menu) { section in
+            @MainActor func addCommands(_ title: String, _ commands: [(String, Selector)]) {
+                addSection(title, to: section) { tools in
+                    for (name, action) in commands {
+                        tools.addItem(item(name, action, target: target))
+                    }
+                }
+            }
+            addCommands("Partitions", [
+                ("Add Partition in New Image…",
+                    #selector(BrowserViewController.addPartitionToImage(_:))),
+                ("Copy Partition to New Image…",
+                    #selector(BrowserViewController.copyPartitionToImage(_:))),
+                ("Rename Partition in New Image…",
+                    #selector(BrowserViewController.renamePartitionInNewImage(_:))),
+                ("Move Partition in New Image…",
+                    #selector(BrowserViewController.movePartitionInNewImage(_:))),
+                ("Remove Partition in New Image…",
+                    #selector(BrowserViewController.removePartitionInNewImage(_:)))
+            ])
+            addCommands("Format", [
+                ("Format Volume in New Image…",
+                    #selector(BrowserViewController.formatVolumeInNewImage(_:))),
+                ("Format Partition in New Image…",
+                    #selector(BrowserViewController.formatPartitionInNewImage(_:))),
+                ("Rename Volume in New Image…",
+                    #selector(BrowserViewController.renameVolumeInNewImage(_:)))
+            ])
+            addCommands("Resize", [
+                ("Grow Disk Image to New File…",
+                    #selector(BrowserViewController.growGUIDImageToNewFile(_:))),
+                ("Shrink Disk Image to New File…",
+                    #selector(BrowserViewController.shrinkGUIDImageToNewFile(_:))),
+                ("Grow FAT Volume to New Image…",
+                    #selector(BrowserViewController.growFATVolumeToNewFile(_:))),
+                ("Shrink FAT Volume to New Image…",
+                    #selector(BrowserViewController.shrinkFATVolumeToNewFile(_:))),
+                ("Grow FAT Partition in New Image…",
+                    #selector(BrowserViewController.growFATPartitionToNewFile(_:))),
+                ("Shrink FAT Partition in New Image…",
+                    #selector(BrowserViewController.shrinkFATPartitionToNewFile(_:))),
+                ("Grow exFAT Volume in New Image…",
+                    #selector(BrowserViewController.growExFATVolumeToNewFile(_:))),
+                ("Shrink exFAT Volume to New Image…",
+                    #selector(BrowserViewController.shrinkExFATVolumeToNewFile(_:))),
+                ("Grow exFAT Partition in New Image…",
+                    #selector(BrowserViewController.growExFATPartitionToNewFile(_:))),
+                ("Shrink exFAT Partition in New Image…",
+                    #selector(BrowserViewController.shrinkExFATPartitionToNewFile(_:))),
+                ("Resize ext4 Volume in New Image…",
+                    #selector(BrowserViewController.resizeExt4VolumeToNewFile(_:))),
+                ("Grow ext4 Partition in New Image…",
+                    #selector(BrowserViewController.growExt4PartitionToNewFile(_:))),
+                ("Shrink ext4 Partition in New Image…",
+                    #selector(BrowserViewController.shrinkExt4PartitionToNewFile(_:)))
+            ])
+            addCommands("Convert", [
+                ("Convert Partition Map to GUID…",
+                    #selector(BrowserViewController.convertMBRImageToGUID(_:))),
+                ("Convert GUID Image to MBR…",
+                    #selector(BrowserViewController.convertGUIDImageToMBR(_:))),
+                ("Wrap Volume in GUID Image…",
+                    #selector(BrowserViewController.wrapVolumeInGUIDImage(_:))),
+                ("Change GUID Sector Size in New Image…",
+                    #selector(BrowserViewController.changeGUIDImageSectorSize(_:))),
+                ("Convert Disk Image to Raw or VHD…",
+                    #selector(BrowserViewController.convertFixedVHDImage(_:))),
+                ("Convert VHDX to Raw Image…",
+                    #selector(BrowserViewController.convertVHDXToRawImage(_:))),
+                ("Convert Raw Image to Fixed VHDX…",
+                    #selector(BrowserViewController.convertRawImageToVHDX(_:))),
+                ("Convert Raw Image or QCOW2…",
+                    #selector(BrowserViewController.convertQCOW2Image(_:))),
+                ("Convert Raw Image or Read-Only DMG…",
+                    #selector(BrowserViewController.convertReadOnlyDMG(_:)))
+            ])
+            addCommands("Repair", [
+                ("Rebuild GUID Partition Table in New Image…",
+                    #selector(BrowserViewController.rebuildGUIDTableInNewImage(_:))),
+                ("Rebuild FAT Allocation Table in New Image…",
+                    #selector(BrowserViewController.rebuildFATMirrorInNewImage(_:))),
+                ("Rebuild FAT32 Boot Sector in New Image…",
+                    #selector(BrowserViewController.rebuildFAT32BootInNewImage(_:))),
+                ("Rebuild FAT32 Free-Space Information in New Image…",
+                    #selector(BrowserViewController.rebuildFAT32InformationInNewImage(_:))),
+                ("Rebuild exFAT Boot Region in New Image…",
+                    #selector(BrowserViewController.rebuildExFATBootInNewImage(_:))),
+                ("Rebuild APFS Container Header in New Image…",
+                    #selector(BrowserViewController.rebuildAPFSHeaderInNewImage(_:))),
+                ("Rebuild HFS Volume Header in New Image…",
+                    #selector(BrowserViewController.rebuildHFSHeaderInNewImage(_:))),
+                ("Rebuild ext4 Superblock in New Image…",
+                    #selector(BrowserViewController.rebuildExt4SuperblockInNewImage(_:)))
+            ])
+        }
+    }
+
+    private static func addCloudNavigation(to menu: NSMenu, target: BrowserViewController) {
+        if let provider = target.currentWebDAVTab?.root.provider, provider.usesClassicFileAPIs {
+            menu.addItem(item("Favorites", #selector(BrowserViewController.openWebDAVFavorites(_:)), target: target))
+        }
+        if target.currentWebDAVTab?.offersProjectSpaces == true {
+            menu.addItem(item("Project Spaces…", #selector(BrowserViewController.browseWebDAVProjectSpaces(_:)), target: target))
+        }
+        if let provider = target.currentWebDAVTab?.root.provider, provider.usesClassicFileAPIs || provider.usesPersonalSpace {
+            menu.addItem(item("\(provider.name) Trash", #selector(BrowserViewController.openWebDAVTrash(_:)), target: target))
+        }
+        if let owner = target.currentWebDAVTab, owner.canOpenCurrentPersonalSpaceLink {
+            menu.addItem(item("Open This Folder in \(owner.root.provider.name)",
+                #selector(BrowserViewController.openCurrentPersonalSpaceLink(_:)), target: target))
+        }
+        if let owner = target.currentWebDAVTab, owner.canSearchAccountNames {
+            menu.addItem(item(owner.accountNameSearchTitle, #selector(BrowserViewController.findNamesInWebDAVAccount(_:)), target: target))
+        }
+        if target.currentWebDAVTab?.offersOpenCloudIncomingShares == true {
+            menu.addItem(item("Shared with Me in OpenCloud…", #selector(BrowserViewController.browseOpenCloudIncomingShares(_:)), target: target))
+        }
+        if let owner = target.currentWebDAVTab, owner.offersClassicIncomingShares {
+            menu.addItem(item(owner.incomingSharesTitle + "…", #selector(BrowserViewController.browseClassicIncomingShares(_:)), target: target))
+        }
+        if target.currentWebDAVTab?.root.provider == .nextcloud {
+            menu.addItem(item("Find by Name in Nextcloud…", #selector(BrowserViewController.findNamesInNextcloud(_:)), target: target))
+            menu.addItem(item("Recently Modified", #selector(BrowserViewController.showRecentlyModifiedInNextcloud(_:)), target: target))
+            menu.addItem(item("Browse Nextcloud Tags…", #selector(BrowserViewController.browseNextcloudTags(_:)), target: target))
+            if target.currentWebDAVTab?.canOpenNextcloudTrashInBrowser == true {
+                menu.addItem(item("Open Trash in Nextcloud", #selector(BrowserViewController.openNextcloudTrashInBrowser(_:)), target: target))
+            } else {
+                menu.addItem(item("Open This Folder in Nextcloud", #selector(BrowserViewController.openNextcloudFolderInBrowser(_:)), target: target))
+                menu.addItem(item("Copy This Folder’s Nextcloud Link", #selector(BrowserViewController.copyNextcloudFolderLink(_:)), target: target))
+            }
+        }
+        if target.currentDropboxTab != nil {
+            menu.addItem(item("Find by Name in Dropbox…", #selector(BrowserViewController.findNamesInDropbox(_:)), target: target))
+            menu.addItem(item("Deleted Entries in Dropbox…", #selector(BrowserViewController.showDropboxDeletedEntries(_:)), target: target))
+        }
+        if target.currentOneDriveTab != nil {
+            menu.addItem(item("Find by Name in OneDrive…", #selector(BrowserViewController.findNamesInOneDrive(_:)), target: target))
+            let folders = NSMenu(title: "OneDrive Folders")
+            for folder in OneDriveSpecialFolder.allCases {
+                let entry = item(folder.title, #selector(BrowserViewController.openSpecialFolderInOneDrive(_:)), target: target)
+                entry.representedObject = folder.rawValue
+                folders.addItem(entry)
+            }
+            let entry = NSMenuItem(title: folders.title, action: nil, keyEquivalent: "")
+            entry.submenu = folders
+            menu.addItem(entry)
+        }
+        if target.currentSeafileTab != nil {
+            menu.addItem(item("Find by Name in Seafile…", #selector(BrowserViewController.findNamesInSeafile(_:)), target: target))
+            menu.addItem(item("Starred in This Library…", #selector(BrowserViewController.browseSeafileStarredItems(_:)), target: target))
+            menu.addItem(item("Library Trash…", #selector(BrowserViewController.showSeafileLibraryTrash(_:)), target: target))
+            menu.addItem(item("Library History…", #selector(BrowserViewController.showSeafileLibraryHistory(_:)), target: target))
+        }
+        if target.currentS3BucketTab?.offersNameSearch == true {
+            menu.addItem(item("Find by Name in Amazon S3…", #selector(BrowserViewController.findNamesInS3(_:)), target: target))
+        }
+        if target.currentS3BucketTab?.offersDeletedObjects == true {
+            menu.addItem(item("Deleted Objects in Amazon S3…", #selector(BrowserViewController.showDeletedS3Objects(_:)), target: target))
+        }
+        if target.currentS3BucketTab?.offersBucketSettings == true {
+            let settings = NSMenu(title: "Amazon S3 Bucket")
+            settings.addItem(item("Check Versioning", #selector(BrowserViewController.checkS3BucketVersioning(_:)), target: target))
+            settings.addItem(item("Block Public Access…", #selector(BrowserViewController.checkS3BucketPublicAccess(_:)), target: target))
+            settings.addItem(item("Default Encryption…", #selector(BrowserViewController.checkS3BucketEncryption(_:)), target: target))
+            settings.addItem(item("Lifecycle Rules…", #selector(BrowserViewController.checkS3BucketLifecycle(_:)), target: target))
+            settings.addItem(item("Object Lock Defaults…", #selector(BrowserViewController.checkS3BucketObjectLock(_:)), target: target))
+            let entry = NSMenuItem(title: settings.title, action: nil, keyEquivalent: "")
+            entry.submenu = settings
+            menu.addItem(entry)
+        }
+        if target.currentS3BucketTab != nil {
+            menu.addItem(item("Copy S3 Folder Address", #selector(BrowserViewController.copyS3FolderAddress(_:)), target: target))
+            menu.addItem(item("Copy S3 Object Address", #selector(BrowserViewController.copyS3ObjectAddress(_:)), target: target))
+        }
+        if target.currentGoogleDriveTab?.isConnected == true {
+            menu.addItem(item("Google Drive Actions…", #selector(BrowserViewController.openGoogleDrive(_:)), target: target))
+            if target.currentGoogleDriveTab?.hasAccountPage == true {
+                menu.addItem(item("Recently Viewed in Google Drive", #selector(BrowserViewController.openGoogleRecent(_:)), target: target))
+                menu.addItem(item("Starred in Google Drive", #selector(BrowserViewController.openGoogleStarred(_:)), target: target))
+                menu.addItem(item("Shared with Me in Google Drive", #selector(BrowserViewController.openSharedDriveItems(_:)), target: target))
+                menu.addItem(item("Shared Drives in Google Drive", #selector(BrowserViewController.openGoogleSharedDrives(_:)), target: target))
+                menu.addItem(item("Trash in Google Drive", #selector(BrowserViewController.openGoogleDriveTrash(_:)), target: target))
+            }
+            if let tab = target.currentGoogleDriveTab, tab.offersSharedDriveTrash {
+                menu.addItem(item(tab.sharedDriveTrashTitle, #selector(BrowserViewController.showGoogleSharedDriveTrash(_:)), target: target))
+            }
+        }
+    }
+
     static func menu(_ kind: Kind, target: BrowserViewController) -> NSMenu {
         let menu = NSMenu(title: kind.rawValue)
         switch kind {
@@ -80,7 +313,7 @@ enum BrowserMenus {
             menu.addItem(openWithItem(target: target))
             addSection("Compare", to: menu) { section in
                 section.addItem(item(target.textComparisonTitle, #selector(BrowserViewController.compareTextFiles(_:)), target: target))
-                section.addItem(item("Compare Folders…", #selector(BrowserViewController.compareFolders(_:)), target: target))
+                section.addItem(item(target.folderComparisonTitle, #selector(BrowserViewController.compareFolders(_:)), target: target))
                 section.addItem(item("Compare Files", #selector(BrowserViewController.compareSelectedFiles(_:)), target: target))
             }
             addSection("Git", to: menu, identifier: gitSectionIdentifier) { section in
@@ -99,6 +332,216 @@ enum BrowserMenus {
             menu.addItem(item("Share…", #selector(BrowserViewController.shareSelection(_:)), target: target))
             menu.addItem(item("Send via AirDrop…", #selector(BrowserViewController.sendViaAirDrop(_:)), target: target))
             menu.addItem(item("Quick Look", #selector(BrowserViewController.showQuickLook(_:)), key: "y", target: target))
+            if target.isWebDAVLocation {
+                let provider = target.currentWebDAVTab?.root.provider.name ?? "Server"
+                if target.currentWebDAVTab != nil {
+                    let title = target.currentWebDAVTab?.openFolderTabTitle ?? "Open Folder in New Tab"
+                    menu.addItem(item(title, #selector(BrowserViewController.openWebDAVFolderInNewTab(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.isShowingTrash != true {
+                    menu.addItem(item("Download from \(provider)…", #selector(BrowserViewController.downloadWebDAVSelection(_:)), target: target))
+                } else if target.currentWebDAVTab?.root.provider == .nextcloud {
+                    menu.addItem(item("Download a Copy from Trash…", #selector(BrowserViewController.downloadNextcloudTrashCopy(_:)), target: target))
+                    if target.currentWebDAVTab?.canCopyFromTrashToFormerFolder == true {
+                        menu.addItem(item("Copy to Former Folder…", #selector(BrowserViewController.copyFromTrashToFormerFolder(_:)), target: target))
+                    }
+                }
+                if target.currentWebDAVTab?.canRestoreOwnCloudSelection == true {
+                    menu.addItem(item("Restore to Original Location…", #selector(BrowserViewController.restoreOwnCloudSelection(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.canReviewOwnCloudRestores == true {
+                    menu.addItem(item("ownCloud Restore Activity…", #selector(BrowserViewController.reviewOwnCloudRestores(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.root.provider == .ownCloudServer, target.currentWebDAVTab?.canReviewRenames == true {
+                    menu.addItem(item("ownCloud File Change Activity…", #selector(BrowserViewController.reviewNextcloudRenames(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.root.provider == .ownCloudServer, target.currentWebDAVTab?.canReviewCopies == true {
+                    menu.addItem(item("ownCloud Copy Activity…", #selector(BrowserViewController.reviewNextcloudCopies(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.offersOwnCloudUploads == true {
+                    menu.addItem(item("Upload File to ownCloud Server…", #selector(BrowserViewController.uploadWebDAVFileCopy(_:)), target: target))
+                }
+                if let owner = target.currentWebDAVTab, owner.offersFileCopies || owner.offersOwnCloudUploads {
+                    menu.addItem(item(owner.copyEarlierVersionTitle + "…", #selector(BrowserViewController.copyEarlierVersionOnServer(_:)), target: target))
+                }
+                if let owner = target.currentWebDAVTab, owner.root.provider.supportsCheckedFolderDownload,
+                   !owner.isShowingTrash || owner.root.provider == .nextcloud {
+                    menu.addItem(item(owner.downloadFolderTitle, #selector(BrowserViewController.downloadWebDAVFolderSelection(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.root.provider.usesPersonalSpace != true {
+                    menu.addItem(item(target.currentWebDAVTab?.favoriteActionTitle ?? "Add to Favorites",
+                        #selector(BrowserViewController.changeWebDAVFavorite(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.canOpenSelectedPersonalSpaceLink == true {
+                    menu.addItem(item("Open in Browser", #selector(BrowserViewController.openSelectedPersonalSpaceLink(_:)), target: target))
+                    menu.addItem(item("Copy Private Link", #selector(BrowserViewController.copySelectedPersonalSpaceLink(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.canInspectOpenCloudSharing == true {
+                    menu.addItem(item("OpenCloud Sharing Details…", #selector(BrowserViewController.showOpenCloudSharing(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.root.provider.usesClassicFileAPIs == true {
+                    menu.addItem(item("Copy Existing Public Link…", #selector(BrowserViewController.copyExistingPublicLink(_:)), target: target))
+                }
+                if target.currentWebDAVTab?.root.provider == .nextcloud {
+                    menu.addItem(item("Open in Browser", #selector(BrowserViewController.openSelectionInNextcloud(_:)), target: target))
+                    menu.addItem(item("Copy Nextcloud Link", #selector(BrowserViewController.copyNextcloudLink(_:)), target: target))
+                    menu.addItem(item("Nextcloud Details…", #selector(BrowserViewController.showNextcloudSharing(_:)), target: target))
+                    if target.currentWebDAVTab?.canReadNextcloudComments == true {
+                        menu.addItem(item("Nextcloud Comments…", #selector(BrowserViewController.showNextcloudComments(_:)), target: target))
+                    }
+                    if target.currentWebDAVTab?.canReadNextcloudItemActivity == true {
+                        menu.addItem(item("Nextcloud File Activity…", #selector(BrowserViewController.showNextcloudItemActivity(_:)), target: target))
+                    }
+                    if target.currentWebDAVTab?.canPostNextcloudComment == true {
+                        menu.addItem(item("Add Nextcloud Comment…", #selector(BrowserViewController.postNextcloudComment(_:)), target: target))
+                    }
+                    menu.addItem(item("Edit Nextcloud Tags…", #selector(BrowserViewController.editSelectedNextcloudTags(_:)), target: target))
+                    if target.currentWebDAVTab?.canRestoreEarlierNextcloudVersion == true {
+                        menu.addItem(item("Restore Earlier Nextcloud Version…", #selector(BrowserViewController.restoreEarlierNextcloudVersion(_:)), target: target))
+                    }
+                    if target.currentWebDAVTab?.canLabelEarlierVersion == true {
+                        menu.addItem(item("Label Earlier Version…", #selector(BrowserViewController.labelEarlierNextcloudVersion(_:)), target: target))
+                    }
+                    if target.currentWebDAVTab?.canReviewVersionLabels == true {
+                        menu.addItem(item("Version Label Activity…", #selector(BrowserViewController.reviewNextcloudVersionLabels(_:)), target: target))
+                    }
+                    if target.currentWebDAVTab?.offersFileCopies == true {
+                        menu.addItem(item("Upload Files to Nextcloud…", #selector(BrowserViewController.uploadWebDAVFileCopy(_:)), target: target))
+                        menu.addItem(item("Nextcloud Copy Activity…", #selector(BrowserViewController.reviewNextcloudCopies(_:)), target: target))
+                        menu.addItem(item("Nextcloud File Change Activity…", #selector(BrowserViewController.reviewNextcloudRenames(_:)), target: target))
+                    }
+                }
+                if let owner = target.currentWebDAVTab, owner.offersFileCopies || owner.offersOwnCloudUploads {
+                    menu.addItem(item(owner.uploadFolderTitle + "…", #selector(BrowserViewController.uploadWebDAVFolder(_:)), target: target))
+                }
+                if let connectedProvider = target.currentWebDAVTab?.root.provider,
+                   connectedProvider.usesClassicFileAPIs || connectedProvider.usesPersonalSpace {
+                    menu.addItem(item("Version History…", #selector(BrowserViewController.showWebDAVVersionHistory(_:)), target: target))
+                }
+            }
+            if target.isDropboxLocation {
+                menu.addItem(item("Open Folder in New Tab", #selector(BrowserViewController.openDropboxFolderInNewTab(_:)), target: target))
+                menu.addItem(item("Download from Dropbox…", #selector(BrowserViewController.downloadDropboxSelection(_:)), target: target))
+                menu.addItem(item("Download Folder…", #selector(BrowserViewController.downloadDropboxFolderSelection(_:)), target: target))
+                menu.addItem(item("Version History…", #selector(BrowserViewController.showDropboxVersionHistory(_:)), target: target))
+                if target.currentDropboxTab?.canCompareChecksum == true {
+                    menu.addItem(item("Compare Dropbox Checksum…", #selector(BrowserViewController.compareDropboxChecksum(_:)), target: target))
+                }
+                if target.currentDropboxTab?.canCopyEarlierVersion == true {
+                    menu.addItem(item("Copy Earlier Dropbox Version…", #selector(BrowserViewController.copyEarlierDropboxVersion(_:)), target: target))
+                }
+                if target.currentDropboxTab?.canRestoreEarlierVersion == true {
+                    menu.addItem(item("Restore Earlier Dropbox Version…",
+                        #selector(BrowserViewController.restoreEarlierDropboxVersion(_:)), target: target))
+                }
+                let upload = target.currentDropboxTab?.addsOnePersonalFile == true ? "Upload File to Dropbox…" : "Upload Files to Dropbox…"
+                menu.addItem(item(upload, #selector(BrowserViewController.uploadDropboxFile(_:)), target: target))
+                menu.addItem(item("Upload Folder to Dropbox…", #selector(BrowserViewController.uploadDropboxFolder(_:)), target: target))
+            }
+            if target.isOneDriveLocation {
+                menu.addItem(item("Open Folder in New Tab", #selector(BrowserViewController.openOneDriveFolderInNewTab(_:)), target: target))
+                menu.addItem(item("Open in OneDrive", #selector(BrowserViewController.openOneDriveInBrowser(_:)), target: target))
+                menu.addItem(item("Download from OneDrive…", #selector(BrowserViewController.downloadOneDriveSelection(_:)), target: target))
+                menu.addItem(item("Download Folder…", #selector(BrowserViewController.downloadOneDriveFolderSelection(_:)), target: target))
+                menu.addItem(item("Version History…", #selector(BrowserViewController.showOneDriveVersionHistory(_:)), target: target))
+                menu.addItem(item("Check Sharing…", #selector(BrowserViewController.showOneDriveSharing(_:)), target: target))
+                if target.currentOneDriveTab?.canCompareChecksum == true {
+                    menu.addItem(item("Compare OneDrive Checksum…", #selector(BrowserViewController.compareOneDriveChecksum(_:)), target: target))
+                }
+                if target.currentOneDriveTab?.canCopyEarlierVersion == true {
+                    menu.addItem(item("Copy Earlier OneDrive Version…", #selector(BrowserViewController.copyEarlierOneDriveVersion(_:)), target: target))
+                }
+                if target.currentOneDriveTab?.canRestoreEarlierVersion == true {
+                    menu.addItem(item("Restore Earlier OneDrive Version…",
+                        #selector(BrowserViewController.restoreEarlierOneDriveVersion(_:)), target: target))
+                }
+                menu.addItem(item("Upload Files to OneDrive…", #selector(BrowserViewController.uploadOneDriveFile(_:)), target: target))
+                menu.addItem(item("Upload Folder to OneDrive…", #selector(BrowserViewController.uploadOneDriveFolder(_:)), target: target))
+            }
+            if target.isSeafileLocation {
+                if target.currentSeafileTab?.canCreateLibrary == true {
+                    menu.addItem(item("New Seafile Library…", #selector(BrowserViewController.createSeafileLibrary(_:)), target: target))
+                }
+                if target.currentSeafileTab?.canRenameLibrary == true {
+                    menu.addItem(item("Rename Seafile Library…", #selector(BrowserViewController.renameSeafileLibrary(_:)), target: target))
+                }
+                menu.addItem(item("Open Folder in New Tab", #selector(BrowserViewController.openSeafileFolderInNewTab(_:)), target: target))
+                menu.addItem(item("Open in Seafile", #selector(BrowserViewController.openSelectionInSeafile(_:)), target: target))
+                menu.addItem(item("Copy Seafile Link", #selector(BrowserViewController.copySelectedSeafileLink(_:)), target: target))
+                if target.currentSeafileTab?.canChangeSelectedStar == true {
+                    menu.addItem(item("Change Seafile Star…", #selector(BrowserViewController.changeSelectedSeafileStar(_:)), target: target))
+                }
+                menu.addItem(item("Download from Seafile…", #selector(BrowserViewController.downloadSeafileSelection(_:)), target: target))
+                menu.addItem(item("Download Folder…", #selector(BrowserViewController.downloadSeafileFolderSelection(_:)), target: target))
+                menu.addItem(item("Version History…", #selector(BrowserViewController.showSeafileVersionHistory(_:)), target: target))
+                if target.currentSeafileTab?.allowsServerChanges == true {
+                    menu.addItem(item("Copy Earlier Seafile Version…", #selector(BrowserViewController.copyEarlierSeafileVersion(_:)), target: target))
+                }
+                menu.addItem(item("Upload Files to Seafile…", #selector(BrowserViewController.uploadSeafileFile(_:)), target: target))
+                menu.addItem(item("Upload Folder to Seafile…", #selector(BrowserViewController.uploadSeafileFolder(_:)), target: target))
+                menu.addItem(item("Seafile Activity…", #selector(BrowserViewController.reviewSeafileUploads(_:)), target: target))
+            }
+            if target.isS3BucketLocation {
+                let folderTitle = target.currentS3BucketTab?.openFolderTabTitle ?? "Open Folder in New Tab"
+                menu.addItem(item(folderTitle, #selector(BrowserViewController.openS3FolderInNewTab(_:)), target: target))
+                if target.currentS3BucketTab?.offersVersionHistory == true {
+                    menu.addItem(item("Version History…", #selector(BrowserViewController.showS3VersionHistory(_:)), target: target))
+                    menu.addItem(item("Object Tags…", #selector(BrowserViewController.showS3ObjectTags(_:)), target: target))
+                    menu.addItem(item("Object Lock Status…", #selector(BrowserViewController.showS3ObjectLockStatus(_:)), target: target))
+                    if target.currentS3BucketTab?.offersUploadCommands == true {
+                        menu.addItem(item("Copy Earlier S3 Version…", #selector(BrowserViewController.copyEarlierS3Version(_:)), target: target))
+                    }
+                }
+                let title = target.currentS3BucketTab?.hasDownloadGroup == true ? "Download Selected Files from S3…" : "Download from S3…"
+                menu.addItem(item(title, #selector(BrowserViewController.downloadS3Selection(_:)), target: target))
+                menu.addItem(item("Download Folder…", #selector(BrowserViewController.downloadS3FolderSelection(_:)), target: target))
+                if target.currentS3BucketTab?.canCheckArchiveAvailability == true {
+                    menu.addItem(item("Check Archive Availability", #selector(BrowserViewController.checkS3ArchiveAvailability(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.canRequestArchiveRestore == true {
+                    menu.addItem(item("Request Restore…", #selector(BrowserViewController.requestS3ArchiveRestore(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.canDownloadRestoredArchive == true {
+                    menu.addItem(item("Download Restored Copy…", #selector(BrowserViewController.downloadS3RestoredArchive(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.canReviewArchiveRestores == true {
+                    menu.addItem(item("Archive Activity…", #selector(BrowserViewController.reviewS3ArchiveRestores(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.offersUploadCommands == true {
+                    menu.addItem(item(target.currentS3BucketTab?.fileUploadTitle ?? "Upload to S3…",
+                        #selector(BrowserViewController.uploadS3File(_:)), target: target))
+                    if target.currentS3BucketTab?.offersLocalFolderUpload == true {
+                        menu.addItem(item("Upload Folder to Amazon S3…", #selector(BrowserViewController.uploadS3Folder(_:)), target: target))
+                    }
+                    menu.addItem(item("S3 Activity…", #selector(BrowserViewController.reviewS3Uploads(_:)), target: target))
+                }
+            }
+            if target.isGoogleDriveLocation {
+                if let drive = target.currentGoogleDriveTab, drive.isTrash {
+                    menu.addItem(item(drive.restoreSelectionMenuTitle,
+                        #selector(BrowserViewController.restoreGoogleDriveSelection(_:)), target: target))
+                }
+                menu.addItem(item("Open Google Drive Folder in New Tab", #selector(BrowserViewController.openDriveFolderInNewTab(_:)), target: target))
+                if target.currentGoogleDriveTab?.canShowFileShortcutTarget == true {
+                    menu.addItem(item("Show Shortcut Target in My Drive", #selector(BrowserViewController.showDriveFileShortcutTarget(_:)), target: target))
+                }
+                menu.addItem(item("Copy to Other Drive Pane…", #selector(BrowserViewController.copyDriveItemToOtherPane(_:)), target: target))
+                menu.addItem(item("Download from Google Drive…", #selector(BrowserViewController.downloadDriveSelection(_:)), target: target))
+                menu.addItem(item("Download Google Drive Folder…", #selector(BrowserViewController.downloadDriveFolderSelection(_:)), target: target))
+                let isSharedUpload = target.currentGoogleDriveTab?.offersSharedDriveFileUpload == true
+                let upload = isSharedUpload ? "Upload Files to Shared Drive…" : "Upload Files to Google Drive…"
+                menu.addItem(item(upload, #selector(BrowserViewController.uploadDriveFiles(_:)), target: target))
+                let uploadFolder = isSharedUpload ? "Upload Folder to Shared Drive…" : "Upload Folder to Google Drive…"
+                menu.addItem(item(uploadFolder, #selector(BrowserViewController.uploadDriveFolder(_:)), target: target))
+                menu.addItem(item("Google Drive Version History…", #selector(BrowserViewController.showDriveVersions(_:)), target: target))
+                if target.currentGoogleDriveTab?.canReadComments == true {
+                    menu.addItem(item("Google Drive Comments…", #selector(BrowserViewController.showDriveComments(_:)), target: target))
+                }
+                if target.currentGoogleDriveTab?.canCopyEarlierVersion == true {
+                    menu.addItem(item("Copy Earlier Google Drive Version…", #selector(BrowserViewController.copyEarlierDriveVersion(_:)), target: target))
+                }
+                menu.addItem(item("Review Drive Activity…", #selector(BrowserViewController.reviewDriveActivity(_:)), target: target))
+            }
             menu.addItem(.separator())
             addSection("New", to: menu) { section in
                 section.addItem(newFolderItem(target: target, shortcut: true))
@@ -106,13 +549,27 @@ enum BrowserMenus {
                 if LocalTextEditorFeature.ordinaryEnabled {
                     section.addItem(item(FilenamePrompt.newFileTitle + "…", #selector(BrowserViewController.createTextFile(_:)), target: target))
                 }
+                if BlankDiskImageCreation.available, target.location.directoryURL != nil {
+                    section.addItem(item("New Disk Image…", #selector(BrowserViewController.createBlankDiskImage(_:)), target: target))
+                    section.addItem(item("Disk Image with Selected Files…",
+                        #selector(BrowserViewController.createDiskImageWithSelectedFiles(_:)), target: target))
+                }
+                for upload in [BrowserCommand.copyLocalFilesToICloud, .copyLocalFolderToICloud] where upload.isPresentedInBuild {
+                    section.addItem(item(upload.title + "…", upload.selector, target: target))
+                }
                 if SelectionGroupFeature.available {
                     section.addItem(item("New Folder with Selection", #selector(BrowserViewController.newFolderWithSelection(_:)), key: "n", modifiers: [.command, .control], target: target))
                 }
             }
-            menu.addItem(item("Duplicate", #selector(BrowserViewController.duplicateSelection(_:)), target: target))
-            menu.addItem(item("Copy to Other Pane", #selector(BrowserViewController.copyToOtherPane(_:)), target: target))
-            menu.addItem(item("Move to Other Pane", #selector(BrowserViewController.moveToOtherPane(_:)), target: target))
+            addDiskImageTools(to: menu, target: target)
+            let reviewsDuplicateName = target.isGoogleDriveLocation || target.isDropboxLocation || target.isOneDriveLocation || target.isS3BucketLocation
+                || target.currentWebDAVTab?.root.provider == .nextcloud
+            menu.addItem(item(reviewsDuplicateName ? "Duplicate…" : "Duplicate",
+                #selector(BrowserViewController.duplicateSelection(_:)), target: target))
+            menu.addItem(item(target.copyToOtherPaneTitle,
+                #selector(BrowserViewController.copyToOtherPane(_:)), target: target))
+            menu.addItem(item(target.moveToOtherPaneTitle,
+                #selector(BrowserViewController.moveToOtherPane(_:)), target: target))
             menu.addItem(item("Rename…", #selector(BrowserViewController.renameSelection(_:)), target: target))
             menu.addItem(item("Rename Items…", #selector(BrowserViewController.batchRenameSelection(_:)), target: target))
             menu.addItem(item(target.trashCommandTitle, #selector(BrowserViewController.trashSelection(_:)), target: target))
@@ -140,7 +597,8 @@ enum BrowserMenus {
                 }
             }
             addSection("Copy Details", to: menu) { section in
-                section.addItem(item("Copy Path", #selector(BrowserViewController.copyPath(_:)), key: "c", modifiers: [.command, .option], target: target))
+                section.addItem(item(target.isGoogleDriveLocation ? "Copy Drive Link" : "Copy Path",
+                    #selector(BrowserViewController.copyPath(_:)), key: "c", modifiers: [.command, .option], target: target))
                 section.addItem(item("Copy Names", #selector(BrowserViewController.copyNames(_:)), target: target))
                 section.addItem(item("Copy Relative Paths", #selector(BrowserViewController.copyRelativePaths(_:)), target: target))
             }
@@ -149,13 +607,20 @@ enum BrowserMenus {
                 section.addItem(item("Paste with Options…", #selector(BrowserViewController.pasteWithOptions(_:)), target: target))
             }
             menu.addItem(.separator())
-            menu.addItem(item("Undo File Operation", #selector(BrowserViewController.undoFileOperation(_:)), target: target))
+            menu.addItem(item(target.fileUndoCommandTitle, #selector(BrowserViewController.undoFileOperation(_:)), target: target))
             addSection("Operations", to: menu) { section in
                 section.addItem(item("File Operation Details", #selector(BrowserViewController.showFileOperationDetails(_:)), target: target))
                 section.addItem(item("Transfer Queue…", #selector(BrowserViewController.showTransferQueue(_:)), target: target))
                 section.addItem(item("Last Operation Results…", #selector(BrowserViewController.showLastOperationResult(_:)), target: target))
                 section.addItem(item("Continue Remaining", #selector(BrowserViewController.continueRemainingTransfer(_:)), target: target))
                 section.addItem(item("Stop File Operation", #selector(BrowserViewController.cancelFileOperation(_:)), target: target))
+                if ApplicationLocalTextEditors.iCloudFolderCommandsAvailable {
+                    section.addItem(item("Review iCloud Copies…", #selector(BrowserViewController.reviewICloudFolderCopies(_:)), target: target))
+                    section.addItem(item("Review iCloud Renames…", #selector(BrowserViewController.reviewICloudFolderRenames(_:)), target: target))
+                }
+                if ApplicationLocalTextEditors.iCloudCopiesAvailable {
+                    section.addItem(item("Review iCloud Moves…", #selector(BrowserViewController.reviewICloudFolderMoves(_:)), target: target))
+                }
             }
             menu.addItem(.separator())
             menu.addItem(item("Properties…", #selector(BrowserViewController.showProperties(_:)), key: "i", target: target))
@@ -165,10 +630,15 @@ enum BrowserMenus {
             menu.addItem(item("Focus Filter or Search", #selector(BrowserViewController.focusFilter(_:)), key: "f", target: target))
             menu.addItem(item("Search Folders or This Mac…", #selector(BrowserViewController.showMetadataSearch(_:)), key: "f", modifiers: [.command, .shift], target: target))
             menu.addItem(item("Filter Loaded Items", #selector(BrowserViewController.chooseDirectFilter(_:)), target: target))
-            menu.addItem(item("Search Folder", #selector(BrowserViewController.chooseFolderSearch(_:)), target: target))
+            menu.addItem(item(target.isGoogleDriveLocation ? "Find by Name in Drive…" : "Search Folder",
+                #selector(BrowserViewController.chooseFolderSearch(_:)), target: target))
             menu.addItem(item("Search This Mac", #selector(BrowserViewController.chooseThisMacSearch(_:)), target: target))
             menu.addItem(item("Preview Pane", #selector(BrowserViewController.toggleInlinePreview(_:)), key: "p", modifiers: [.command, .shift], target: target))
             menu.addItem(item("Hide Sidebar", #selector(BrowserViewController.toggleSidebar(_:)), target: target))
+            if target.showsComputerVolumes {
+                menu.addItem(item("Show Empty Network Storage Section",
+                    #selector(BrowserViewController.toggleEmptyNetworkStorage(_:)), target: target))
+            }
             menu.addItem(.separator())
             menu.addItem(item("Split Pane Right", #selector(BrowserViewController.splitPaneRight(_:)), target: target))
             menu.addItem(item("Split Pane Below", #selector(BrowserViewController.splitPaneBelow(_:)), target: target))
@@ -176,6 +646,9 @@ enum BrowserMenus {
             menu.addItem(item("Focus Next Pane", #selector(BrowserViewController.focusOtherPane(_:)), key: "\t", modifiers: [.command, .option], target: target))
             menu.addItem(item(WorkspaceDividerAction.swap.title, #selector(BrowserViewController.swapPaneSides(_:)), target: target))
             menu.addItem(item(WorkspaceDividerAction.balance.title, #selector(BrowserViewController.balancePaneSizes(_:)), target: target))
+            for command in [BrowserCommand.enlargePane, .shrinkPane] {
+                menu.addItem(item(command.title, command.selector, target: target))
+            }
             menu.addItem(item(WorkspaceDividerAction.rotate.title, #selector(BrowserViewController.rotatePaneSplit(_:)), target: target))
             menu.addItem(item(WorkspaceDividerAction.link.title, #selector(BrowserViewController.toggleLinkedPaneNavigation(_:)), target: target))
             menu.addItem(item(WorkspaceDividerAction.selectMatch.title, #selector(BrowserViewController.selectMatchingPaneItem(_:)), target: target))
@@ -216,19 +689,6 @@ enum BrowserMenus {
             folderView.submenu = folderMenu; menu.addItem(folderView)
         case .go:
             menu.addItem(item("Switch Layout Profile…", #selector(BrowserViewController.switchLaunchProfile(_:)), target: target))
-            if SMBConnectionFeature.ordinaryEnabled {
-                menu.addItem(item("Connect to Server…", #selector(BrowserViewController.showSMBConnections(_:)), key: "k", target: target))
-                menu.addItem(item("Current Connection Properties…", #selector(BrowserViewController.showCurrentConnectionProperties(_:)), target: target))
-                menu.addItem(item("Disconnect This Tab", #selector(BrowserViewController.disconnectCurrentConnection(_:)), target: target))
-                menu.addItem(item("Reconnect This Tab", #selector(BrowserViewController.reconnectFromConnectionStatus(_:)), target: target))
-                let activity = NSMenuItem(title: "Connection Activity", action: nil, keyEquivalent: "")
-                let activityMenu = NSMenu(title: "Connection Activity")
-                activityMenu.addItem(item("SMB…", #selector(BrowserViewController.showSMBConnectionActivity(_:)), target: target))
-                if SFTPConnectionFeature.ordinaryEnabled {
-                    activityMenu.addItem(item("SFTP…", #selector(BrowserViewController.showSFTPConnectionActivity(_:)), target: target))
-                }
-                activity.submenu = activityMenu; menu.addItem(activity)
-            }
             menu.addItem(item("Remembered Items…", #selector(BrowserViewController.showPrivateNames(_:)), target: target))
             menu.addItem(item("Storage Analysis…", #selector(BrowserViewController.showStorageAnalysis(_:)), target: target))
             if DriveManagementFeature.ordinaryEnabled {
@@ -241,6 +701,8 @@ enum BrowserMenus {
             menu.addItem(.separator())
             menu.addItem(item("This Mac", #selector(BrowserViewController.goComputer(_:)), key: "c", modifiers: [.command, .shift], target: target))
             menu.addItem(item("Home", #selector(BrowserViewController.goHome(_:)), key: "h", modifiers: [.command, .shift], target: target))
+            addConnections(to: menu, target: target)
+            addCloudNavigation(to: menu, target: target)
             menu.addItem(item("Edit Location", #selector(BrowserViewController.focusLocation(_:)), key: "l", target: target))
             menu.addItem(item("Open Terminal Here", #selector(BrowserViewController.openTerminalHere(_:)), target: target))
             addSection("Keyboard Navigation", to: menu) { section in
@@ -272,7 +734,7 @@ enum BrowserMenus {
             menu.addItem(item("App Logs…", #selector(BrowserViewController.showDiagnosticHistory(_:)), target: target))
             menu.addItem(item("Crash Reports & Feedback…", #selector(BrowserViewController.showCrashReports(_:)), target: target))
             menu.addItem(item("About Traverse…", #selector(BrowserViewController.showTraverseAbout(_:)), target: target))
-            menu.addItem(item("Support Details…", #selector(BrowserViewController.showSupportDetails(_:)), target: target))
+            menu.addItem(item("Diagnostic Details…", #selector(BrowserViewController.showSupportDetails(_:)), target: target))
             menu.addItem(item("Receive with AirDrop…", #selector(BrowserViewController.showAirDropReceivingHelp(_:)), target: target))
             menu.addItem(.separator())
             menu.addItem(item("Get Help ↗", #selector(BrowserViewController.openTraverseSupport(_:)), target: target))
@@ -338,8 +800,12 @@ enum BrowserMenus {
         guard !target.selectedURLs.isEmpty else {
             var creation = [newFolderItem(target: target)]
             if !target.isRemoteLocation && !target.isArchiveLocation { creation.append(newFolderItem(target: target, named: true)) }
+            let upload = BrowserCommand.copyLocalFilesToICloud
+            let uploadFolder = BrowserCommand.copyLocalFolderToICloud
             group(creation + [
-                command(FilenamePrompt.newFileTitle + "…", #selector(BrowserViewController.createTextFile(_:)))])
+                command(FilenamePrompt.newFileTitle + "…", #selector(BrowserViewController.createTextFile(_:))),
+                command(upload.title + "…", upload.selector),
+                command(uploadFolder.title + "…", uploadFolder.selector)])
             group([command("Paste", #selector(BrowserViewController.pasteFileURLs(_:))),
                 command("Paste with Options…", #selector(BrowserViewController.pasteWithOptions(_:)))], keepClipboard: true)
             group([command("Select by Name…", #selector(BrowserViewController.selectByName(_:))),
@@ -347,11 +813,17 @@ enum BrowserMenus {
                 command("Compare Git Revisions…", #selector(BrowserViewController.compareGitRevisions(_:))),
                 command("Git Folder History…", #selector(BrowserViewController.showGitFolderHistory(_:))),
                 command("Open Terminal Here", #selector(BrowserViewController.openTerminalHere(_:))),
+                command(target.cloudAvailabilityMenuTitle, #selector(BrowserViewController.showDownloadOptions(_:))),
+                command("Review iCloud Copies…", #selector(BrowserViewController.reviewICloudFolderCopies(_:))),
+                command("Review iCloud Renames…", #selector(BrowserViewController.reviewICloudFolderRenames(_:))),
+                command("Review iCloud Moves…", #selector(BrowserViewController.reviewICloudFolderMoves(_:))),
                 command("Refresh", #selector(BrowserViewController.refresh(_:)))])
             return menu
         }
         group([command("Open", #selector(BrowserViewController.openSelection(_:))),
             command("Open in New Tab", #selector(BrowserViewController.openSelectionInNewTab(_:))),
+            command(target.cloudAvailabilityMenuTitle,
+                #selector(BrowserViewController.showDownloadOptions(_:))),
             command("Edit in Traverse", #selector(BrowserViewController.editTextInTraverse(_:))),
             command("Compare Files", #selector(BrowserViewController.compareSelectedFiles(_:))),
             command(target.textComparisonTitle, #selector(BrowserViewController.compareTextFiles(_:))),
@@ -361,7 +833,7 @@ enum BrowserMenus {
                 #selector(BrowserViewController.compareFolders(_:))),
             command("Open in Terminal", #selector(BrowserViewController.openSelectedFolderInTerminal(_:)))])
         group(gitIndexItems(target: target))
-        if target.orderedSelectedURLs.count == 1 && target.commandEnabled(#selector(BrowserViewController.openSelectedFileInDefaultApp(_:))) {
+        if target.selectedItemCount == 1 && target.commandEnabled(#selector(BrowserViewController.openSelectedFileInDefaultApp(_:))) {
             menu.addItem(openWithItem(target: target))
         }
         group([command("Cut", #selector(BrowserViewController.cutFileURLs(_:))),
@@ -370,8 +842,8 @@ enum BrowserMenus {
             command("Duplicate", #selector(BrowserViewController.duplicateSelection(_:))),
             command("New Folder with Selection", #selector(BrowserViewController.newFolderWithSelection(_:))),
             command("Select by Name…", #selector(BrowserViewController.selectByName(_:))),
-            command("Copy to Other Pane", #selector(BrowserViewController.copyToOtherPane(_:))),
-            command("Move to Other Pane", #selector(BrowserViewController.moveToOtherPane(_:))),
+            command(target.copyToOtherPaneTitle, #selector(BrowserViewController.copyToOtherPane(_:))),
+            command(target.moveToOtherPaneTitle, #selector(BrowserViewController.moveToOtherPane(_:))),
             command("Paste Into Folder", #selector(BrowserViewController.pasteIntoSelection(_:)))], keepClipboard: true)
         let tools = [command("Share…", #selector(BrowserViewController.shareSelection(_:))),
             command("Send via AirDrop…", #selector(BrowserViewController.sendViaAirDrop(_:))),
@@ -394,6 +866,7 @@ enum BrowserMenus {
         }
         if !details.items.isEmpty { copy.submenu = details }
         var information = [command("Properties…", #selector(BrowserViewController.showProperties(_:))),
+            command("Review Recovery Folder…", #selector(BrowserViewController.reviewSelectedRecoveryFolder(_:))),
             command("Names & Labels…", #selector(BrowserViewController.editPrivateNames(_:))),
             command("Open Containing Folder", #selector(BrowserViewController.openContainingFolder(_:)))]
         if copy.submenu != nil { information.insert(copy, at: 0) }
@@ -407,7 +880,7 @@ enum BrowserMenus {
         let app = NSMenu(title: "Traverse")
         app.addItem(item("About Traverse", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), target: NSApplication.shared))
         app.addItem(item("Third-Party Notices…", #selector(BrowserViewController.showBundledNotices(_:)), target: target))
-        app.addItem(item("Support Details…", #selector(BrowserViewController.showSupportDetails(_:)), target: target))
+        app.addItem(item("Diagnostic Details…", #selector(BrowserViewController.showSupportDetails(_:)), target: target))
         app.addItem(.separator())
         app.addItem(item("Settings…", #selector(BrowserViewController.showSettings(_:)), key: ",", target: target))
         app.addItem(.separator())

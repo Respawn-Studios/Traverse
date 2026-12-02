@@ -37,6 +37,17 @@ enum AccessVerification {
         try require(FolderAccessDiagnostic.describe(LocalStorageError.notFound).kind == .missing,
                     "Missing folders must remain separate from denial")
         checks.append("Denied/uncertain/POSIX/missing error evidence stays distinct")
+        let restrictions = [FolderAccessDiagnostic.describe(NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))),
+            FolderAccessDiagnostic.describe(LocalStorageError.accessDenied)]
+        try require(restrictions.allSatisfy {
+            $0.settingsAction(requiresFolderSelection: false) == .fullDiskAccess
+                && $0.settingsAction(requiresFolderSelection: true) == .privacySettings
+        } && FolderAccessDiagnostic.describe(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)))
+            .settingsAction(requiresFolderSelection: false) == .privacySettings
+            && FolderAccessDiagnostic.missing.settingsAction(requiresFolderSelection: false) == nil
+            && FolderAccessDiagnostic.describe(LocalStorageError.onlineOnly).settingsAction(requiresFolderSelection: false) == nil,
+            "Folder retry offered the wrong macOS access control")
+        checks.append("A direct-edition policy denial offers the optional system access route. Scoped, missing and online-only locations keep their own actions.")
 
         let backend = ControlledFolderAccessBackend()
         var lease: FolderAccessLease? = FolderAccessLease(url: folder, backend: backend)
@@ -70,8 +81,11 @@ enum AccessVerification {
         let restored = await fresh.resolveRememberedFolders()
         try require(restored.count == 1 && restored[0].id == id, "Saved folder reference did not restore")
         if case .resolvedUnverified = restored[0].state {} else { throw Failure(message: "Fresh reference must resolve without claiming readability") }
+        try require(backend.protectsFolderBookmarkWork, "Folder selection, bookmark creation or restoration allowed dataless materialization")
+        checks.append("Explicit folder access, remembering and cold bookmark resolution disable dataless materialization on their worker")
         let childLease = await fresh.acquireAccess(to: folder.appendingPathComponent("Child"))
-        try require(childLease?.url == folder, "Child work must retain the original scoped root URL")
+        try require(childLease?.url == folder && backend.protectsFolderBookmarkWork,
+                    "Child work must retain the original scoped root URL without allowing dataless materialization")
         childLease?.close()
         let siblingLease = await fresh.acquireAccess(to: owned.appendingPathComponent("Chosen Folder Sibling"))
         try require(siblingLease == nil, "String-prefix sibling must not select a folder grant")
@@ -168,6 +182,9 @@ private final class ControlledFolderAccessBackend: FolderAccessBackend, @uncheck
     private var startCount = 0
     private var stopCount = 0
     private var resolutionMode: Mode = .fresh
+    private var protectedStart = false
+    private var protectedBookmark = false
+    private var protectedResolve = false
 
     init(starts: Bool = true, gate: Gate? = nil) { self.starts = starts; self.gate = gate }
 
@@ -176,19 +193,32 @@ private final class ControlledFolderAccessBackend: FolderAccessBackend, @uncheck
         return (startCount, stopCount)
     }
 
+    var protectsFolderBookmarkWork: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return protectedStart && protectedBookmark && protectedResolve
+    }
+
+    private var preventsMaterialization: Bool {
+        getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF
+    }
+
     var mode: Mode {
         get { lock.lock(); defer { lock.unlock() }; return resolutionMode }
         set { lock.lock(); resolutionMode = newValue; lock.unlock() }
     }
 
     func startAccess(to url: URL) -> Bool {
-        lock.lock(); startCount += 1; lock.unlock()
+        lock.lock(); startCount += 1; protectedStart = preventsMaterialization; lock.unlock()
         if let gate { gate.started.signal(); _ = gate.finish.wait(timeout: .now() + 5) }
         return starts
     }
     func stopAccess(to url: URL) { lock.lock(); stopCount += 1; lock.unlock() }
-    func bookmark(for url: URL) throws -> Data { Data(url.absoluteString.utf8) }
+    func bookmark(for url: URL) throws -> Data {
+        lock.lock(); protectedBookmark = preventsMaterialization; lock.unlock()
+        return Data(url.absoluteString.utf8)
+    }
     func resolve(_ bookmark: Data) throws -> FolderBookmarkResolution {
+        lock.lock(); protectedResolve = preventsMaterialization; lock.unlock()
         let mode = mode
         if mode == .missing { throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT)) }
         guard let string = String(data: bookmark, encoding: .utf8), let url = URL(string: string), url.isFileURL else {

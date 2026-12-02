@@ -25,6 +25,46 @@ struct EditorPresentationRequest: Sendable {
     let language: TextSyntaxLanguage
     let detectsLanguage: Bool
     let baseline: EditorSavedTextBaseline?
+    let options: EditorPresentationOptions
+}
+
+struct EditorPresentationOptions: Sendable {
+    var jsonSchema: EditorJSONSchemaSnapshot?
+    var documentPreview: EditorDocumentPreview.Format?
+    var showsLiveSyntaxIssues = true
+    var usesNotebookOutline = false
+}
+
+final class EditorJSONSchemaSnapshot: @unchecked Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+    let id = UUID()
+    let text: String
+    let fileName: String?
+    private let lock = NSLock()
+    private var prepared: LocalJSONCheck.SchemaPreparation?
+
+    init(text: String, fileName: String? = nil) {
+        self.text = text
+        self.fileName = fileName.map { name in
+            String(String.UnicodeScalarView(name.unicodeScalars.prefix(256).map {
+                CharacterSet.controlCharacters.contains($0) ? " " : $0
+            }))
+        }.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    func preparation(cancelled: @escaping () -> Bool = { Task.isCancelled }) throws -> LocalJSONCheck.SchemaPreparation {
+        if cancelled() { throw CancellationError() }
+        if let cached = lock.withLock({ prepared }) { return cached }
+        let computed = try LocalJSONCheck.prepareSchema(text, cancelled: cancelled)
+        if cancelled() { throw CancellationError() }
+        return lock.withLock {
+            if let cached = prepared { return cached }
+            prepared = computed
+            return computed
+        }
+    }
+
+    var description: String { "<selected JSON schema>" }
+    var debugDescription: String { description }
 }
 
 enum EditorPreparationInput: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -37,9 +77,9 @@ enum EditorPreparationInput: Sendable, CustomStringConvertible, CustomDebugStrin
     static func presentation(ticket: TextEditTicket?, surfaceGeneration: UUID, text: String,
                              format: TextDocumentFormat, language: TextSyntaxLanguage,
                              detectsLanguage: Bool = false,
-                             baseline: EditorSavedTextBaseline? = nil) -> Self {
+                             baseline: EditorSavedTextBaseline? = nil, options: EditorPresentationOptions = .init()) -> Self {
         .presentation(.init(ticket: ticket, generation: surfaceGeneration, text: text, format: format,
-            language: language, detectsLanguage: detectsLanguage, baseline: baseline))
+            language: language, detectsLanguage: detectsLanguage, baseline: baseline, options: options))
     }
 
     // Both explicit publication intents occupy the same immutable slot. The
@@ -62,8 +102,12 @@ struct EditorPreparedPresentation: Sendable, CustomStringConvertible, CustomDebu
     let syntaxLanguage: TextSyntaxLanguage
     let outline: EditorDocumentOutline
     let bracketMatches: EditorDelimiterWalk.MatchIndex?
+    let opaqueScriptTokens: [TextSyntaxToken]?
     let folds: EditorFoldIndex?
-    let syntaxIssue: LocalJSONCheck.Issue?
+    let diagnostics: EditorDiagnostics?
+    let schemaID: UUID?
+    let documentPreview: (format: EditorDocumentPreview.Format, value: EditorDocumentPreview)?
+    let taskComments: EditorTaskComments?
     let unsavedLines: EditorUnsavedLineChanges?
     let conflicts: EditorConflictMarkers
     var description: String { "<prepared editor presentation>" }
@@ -183,34 +227,195 @@ final class EditorPreparationOwner {
                 ? TextSyntaxLanguage.detected(in: value.text, cancelled: { cancellation.isCancelled }) : nil
             guard !cancellation.isCancelled else { return .cancelled }
             let selectedLanguage = detected ?? request.language
-            let syntax = TextSyntax.color(value, language: selectedLanguage, cancelled: { cancellation.isCancelled })
+            let syntax: TextSyntaxResult, preparedOutline: EditorDocumentOutline?
+            let fencedCode: [Range<Int>]
+            if selectedLanguage == .dockerfile || selectedLanguage == .makefile {
+                (syntax, preparedOutline) = EditorBuildSyntax.prepare(value.text, language: selectedLanguage, lines: lines,
+                                                                      cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .ninja {
+                (syntax, preparedOutline) = EditorNinjaSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .windowsBatch {
+                (syntax, preparedOutline) = EditorWindowsBatchSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .webAssembly {
+                (syntax, preparedOutline) = EditorWebAssemblySyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .wgsl {
+                (syntax, preparedOutline) = EditorWGSLSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .tcl {
+                (syntax, preparedOutline) = EditorTclSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .systemVerilog {
+                (syntax, preparedOutline) = EditorSystemVerilogSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .vhdl {
+                (syntax, preparedOutline) = EditorVHDLSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .pkl {
+                (syntax, preparedOutline) = EditorPklSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .fortran {
+                (syntax, preparedOutline) = EditorFortranSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .prisma {
+                (syntax, preparedOutline) = EditorPrismaSyntax.prepare(value.text, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .markdown {
+                (syntax, fencedCode) = EditorMarkdownSyntax.prepare(value.text, cancelled: { cancellation.isCancelled })
+                preparedOutline = nil
+            } else if selectedLanguage.isProseMarkup {
+                (syntax, preparedOutline) = EditorProseMarkupSyntax.prepare(value.text, language: selectedLanguage, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .gettext {
+                (syntax, preparedOutline) = EditorGettextSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .sshConfig {
+                (syntax, preparedOutline) = EditorSSHConfigSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .gitConfig {
+                (syntax, preparedOutline) = EditorGitConfigSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if let format = EditorGoManifestSyntax.Format(selectedLanguage) {
+                (syntax, preparedOutline) = EditorGoManifestSyntax.prepare(value.text, format: format, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .httpRequest || selectedLanguage == .hurl {
+                (syntax, preparedOutline) = EditorHTTPRequestSyntax.prepare(value.text, lines: lines,
+                    hurl: selectedLanguage == .hurl, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .dotenv {
+                (syntax, preparedOutline) = EditorDotEnvSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .gherkin {
+                (syntax, preparedOutline) = EditorGherkinSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .nginx {
+                (syntax, preparedOutline) = EditorNginxSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .typst {
+                (syntax, preparedOutline) = EditorTypstSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .fish {
+                (syntax, preparedOutline) = EditorFishSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .cue {
+                (syntax, preparedOutline) = EditorCUESyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .justfile {
+                (syntax, preparedOutline) = EditorJustfileSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if selectedLanguage == .kdl {
+                (syntax, preparedOutline) = EditorKDLSyntax.prepare(value.text, lines: lines, cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else if let format = EditorContentLineSyntax.Format(selectedLanguage) {
+                (syntax, preparedOutline) = EditorContentLineSyntax.prepare(value.text, format: format, lines: lines,
+                    cancelled: { cancellation.isCancelled })
+                fencedCode = []
+            } else {
+                syntax = TextSyntax.color(value, language: selectedLanguage, cancelled: { cancellation.isCancelled })
+                preparedOutline = nil
+                fencedCode = []
+            }
             guard !cancellation.isCancelled else { return .cancelled }
-            let delimiters = EditorBracketNavigation.supports(selectedLanguage)
-                ? EditorDelimiterWalk.capture(in: value.text, syntax: syntax, cancelled: { cancellation.isCancelled }) : nil
-            let outline = EditorDocumentOutline.prepare(text: value.text, syntax: syntax,
+            let supportsBracketNavigation = EditorBracketNavigation.supports(selectedLanguage)
+            let usesScriptStructure = selectedLanguage == .javascript || selectedLanguage == .typescript
+            let delimiters = supportsBracketNavigation || usesScriptStructure
+                ? EditorDelimiterWalk.capture(in: value.text, syntax: syntax, language: selectedLanguage,
+                    cancelled: { cancellation.isCancelled }) : nil
+            let navigationDelimiters = supportsBracketNavigation ? delimiters : nil
+            let requestedPreview = request.options.documentPreview.flatMap { $0.supports(selectedLanguage) ? $0 : nil }
+            let markdown = selectedLanguage == .markdown ? EditorMarkdownPreview.preparePresentation(
+                value.text, lines: lines, syntax: syntax, rendersPreview: requestedPreview == .markdown,
+                cancelled: { cancellation.isCancelled }) : nil
+            let html = selectedLanguage == .html ? EditorDocumentPreview.prepare(value.text, format: .html,
+                cancelled: { cancellation.isCancelled }) : nil
+            let htmlOutline = html.map { EditorHTMLPreview.outline(from: $0, text: value.text, lines: lines,
+                syntax: syntax, cancelled: { cancellation.isCancelled }) }
+            let notebook = selectedLanguage == .json && (request.options.usesNotebookOutline || requestedPreview == .notebook)
+                ? EditorNotebookPreview.preparePresentation(value.text, lines: lines, rendersPreview: requestedPreview == .notebook,
+                    cancelled: { cancellation.isCancelled }) : nil
+            let outline = preparedOutline ?? markdown?.outline ?? htmlOutline ?? notebook?.outline ?? EditorDocumentOutline.prepare(text: value.text, syntax: syntax,
                 language: selectedLanguage, lines: lines, preparedDelimiters: delimiters, cancelled: { cancellation.isCancelled })
-            let folds = EditorFoldIndex(delimiters?.pairs ?? [], scopes: outline.scopes, lines: lines, text: value.text)
-            let syntaxIssue = cancellation.isCancelled ? nil : firstJSONIssue(in: value.text, language: selectedLanguage)
+            let folds = EditorFoldIndex(navigationDelimiters?.pairs ?? [], scopes: outline.scopes, fencedCode: fencedCode,
+                lines: lines, text: value.text)
+            let schema = selectedLanguage == .json || selectedLanguage == .jsonc ? request.options.jsonSchema : nil
+            let checksSyntax = request.options.showsLiveSyntaxIssues
+            let table: EditorDelimitedPreview.Prepared? = if let delimiter = EditorDocumentPreview.Format(selectedLanguage)?.delimiter,
+                requestedPreview != nil || checksSyntax {
+                EditorDelimitedPreview.prepare(value.text, delimiter: delimiter, checking: checksSyntax ? lines : nil,
+                    cancelled: { cancellation.isCancelled })
+            } else { nil }
+            let diagnostics: EditorDiagnostics? = if cancellation.isCancelled || !checksSyntax { nil }
+                else if let issue = outline.diagnostic { .init(issues: [issue]) }
+                else if case .checked(let issues, let more) = table?.check {
+                    .init(issues: Array(issues.prefix(24)), hasMore: more || issues.count > 24)
+                }
+                else { liveJSONIssues(in: value.text, language: selectedLanguage, schema: schema, cancellation: cancellation) }
             let marks = request.baseline.flatMap { baseline in
                 try? EditorTextComparison.unsavedLines(from: baseline, to: value.text, index: lines, cancelled: { cancellation.isCancelled })
             }
             let conflicts = EditorConflictMarkers.scan(value.text, index: lines, cancelled: { cancellation.isCancelled })
+            let documentPreview: (EditorDocumentPreview.Format, EditorDocumentPreview)? = requestedPreview.flatMap { format in
+                let rendered: EditorDocumentPreview?
+                if format == .markdown { rendered = markdown?.preview }
+                else if format == .html { rendered = html }
+                else if format == .notebook { rendered = notebook?.preview }
+                else if format.delimiter != nil { rendered = table?.preview }
+                else {
+                    rendered = EditorDocumentPreview.prepare(value.text, format: format, outline: outline, syntax: syntax, encoding: value.format.encoding,
+                        cancelled: { cancellation.isCancelled })
+                }
+                return rendered.map { (format, $0) }
+            }
+            let taskComments = EditorTaskComments.supports(selectedLanguage) ? EditorTaskComments.prepare(text: value.text,
+                syntax: syntax, lines: lines, cancelled: { cancellation.isCancelled }) : nil
             return cancellation.isCancelled ? .cancelled : .presentation(.init(value: value, syntax: syntax,
                 lines: lines, detectedLanguage: detected, syntaxLanguage: selectedLanguage,
-                outline: outline, bracketMatches: delimiters?.matches, folds: folds.byLine.isEmpty ? nil : folds, syntaxIssue: syntaxIssue,
-                unsavedLines: marks, conflicts: conflicts))
+                outline: outline, bracketMatches: navigationDelimiters?.matches,
+                opaqueScriptTokens: delimiters?.opaqueScriptTokens,
+                folds: folds.byLine.isEmpty ? nil : folds,
+                diagnostics: diagnostics, schemaID: schema?.id, documentPreview: documentPreview,
+                taskComments: taskComments, unsavedLines: marks, conflicts: conflicts))
         }
     }
 
-    private nonisolated static func firstJSONIssue(in text: String, language: TextSyntaxLanguage) -> LocalJSONCheck.Issue? {
-        guard language.isJSON, text.utf8.count <= 128 << 10,
+    private nonisolated static func liveJSONIssues(in text: String, language: TextSyntaxLanguage, schema: EditorJSONSchemaSnapshot?,
+                                                  cancellation: EditorPreparationCancellation) -> EditorDiagnostics? {
+        guard language.isJSON || language == .json5, text.utf8.count <= 128 << 10,
               text.utf8.contains(where: { $0 != 9 && $0 != 10 && $0 != 13 && $0 != 32 }) else {
             return nil
         }
-        let result = try? (language == .jsonLines ? LocalJSONCheck.checkJSONLines(text)
-            : LocalJSONCheck.check(text, allowsComments: language == .jsonc))
-        guard case .checked(let issues, _) = result else { return nil }
-        return issues.first
+        let result: LocalJSONCheck.Result?
+        if language == .json5 { result = try? LocalJSONCheck.checkJSON5(text, cancelled: { cancellation.isCancelled }) }
+        else if language == .jsonLines { result = try? LocalJSONCheck.checkJSONLines(text) }
+        else {
+            let cancelled = { cancellation.isCancelled }
+            let allowsComments = language == .jsonc
+            let checked: LocalJSONCheck.Result?
+            if let schema {
+                checked = try? LocalJSONCheck.check(text, allowsComments: allowsComments,
+                    preparedSchema: schema.preparation(cancelled: cancelled), cancelled: cancelled)
+            } else { checked = try? LocalJSONCheck.check(text, allowsComments: allowsComments, cancelled: cancelled) }
+            if case .unavailable = checked, schema != nil, !cancelled() {
+                result = try? LocalJSONCheck.check(text, allowsComments: allowsComments, cancelled: cancelled)
+            } else { result = checked }
+        }
+        guard case .checked(let issues, let more) = result else { return nil }
+        return .init(issues: issues.map(EditorDiagnostic.init).sorted { $0.offset < $1.offset }, hasMore: more)
     }
 
     private func startIfPossible() {
@@ -251,6 +456,11 @@ final class EditorPreparationOwner {
             guard case .presentation(let request) = input,
                   prepared.value.format == input.format, prepared.lines.matches(prepared.value.text),
                   prepared.syntaxLanguage == (prepared.detectedLanguage ?? request.language),
+                  prepared.schemaID == (prepared.syntaxLanguage == .json || prepared.syntaxLanguage == .jsonc ? request.options.jsonSchema?.id : nil),
+                  prepared.documentPreview.map({ preview in
+                      request.options.documentPreview == preview.format && preview.format.supports(prepared.syntaxLanguage)
+                  }) ?? true,
+                  prepared.taskComments == nil || EditorTaskComments.supports(prepared.syntaxLanguage),
                   prepared.unsavedLines.map({ $0.baselineID == request.baseline?.id }) ?? true,
                   prepared.detectedLanguage == nil || request.detectsLanguage && request.language == .plain else { return .invalid(.invalidReceipt) }
             return result

@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import ExplorerCore
 import FileOperations
-import LocalStorage
+@_spi(ArchiveProduction) import LocalStorage
 import SwiftUI
 
 struct ZIPClipboardSource {
@@ -87,7 +87,7 @@ enum ArchiveOrderingActivation {
     @Published private(set) var contentReport: ZIPContentReport?
     @Published private(set) var checkedAt: Date?
     @Published private(set) var suspended = false
-    @Published private(set) var notice = ""
+    @Published private var status = Status.message("")
     @Published var filter = "" { didSet { scheduleFilter() } }
     @Published var selection = Set<ZIPItemID>() {
         didSet { if selection != oldValue { selectionWork?.cancel(); prepareExternalExport() } }
@@ -110,6 +110,21 @@ enum ArchiveOrderingActivation {
     private let exportPreparation = ArchivePromisePreparation<Set<ZIPItemID>>()
     private var handedExports: [ArchivePromiseExport] = []
     private var pageGeneration = UUID()
+    private enum Status {
+        case message(String)
+        case checkedSelection(page: UUID, ids: Set<ZIPItemID>, details: String)
+    }
+    private(set) var notice: String {
+        get {
+            switch status {
+            case .message(let message): return message
+            case .checkedSelection(let page, let ids, let details):
+                let scope = page == pageGeneration && ids == selection ? "Selection" : "Earlier selection"
+                return "\(scope) checked · \(details)"
+            }
+        }
+        set { status = .message(newValue) }
+    }
     private struct Visit: Equatable {
         let folder: ZIPFolderID
         var ordering = ZIPArchiveOrder()
@@ -151,8 +166,11 @@ enum ArchiveOrderingActivation {
     private var embeddedSelectedPaths = Set<String>()
     private final class Request {
         let source: URL
+        let folderRefresh: ArchiveFolderRefresh?
         weak var browser: BrowserViewController?
-        init(_ source: URL, browser: BrowserViewController) { self.source = source; self.browser = browser }
+        init(_ source: URL, browser: BrowserViewController, folderRefresh: ArchiveFolderRefresh? = nil) {
+            self.source = source; self.browser = browser; self.folderRefresh = folderRefresh
+        }
     }
     init(settings: BrowserSettings, reader: ZIPArchiveReader) {
         self.settings = settings; self.reader = reader
@@ -251,6 +269,26 @@ enum ArchiveOrderingActivation {
             && (item.method == 0 || item.method == 8) && item.logicalBytes <= ZIPTextPreview.maximumUTF8Bytes
     }
     var canCompareSelectedText: Bool { comparisonPair != nil }
+    var selectedTextForPaneComparison: ArchiveTextComparisonMember? {
+        guard canReviewMemberText, selection.count == 1, let id = selection.first, let session, let source,
+              let item = visibleItems.first(where: { $0.id == id }), supportsTextReview(item) else { return nil }
+        return .init(archive: source, path: item.path, read: { [reader] lifetime in
+            let member = try await session.selectionForTextPreview(id)
+            return try await reader.readComparisonText(member, retaining: lifetime)
+        }, sourceIsCurrent: { await session.matchesCurrentSourceObservation() })
+    }
+
+    func listingForPaneComparison(_ location: ArchiveLocation) -> ArchiveFolderListing? {
+        guard let session, source == location.source else { return nil }
+        return .init(location: location, read: {
+            let folder = try await session.folder(at: location.folderPath)
+            return try await ArchiveFolderListing.document { offset in
+                let page = try await session.page(in: folder, offset: offset)
+                return (page.items.map(ArchiveFolderListing.Entry.init), page.total)
+            }
+        }, sourceIsCurrent: { await session.matchesCurrentSourceObservation() })
+    }
+
     private var comparisonPair: (ZIPArchiveItem, ZIPArchiveItem)? {
         guard canReviewMemberText, selection.count == 2, lastRequest?.browser?.workspace != nil else { return nil }
         let candidates = visibleItems.filter { selection.contains($0.id) }
@@ -306,11 +344,17 @@ enum ArchiveOrderingActivation {
         let mode = explicitMode ?? .preferred(for: visibleItems.first { $0.id == id }?.name)
         guard mode != .hexadecimal || ZIPBytePreviewFeature.available else { return }
         let token = generation, pageToken = pageGeneration
+        let openHex: (() -> Bool)? = mode == .text && ZIPBytePreviewFeature.available ? { [weak self] in
+            guard let self, generation == token, pageGeneration == pageToken, selection == ids,
+                  canPreviewSelection(ids), lastRequest?.browser?.isBrowserSuspended == false else { return false }
+            previewSelection(ids, mode: .hexadecimal)
+            return true
+        } : nil
         isPreparingSelection = true
         selectionWork = Task { [self] in
             defer { selectionWork = nil; isPreparingSelection = false }
             do {
-                let chosen = if mode == .image { try await session.selectionForImagePreview(id) }
+                let chosen = if mode.usesRasterCanvas { try await session.selectionForImagePreview(id) }
                     else { try await session.selectionForTextPreview(id) }
                 #if DEBUG
                     if let beforeSelectionForVerification { await beforeSelectionForVerification() }
@@ -319,7 +363,8 @@ enum ArchiveOrderingActivation {
                 let lifetime = await browser.accessLifetime(for: [source])
                 guard permitsEmbeddedAction, !Task.isCancelled, !closed, !suspended, token == generation, pageToken == pageGeneration,
                     !browser.isBrowserSuspended, !ApplicationFileActivity.gate.isClosed else { return }
-                textPreview.open(chosen, retaining: lifetime, offscreen: browser.isControlledVerification, mode: mode)
+                textPreview.open(chosen, retaining: lifetime, offscreen: browser.isControlledVerification,
+                    mode: mode, openHex: openHex)
             } catch {
                 if !closed, !Task.isCancelled, token == generation { notice = ArchiveTextPreviewOwner.message(error, mode: mode) }
             }
@@ -610,7 +655,11 @@ enum ArchiveOrderingActivation {
         }
         return true
     }
-    func canExtractSelection(_ ids: Set<ZIPItemID>) -> Bool {
+    func canExtractSelection(_ ids: Set<ZIPItemID>, presentation: ArchiveExtractionModel.Presentation = .extract) -> Bool {
+        if presentation == .direct {
+            guard ApplicationArchiveExtraction.shared.canAcceptPreparedSelection, let source, let browser = lastRequest?.browser,
+                  !browser.ordinaryOperationRequiresFinder([source.deletingLastPathComponent()]) else { return false }
+        }
         if ArchiveExtractionActivation.limitsToSingleZIPFile {
             guard ids.count == 1, visibleItems.contains(where: { ids.contains($0.id) && $0.kind == .file }) else {
                 return false
@@ -697,8 +746,8 @@ enum ArchiveOrderingActivation {
         }
         return true
     }
-    func reviewExtraction(_ ids: Set<ZIPItemID>) {
-        extractSelection(ids, directRoot: ids.count == 1)
+    func reviewExtraction(_ ids: Set<ZIPItemID>, presentation: ArchiveExtractionModel.Presentation = .extract) {
+        extractSelection(ids, directRoot: ids.count == 1, presentation: presentation)
     }
     private static func extractionSelection(_ ids: Set<ZIPItemID>, in session: ZIPArchiveSession,
         directRoot: Bool) async throws -> ArchivePreparedSelection {
@@ -707,8 +756,8 @@ enum ArchiveOrderingActivation {
         guard roots.count == 1, let root = roots.first else { throw ZIPArchiveFailure.invalidFolder }
         return .zipRoot(root)
     }
-    func extractSelection(_ ids: Set<ZIPItemID>, directRoot: Bool = false) {
-        guard canExtractSelection(ids), let session, let source, let browser = lastRequest?.browser else { return }
+    func extractSelection(_ ids: Set<ZIPItemID>, directRoot: Bool = false, presentation: ArchiveExtractionModel.Presentation = .extract) {
+        guard canExtractSelection(ids, presentation: presentation), let session, let source, let browser = lastRequest?.browser else { return }
         let token = generation, pageToken = pageGeneration
         isPreparingSelection = true
         selectionWork = Task { [self] in
@@ -719,8 +768,9 @@ enum ArchiveOrderingActivation {
                     if let beforeSelectionForVerification { await beforeSelectionForVerification() }
                 #endif
                 guard permitsEmbeddedAction, !Task.isCancelled, !closed, !suspended, generation == token, pageGeneration == pageToken,
-                      !browser.isBrowserSuspended, browser.canStartArchiveExtraction, !ApplicationFileActivity.gate.isClosed else { return }
-                ApplicationArchiveExtraction.shared.showSelection(source: source, from: browser, selection: chosen)
+                      !browser.isBrowserSuspended, browser.canStartArchiveExtraction, !ApplicationFileActivity.gate.isClosed,
+                      presentation != .direct || ids == selection else { return }
+                ApplicationArchiveExtraction.shared.showSelection(source: source, from: browser, selection: chosen, presentation: presentation)
             } catch { if !closed, !Task.isCancelled, generation == token { notice = Self.message(error) } }
         }
     }
@@ -776,8 +826,11 @@ enum ArchiveOrderingActivation {
         }
     }
     func open(_ source: URL, from browser: BrowserViewController) {
+        open(source, from: browser, folderRefresh: nil)
+    }
+    private func open(_ source: URL, from browser: BrowserViewController, folderRefresh: ArchiveFolderRefresh?) {
         guard !closed, !suspended, !ApplicationFileActivity.gate.isClosed else { return }
-        let request = Request(source, browser: browser)
+        let request = Request(source, browser: browser, folderRefresh: folderRefresh)
         textPreview.stop(closeWindow: true)
         generation = UUID(); desired = request; lastRequest = request; self.source = source
         page = nil; searchPage = nil; viewIsCurrent = false; summary = nil; selection = []; history = []; historyIndex = 0
@@ -811,8 +864,18 @@ enum ArchiveOrderingActivation {
                 let catalog = try await task.value
                 ApplicationDiagnostics.shared.event(.archiveBrowse, .completed, trace: diagnostic)
                 guard !closed, !suspended, token == generation else { await catalog.close(); continue }
-                session = catalog; summary = catalog.summary; history = [Visit(folder: catalog.root,ordering:ordering)]; historyIndex = 0
-                if embeddedPresentation == nil { changingFilter = true; filter = ""; nameScope = .folder; changingFilter = false }
+                var visit = Visit(folder: catalog.root, ordering: ordering)
+                if let refresh = request.folderRefresh {
+                    do {
+                        let folder = try await catalog.folder(at: refresh.path)
+                        visit = Visit(folder: folder, ordering: Self.zipOrder(refresh.state), query: refresh.state.query)
+                    } catch ZIPArchiveFailure.invalidFolder {
+                        // The old folder may have disappeared in the new archive.
+                    } catch { await catalog.close(); throw error }
+                    guard !closed, !suspended, !Task.isCancelled, token == generation else { await catalog.close(); continue }
+                }
+                session = catalog; summary = catalog.summary; history = [visit]; historyIndex = 0
+                if embeddedPresentation == nil { restoreCriteria(visit) }
                 notice = ""
                 if let embeddedPresentation { desiredEmbedded = embeddedPresentation; pageGeneration = embeddedPresentation.token; isPaging = true; startPageLoop() }
                 else { requestPage(history[historyIndex]) }
@@ -826,11 +889,15 @@ enum ArchiveOrderingActivation {
     }
     func refresh() {
         guard let lastRequest, let browser = lastRequest.browser else { notice = "Choose the archive in Explorer again to refresh its directory."; return }
+        let folderRefresh: ArchiveFolderRefresh?
         if let embeddedPresentation {
             let state = embeddedViewState
             self.embeddedPresentation = EmbeddedPresentation(location: embeddedPresentation.location, state: state, token: UUID())
-        }
-        open(lastRequest.source, from: browser)
+            folderRefresh = nil
+        } else if viewIsCurrent, nameScope == .folder, let page {
+            folderRefresh = .init(path: page.breadcrumbs.dropFirst().map(\.name), state: embeddedViewState)
+        } else { folderRefresh = nil }
+        open(lastRequest.source, from: browser, folderRefresh: folderRefresh)
     }
     func stop() {
         createdMemberToReveal = nil
@@ -872,13 +939,26 @@ enum ArchiveOrderingActivation {
         await textPreview.drain()
         await reader.drain()
     }
-    func checkContents() {
+    func canCheckSelection(_ ids: Set<ZIPItemID>) -> Bool {
+        guard canCheckContents, !ids.isEmpty, ids.count <= 1_024 else { return false }
+        return visibleItems.filter { ids.contains($0.id) && [.file, .directory].contains($0.kind) }.count == ids.count
+    }
+
+    func checkContents() { checkContents(selected: nil) }
+
+    func checkSelectedContents(_ ids: Set<ZIPItemID>) {
+        guard canCheckSelection(ids) else { return }
+        checkContents(selected: ids)
+    }
+
+    private func checkContents(selected ids: Set<ZIPItemID>?) {
         guard canCheckContents, let source, let session, let browser = lastRequest?.browser else { return }
         let diagnostic = ApplicationDiagnostics.shared.begin(.archiveCheck)
-        let token = generation
+        let token = generation, page = pageGeneration
         let pair = AsyncStream<ZIPContentProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
         isChecking = true; contentReport = nil; checkedAt = nil; contentProgress = nil
-        notice = "Checking file contents locally. Nothing is extracted or indexed."
+        notice = ids == nil ? "Checking file contents locally. Nothing is extracted or indexed."
+            : "Checking CRC and length for the selected ZIP contents…"
         checkingProgressTask = Task { [weak self] in
             for await progress in pair.stream {
                 guard let self, !Task.isCancelled, !self.closed, self.generation == token else { return }
@@ -894,8 +974,12 @@ enum ArchiveOrderingActivation {
             guard !closed, !Task.isCancelled, generation == token else {
                 ApplicationDiagnostics.shared.event(.archiveCheck, .cancelled, trace: diagnostic); return
             }
+            if let ids, pageGeneration != page || selection != ids {
+                notice = "Selection changed before the check started."
+                ApplicationDiagnostics.shared.event(.archiveCheck, .cancelled, trace: diagnostic); return
+            }
             ApplicationDiagnostics.shared.event(.archiveCheck, .reading, trace: diagnostic)
-            let task = Task { [reader] in try await reader.checkContents(in: session, retaining: lifetime,
+            let task = Task { [reader] in try await reader.checkContents(in: session, selected: ids, retaining: lifetime,
                 progress: { _ = pair.continuation.yield($0) }) }
             checkingTask = task
             do {
@@ -903,8 +987,14 @@ enum ArchiveOrderingActivation {
                 guard !closed, !Task.isCancelled, generation == token else {
                     ApplicationDiagnostics.shared.event(.archiveCheck, .cancelled, trace: diagnostic); return
                 }
-                contentReport = result; checkedAt = Date()
-                notice = "\(result.files.formatted()) file\(result.files == 1 ? "" : "s") passed content checks."
+                let fileCount = "\(result.files.formatted()) file\(result.files == 1 ? "" : "s")"
+                if let ids {
+                    status = .checkedSelection(page: page, ids: ids,
+                        details: "\(fileCount) · \(Self.size(result.decodedBytes)) read")
+                } else {
+                    contentReport = result; checkedAt = Date()
+                    notice = "\(fileCount) passed content checks."
+                }
                 ApplicationDiagnostics.shared.event(.archiveCheck, .completed, trace: diagnostic, count: UInt64(result.files))
             } catch {
                 ApplicationDiagnostics.shared.event(.archiveCheck,
@@ -1176,7 +1266,7 @@ private struct ArchiveBrowserView: View {
                     Button(model.contentReport == nil ? "Check File Contents" : "Check Again", action: model.checkContents)
                         .disabled(!model.canCheckContents).help("Read and verify supported ZIP file bodies locally. Nothing is extracted or indexed.")
                 }
-                ProgressView().controlSize(.small).opacity(model.showsStop ? 1 : 0).frame(width: 16)
+                DelayedActivityIndicator(active: model.showsStop)
                 Button(model.showsStop ? "Stop" : "Refresh") { model.showsStop ? model.stop() : model.refresh() }
                     .frame(width: 66).disabled(model.suspended && !model.showsStop)
             }.padding(18)
@@ -1232,7 +1322,7 @@ private struct ArchiveBrowserView: View {
                 }.padding(.horizontal, 18).padding(.bottom, 10)
             } else if let report = model.contentReport, let date = model.checkedAt {
                 HStack(spacing: 7) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(InterfaceStatusTone.success.color)
                     Text("Checked snapshot · \(ArchiveBrowserModel.size(report.decodedBytes)) · \(date.formatted(date: .omitted, time: .shortened))")
                     Spacer()
                 }.interfaceFont(.caption).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 10)
@@ -1241,9 +1331,10 @@ private struct ArchiveBrowserView: View {
             Divider()
             HStack {
                 if model.page != nil || model.searchPage != nil {
-                    Text(model.visibleTotal == 0 ? (model.isSearchResults && model.filter.utf8.count <= 128 && model.filter.allSatisfy(\.isWhitespace) ? "Type a name to search this archive" : "No matching names in this view")
-                        : "\(model.visibleOffset + 1)–\(model.visibleOffset + model.visibleItems.count) of \(model.visibleTotal.formatted())\(model.isSearchResults ? " matching names" : "")")
-                    if model.isPaging || model.isQueryPending { ProgressView().controlSize(.mini) }
+                    Text(model.visibleTotal == 0 && model.isSearchResults && model.filter.utf8.count <= 128 && model.filter.allSatisfy(\.isWhitespace)
+                        ? "Type a name to search this archive"
+                        : ArchiveBrowsingGuidance.pageText(offset: model.visibleOffset, count: model.visibleItems.count,
+                            total: model.visibleTotal, matching: !model.filter.allSatisfy(\.isWhitespace)))
                     Spacer(); Button("Previous") { model.previousPage() }.disabled(model.visibleOffset == 0 || model.isPaging || model.isQueryPending)
                     Button("Next") { model.nextPage() }.disabled(!model.hasNextPage || model.isPaging || model.isQueryPending)
                 } else { Text(model.isLoading ? "Reading…" : "Archive directory"); Spacer() }
@@ -1325,7 +1416,8 @@ private struct ArchiveBrowserView: View {
         guard TARBrowseFeature.available,orderedSelectedURLs.count==1,!isBrowserSuspended,!isReadOnlyFileSession,
               let url=orderedSelectedURLs.first,let row=rowsByURL[url],displayedEntries.indices.contains(row),
               displayedEntries[row].kind == .file, !displayedEntries[row].isDataless else { return nil }
-        return FileOpeningAppearance.archiveKind(name: url.lastPathComponent, zipAvailable: false, tarAvailable: true) == .tar ? url : nil
+        return FileOpeningAppearance.archiveKind(name: url.lastPathComponent, zipAvailable: false, tarAvailable: true,
+            xzAvailable: CompressedTARFeature.xzAvailable) == .tar ? url : nil
     }
     var selectedArchiveURL:URL? {selectedZIPURL ?? selectedTARURL}
     var selectedZIPURL: URL? {

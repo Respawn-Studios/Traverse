@@ -10,7 +10,8 @@ extension RecoverableFileOperations {
     internal func selectionEmptyCustody(_ record: SelectionGroupRecord, at location: URL? = nil,
         cancellation: OperationCancellation) throws -> SelectionGroupEmptyCustody {
         let state = try record.project(), url = location ?? record.manifest.area
-        let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
+        let parent = if location == nil { try selectionAreaParent(record) }
+            else { try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false) }
         try record.manifest.volume.validate(in: parent)
         let entry = try NativeRenameEntry.observe(parent: parent, name: url.lastPathComponent)
         guard let expected = state.area, entry.identity.sameObject(as: expected), entry.identity.isDirectory else { throw FileOperationFailure.sourceChanged }
@@ -63,7 +64,7 @@ extension RecoverableFileOperations {
             try selectionCheckpoint("beforeCleanupIntent", record)
             guard try selectionEmptyCustody(record, cancellation: cancellation) == proof else { throw FileOperationFailure.sourceChanged }
             record = try journal.appendSelectionGroup(record, SelectionGroupEvent(kind: .cleanupIntent, custody: proof))
-            let parent = try selectionParent(record)
+            let parent = try selectionAreaParent(record)
             let pinned = try pinEntry(parent: parent.fd, name: record.manifest.areaName, matching: proof.area.identity)
             defer { close(pinned) }
             try selectionCheckpoint("beforeCleanupNative", record)

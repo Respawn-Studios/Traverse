@@ -163,7 +163,7 @@ import FileOperations
             let textOwner = NativeTextEditorWindow(displayName: "Generated editor commands", installChrome: {
                 ToolWindowChrome.install(in: $0, settings: settings)
             })
-            editorOwner = textOwner; textOwner.bindKeyboardBehavior(to: settings)
+            editorOwner = textOwner; textOwner.bindPreferences(to: settings)
             textOwner.shouldClose = { true }
             let original = try TextDocumentValue.original(Data("beta\nalpha\n".utf8))
             textOwner.surface.install(original)

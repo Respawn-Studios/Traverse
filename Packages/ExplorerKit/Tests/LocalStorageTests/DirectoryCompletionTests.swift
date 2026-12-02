@@ -133,6 +133,8 @@ private final class WeakCompletionLifetime: @unchecked Sendable { weak var value
     }
     let parent = fixture.root.appendingPathComponent("Parent"), old = fixture.root.appendingPathComponent("Old Parent")
     let service = DirectoryCompletionService(activityGate: nil, beforeEnumeration: nil, afterDirectoryOpened: {
+        #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+                == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
         try? FileManager().moveItem(at: parent, to: old)
         try? FileManager().createDirectory(at: parent, withIntermediateDirectories: false)
     })

@@ -294,6 +294,7 @@ enum SFTPWorkerEvent: Sendable, CustomStringConvertible, CustomDebugStringConver
     case storedPage(SFTPStoredPage), stalePage(UUID)
     case found(SFTPDirectoryFindResult), findStale(UUID), findUnavailable(UUID)
     case folderSize(UUID, RemoteFolderSizeSummary), folderSizeUnavailable(UUID, RemoteFolderSizeFailure)
+    case storageSpace(UUID, SFTPServerStorageSpace?), storageSpaceStale(UUID)
     case filteredPageUnavailable(UUID)
     case remoteActionPrepared(UUID), remoteActionConfirmed(UUID)
     case remoteActionRefused(UUID, SFTPRemoteActionRefusal), remoteActionNeedsReview(UUID)
@@ -318,6 +319,20 @@ enum SFTPWorkerEvent: Sendable, CustomStringConvertible, CustomDebugStringConver
     #endif
     var description: String { "<SFTP worker event>" }
     var debugDescription: String { description }
+}
+
+/// An advisory filesystem measurement reported by the SFTP server.
+@_spi(Qualification) public struct SFTPServerStorageSpace: Equatable, Sendable {
+    public let availableBytes: UInt64
+    public let totalBytes: UInt64
+    public let isReadOnly: Bool
+
+    init(availableBytes: UInt64, totalBytes: UInt64, isReadOnly: Bool) throws {
+        guard totalBytes > 0, availableBytes <= totalBytes else { throw SFTPProtocolFailure.invalidOutput }
+        self.availableBytes = availableBytes
+        self.totalBytes = totalBytes
+        self.isReadOnly = isReadOnly
+    }
 }
 
 struct SFTPWorkerDecoder {
@@ -372,6 +387,7 @@ struct SFTPWorkerDecoder {
         var find: SFTPDirectoryFindResult? = nil
         var finding: RemoteDirectoryFindQuery? = nil
         var sizing: SFTPFolderSizeSelection? = nil
+        var checkingStorageSpace = false
         var count: UInt64 { find?.count ?? snapshot.count }
     }
     private var query: Query?
@@ -391,6 +407,7 @@ struct SFTPWorkerDecoder {
     private enum RemoteActionPhase: Equatable { case preparing, prepared, permitted }
     private var remoteAction: (request: UUID, phase: RemoteActionPhase)?
     private(set) var supportsServerCopy = false
+    private(set) var supportsStorageSpace = false
     private var serverCopyCapabilityReceived = false
     var inPlaceBaselineCapacityAvailable: Bool { inPlaceEnabled && inPlace.isIdle && inPlace.liveBaselineCount < 2 }
     var originalBaselineCapacityAvailable: Bool { mode.allowsOriginalEditing && original.isIdle && original.liveBaselineCount < 2 }
@@ -548,6 +565,12 @@ struct SFTPWorkerDecoder {
         try beginPage(value.request, generation: value.generation, snapshot: value.snapshot, offset: 0, limit: 1)
         query?.sizing = value
     }
+    mutating func beginStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot) throws {
+        guard supportsStorageSpace else { throw SFTPProtocolFailure.phase }
+        guard snapshot.state == .complete, snapshot.revision > 0 else { throw SFTPProtocolFailure.stale }
+        try beginPage(request, generation: generation, snapshot: snapshot, offset: 0, limit: 1)
+        query?.checkingStorageSpace = true
+    }
     mutating func beginDownload(_ selection: SFTPDownloadSelection) throws {
         guard valid, permitsDownloads, phase == .ready, !reading, !awaitingDirectory,
               query == nil, download == nil, uploadIsIdle, folderIsIdle, remoteAction == nil, complete, storedSnapshot?.state == .complete else { throw SFTPProtocolFailure.phase }
@@ -681,6 +704,9 @@ struct SFTPWorkerDecoder {
         let eventKind = try cursor.number(1)
         // In startup3 no trust/auth/ready event can precede exact version ACK.
         guard !inPlaceEnabled || inPlaceStartupAccepted || eventKind == 200 else { throw SFTPProtocolFailure.phase }
+        if query?.checkingStorageSpace == true, eventKind != 222, eventKind != 107 {
+            throw SFTPProtocolFailure.invalidOutput
+        }
         switch eventKind {
         #if TRAVERSE_SFTP_EDITOR_QA
         case 138:
@@ -809,6 +835,10 @@ struct SFTPWorkerDecoder {
             interactiveRound = UInt8(round); pendingInteractive = challenge; event = .interactiveChallenge(challenge)
         case 109:
             guard phase == .readying else { throw SFTPProtocolFailure.phase }
+            if !cursor.finished {
+                guard mode.isCatalog, try cursor.number(1) == 1 else { throw SFTPProtocolFailure.invalidOutput }
+                supportsStorageSpace = true
+            }
             phase = .ready; event = .ready
         case 214:
             let supported = try cursor.boolean()
@@ -907,6 +937,28 @@ struct SFTPWorkerDecoder {
                 throw SFTPProtocolFailure.invalidOutput
             }
             clearPage(); event = .folderSizeUnavailable(request, failure)
+        case 222:
+            let request = try cursor.token(), reason = try cursor.number(1)
+            guard mode.isCatalog, phase == .ready, supportsStorageSpace, let query,
+                  query.checkingStorageSpace, query.request == request, !pageStarted else {
+                throw SFTPProtocolFailure.invalidOutput
+            }
+            switch reason {
+            case 0:
+                guard try cursor.token() == query.generation, try cursor.snapshot() == query.snapshot else {
+                    throw SFTPProtocolFailure.invalidOutput
+                }
+                let space = try SFTPServerStorageSpace(availableBytes: cursor.number(8), totalBytes: cursor.number(8),
+                    isReadOnly: cursor.boolean())
+                event = .storageSpace(request, space)
+            case 1:
+                event = .storageSpaceStale(request)
+            case 2:
+                event = .storageSpace(request, nil)
+            default:
+                throw SFTPProtocolFailure.invalidOutput
+            }
+            clearPage()
         case 118:
             let request = try cursor.token(), id = try cursor.token(), snapshot = try cursor.snapshot()
             let count = try cursor.number(8), folders = try cursor.number(8)

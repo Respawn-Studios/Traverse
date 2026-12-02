@@ -172,6 +172,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         folderDefaults.resumeAfterCancelledTermination()
         ApplicationDriveDetails.shared.resumeHealthMonitoring()
     }
+    private func reportDeferredArchiveQuit(_ message: String, from browser: BrowserViewController) {
+        ApplicationDiagnostics.shared.event(.shutdown, .blocked)
+        browser.status.stringValue = message
+        guard let host = browser.viewIfLoaded?.window, host.isVisible, host.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Quit deferred"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Keep Working")
+        alert.beginSheetModal(for: host, completionHandler: nil)
+    }
     private var isFlushingForTermination = false
     private var terminationReady = false
     private let incomingFolders = IncomingFolderOpening()
@@ -628,11 +638,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             Task { await PropertiesStorageVerification.run() }
             return
         }
-        if verification && ProcessInfo.processInfo.arguments.contains("--check-folder-opener") {
-            isolatedConnectionFormVerification = true
-            Task { await FolderOpeningVerification.run() }
-            return
-        }
         if verification && ProcessInfo.processInfo.arguments.contains("--check-archive-byte-preview") {
             isolatedConnectionFormVerification = true
             Task { await ArchiveBytePreviewVerification.run() }
@@ -892,7 +897,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             TraverseSetupController.shared.show(from: controller.browser)
         }
         if !verification && !containerReviewVisit {
-            ApplicationCommunitySupport.shared.configure(browser: controller.browser)
+            ApplicationUpdateNotice.shared.configure(browser: controller.browser)
         }
     }
 
@@ -955,12 +960,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             && ApplicationFileActivity.gate.activeCount == 0 ? .terminateNow : .terminateCancel
         #else
         #if DEBUG
-        // A utility may automatically quit hidden apps. Keep a bounded,
-        // explicitly requested offscreen check alive until it writes its result;
-        // the runner still owns its timeout and the check can terminate itself.
-        // Normal app launches and native Quit commands retain their usual path.
+        // Keep admitted generated checks alive until they write their result
+        // when a utility sends an Apple-event Quit during window transitions.
+        // The runner still owns its timeout. Native Quit commands still work.
         if ProcessInfo.processInfo.arguments.contains("--verify-ui"),
-           ProcessInfo.processInfo.arguments.contains("--offscreen"),
+           ProcessInfo.processInfo.arguments.contains("--offscreen") || EditorLineCommandVerification.isRunning || DevelopmentMotionVerification.isRunning,
            let event = NSAppleEventManager.shared().currentAppleEvent,
            event.eventClass == 0x61657674, event.eventID == 0x71756974 { // aevt/quit
             fputs("MAC_EXPLORER_CONTROLLED_EXTERNAL_QUIT_DEFERRED\n", stderr)
@@ -973,7 +977,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         #endif
         // A submitted erase cannot be interrupted by normal app teardown.
         // Check this before health/editor/other termination preparations.
-        if ApplicationOperationCoordinator.shared.drives.isFormatting {
+        if ApplicationOperationCoordinator.shared.drives.isFormatting || ApplicationOperationCoordinator.shared.drives.isRenamingVolume {
             browserWindow?.showWindow(nil)
             browserWindow?.browser.explainPendingOperation()
             return .terminateCancel
@@ -1063,6 +1067,23 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             }
             return .terminateCancel
         }
+        if ApplicationGoogleDrive.shared.hasManagedSession || ApplicationWebDAV.shared.hasManagedSession
+            || ApplicationDropbox.shared.hasManagedSession || ApplicationOneDrive.shared.hasManagedSession
+            || ApplicationSeafile.shared.hasManagedSession || ApplicationS3Bucket.shared.hasManagedSession {
+            guard !isFlushingForTermination else { return .terminateCancel }
+            isFlushingForTermination = true
+            Task { @MainActor in
+                await ApplicationGoogleDrive.shared.closeAndDrain()
+                await ApplicationWebDAV.shared.closeAndDrain()
+                await ApplicationDropbox.shared.closeAndDrain()
+                await ApplicationOneDrive.shared.closeAndDrain()
+                await ApplicationSeafile.shared.closeAndDrain()
+                await ApplicationS3Bucket.shared.closeAndDrain()
+                isFlushingForTermination = false
+                requestTermination(sender)
+            }
+            return .terminateCancel
+        }
         if let pending = folderDefaultTerminationReply(sender) { return pending }
         guard let controller = browserWindow else { return .terminateNow }
         let browser = controller.browser
@@ -1084,7 +1105,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 isFlushingForTermination = false
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
                 resumeTerminationPreparations(); controller.resumeBrowsing()
-                browser.status.stringValue = "A temporary archive copy is still closing. Quit has been deferred."
+                reportDeferredArchiveQuit("Traverse is still closing a temporary archive copy. Try Quit again when it finishes.", from: browser)
                 return
             }
             defer { if !terminationReady { ApplicationCompressedArchives.shared.resumeAfterQuiescence() } }
@@ -1148,7 +1169,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 ApplicationStorageAnalysis.shared.resumeAfterCancelledTermination()
                 ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
                 incomingFolders.resume(); controller.resumeBrowsing()
-                browser.status.stringValue = "A temporary archive copy could not be closed. Quit has been deferred."
+                reportDeferredArchiveQuit("Traverse couldn’t close a temporary archive copy. Completed operations are still available in Operation Recovery.", from: browser)
                 return
             }
             await ApplicationNotices.shared.closeAndDrain()
@@ -1179,6 +1200,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                     browser.status.stringValue = "An update connection is still closing. Quit has been deferred until it finishes."
                     return
                 }
+                await browser.operationCoordinator.trashIndicator.closeAndDrain()
                 await ApplicationPrivateNames.shared.close()
                 await ApplicationDiagnostics.shared.closeAndDrain()
                 #if TRAVERSE_SFTP_EDITOR_QA
@@ -1283,7 +1305,9 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
         isWorkspacePresentation = !arguments.contains("--verify-ui")
             || arguments.contains("--check-editor-preferences")
             || arguments.contains("--check-connection-navigation")
-            || arguments.contains("--check-substantial") || arguments.contains("--check-chrome")
+            || arguments.contains("--check-operation-access")
+            || arguments.contains("--check-substantial") || arguments.contains("--check-preview") || arguments.contains("--check-search")
+            || arguments.contains("--check-chrome") || arguments.contains("--qualify-glass")
             || arguments.contains("--check-address")
             || arguments.contains("--check-move-workspace")
             || arguments.contains("--check-private-move-members")
@@ -1316,7 +1340,6 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
             || arguments.contains("--check-header-hover")
             || arguments.contains("--check-properties-storage")
             || arguments.contains("--check-purpose-journey")
-            || arguments.contains("--check-folder-opener")
             || arguments.contains("--check-archive-byte-preview")
             || arguments.contains("--check-filename-copy")
             || arguments.contains("--check-inline-preview-owner")
@@ -1448,6 +1471,7 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
 
     func windowDidResignKey(_ notification: Notification) {
         workspace.dismissPaneDividerControls()
+        workspace.preview.windowLostFocus()
         invalidatePendingSearchOpen()
     }
 

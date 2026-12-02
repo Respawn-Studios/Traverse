@@ -125,10 +125,10 @@ import StorageAnalysis
             checks.append("Back, rapid metric replacement and stale query rejection converge on one result and reader owner")
 
             stage = "full-analysis"; props.model.openFullAnalysis()
-            try await wait { coordinator.toolWindow?.pagedReadyForVerification == true }
+            try await wait { coordinator.toolWindow?.pagedResultReadyForVerification == true }
             guard let tool = coordinator.toolWindow, let window = tool.window else { throw Failure.scope }
             window.title = "Storage Analysis · generated review · purpose journey"; window.setContentSize(.init(width: large ? 1120 : 1000, height: 780)); window.makeKeyAndOrderFront(nil)
-            if tool.compactBreakdownForVerification { tool.expandBreakdownButton.performClick(nil) }
+            tool.selectOverviewForVerification()
             try await wait { StorageDimensionalChartProbe.latest?.window === window }
             let full = tool.chartDrillForVerification
             try require(full.canUsePurposeJourney && coordinator.pagedResultForVerification?.id == result.id && accesses == scanAccesses)

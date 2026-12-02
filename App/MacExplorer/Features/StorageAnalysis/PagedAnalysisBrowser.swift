@@ -13,7 +13,7 @@ enum StoredLocationAction: String, CaseIterable {
     }
     var unavailableHelp: String? {
         availableInCurrentBuild ? nil
-            : "Open this location in Traverse to move it to Trash. Cleanup directly from analysis is unavailable in this beta."
+            : "Open this location in Traverse to move it to Trash."
     }
 }
 enum AnalysisBrowserMode: String, CaseIterable { case browse = "Browse", largest = "Largest Files" }
@@ -22,6 +22,43 @@ enum AnalysisBrowserMode: String, CaseIterable { case browse = "Browse", largest
 /// metadata; it never scans another scope or accumulates the entire hierarchy.
 @MainActor
 final class PagedAnalysisBrowserModel: ObservableObject {
+    enum FileBreakdownPanel {
+        case loading(FileBreakdownKind), report(StoredExtensionBreakdown), types(StoredFolderFileTypes), sizes(StoredSizeBreakdown),
+             unavailable(FileBreakdownKind)
+
+        var kind: FileBreakdownKind {
+            switch self {
+            case .loading(let kind), .unavailable(let kind): kind
+            case .report: .extensions
+            case .types: .fileTypes
+            case .sizes: .sizes
+            }
+        }
+    }
+    enum FileBreakdownKind: String {
+        case extensions = "Extension Breakdown", fileTypes = "File Type Breakdown", sizes = "Size Breakdown"
+    }
+    enum FolderRankingScope: String, CaseIterable {
+        case topLevel = "Top Level", directFiles = "Direct Files"
+    }
+    enum FolderRankingPanel {
+        case loading, topLevel(StoredAnalysisBreakdown), directFiles(StoredLargestDirectFolders), unavailable
+    }
+    struct FolderRankLocation: Equatable {
+        let id: UInt64
+        let title: String
+    }
+    struct RankedFolderTile {
+        enum Target: Equatable { case folder(UInt64), directFiles }
+        let target: Target?
+        let slice: StorageChartSlice
+    }
+    struct RankedFolderBreakdownSelection: Equatable {
+        let folder: UInt64
+        let title: String
+        let presentation: UUID
+        let directFilesOnly: Bool
+    }
     struct Location {
         let id: UInt64, title: String, cursor: UInt64
         let previous: [UInt64]
@@ -36,6 +73,28 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     @Published private(set) var pagePresentation = UUID()
     @Published private(set) var mode = AnalysisBrowserMode.browse
     @Published private(set) var largestMetric = AnalysisLargestFileMetric.logical
+    @Published private(set) var largestFileType: AnalysisFileType?
+    @Published private(set) var largestFileExtension: AnalysisFileExtension?
+    @Published private(set) var largestFilenameQuery: AnalysisFilenameQuery?
+    @Published private(set) var largestMinimumBytes: UInt64?
+    @Published private(set) var largestSizeBand: AnalysisFileSizeBand?
+    @Published private(set) var largestDirectOnly = false
+    @Published private(set) var showsExpandedLargestFiles = false
+    @Published private(set) var fileBreakdownPanel: FileBreakdownPanel?
+    private(set) var fileBreakdownPresentation = UUID()
+    @Published private(set) var rankedFolderBreakdownSelection: RankedFolderBreakdownSelection?
+    @Published private(set) var folderRankingPanel: FolderRankingPanel?
+    @Published private(set) var showsFolderRanking = false
+    @Published private(set) var folderRankingScope: FolderRankingScope = .topLevel
+    @Published private var folderRankingTrail: [FolderRankLocation] = []
+    @Published private(set) var folderRankingMetric = AnalysisLargestFileMetric.logical
+    @Published private(set) var folderRankingType: AnalysisFileType?
+    @Published private(set) var folderRankingFileExtension: AnalysisFileExtension?
+    @Published private(set) var showsExpandedDirectFolders = false
+    @Published var showsLargestMap = false
+    #if DEBUG
+    var largestToolbarIsStackedForVerification: Bool?
+    #endif
     var allowsPageMotion: () -> Bool = { true }
     var pageMotionMode: () -> BrowserMotionMode = { .full }
     @Published private(set) var actionRunning = false
@@ -43,7 +102,19 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     @Published var operationFeedback: AnalysisOperationFeedback?
     private var observedRows: [StoredAnalysisRow] = []
     private var largestFileInfo: [UInt64: StoredLargestFile] = [:]
-    private var largestCounts: (known: UInt64, unknown: UInt64)?
+    private var largestCounts: (known: UInt64, unknown: UInt64, measuredBytes: UInt64?, metric: AnalysisLargestFileMetric)?
+    private struct RankingKey: Equatable {
+        let folder: UInt64
+        let metric: AnalysisLargestFileMetric
+        let type: AnalysisFileType?
+        let fileExtension: AnalysisFileExtension?
+        let filename: AnalysisFilenameQuery?
+        let minimum: UInt64?
+        let sizeBand: AnalysisFileSizeBand?
+        let direct: Bool
+    }
+    /// One expanded page from this stored view is also its exact 32-row prefix.
+    private var expandedRanking: (key: RankingKey, value: StoredLargestFiles)?
     private let rootTitle: String
     private struct BrowsePosition { let location: Location; let ancestors: [Location] }
     private var browsePosition: BrowsePosition?
@@ -51,13 +122,15 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     private var changeObservation: AnyCancellable?
     private weak var changeBrowser: BrowserViewController?
     private weak var changeEngine: RecoverableFileOperations?
-    @Published private(set) var sortOrder = StoredAnalysisSortOrder.logicalDescending
+    @Published private(set) var sortOrder = StoredAnalysisSortOrder.nameAscending
     @Published private var nextPageAvailable = false
     private let sortedPagesAvailable: Bool
     private let maximumFolderDepth: Int
     private(set) var sortGeneration = UUID()
     var onLocationAction: ((StorageAnalysisResult, UInt64, StoredLocationAction, @escaping (String) -> Void) -> Void)?
     var onCancelLocationAction: ((UUID) -> Void)?
+    var onRankSelectedFolder: ((UInt64, UUID) -> Void)?
+    var onOpenRankedFolder: (() -> Void)?
     private var node: UInt64 = 0
     private var previous: [UInt64] = []
     private var result: StorageAnalysisResult?
@@ -65,16 +138,186 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     // until their actual return; this model cannot prolong its authority.
     private weak var readView: (any AnalysisStoredReadView)?
     private var request: Task<Void, Never>?
+    private var fileBreakdownRequest: Task<Void, Never>?
+    private var folderRankingRequest: Task<Void, Never>?
+    private var folderRankingRevision = UUID()
+    private var lastFolderRanking: (panel: FolderRankingPanel, metric: AnalysisLargestFileMetric, root: UInt64)?
+    private var locationActionID: UUID?
+    private var folderRankingNeedsRead = false
     private var token = UUID()
-    private var pending: (node: UInt64, cursor: UInt64, order: StoredAnalysisSortOrder, mode: AnalysisBrowserMode, metric: AnalysisLargestFileMetric)?
+    private var pending: (node: UInt64, cursor: UInt64, order: StoredAnalysisSortOrder, mode: AnalysisBrowserMode,
+                          metric: AnalysisLargestFileMetric, fileType: AnalysisFileType?, fileExtension: AnalysisFileExtension?,
+                          filenameQuery: AnalysisFilenameQuery?, minimumBytes: UInt64?, sizeBand: AnalysisFileSizeBand?,
+                          directOnly: Bool, expanded: Bool)?
     private var closed = false
+    private(set) var hasRequestedPage = false
     let metadataPolicy: AnalysisMetadataPolicy
     var canGoBack: Bool { !previous.isEmpty }
     var hasNext: Bool { nextPageAvailable }
     var canSort: Bool { !closed && readView != nil && sortedPagesAvailable && mode == .browse }
     var canChooseLargest: Bool { !closed && readView?.supportsLargestFiles == true }
+    var canFilterLargestByExtension: Bool { canChooseLargest && readView?.supportsLargestFilesByExtension == true }
+    var canFilterLargestByName: Bool { canChooseLargest && readView?.supportsLargestFilesByName == true }
+    var canFilterLargestByMinimumSize: Bool { canChooseLargest && readView?.supportsLargestFilesByMinimumSize == true }
+    var canCombineLargestFilters: Bool { canChooseLargest && readView?.supportsCombinedLargestFilters == true }
+    var offersExtensionBreakdown: Bool { canFilterLargestByExtension && readView?.supportsExtensionBreakdown == true }
+    var offersFileTypeBreakdown: Bool { canChooseLargest && readView?.supportsFolderFileTypes == true }
+    var canRankDirectFiles: Bool { readView?.supportsLargestDirectFolders == true }
+    var canFilterFolderRankingByExtension: Bool {
+        switch folderRankingScope {
+        case .topLevel: readView?.supportsTopLevelFolderExtensionFilter == true
+        case .directFiles: readView?.supportsLargestFolderExtensionFilter == true
+        }
+    }
+    var canRankFolder: Bool { canChooseLargest && readView?.supportsFolderLargestFiles == true }
+    var offersExpandedDirectFolders: Bool {
+        guard folderRankingScope == .directFiles, case .directFiles(let report) = displayedFolderRankingPanel else { return false }
+        return showsExpandedDirectFolders || report.rankableFolders > UInt64(StoredLargestDirectFolders.standardLimit)
+    }
+    var folderRankingTypes: [AnalysisFileType] {
+        guard canRankFolder, let readView, readView.classificationRevision == .v4,
+              folderRankingScope == .topLevel || readView.supportsLargestFolderTypeFilter else { return [] }
+        return readView.classificationRevision.fileTypes
+    }
+    private var activeFolderRankingType: AnalysisFileType? {
+        folderRankingTypes.isEmpty ? nil : folderRankingType
+    }
+    var offersExpandedRanking: Bool {
+        readView?.supportsExpandedLargestFiles == true
+            && (showsExpandedLargestFiles || (largestCounts?.known ?? 0) > StoredLargestFiles.standardLimit)
+    }
+    var largestFileLimit: Int { showsExpandedLargestFiles ? StoredLargestFiles.expandedLimit : StoredLargestFiles.standardLimit }
+    var folderRankingPresentation: UUID { folderRankingRevision }
+    var folderRankingRoot: FolderRankLocation? { folderRankingTrail.last }
+    var previousRankedFolder: FolderRankLocation? { folderRankingTrail.dropLast().last }
+    private var previousFolderRanking: (panel: FolderRankingPanel, metric: AnalysisLargestFileMetric, root: UInt64)? {
+        guard case .loading = folderRankingPanel, let lastFolderRanking,
+              lastFolderRanking.root == (folderRankingRoot?.id ?? 0) else { return nil }
+        return lastFolderRanking
+    }
+    var showsPreviousFolderRanking: Bool { previousFolderRanking != nil }
+    var displayedFolderRankingPanel: FolderRankingPanel? { previousFolderRanking?.panel ?? folderRankingPanel }
+    var displayedFolderRankingMetric: AnalysisLargestFileMetric { previousFolderRanking?.metric ?? folderRankingMetric }
+    var displayedFolderRankingType: AnalysisFileType? {
+        switch displayedFolderRankingPanel {
+        case .topLevel(let report):
+            guard case .filtered(_, .fileTypes, let key) = report.filter, let value = Int(exactly: key) else { return nil }
+            return AnalysisFileType(rawValue: value)
+        case .directFiles(let report): return report.fileType
+        default: return nil
+        }
+    }
+    var displayedFolderRankingExtension: AnalysisFileExtension? {
+        switch displayedFolderRankingPanel {
+        case .topLevel(let report): report.fileExtension
+        case .directFiles(let report): report.fileExtension
+        default: nil
+        }
+    }
+    var folderRankingTiles: [RankedFolderTile] {
+        let groups: [(target: RankedFolderTile.Target?, title: String, value: StoredAnalysisValue)]
+        switch displayedFolderRankingPanel {
+        case .topLevel(let report):
+            groups = report.rows.map { row in
+                if let folder = row.folder { return (.folder(folder), row.title, row.value) }
+                return (canOpenDirectFilesFromFolderRanking ? .directFiles : nil, row.title, row.value)
+            } + [(nil, "Other top-level folders", report.remainder)]
+        case .directFiles(let report):
+            groups = report.folders.map { folder in
+                (.folder(folder.id), folder.title ?? (folder.source == 1 ? "Data" : folder.source == 2 ? "System" : rootTitle), folder.value)
+            } + [(nil, "Other folders", report.remainder)]
+        default:
+            return []
+        }
+        let metric = displayedFolderRankingMetric
+        let actionable = !showsPreviousFolderRanking
+        return groups.enumerated().compactMap { index, group in
+            let amount = group.value.bytes[metric.byteMetric]
+            guard let bytes = amount.knownBytes, bytes > 0, !amount.overflowed else { return nil }
+            let name: String, tint: StorageChartTint
+            if case .folder(let id)? = group.target {
+                name = "folder-\(id)"
+                tint = index == 0 ? .hex(0x8E5CE8) : StorageChartPalette.candidates[index]
+            } else {
+                name = "aggregate-\(index)"
+                tint = .hex(0x667085)
+            }
+            let slice = StorageChartSlice(id: name, title: group.title,
+                amount: storageMetricText(amount, files: group.value.counts.regularFiles), bytes: bytes,
+                canOpen: actionable && group.target != nil, tint: tint)
+            return .init(target: group.target, slice: slice)
+        }
+    }
+    var canRankSelectedFolder: Bool {
+        canRankFolder && mode == .browse && !loading && !actionRunning && selectedRow?.kind == .directory
+    }
+    var isRankingFolder: Bool { mode == .largest && (node != 0 || largestDirectOnly) }
+    var largestFileTypes: [AnalysisFileType] {
+        canChooseLargest && readView?.classificationRevision == .v4 ? AnalysisClassificationRevision.v4.fileTypes : []
+    }
+    var readViewID: UUID? { readView?.viewID }
+    var catalogID: UUID? { readView?.catalogID }
     func recordedFolder(_ id: UInt64) -> String { largestFileInfo[id]?.recordedFolder ?? "" }
-    var hasWork: Bool { request != nil }
+    func unfilteredExtension(of id: UInt64) -> AnalysisFileExtension? {
+        guard mode == .largest, canFilterLargestByExtension, !loading, !actionRunning,
+              let suffix = largestFileInfo[id]?.fileExtension, suffix != largestFileExtension else { return nil }
+        return suffix
+    }
+    func rankSelectedExtension(_ id: UInt64, presentation: UUID) {
+        guard pagePresentation == presentation, selectedID == id,
+              let suffix = unfilteredExtension(of: id) else { return }
+        changeLargestFileExtension(suffix)
+    }
+    func unfilteredType(of id: UInt64) -> AnalysisFileType? {
+        guard mode == .largest, !loading, !actionRunning, !showsFolderRanking,
+              readView?.classificationRevision == .v4, let file = largestFileInfo[id] else { return nil }
+        let type = file.classifiedType(in: .v4)
+        return type == largestFileType ? nil : type
+    }
+    func rankSelectedType(_ id: UInt64, presentation: UUID) {
+        guard pagePresentation == presentation, selectedID == id, let type = unfilteredType(of: id) else { return }
+        changeLargestFileType(type)
+    }
+    func containingFolderForRanking(_ id: UInt64) -> (id: UInt64, title: String)? {
+        guard mode == .largest, canRankFolder, !loading, !actionRunning, !showsFolderRanking,
+              let folder = largestFileInfo[id]?.containingFolder, folder.id != node else { return nil }
+        return folder
+    }
+    func rankSelectedContainingFolder(_ id: UInt64, presentation: UUID) {
+        guard pagePresentation == presentation, selectedID == id,
+              let folder = containingFolderForRanking(id) else { return }
+        rank(folder: folder.id, title: folder.title, type: largestFileType, fileExtension: largestFileExtension,
+             filenameQuery: largestFilenameQuery, minimumBytes: largestMinimumBytes, sizeBand: largestSizeBand, metric: largestMetric)
+    }
+    var largestMeasuredShare: (shown: UInt64, total: UInt64)? {
+        largestMeasuredShare(for: rows[...])
+    }
+    var offersLargestShare: Bool { mode == .largest && (largestCounts?.measuredBytes ?? 0) > 0 }
+    var displayedLargestMetric: AnalysisLargestFileMetric { largestCounts?.metric ?? largestMetric }
+
+    func measuredShare(for row: StoredAnalysisRow) -> String? {
+        guard offersLargestShare,
+              let fraction = AnalysisMeasuredShare.fraction(row.value.bytes[displayedLargestMetric.byteMetric].knownBytes,
+                  of: largestCounts?.measuredBytes) else { return nil }
+        return AnalysisMeasuredShare.percentage(fraction)
+    }
+
+    var largestMapRows: ArraySlice<StoredAnalysisRow> {
+        largestCounts == nil ? [] : rows.prefix(StoredLargestFiles.standardLimit)
+    }
+    var largestMapShare: (shown: UInt64, total: UInt64)? {
+        largestMeasuredShare(for: largestMapRows)
+    }
+    private func largestMeasuredShare(for displayedRows: ArraySlice<StoredAnalysisRow>) -> (shown: UInt64, total: UInt64)? {
+        guard mode == .largest, let total = largestCounts?.measuredBytes, total > 0 else { return nil }
+        var shown: UInt64 = 0
+        for row in displayedRows {
+            guard let bytes = row.value.bytes[displayedLargestMetric.byteMetric].knownBytes, bytes <= total - shown else { return nil }
+            shown += bytes
+        }
+        return (shown, total)
+    }
+    var hasWork: Bool { request != nil || fileBreakdownRequest != nil || folderRankingRequest != nil }
     var selectedRow: StoredAnalysisRow? { rows.first { $0.id == selectedID } }
     var canActOnSelection: Bool {
         !closed && !loading && !actionRunning && result?.supportsStoredLocations == true
@@ -108,14 +351,32 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         let removed = Set(knownTrashes.values)
         rows = observedRows.filter { !removed.contains($0.id) }
         if let selectedID, !rows.contains(where: { $0.id == selectedID }) { self.selectedID = nil }
+        guard !loading else { return }
         let changed = observedRows.count - rows.count
         if changed > 0 {
             message = "\(rows.count) shown · \(changed) moved to Trash since analysis · sizes remain recorded"
         } else {
             if mode == .largest, let largestCounts {
-                message = "\(rows.count) largest observed file names · \(largestCounts.known.formatted()) with known sizes"
-                    + (largestCounts.unknown > 0 ? " · \(largestCounts.unknown.formatted()) unknown sizes excluded" : "")
-                    + ". Shared blocks can overlap; sizes remain recorded."
+                if largestCounts.known == 0, let band = largestSizeBand {
+                    message = "No recorded files match the filters in \(band.title)."
+                } else if largestCounts.known == 0, let minimum = largestMinimumBytes {
+                    let files = largestFileType != nil || largestFileExtension != nil || largestFilenameQuery != nil
+                        ? "matching files" : "measured files"
+                    message = "No \(files) reach \(FileSizeText.unsigned(minimum))."
+                    if largestCounts.unknown > 0 { message += " \(largestCounts.unknown.formatted()) unknown sizes excluded." }
+                } else if largestCounts.known == 0 && largestCounts.unknown == 0 {
+                    if largestFilenameQuery != nil, largestFileExtension != nil || largestFileType != nil {
+                        message = "No recorded files match these filters."
+                    } else if let extensionFilter = largestFileExtension {
+                        message = "No observed files match .\(extensionFilter.value)."
+                    } else if largestFilenameQuery != nil { message = "No observed filenames match this text." }
+                    else if largestFileType != nil { message = "No observed files match this type." }
+                    else { message = isRankingFolder ? "No files were observed in this folder." : "No files were observed in this analysis." }
+                } else {
+                    message = "\(rows.count) largest observed file names · \(largestCounts.known.formatted()) with known sizes"
+                        + (largestCounts.unknown > 0 ? " · \(largestCounts.unknown.formatted()) unknown sizes excluded" : "")
+                        + ". Shared blocks can overlap; sizes remain recorded."
+                }
             } else {
                 message = observedRows.isEmpty ? "No child observations in this stored result."
                     : "\(observedRows.count) observed items on this page · folder sizes include recorded descendants"
@@ -141,11 +402,11 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         self.title = title; rootTitle = title; metadataPolicy = readView.metadataPolicy
         sortedPagesAvailable = readView.supportsSortedPages
         maximumFolderDepth = readView.maximumStoredHierarchyDepth
-        load()
     }
-    deinit { request?.cancel() }
+    deinit { request?.cancel(); fileBreakdownRequest?.cancel(); folderRankingRequest?.cancel() }
     func close() {
         cancelLocationAction()
+        dismissRankingReports()
         operationFeedback?.close(); operationFeedback = nil
         changeObservation = nil; changeBrowser = nil; changeEngine = nil
         knownTrashes.removeAll(); observedRows = []
@@ -154,16 +415,31 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         // A closed hosting view may retain its observed model until a later
         // render pass. Release this view's store ownership now; an in-flight
         // query keeps its own handle until actual drain.
-        readView = nil; result = nil
+        readView = nil; result = nil; expandedRanking = nil
     }
-    func waitUntilQueriesDrained() async { await request?.value }
-    func select(_ id: UInt64?) { selectedID = id.flatMap { value in rows.contains(where: { $0.id == value }) ? value : nil } }
+    func waitUntilQueriesDrained() async {
+        await request?.value
+        await fileBreakdownRequest?.value
+        await folderRankingRequest?.value
+    }
+    func select(_ id: UInt64?) {
+        guard !loading || id == nil else { return }
+        selectedID = id.flatMap { value in rows.contains(where: { $0.id == value }) ? value : nil }
+    }
+
+    func selectFromLargestMap(_ id: UInt64, presentation: UUID) {
+        guard mode == .largest, showsLargestMap, !loading, pagePresentation == presentation,
+              rows.contains(where: { $0.id == id }) else { return }
+        select(id)
+    }
     func changeMode(_ mode: AnalysisBrowserMode) {
         guard canChooseLargest, mode != self.mode else { return }
         if mode == .largest {
-            browsePosition = .init(location: .init(id: node, title: title, cursor: cursor, previous: previous), ancestors: ancestors)
-            node = 0; title = rootTitle; cursor = 0; previous = []; ancestors = []
-        } else if let position = browsePosition {
+            rank(folder: 0, title: rootTitle, type: largestFileType, fileExtension: largestFileExtension,
+                filenameQuery: largestFilenameQuery, minimumBytes: largestMinimumBytes, sizeBand: largestSizeBand, metric: largestMetric)
+            return
+        }
+        if let position = browsePosition {
             node = position.location.id; title = position.location.title; cursor = position.location.cursor
             previous = position.location.previous; ancestors = position.ancestors; browsePosition = nil
         }
@@ -173,14 +449,507 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         guard canChooseLargest, mode == .largest, metric != largestMetric else { return }
         largestMetric = metric; sortGeneration = UUID(); load()
     }
+    func changeLargestFileType(_ type: AnalysisFileType?) {
+        guard canChooseLargest, mode == .largest,
+              type != largestFileType || largestFileExtension != nil,
+              type.map(largestFileTypes.contains) ?? true else { return }
+        largestFileType = type; largestFileExtension = nil
+        if type != nil, !canCombineLargestFilters { largestFilenameQuery = nil }
+        sortGeneration = UUID(); load()
+    }
+    func changeLargestFileExtension(_ value: AnalysisFileExtension) {
+        guard canFilterLargestByExtension, mode == .largest, value != largestFileExtension else { return }
+        largestFileType = nil; largestFileExtension = value
+        if !canCombineLargestFilters { largestFilenameQuery = nil }
+        sortGeneration = UUID(); load()
+    }
+    func changeLargestFilenameQuery(_ value: AnalysisFilenameQuery?) {
+        guard canFilterLargestByName, mode == .largest, value != largestFilenameQuery else { return }
+        if value != nil, !canCombineLargestFilters { largestFileType = nil; largestFileExtension = nil }
+        largestFilenameQuery = value
+        sortGeneration = UUID(); load()
+    }
+    func clearLargestFilters() {
+        guard canChooseLargest, mode == .largest,
+              largestFilenameQuery != nil || largestFileType != nil || largestFileExtension != nil || largestMinimumBytes != nil || largestSizeBand != nil
+        else { return }
+        largestFileType = nil; largestFileExtension = nil; largestFilenameQuery = nil; largestMinimumBytes = nil
+        largestSizeBand = nil
+        sortGeneration = UUID(); load()
+    }
+    func changeLargestMinimumSize(_ bytes: UInt64?) {
+        guard canFilterLargestByMinimumSize, mode == .largest, bytes.map((1...UInt64(Int64.max)).contains) ?? true,
+              bytes != largestMinimumBytes else { return }
+        largestMinimumBytes = bytes
+        sortGeneration = UUID(); load()
+    }
+    func changeLargestSizeBand(_ band: AnalysisFileSizeBand?) {
+        guard offersFileTypeBreakdown, mode == .largest, band != largestSizeBand else { return }
+        largestSizeBand = band
+        sortGeneration = UUID(); load()
+    }
+    private func offersBreakdown(_ kind: FileBreakdownKind) -> Bool {
+        switch kind {
+        case .extensions: offersExtensionBreakdown
+        case .fileTypes, .sizes: offersFileTypeBreakdown
+        }
+    }
+    func canShowFileBreakdown(_ kind: FileBreakdownKind) -> Bool {
+        offersBreakdown(kind)
+            && mode == .largest && !loading && !actionRunning
+            && fileBreakdownRequest == nil && !showsFolderRanking
+    }
+
+    func showFileBreakdown(_ kind: FileBreakdownKind) {
+        guard canShowFileBreakdown(kind) else { return }
+        readFileBreakdown(kind, in: node, metric: largestMetric, directFilesOnly: largestDirectOnly)
+    }
+
+    func canShowRankedFileBreakdown(_ kind: FileBreakdownKind, folder id: UInt64, presentation: UUID) -> Bool {
+        offersBreakdown(kind)
+            && showsFolderRanking && !actionRunning && fileBreakdownRequest == nil
+            && presentation == folderRankingRevision && rankedFolderTitle(id) != nil
+    }
+
+    func showRankedFileBreakdown(_ kind: FileBreakdownKind, folder id: UInt64, presentation: UUID) {
+        guard canShowRankedFileBreakdown(kind, folder: id, presentation: presentation), let title = rankedFolderTitle(id) else { return }
+        let directFilesOnly = folderRankingScope == .directFiles
+        rankedFolderBreakdownSelection = .init(folder: id, title: title, presentation: presentation, directFilesOnly: directFilesOnly)
+        readFileBreakdown(kind, in: id, metric: folderRankingMetric, directFilesOnly: directFilesOnly)
+    }
+
+    private func readFileBreakdown(_ kind: FileBreakdownKind, in folder: UInt64, metric: AnalysisLargestFileMetric, directFilesOnly: Bool) {
+        guard let readView else { return }
+        let expected = token, ranked = rankedFolderBreakdownSelection
+        let fileType = ranked != nil ? displayedFolderRankingType : largestFileType
+        let suffix = ranked != nil ? displayedFolderRankingExtension : largestFileExtension
+        let name = ranked == nil ? largestFilenameQuery : nil
+        let minimum = ranked == nil ? largestMinimumBytes : nil
+        fileBreakdownPresentation = UUID()
+        fileBreakdownPanel = .loading(kind)
+        fileBreakdownRequest = Task { [weak self] in
+            defer { self?.fileBreakdownRequest = nil }
+            let result: FileBreakdownPanel?
+            switch kind {
+            case .extensions:
+                result = (try? await readView.extensionBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly)).map(FileBreakdownPanel.report)
+            case .fileTypes:
+                result = (try? await readView.folderFileTypes(in: folder, metric: metric, directFilesOnly: directFilesOnly)).map(FileBreakdownPanel.types)
+            case .sizes:
+                result = (try? await readView.sizeBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly,
+                    fileType: fileType, fileExtension: suffix, matching: name, minimumBytes: minimum)).map(FileBreakdownPanel.sizes)
+            }
+            guard let self, !Task.isCancelled, !closed, token == expected, readViewID == readView.viewID,
+                  rankedFolderBreakdownSelection == ranked,
+                  fileBreakdownPanel != nil else { return }
+            fileBreakdownPanel = result ?? .unavailable(kind)
+        }
+    }
+    func dismissFileBreakdown() {
+        fileBreakdownRequest?.cancel()
+        fileBreakdownPresentation = UUID()
+        fileBreakdownPanel = nil
+        rankedFolderBreakdownSelection = nil
+    }
+    func setFolderRankingVisible(_ visible: Bool) {
+        let shouldShow = visible && canRankFolder
+        guard showsFolderRanking != shouldShow else { return }
+        showsFolderRanking = shouldShow
+        if shouldShow {
+            requestFolderRanking()
+        } else {
+            dismissFileBreakdown()
+            cancelLocationAction()
+            folderRankingRevision = UUID()
+            folderRankingNeedsRead = false
+            folderRankingRequest?.cancel()
+            lastFolderRanking = nil
+            folderRankingPanel = nil
+        }
+    }
+    func changeFolderRankingMetric(_ metric: AnalysisLargestFileMetric) {
+        guard showsFolderRanking, folderRankingMetric != metric else { return }
+        folderRankingMetric = metric
+        requestFolderRanking()
+    }
+    func toggleExpandedDirectFolders() {
+        guard showsFolderRanking, !showsPreviousFolderRanking, offersExpandedDirectFolders else { return }
+        showsExpandedDirectFolders.toggle()
+        requestFolderRanking()
+    }
+    func changeFolderRankingType(_ type: AnalysisFileType?) {
+        guard showsFolderRanking, folderRankingType != type || folderRankingFileExtension != nil,
+              type.map(folderRankingTypes.contains) != false else { return }
+        folderRankingType = type
+        folderRankingFileExtension = nil
+        requestFolderRanking()
+    }
+    func changeFolderRankingExtension(_ suffix: AnalysisFileExtension, presentation: UUID) {
+        guard showsFolderRanking, canFilterFolderRankingByExtension, presentation == folderRankingRevision,
+              folderRankingFileExtension != suffix else { return }
+        folderRankingType = nil
+        folderRankingFileExtension = suffix
+        requestFolderRanking()
+    }
+    func changeFolderRankingScope(_ scope: FolderRankingScope) {
+        guard showsFolderRanking, folderRankingScope != scope, scope != .directFiles || canRankDirectFiles else { return }
+        folderRankingScope = scope
+        if !canFilterFolderRankingByExtension { folderRankingFileExtension = nil }
+        requestFolderRanking()
+    }
+    func canRankFoldersInside(_ id: UInt64, presentation: UUID) -> Bool {
+        canRankDirectFiles && !actionRunning && id != 0 && !folderRankingTrail.contains(where: { $0.id == id })
+            && presentation == folderRankingRevision && rankedFolderTitle(id) != nil
+    }
+    func rankFoldersInside(_ id: UInt64, presentation: UUID) {
+        guard canRankFoldersInside(id, presentation: presentation), let title = rankedFolderTitle(id) else { return }
+        folderRankingTrail.append(.init(id: id, title: title))
+        folderRankingScope = .directFiles
+        requestFolderRanking()
+    }
+    func rankFoldersBack(presentation: UUID) {
+        guard showsFolderRanking, !actionRunning, presentation == folderRankingRevision, previousRankedFolder != nil else { return }
+        folderRankingTrail.removeLast()
+        requestFolderRanking()
+    }
+    func rankFoldersEverywhere() {
+        guard showsFolderRanking, folderRankingRoot != nil else { return }
+        folderRankingTrail.removeAll()
+        requestFolderRanking()
+    }
+
+    var canCopyFolderRanking: Bool {
+        guard !closed, showsFolderRanking, rankedFolderBreakdownSelection == nil, !actionRunning else { return false }
+        switch folderRankingPanel {
+        case .topLevel(let report): return report.value.counts.regularFiles > 0
+        case .directFiles(let report): return !report.folders.isEmpty
+        default: return false
+        }
+    }
+
+    var canCopyFileRanking: Bool {
+        !closed && mode == .largest && !showsFolderRanking && !loading && !actionRunning && largestCounts != nil && !rows.isEmpty
+    }
+
+    var canCopyFileBreakdown: Bool {
+        guard !closed, !actionRunning else { return false }
+        switch fileBreakdownPanel {
+        case .report(.exact), .types, .sizes: return true
+        default: return false
+        }
+    }
+
+    func copyFileBreakdown(presentation: UUID, to pasteboard: NSPasteboard = .general) {
+        guard canCopyFileBreakdown, presentation == fileBreakdownPresentation, let panel = fileBreakdownPanel else { return }
+        let ranked = rankedFolderBreakdownSelection
+        let metric = ranked == nil ? largestMetric : folderRankingMetric
+        let direct = ranked?.directFilesOnly ?? largestDirectOnly
+        let folder = StorageScanPresentation.reportName(ranked?.title ?? title)
+        let scopeTitle = if ranked == nil && node == 0 {
+            direct ? "Directly in the scan root" : "Entire scan"
+        } else { (direct ? "Directly in " : "Across ") + folder }
+        var scope = [scopeTitle]
+        let total: StoredExtensionBreakdown.Totals
+        var rows: [(String, StoredExtensionBreakdown.Totals)]
+        switch panel {
+        case .report(.exact(let report)):
+            total = report.total
+            rows = report.rows.map { ("." + $0.fileExtension.value, $0.totals) }
+            rows.append(("Other extensions", report.remainingExtensions))
+            rows.append(("No supported extension", report.withoutExtension))
+        case .types(let report):
+            total = report.total
+            rows = report.rows.map { ($0.type.title, $0.totals) }
+        case .sizes(let report):
+            total = report.total
+            rows = report.rows.map { ($0.band.title, $0.totals) }
+            rows.append(("Size unavailable", report.unmeasured))
+            if report.usesFilters {
+                let type = ranked == nil ? largestFileType : displayedFolderRankingType
+                let suffix = ranked == nil ? largestFileExtension : displayedFolderRankingExtension
+                if let suffix { scope.append("Extension .\(suffix.value)") }
+                else if let type { scope.append(type.title) }
+                if ranked == nil, let query = largestFilenameQuery { scope.append("Name contains \(StorageScanPresentation.reportName(query.value))") }
+                if ranked == nil, let minimum = largestMinimumBytes { scope.append("At least \(minimum) bytes") }
+            }
+        default: return
+        }
+        func summary(_ value: StoredExtensionBreakdown.Totals) -> String {
+            let count = value.names == 1 ? "1 name" : "\(value.names) names"
+            let bytes = value.names == value.unknown && value.unknown > 0 ? "Size unavailable" : "\(value.knownBytes) measured bytes"
+            let unknown = value.unknown > 0 ? " · \(value.unknown) without recorded size" : ""
+            return "\(count) · \(bytes)\(unknown)"
+        }
+        var lines = [panel.kind.rawValue + " · " + metric.title, scope.joined(separator: " · "), "Total · " + summary(total)]
+        if metric == .allocated { lines.append("Hard links and shared blocks can overlap across files.") }
+        lines += rows.filter { $0.1.names > 0 }.map { "• \($0.0) · \(summary($0.1))" }
+        publishAnalysisReport(lines, success: "Breakdown copied.", to: pasteboard)
+    }
+
+    func copyFileRanking(presentation: UUID, to pasteboard: NSPasteboard = .general) {
+        guard canCopyFileRanking, presentation == pagePresentation, let counts = largestCounts else { return }
+        let size = counts.metric == .logical ? "Logical Size" : "Allocated Size"
+        let scope = if node == 0 { largestDirectOnly ? "Directly in the scan root" : "Entire scan" }
+            else { (largestDirectOnly ? "Directly in " : "Across ") + StorageScanPresentation.reportName(title) }
+        let type = largestFileExtension.map { "Extension .\($0.value)" } ?? largestFileType?.title ?? "All File Types"
+        var filters = [scope, type]
+        if let query = largestFilenameQuery { filters.append("Name contains \(StorageScanPresentation.reportName(query.value))") }
+        if let minimum = largestMinimumBytes { filters.append("At least \(minimum) bytes") }
+        if let band = largestSizeBand { filters.append(band.title) }
+        var lines = ["Largest Files · \(size)", filters.joined(separator: " · "),
+                     "\(rows.count) of \(counts.known) files with recorded size"]
+        if counts.unknown > 0 { lines.append("\(counts.unknown) without recorded size") }
+        if let share = largestMeasuredShare {
+            lines.append("\(share.shown) of \(share.total) measured bytes shown")
+        }
+        if counts.metric == .allocated { lines.append("Hard links and shared blocks can overlap across files.") }
+        for row in rows {
+            guard let file = largestFileInfo[row.id], let amount = row.value.bytes[counts.metric.byteMetric].knownBytes else { return }
+            let location = StorageScanPresentation.reportName(file.recordedFolder + " / " + row.title)
+            let measured = measuredShare(for: row).map { " · \($0)" } ?? ""
+            lines.append("• \(location) · \(amount) measured bytes\(measured)")
+        }
+        publishAnalysisReport(lines, success: "File ranking copied.", to: pasteboard)
+    }
+
+    func copyFolderRanking(presentation: UUID, to pasteboard: NSPasteboard = .general) {
+        guard canCopyFolderRanking, presentation == folderRankingRevision else { return }
+        let all: StoredAnalysisValue
+        var rows: [(title: String, value: StoredAnalysisValue)]
+        switch folderRankingPanel {
+        case .topLevel(let report):
+            all = report.value
+            rows = report.rows.map { ($0.title, $0.value) }
+            rows.append(("Other top-level folders", report.remainder))
+        case .directFiles(let report):
+            all = report.total
+            rows = report.folders.map { folder in
+                let path = String(decoding: folder.relativePath, as: UTF8.self)
+                let source = folder.source == 1 ? "Data" : folder.source == 2 ? "System" : "Scan Root"
+                let label = if path.isEmpty { source } else { folder.source == 0 ? path : source + "/" + path }
+                return (label, folder.value)
+            }
+            rows.append(("Other folders", report.remainder))
+        default: return
+        }
+        func summary(_ value: StoredAnalysisValue) -> String {
+            let size = value.bytes[folderRankingMetric.byteMetric]
+            let bytes = size.overflowed ? "Size exceeds the reporting limit"
+                : size.knownBytes.map { "\($0) measured bytes" } ?? "Size unavailable"
+            let unavailable = size.notReturnedCount + size.failedCount
+            let measurement = unavailable == 0 ? "" : " · \(unavailable) without size"
+            return "\(bytes) · \(value.counts.regularFiles) files\(measurement)"
+        }
+        let size = folderRankingMetric == .logical ? "Logical Size" : "Allocated Size"
+        let type = displayedFolderRankingExtension.map { "Extension .\($0.value)" }
+            ?? displayedFolderRankingType?.title ?? "All File Types"
+        let scope = folderRankingTrail.isEmpty ? "Entire scan"
+            : "Within " + folderRankingTrail.map { StorageScanPresentation.reportName($0.title) }.joined(separator: "/")
+        var lines = ["Largest Folders · \(folderRankingScope.rawValue) · \(size)", "\(scope) · \(type)", "Total · " + summary(all)]
+        if folderRankingMetric == .allocated { lines.append("Hard links and shared blocks can overlap across folders.") }
+        lines += rows.filter { $0.value.counts.regularFiles > 0 }.map { "• \(StorageScanPresentation.reportName($0.title)) · \(summary($0.value))" }
+        publishAnalysisReport(lines, success: "Folder ranking copied.", to: pasteboard)
+    }
+
+    private func publishAnalysisReport(_ lines: [String], success: String, to pasteboard: NSPasteboard) {
+        if case .text = BrowserClipboard.publish(lines.joined(separator: "\n"), urls: [], to: pasteboard) { actionMessage = success }
+        else { actionMessage = "The clipboard could not be updated." }
+    }
+
+    private func requestFolderRanking() {
+        dismissFileBreakdown()
+        cancelLocationAction()
+        folderRankingRevision = UUID()
+        folderRankingNeedsRead = true
+        folderRankingPanel = .loading
+        folderRankingRequest?.cancel()
+        pumpFolderRanking()
+    }
+    private func pumpFolderRanking() {
+        guard !closed, showsFolderRanking, folderRankingNeedsRead, folderRankingRequest == nil, let readView else { return }
+        folderRankingNeedsRead = false
+        let metric = folderRankingMetric, scope = folderRankingScope, expected = folderRankingRevision
+        let root = folderRankingRoot?.id ?? 0, type = activeFolderRankingType, expanded = showsExpandedDirectFolders
+        let suffix = folderRankingFileExtension
+        folderRankingRequest = Task { [weak self] in
+            let panel: FolderRankingPanel
+            switch scope {
+            case .topLevel:
+                let target = suffix.map { StoredAnalysisDrillTarget.matchingExtension(folder: root, $0) }
+                    ?? type.map { .filtered(folder: root, facet: .fileTypes, key: UInt64($0.rawValue)) }
+                    ?? .folder(root)
+                let report = try? await readView.breakdown(target, metric: metric.byteMetric)
+                panel = report.map(FolderRankingPanel.topLevel) ?? .unavailable
+            case .directFiles:
+                let report = if let suffix {
+                    try? await readView.largestDirectFolders(in: root, metric: metric, matchingExtension: suffix, expanded: expanded)
+                } else if expanded {
+                    try? await readView.expandedLargestDirectFolders(in: root, metric: metric, matching: type)
+                } else if let type {
+                    try? await readView.largestDirectFolders(in: root, metric: metric, matching: type)
+                } else { try? await readView.largestDirectFolders(in: root, metric: metric) }
+                panel = report.map(FolderRankingPanel.directFiles) ?? .unavailable
+            }
+            guard let self else { return }
+            defer { folderRankingRequest = nil; pumpFolderRanking() }
+            guard !Task.isCancelled, !closed, showsFolderRanking, folderRankingRevision == expected,
+                  readViewID == readView.viewID else { return }
+            switch panel {
+            case .topLevel, .directFiles: lastFolderRanking = (panel, metric, root)
+            case .loading, .unavailable: lastFolderRanking = nil
+            }
+            folderRankingPanel = panel
+        }
+    }
+    func dismissRankingReports() {
+        dismissFileBreakdown()
+        setFolderRankingVisible(false)
+    }
+    func rankFiles(fromFolderRanking id: UInt64, presentation: UUID) {
+        guard !actionRunning, presentation == folderRankingRevision,
+              let title = rankedFolderTitle(id), let onOpenRankedFolder else { return }
+        rank(folder: id, title: title, type: activeFolderRankingType, fileExtension: folderRankingFileExtension, metric: folderRankingMetric,
+             directOnly: folderRankingScope == .directFiles)
+        onOpenRankedFolder()
+    }
+    var canOpenDirectFilesFromFolderRanking: Bool {
+        guard !closed, showsFolderRanking, !actionRunning, canRankDirectFiles, onOpenRankedFolder != nil,
+              case .topLevel(let report) = folderRankingPanel else { return false }
+        return report.rows.contains { $0.folder == nil && $0.value.counts.regularFiles > 0 }
+    }
+    func rankDirectFilesFromFolderRanking(presentation: UUID) {
+        guard presentation == folderRankingRevision, canOpenDirectFilesFromFolderRanking,
+              let onOpenRankedFolder else { return }
+        rank(folder: folderRankingRoot?.id ?? 0, title: folderRankingRoot?.title ?? rootTitle, type: activeFolderRankingType,
+             fileExtension: folderRankingFileExtension, metric: folderRankingMetric, directOnly: true)
+        onOpenRankedFolder()
+    }
+    private func rankedFolderTitle(_ id: UInt64) -> String? {
+        guard showsFolderRanking else { return nil }
+        let title: String
+        switch folderRankingPanel {
+        case .topLevel(let report):
+            guard let folder = report.rows.first(where: { $0.folder == id && $0.value.counts.regularFiles > 0 }) else { return nil }
+            title = folder.title
+        case .directFiles(let report):
+            guard let folder = report.folders.first(where: { $0.id == id }) else { return nil }
+            title = folder.title ?? (folder.source == 1 ? "Data" : folder.source == 2 ? "System" : rootTitle)
+        default: return nil
+        }
+        return title
+    }
+    var offersRankedFolderLocations: Bool { !closed && result?.supportsStoredLocations == true && onLocationAction != nil }
+
+    func canActOnRankedFolder(_ id: UInt64, presentation: UUID) -> Bool {
+        offersRankedFolderLocations && !actionRunning && presentation == folderRankingRevision && rankedFolderTitle(id) != nil
+    }
+    func act(_ action: StoredLocationAction, onRankedFolder id: UInt64, presentation: UUID) {
+        guard action != .reviewTrash, canActOnRankedFolder(id, presentation: presentation), let result else { return }
+        checkLocation(action, node: id, in: result)
+    }
+    func limitLargestFiles(to fileExtension: AnalysisFileExtension) {
+        guard rankedFolderBreakdownSelection == nil, case let .report(.exact(report)) = fileBreakdownPanel,
+              report.rows.contains(where: { $0.fileExtension == fileExtension }) else { return }
+        dismissRankingReports()
+        changeLargestFileExtension(fileExtension)
+    }
+    func limitLargestFiles(to fileExtension: AnalysisFileExtension, in selection: RankedFolderBreakdownSelection) {
+        guard rankedFolderBreakdownSelection == selection, selection.presentation == folderRankingRevision,
+              rankedFolderTitle(selection.folder) == selection.title, let onOpenRankedFolder,
+              case let .report(.exact(report)) = fileBreakdownPanel,
+              report.rows.contains(where: { $0.fileExtension == fileExtension }) else { return }
+        dismissFileBreakdown()
+        rank(folder: selection.folder, title: selection.title, type: nil, fileExtension: fileExtension, metric: folderRankingMetric,
+             directOnly: selection.directFilesOnly)
+        onOpenRankedFolder()
+    }
+    func limitLargestFiles(to type: AnalysisFileType, in selection: RankedFolderBreakdownSelection? = nil) {
+        guard case .types(let report) = fileBreakdownPanel,
+              report.rows.contains(where: { $0.type == type && $0.totals.names > $0.totals.unknown }),
+              rankedFolderBreakdownSelection == selection else { return }
+        if let selection {
+            guard selection.presentation == folderRankingRevision, rankedFolderTitle(selection.folder) == selection.title,
+                  let onOpenRankedFolder else { return }
+            dismissFileBreakdown()
+            rank(folder: selection.folder, title: selection.title, type: type, metric: folderRankingMetric, directOnly: selection.directFilesOnly)
+            onOpenRankedFolder()
+        } else {
+            dismissRankingReports()
+            changeLargestFileType(type)
+        }
+    }
+    func limitLargestFiles(to band: AnalysisFileSizeBand, in selection: RankedFolderBreakdownSelection? = nil) {
+        guard case .sizes(let report) = fileBreakdownPanel, report.rows.contains(where: { $0.band == band }),
+              rankedFolderBreakdownSelection == selection else { return }
+        if let selection {
+            guard selection.presentation == folderRankingRevision, rankedFolderTitle(selection.folder) == selection.title,
+                  let onOpenRankedFolder else { return }
+            dismissFileBreakdown()
+            rank(folder: selection.folder, title: selection.title, type: displayedFolderRankingType,
+                 fileExtension: displayedFolderRankingExtension, sizeBand: band, metric: folderRankingMetric,
+                 directOnly: selection.directFilesOnly)
+            onOpenRankedFolder()
+        } else {
+            dismissRankingReports()
+            changeLargestSizeBand(band)
+        }
+    }
+    func rankLargestFiles(of type: AnalysisFileType, metric: AnalysisLargestFileMetric) {
+        guard largestFileTypes.contains(type) else { return }
+        rank(folder: 0, title: rootTitle, type: type, metric: metric)
+    }
+    func rankLargestFiles(in folder: UInt64, titled title: String, metric: AnalysisLargestFileMetric) {
+        guard canRankFolder, folder != 0 else { return }
+        rank(folder: folder, title: title, type: nil, metric: metric)
+    }
+    func rankSelectedFolder(_ id: UInt64, presentation: UUID) -> Bool {
+        guard canRankSelectedFolder, pagePresentation == presentation, let row = selectedRow, row.id == id, id != 0
+        else { return false }
+        let metric: AnalysisLargestFileMetric = switch sortOrder {
+        case .allocatedAscending, .allocatedDescending: .allocated
+        default: .logical
+        }
+        rankLargestFiles(in: row.id, titled: row.title, metric: metric)
+        return true
+    }
+    func rankAllFiles() {
+        guard canChooseLargest, isRankingFolder else { return }
+        rank(folder: 0, title: rootTitle, type: largestFileType, fileExtension: largestFileExtension,
+            filenameQuery: largestFilenameQuery, minimumBytes: largestMinimumBytes, sizeBand: largestSizeBand, metric: largestMetric)
+    }
+    private func rank(folder: UInt64, title: String, type: AnalysisFileType?, fileExtension: AnalysisFileExtension? = nil,
+                      filenameQuery: AnalysisFilenameQuery? = nil, minimumBytes: UInt64? = nil, sizeBand: AnalysisFileSizeBand? = nil,
+                      metric: AnalysisLargestFileMetric, directOnly: Bool = false) {
+        guard mode != .largest || node != folder || largestFileType != type || largestFileExtension != fileExtension
+                || largestFilenameQuery != filenameQuery || largestMinimumBytes != minimumBytes || largestMetric != metric
+                || largestSizeBand != sizeBand || largestDirectOnly != directOnly else { return }
+        if mode == .browse {
+            browsePosition = .init(location: .init(id: node, title: self.title, cursor: cursor, previous: previous), ancestors: ancestors)
+        }
+        self.mode = .largest; node = folder; self.title = title; cursor = 0; previous = []; ancestors = []
+        largestFileType = type; largestFileExtension = fileExtension; largestFilenameQuery = filenameQuery; largestMetric = metric
+        largestMinimumBytes = minimumBytes; largestSizeBand = sizeBand
+        largestDirectOnly = directOnly
+        sortGeneration = UUID(); load()
+    }
+    func toggleExpandedRanking() {
+        guard mode == .largest, offersExpandedRanking, !loading else { return }
+        showsExpandedLargestFiles.toggle()
+        load()
+    }
     func changeSort(_ value: StoredAnalysisSortOrder) {
         guard canSort, value != sortOrder else { return }
         sortOrder = value; sortGeneration = UUID(); cursor = 0; previous = []
         ancestors = ancestors.map { .init(id: $0.id, title: $0.title, cursor: 0, previous: []) }
         load()
     }
-    var tableSort: (key: String, ascending: Bool) {
-        switch sortOrder {
+    var tableSort: (key: String, ascending: Bool)? {
+        if mode == .largest {
+            guard canChooseLargest, !showsFolderRanking else { return nil }
+            return (largestMetric == .logical ? "logical" : "allocated", false)
+        }
+        guard canSort else { return nil }
+        return switch sortOrder {
         case .nameAscending: ("name", true)
         case .nameDescending: ("name", false)
         case .logicalDescending: ("logical", false)
@@ -189,7 +958,17 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         case .allocatedAscending: ("allocated", true)
         }
     }
+    func tableSortPrototype(for key: String) -> NSSortDescriptor? {
+        guard ["logical", "allocated"].contains(key) || mode == .browse && key == "name", tableSort != nil else { return nil }
+        return NSSortDescriptor(key: key, ascending: key == "name")
+    }
     func changeTableSort(key: String, ascending: Bool) {
+        if mode == .largest {
+            guard !showsFolderRanking else { return }
+            if key == "logical" { changeLargestMetric(.logical) }
+            else if key == "allocated" { changeLargestMetric(.allocated) }
+            return
+        }
         switch key {
         case "name": changeSort(ascending ? .nameAscending : .nameDescending)
         case "logical": changeSort(ascending ? .logicalAscending : .logicalDescending)
@@ -199,14 +978,20 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     }
     func act(_ action: StoredLocationAction) {
         guard canAct(action), let result, let row = selectedRow else { return }
-        let token = token
+        checkLocation(action, node: row.id, in: result)
+    }
+    private func checkLocation(_ action: StoredLocationAction, node: UInt64, in result: StorageAnalysisResult) {
+        let request = UUID()
+        locationActionID = request
         actionRunning = true; actionMessage = "Checking the recorded location…"
-        onLocationAction?(result, row.id, action) { [weak self] message in
-            guard let self, !self.closed, self.token == token else { return }
+        onLocationAction?(result, node, action) { [weak self] message in
+            guard let self, !self.closed, self.locationActionID == request else { return }
+            self.locationActionID = nil
             self.actionRunning = false; self.actionMessage = message
         }
     }
     private func cancelLocationAction() {
+        locationActionID = nil
         if actionRunning, let result { onCancelLocationAction?(result.id) }
         actionRunning = false; actionMessage = ""
     }
@@ -221,6 +1006,10 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         guard !closed, !loading, let old = previous.popLast() else { return }; cursor = old; load()
     }
     func start() { guard !closed, !loading else { return }; cursor = 0; previous = []; load() }
+    func startIfNeeded() {
+        guard !hasRequestedPage else { return }
+        load()
+    }
     func open(_ row: StoredAnalysisRow) {
         guard !closed, mode == .browse, rows.contains(where: { $0.id == row.id }), row.kind == .directory, !loading else { return }
         guard ancestors.count < maximumFolderDepth else {
@@ -239,13 +1028,19 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     }
     private func load() {
         guard !closed else { return }
+        hasRequestedPage = true
+        dismissFileBreakdown()
         cancelLocationAction(); selectedID = nil
-        token = UUID(); loading = true; message = "Loading stored observations…"
+        token = UUID(); loading = true
+        message = if mode == .largest && largestCounts != nil { "Ranking files… Previous ranking shown." }
+            else { "Loading stored observations…" }
         // Retain the previous recorded rows while the replacement query runs.
         // Loading disables all row actions; an error withdraws them. Keeping
         // the native canvas/header steady avoids flashing an empty dark table.
         nextPageAvailable = false
-        pending = (node, cursor, sortOrder, mode, largestMetric); request?.cancel(); pump()
+        pending = (node, cursor, sortOrder, mode, largestMetric, largestFileType, largestFileExtension, largestFilenameQuery,
+            largestMinimumBytes, largestSizeBand, largestDirectOnly, showsExpandedLargestFiles)
+        request?.cancel(); pump()
     }
     private func pump() {
         guard !closed, request == nil, let pending else { return }
@@ -257,14 +1052,49 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             return
         }
         let token = token
+        let rankingKey = RankingKey(folder: pending.node, metric: pending.metric, type: pending.fileType,
+            fileExtension: pending.fileExtension, filename: pending.filenameQuery, minimum: pending.minimumBytes,
+            sizeBand: pending.sizeBand, direct: pending.directOnly)
+        let cached = expandedRanking.flatMap { $0.key == rankingKey ? $0.value : nil }
         request = Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 let values: [StoredAnalysisRow], more: Bool
                 var largest: StoredLargestFiles?
                 if pending.mode == .largest {
-                    let page = try await readView.largestFiles(metric: pending.metric)
-                    largest = page; values = page.files.map(\.row); more = false
+                    let page: StoredLargestFiles
+                    let classification: AnalysisFileRankingFilter? = if let suffix = pending.fileExtension { .suffix(suffix) }
+                        else { pending.fileType.map(AnalysisFileRankingFilter.type) }
+                    let metadataFilter = pending.filenameQuery.map(AnalysisFileRankingFilter.name) ?? classification
+                    let filter = metadataFilter ?? pending.minimumBytes.map(AnalysisFileRankingFilter.minimumBytes)
+                    if let cached { page = cached }
+                    else if let band = pending.sizeBand {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, inSizeBand: band,
+                            fileType: pending.fileType, fileExtension: pending.fileExtension, matching: pending.filenameQuery,
+                            minimumBytes: pending.minimumBytes, direct: pending.directOnly, expanded: pending.expanded)
+                    }
+                    else if let name = pending.filenameQuery, let classification {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, matching: name,
+                            classifiedBy: classification, minimumBytes: pending.minimumBytes, direct: pending.directOnly, expanded: pending.expanded)
+                    } else if let minimum = pending.minimumBytes, let metadataFilter {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, filter: metadataFilter,
+                            minimumBytes: minimum, direct: pending.directOnly, expanded: pending.expanded)
+                    } else if pending.expanded {
+                        page = try await readView.expandedLargestFiles(in: pending.node, metric: pending.metric, filter: filter,
+                            direct: pending.directOnly)
+                    } else if pending.directOnly {
+                        page = try await readView.largestDirectFiles(in: pending.node, metric: pending.metric, filter: filter)
+                    } else if let minimum = pending.minimumBytes {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, minimumBytes: minimum)
+                    } else if let query = pending.filenameQuery {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, matching: query)
+                    } else if let extensionFilter = pending.fileExtension {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, fileExtension: extensionFilter)
+                    } else {
+                        page = try await readView.largestFiles(in: pending.node, metric: pending.metric, fileType: pending.fileType)
+                    }
+                    let limit = pending.expanded ? StoredLargestFiles.expandedLimit : StoredLargestFiles.standardLimit
+                    largest = page; values = page.files.prefix(limit).map(\.row); more = false
                 } else if readView.supportsSortedPages {
                     let page = try await readView.sortedPage(parent: pending.node, after: pending.cursor, order: pending.order)
                     values = page.rows; more = page.hasMore
@@ -275,8 +1105,9 @@ final class PagedAnalysisBrowserModel: ObservableObject {
                 if self.token == token, !Task.isCancelled {
                     self.largestFileInfo = [:]; self.largestCounts = nil
                     if let largest {
-                        self.largestFileInfo = Dictionary(uniqueKeysWithValues: largest.files.map { ($0.id, $0) })
-                        self.largestCounts = (largest.rankableFileNames, largest.unknownSizeFileNames)
+                        if pending.expanded { self.expandedRanking = (rankingKey, largest) }
+                        self.largestFileInfo = Dictionary(uniqueKeysWithValues: largest.files.prefix(values.count).map { ($0.id, $0) })
+                        self.largestCounts = (largest.rankableFileNames, largest.unknownSizeFileNames, largest.measuredBytes, pending.metric)
                     }
                     self.observedRows = values; self.nextPageAvailable = more; self.loading = false
                     self.applyKnownChanges()
@@ -297,23 +1128,25 @@ final class PagedAnalysisBrowserModel: ObservableObject {
 }
 
 struct PagedAnalysisBrowser: View {
+    private enum FileFilterField { case filename, suffix, minimumSize }
     @ObservedObject var model: PagedAnalysisBrowserModel
+    @State private var editingFilter: FileFilterField?
+    @State private var filterDraft = ""
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if model.canChooseLargest {
-                HStack {
-                    Picker("Analysis view", selection: Binding(get: { model.mode }, set: { model.changeMode($0) })) {
-                        ForEach(AnalysisBrowserMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().frame(width: 215)
-                        .accessibilityLabel("Analysis view")
-                    Spacer()
-                    if model.mode == .largest {
-                        Picker("Rank by", selection: Binding(get: { model.largestMetric }, set: { model.changeLargestMetric($0) })) {
-                            ForEach(AnalysisLargestFileMetric.allCases, id: \.self) { Text($0.title).tag($0) }
-                        }.frame(width: 270)
-                    }
-                }.controlSize(.small)
+        Group {
+            if model.showsFolderRanking {
+                AnalysisFolderRankingView(model: model)
+            } else {
+                fileBrowser
             }
+        }.onChange(of: model.showsFolderRanking) { _, visible in
+            if visible { editingFilter = nil; filterDraft = "" }
+        }
+        .onChange(of: model.sortGeneration) { _, _ in editingFilter = nil; filterDraft = "" }
+    }
+
+    private var fileBrowser: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if model.mode == .browse {
             HStack {
                 Button { model.up() } label: { Image(systemName: "arrow.up") }
@@ -331,33 +1164,291 @@ struct PagedAnalysisBrowser: View {
                     }.labelsHidden().frame(width: 190)
                         .help("Sort this whole stored folder. Unknown sizes come last; partial sizes are known subtotals. Names use exact stored order.")
                 }
-                if model.loading { ProgressView().controlSize(.small) }
+                DelayedActivityIndicator(active: model.loading, label: "Loading stored observations")
                 Button("First") { model.start() }.disabled(model.cursor == 0 || model.loading)
                 Button("Previous") { model.back() }.disabled(!model.canGoBack || model.loading)
                 Button("Next") { model.next() }.disabled(!model.hasNext || model.loading)
             }.controlSize(.small)
-            } else {
-                Text("Across " + model.title + " · up to 32 files").interfaceFont(.caption).foregroundStyle(.secondary)
-            }
+            } else { rankingToolbar }
             if model.metadataPolicy != .standard {
                 Label(model.metadataPolicy.title, systemImage: "externaldrive.badge.checkmark")
                     .interfaceFont(.caption).foregroundStyle(.secondary)
             }
-            StoredAnalysisTable(rows: model.rows, model: model)
+            if model.mode == .largest && model.showsLargestMap {
+                Group {
+                    if model.loading && model.largestMapRows.isEmpty { Color.clear }
+                    else { largestFileMap }
+                }.frame(height: InterfaceMetrics.points(154))
+            }
+            StoredAnalysisTable(rows: model.rows, model: model, selectedID: model.mode == .largest ? model.selectedID : nil)
                 .frame(minHeight: 110)
-                .accessibilityLabel(model.mode == .largest ? "Largest observed file names across this analysis, at most 32."
+                .accessibilityLabel(model.mode == .largest ? "Largest observed file names in \(model.title), at most \(model.largestFileLimit)."
                     : "Stored storage-analysis page, at most 256 items. Double-click a folder to inspect it.")
-            HStack {
-                ForEach(StoredLocationAction.allCases, id: \.self) { action in
-                    Button(action.rawValue) { model.act(action) }.disabled(!model.canAct(action))
-                        .help(action.unavailableHelp ?? action.rawValue)
-                }
-                if model.actionRunning { ProgressView().controlSize(.small) }
-                Text(model.locationActionHelp).foregroundStyle(.secondary).lineLimit(2)
-            }.controlSize(.small).interfaceFont(.caption)
+            locationActions
             if let feedback = model.operationFeedback { AnalysisOperationFeedbackView(model: feedback) }
+            if let share = model.largestMeasuredShare {
+                let percent = AnalysisMeasuredShare.percentage(Double(share.shown) / Double(share.total))
+                Text("\(percent) of recorded size shown · \(FileSizeText.unsigned(share.shown)) of \(FileSizeText.unsigned(share.total))")
+                    .interfaceFont(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("analysis-largest-measured-share")
+            }
             Text(model.message).interfaceFont(.caption).foregroundStyle(.secondary).lineLimit(2)
         }
+    }
+
+    private var locationActions: some View {
+        AdaptiveToolColumns(minimumWidth: 650) {
+            HStack(spacing: 8) {
+                ForEach(StoredLocationAction.allCases.filter(\.availableInCurrentBuild), id: \.self) { action in
+                    Button(action.rawValue) { model.act(action) }.disabled(!model.canAct(action))
+                        .help(action.rawValue)
+                }
+            }
+        } trailing: {
+            HStack(spacing: 8) {
+                if model.mode == .browse && model.canRankFolder && model.onRankSelectedFolder != nil {
+                    Button("Largest Files in Folder") {
+                        if let id = model.selectedID { model.onRankSelectedFolder?(id, model.pagePresentation) }
+                    }.disabled(!model.canRankSelectedFolder)
+                        .help("Rank the selected folder’s recorded files and their descendants")
+                }
+                DelayedActivityIndicator(active: model.actionRunning)
+                if !model.locationActionHelp.isEmpty {
+                    Text(model.locationActionHelp).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+        }.controlSize(.small).interfaceFont(.caption)
+    }
+
+    private var rankingToolbar: some View {
+        AdaptiveToolColumns(minimumWidth: 710, onArrangementChanged: rankingToolbarObserver) {
+            HStack {
+                Text((model.largestDirectOnly ? "Directly in " : "Across ") + model.title + " · up to \(model.largestFileLimit) files")
+                    .lineLimit(1).truncationMode(.middle)
+                    .interfaceFont(.caption).foregroundStyle(.secondary).help(model.title)
+                Spacer(minLength: 4)
+                if model.offersExpandedRanking {
+                    Button(model.showsExpandedLargestFiles ? "Show 32" : "Show 128") { model.toggleExpandedRanking() }
+                        .disabled(model.loading)
+                        .help("Change how many of the largest stored files are shown")
+                        .accessibilityIdentifier("analysis-largest-expanded")
+                }
+                if model.isRankingFolder {
+                    Button("All Folders") { model.rankAllFiles() }
+                        .accessibilityIdentifier("analysis-largest-all-folders")
+                }
+            }
+        } trailing: {
+            HStack {
+                if !model.largestFileTypes.isEmpty { largestFileFilter }
+                Picker("Rank by", selection: Binding(get: { model.largestMetric }, set: { model.changeLargestMetric($0) })) {
+                    Text("Logical Size").tag(AnalysisLargestFileMetric.logical)
+                    Text("Allocated Size").tag(AnalysisLargestFileMetric.allocated)
+                }.labelsHidden()
+                    .frame(minWidth: InterfaceMetrics.points(112), maxWidth: InterfaceMetrics.points(160))
+                    .help("Allocated size includes reported resource fork storage.")
+                Toggle("Map", isOn: $model.showsLargestMap).toggleStyle(.button)
+                    .help("Show the ranked files by area")
+                    .accessibilityIdentifier("analysis-largest-map-toggle")
+                let presentation = model.pagePresentation
+                Button {
+                    model.copyFileRanking(presentation: presentation)
+                } label: {
+                    Label("Copy File Ranking", systemImage: "document.on.document")
+                }.labelStyle(.iconOnly)
+                    .help("Copy the displayed file ranking")
+                    .disabled(!model.canCopyFileRanking)
+                    .accessibilityIdentifier("analysis-file-rank-copy")
+                DelayedActivityIndicator(active: model.loading, label: "Ranking files")
+            }
+        }.controlSize(.small)
+    }
+
+    private var rankingToolbarObserver: ((Bool) -> Void)? {
+        #if DEBUG
+        { model.largestToolbarIsStackedForVerification = $0 }
+        #else
+        nil
+        #endif
+    }
+
+    private var largestFileFilter: some View {
+        let classification = model.largestFileExtension.map { ".\($0.value)" } ?? model.largestFileType?.title
+        let filename = model.largestFilenameQuery.map { "Name contains \($0.value)" }
+        let size = model.largestMinimumBytes.map { "At least \(FileSizeText.unsigned($0))" }
+        let filters = [classification, filename, size, model.largestSizeBand?.title].compactMap { $0 }.joined(separator: " · ")
+        let title = filters.isEmpty ? "All Files" : filters
+        return Menu {
+            if !filters.isEmpty {
+                Button("Clear All Filters", action: model.clearLargestFilters)
+                Divider()
+            }
+            if classification != nil {
+                Button("Any File Type") { model.changeLargestFileType(nil) }
+            }
+            ForEach(model.largestFileTypes, id: \.self) { type in
+                Button(type.title) { model.changeLargestFileType(type) }
+            }
+            if model.offersFileTypeBreakdown {
+                Divider()
+                Button("File Type Breakdown…") { model.showFileBreakdown(.fileTypes) }
+                    .disabled(!model.canShowFileBreakdown(.fileTypes))
+                Button("Size Breakdown…") { model.showFileBreakdown(.sizes) }
+                    .disabled(!model.canShowFileBreakdown(.sizes))
+                if model.largestSizeBand != nil { Button("Clear Size Band") { model.changeLargestSizeBand(nil) } }
+            }
+            if model.canFilterLargestByExtension {
+                Divider()
+                Button("Filter by Extension…") {
+                    model.dismissFileBreakdown()
+                    filterDraft = model.largestFileExtension?.value ?? ""
+                    editingFilter = .suffix
+                }
+                if model.offersExtensionBreakdown {
+                    Button("Extension Breakdown…") { model.showFileBreakdown(.extensions) }
+                        .disabled(!model.canShowFileBreakdown(.extensions))
+                }
+            }
+            if model.canFilterLargestByName {
+                Button("Filter by Filename…") {
+                    model.dismissFileBreakdown()
+                    filterDraft = model.largestFilenameQuery?.value ?? ""
+                    editingFilter = .filename
+                }
+                if filename != nil { Button("Clear Filename Filter") { model.changeLargestFilenameQuery(nil) } }
+            }
+            if model.canFilterLargestByMinimumSize {
+                Menu("Minimum Size") {
+                    Button("No Minimum") { model.changeLargestMinimumSize(nil) }
+                        .disabled(model.largestMinimumBytes == nil)
+                    Divider()
+                    ForEach([UInt64(1_000_000), 100_000_000, 1_000_000_000, 10_000_000_000], id: \.self) { bytes in
+                        Button(FileSizeText.unsigned(bytes) + " or more") { model.changeLargestMinimumSize(bytes) }
+                            .disabled(model.largestMinimumBytes == bytes)
+                    }
+                    Divider()
+                    Button("Custom Minimum…") {
+                        model.dismissFileBreakdown()
+                        filterDraft = model.largestMinimumBytes.map { String($0) } ?? ""
+                        editingFilter = .minimumSize
+                    }
+                }
+            }
+        } label: {
+            Text(title).lineLimit(1)
+        }
+        .frame(minWidth: InterfaceMetrics.points(125), maxWidth: InterfaceMetrics.points(225))
+        .accessibilityLabel("Filter largest files")
+        .accessibilityValue(title)
+        .help(title)
+        .accessibilityIdentifier("analysis-largest-file-type")
+        .popover(isPresented: Binding(get: { editingFilter != nil || model.rankedFolderBreakdownSelection == nil && model.fileBreakdownPanel != nil }, set: { presented in
+            if !presented {
+                editingFilter = nil
+                filterDraft = ""
+                if model.rankedFolderBreakdownSelection == nil { model.dismissFileBreakdown() }
+            }
+        }), arrowEdge: .bottom) {
+            if let panel = model.fileBreakdownPanel {
+                let presentation = model.fileBreakdownPresentation
+                AnalysisFileBreakdownView(panel: panel, folder: model.title + (model.largestDirectOnly ? " · Direct files" : ""), metric: model.largestMetric,
+                    select: model.limitLargestFiles, selectType: { model.limitLargestFiles(to: $0) },
+                    selectBand: { model.limitLargestFiles(to: $0) }, canCopy: model.canCopyFileBreakdown,
+                    copy: { model.copyFileBreakdown(presentation: presentation) }, dismiss: model.dismissFileBreakdown)
+            } else if let field = editingFilter { fileFilterEntry(field) }
+        }
+    }
+
+    private func fileFilterEntry(_ field: FileFilterField) -> some View {
+        let name = field == .filename ? AnalysisFilenameQuery(filterDraft) : nil
+        let suffix = field == .suffix ? AnalysisFileExtension(filterDraft) : nil
+        let minimum = field == .minimumSize ? Self.minimumBytes(from: filterDraft) : nil
+        let labels = switch field {
+        case .filename: (title: "Filter by Filename", hint: "Find filenames containing this text in the current analysis.",
+            name: "Filename contains", example: "Filename contains")
+        case .suffix: (title: "Filter by Extension", hint: "Enter one filename extension such as mov or zip.",
+            name: "Filename extension", example: "Filename extension")
+        case .minimumSize: (title: "Filter by Minimum Size", hint: "Use bytes or a unit such as MB or GiB for the current size column.",
+            name: "Minimum file size", example: "1.5 GB")
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(labels.title).interfaceFont(.headline)
+            Text(labels.hint).interfaceFont(.caption)
+            TextField(labels.name, text: $filterDraft, prompt: Text(labels.example)).accessibilityLabel(labels.name)
+            HStack {
+                Spacer()
+                Button("Cancel") { editingFilter = nil; filterDraft = "" }.keyboardShortcut(.cancelAction)
+                Button("Filter") {
+                    if let name { model.changeLargestFilenameQuery(name) }
+                    else if let suffix { model.changeLargestFileExtension(suffix) }
+                    else if let minimum { model.changeLargestMinimumSize(minimum) }
+                    editingFilter = nil
+                    filterDraft = ""
+                }.keyboardShortcut(.defaultAction).disabled(name == nil && suffix == nil && minimum == nil)
+            }
+        }.padding(16).frame(width: 290)
+    }
+
+    static func minimumBytes(from text: String, locale: Locale = .current) -> UInt64? {
+        guard text.utf8.count <= 32 else { return nil }
+        let input = text.trimmingCharacters(in: .whitespaces)
+        let separator = locale.decimalSeparator ?? "."
+        let number = input.prefix { character in
+            character.isASCII && character.isNumber || character == "." || String(character) == separator
+        }
+        let normalized = number.replacingOccurrences(of: separator, with: ".")
+        let groups = normalized.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(groups.count), groups.allSatisfy({ part in
+            !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) }
+        }), let amount = Decimal(string: normalized, locale: Locale(identifier: "en_US_POSIX")), amount > 0 else {
+            return nil
+        }
+        let unit = input.dropFirst(number.count).trimmingCharacters(in: .whitespaces).uppercased()
+        let multiplier: UInt64
+        switch unit {
+        case "", "B": multiplier = 1
+        case "KB": multiplier = 1_000
+        case "MB": multiplier = 1_000_000
+        case "GB": multiplier = 1_000_000_000
+        case "TB": multiplier = 1_000_000_000_000
+        case "KIB": multiplier = 1 << 10
+        case "MIB": multiplier = 1 << 20
+        case "GIB": multiplier = 1 << 30
+        case "TIB": multiplier = 1 << 40
+        default: return nil
+        }
+        var bytes = amount * Decimal(multiplier)
+        var wholeBytes = Decimal()
+        NSDecimalRound(&wholeBytes, &bytes, 0, .up)
+        guard !wholeBytes.isNaN, (Decimal(1)...Decimal(Int64.max)).contains(wholeBytes) else { return nil }
+        return NSDecimalNumber(decimal: wholeBytes).uint64Value
+    }
+
+    private var largestFileMap: some View {
+        let ranked = model.largestMapRows
+        let presentation = model.pagePresentation
+        var slices = ranked.enumerated().map { index, row in
+            let measure = row.value.bytes[model.displayedLargestMetric.byteMetric]
+            return StorageChartSlice(id: String(row.id), title: row.title,
+                amount: storageMetricText(measure, files: row.value.counts.regularFiles), bytes: measure.knownBytes,
+                canOpen: true, tint: index == 0 ? .hex(0x8E5CE8) : StorageChartPalette.candidates[index])
+        }
+        if let share = model.largestMapShare, share.total > share.shown {
+            let remaining = share.total - share.shown
+            slices.append(.init(id: "other-measured-files", title: "Other measured files", amount: FileSizeText.unsigned(remaining),
+                                bytes: remaining, canOpen: false, tint: .hex(0x667085)))
+        }
+        let context = if model.loading { "Previous size map. Ranking files." }
+            else if model.largestMapShare == nil { "Area by size for up to 32 ranked files. Use the list to select a file." }
+            else { "Area by recorded size for up to 32 ranked files and other measured files in this scope. Use the list to select a file." }
+        return StorageTileMap(slices: slices, selectedTile: ranked.firstIndex { $0.id == model.selectedID },
+            actionHint: "Select file", accessibilityName: context,
+            accessibilityID: "analysis-largest-size-map") { index in
+            guard ranked.indices.contains(index) else { return }
+            model.selectFromLargestMap(ranked[index].id, presentation: presentation)
+        }
+        .allowsHitTesting(!model.loading)
+        .opacity(model.loading ? 0.65 : 1)
     }
 }
 
@@ -366,6 +1457,7 @@ struct PagedAnalysisBrowser: View {
 private struct StoredAnalysisTable: NSViewRepresentable {
     let rows: [StoredAnalysisRow]
     let model: PagedAnalysisBrowserModel
+    let selectedID: UInt64?
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSScrollView {
         let table = StoredAnalysisNativeTable()
@@ -374,11 +1466,12 @@ private struct StoredAnalysisTable: NSViewRepresentable {
         #endif
         InterfaceMetrics.setRowHeight(table, base: 25); table.style = .plain; table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         for (key, title, width) in [("name", "Name", 320.0), ("logical", "Logical", 125.0),
-                                   ("allocated", "Allocated", 125.0), ("recorded", "Recorded folder", 280.0), ("files", "Files", 80.0), ("folders", "Folders", 80.0)] {
+                                   ("allocated", "Allocated", 125.0), ("share", "Share", 77.0),
+                                   ("recorded", "Recorded folder", 280.0), ("files", "Files", 80.0), ("folders", "Folders", 80.0)] {
             let column = NSTableColumn(identifier: .init(key)); column.title = title; column.width = width
-            if model.canSort && ["name", "logical", "allocated"].contains(key) {
-                column.sortDescriptorPrototype = NSSortDescriptor(key: key, ascending: key == "name")
-            }
+            if key == "share" { column.headerToolTip = "Share of measured size in this ranking. Files with unknown sizes are excluded." }
+            column.isHidden = key == "share" || key == "recorded"
+            column.sortDescriptorPrototype = model.tableSortPrototype(for: key)
             column.minWidth = key == "name" ? 140 : 60; table.addTableColumn(column)
         }
         table.dataSource = context.coordinator; table.delegate = context.coordinator
@@ -391,6 +1484,8 @@ private struct StoredAnalysisTable: NSViewRepresentable {
     func updateNSView(_ view: NSScrollView, context: Context) {
         guard let table = view.documentView as? NSTableView else { return }
         let owner = context.coordinator
+        owner.isUpdatingView = true
+        defer { owner.isUpdatingView = false }
         owner.model = model
         let oldIDs = owner.rows.map(\.id), newIDs = rows.map(\.id)
         let newPage = owner.presentation != model.pagePresentation
@@ -398,18 +1493,19 @@ private struct StoredAnalysisTable: NSViewRepresentable {
         let changed = oldIDs != newIDs || owner.mode != model.mode
         owner.mode = model.mode
         if let native = table as? StoredAnalysisNativeTable {
-            native.configureLargestColumns(model.mode == .largest)
+            native.configureLargestColumns(model.mode == .largest, metric: model.displayedLargestMetric, showsShare: model.offersLargestShare)
         }
         if model.loading && table.selectedRow >= 0 { table.deselectAll(nil) }
         for column in table.tableColumns {
             let key = column.identifier.rawValue
-            column.isHidden = key == "recorded" ? model.mode != .largest : ["files", "folders"].contains(key) && model.mode == .largest
-            column.sortDescriptorPrototype = model.canSort && ["name", "logical", "allocated"].contains(key)
-                ? NSSortDescriptor(key: key, ascending: key == "name") : nil
+            column.sortDescriptorPrototype = model.tableSortPrototype(for: key)
         }
         owner.rows = rows
         #if DEBUG
-        if StoredAnalysisTableProbe.enabled, let table = table as? StoredAnalysisNativeTable { table.installedRowIDsForQualification = rows.map(\.id) }
+        if StoredAnalysisTableProbe.enabled, let table = table as? StoredAnalysisNativeTable {
+            table.installedRowIDsForQualification = rows.map(\.id)
+            table.installedPresentationForQualification = model.pagePresentation
+        }
         #endif
         if changed {
             // Animate only a single known local removal/restoration. Page and
@@ -436,52 +1532,114 @@ private struct StoredAnalysisTable: NSViewRepresentable {
                 (table as? StoredAnalysisNativeTable)?.fitLargestColumns()
                 if oldIDs != newIDs && !model.loading { (table as? StoredAnalysisNativeTable)?.revealCurrentRows(model) }
             }
+        } else if newPage, model.mode == .largest, !model.loading,
+                  let shareColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "share" }) {
+            table.reloadData(forRowIndexes: IndexSet(integersIn: 0..<rows.count), columnIndexes: IndexSet(integer: shareColumn))
         }
-        if model.canSort {
-            let sort = model.tableSort, current = table.sortDescriptors.first
+        if let sort = model.tableSort {
+            let current = table.sortDescriptors.first
             if current?.key != sort.key || current?.ascending != sort.ascending {
                 table.sortDescriptors = [NSSortDescriptor(key: sort.key, ascending: sort.ascending)]
             }
         } else if !table.sortDescriptors.isEmpty { table.sortDescriptors = [] }
         if newPage && !model.loading && !rows.isEmpty { table.scrollRowToVisible(0) }
+        if model.mode == .largest, !model.loading,
+           let selectedIndex = rows.firstIndex(where: { $0.id == selectedID }), table.selectedRow != selectedIndex {
+            table.selectRowIndexes(IndexSet(integer: selectedIndex), byExtendingSelection: false)
+            table.scrollRowToVisible(selectedIndex)
+        }
     }
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var rows: [StoredAnalysisRow] = []
         var mode = AnalysisBrowserMode.browse
         var presentation: UUID?
+        var isUpdatingView = false
         weak var model: PagedAnalysisBrowserModel?
         func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
-            guard let model, model.canSort, let sort = tableView.sortDescriptors.first, let key = sort.key else { return }
+            guard !isUpdatingView, let model, model.tableSort != nil,
+                  let sort = tableView.sortDescriptors.first, let key = sort.key else { return }
             let generation = model.sortGeneration, ascending = sort.ascending
-            DispatchQueue.main.async { [weak model] in
-                guard model?.sortGeneration == generation else { return }
-                model?.changeTableSort(key: key, ascending: ascending)
+            DispatchQueue.main.async { [weak model, weak tableView] in
+                guard let model, model.sortGeneration == generation, let current = model.tableSort,
+                      let tableView, tableView.sortDescriptors.first?.key == key,
+                      tableView.sortDescriptors.first?.ascending == ascending else { return }
+                if model.mode == .largest, current.key == key, ascending {
+                    // A largest-files ranking always runs from largest to smallest.
+                    tableView.sortDescriptors = [NSSortDescriptor(key: key, ascending: false)]
+                    return
+                }
+                model.changeTableSort(key: key, ascending: ascending)
             }
         }
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard let table = notification.object as? NSTableView else { return }
+            guard !isUpdatingView, let table = notification.object as? NSTableView else { return }
             let selected = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
-            DispatchQueue.main.async { [weak model] in model?.select(selected) }
+            let presentation = self.presentation
+            DispatchQueue.main.async { [weak model] in
+                guard let model, !model.loading, model.pagePresentation == presentation else { return }
+                model.select(selected)
+            }
         }
         func menu(for index: Int) -> NSMenu? {
-            guard rows.indices.contains(index), let model else { return nil }
+            guard rows.indices.contains(index), let model, !model.loading, model.pagePresentation == presentation else { return nil }
             let row = rows[index]
             model.select(row.id)
             let menu = NSMenu(); menu.autoenablesItems = false
-            for action in StoredLocationAction.allCases {
+            if row.kind == .directory, model.canRankFolder, model.onRankSelectedFolder != nil {
+                let item = NSMenuItem(title: "Largest Files in Folder", action: #selector(rankFolder(_:)), keyEquivalent: "")
+                item.target = self; item.isEnabled = model.canRankSelectedFolder
+                item.representedObject = StoredAnalysisRowIntent(row: row.id, presentation: model.pagePresentation)
+                menu.addItem(item)
+                menu.addItem(.separator())
+            }
+            if model.containingFolderForRanking(row.id) != nil {
+                let item = NSMenuItem(title: "Largest Files in Containing Folder", action: #selector(rankContainingFolder(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = StoredAnalysisRowIntent(row: row.id, presentation: model.pagePresentation)
+                menu.addItem(item)
+            }
+            if let suffix = model.unfilteredExtension(of: row.id) {
+                let item = NSMenuItem(title: "Largest .\(suffix.value) Files", action: #selector(rankExtension(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = StoredAnalysisRowIntent(row: row.id, presentation: model.pagePresentation)
+                menu.addItem(item)
+            }
+            if let type = model.unfilteredType(of: row.id) {
+                let item = NSMenuItem(title: "Filter to \(type.title)", action: #selector(rankType(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = StoredAnalysisRowIntent(row: row.id, presentation: model.pagePresentation)
+                menu.addItem(item)
+            }
+            if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
+            for action in StoredLocationAction.allCases where action.availableInCurrentBuild {
                 let item = NSMenuItem(title: action.rawValue, action: #selector(performLocation(_:)), keyEquivalent: "")
                 item.target = self; item.isEnabled = model.canAct(action)
-                item.toolTip = action.unavailableHelp
                 // Pin the row and model that originated this menu. Never use
                 // the key window, a chart title or another browser selection.
-                item.representedObject = StoredLocationMenuIntent(model: model, row: row.id, action: action)
+                item.representedObject = StoredLocationMenuIntent(model: model, row: row.id, presentation: model.pagePresentation, action: action)
                 menu.addItem(item)
             }
             return menu
         }
+        @objc private func rankFolder(_ sender: NSMenuItem) {
+            guard let intent = sender.representedObject as? StoredAnalysisRowIntent else { return }
+            model?.onRankSelectedFolder?(intent.row, intent.presentation)
+        }
+        @objc private func rankExtension(_ sender: NSMenuItem) {
+            guard let intent = sender.representedObject as? StoredAnalysisRowIntent else { return }
+            model?.rankSelectedExtension(intent.row, presentation: intent.presentation)
+        }
+        @objc private func rankType(_ sender: NSMenuItem) {
+            guard let intent = sender.representedObject as? StoredAnalysisRowIntent else { return }
+            model?.rankSelectedType(intent.row, presentation: intent.presentation)
+        }
+        @objc private func rankContainingFolder(_ sender: NSMenuItem) {
+            guard let intent = sender.representedObject as? StoredAnalysisRowIntent else { return }
+            model?.rankSelectedContainingFolder(intent.row, presentation: intent.presentation)
+        }
         @objc private func performLocation(_ sender: NSMenuItem) {
             guard let intent = sender.representedObject as? StoredLocationMenuIntent,
-                  intent.model?.selectedID == intent.row else { return }
+                  intent.model?.selectedID == intent.row, intent.model?.pagePresentation == intent.presentation else { return }
             intent.model?.act(intent.action)
         }
         func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -496,45 +1654,71 @@ private struct StoredAnalysisTable: NSViewRepresentable {
             case "name": text.stringValue = (value.kind == .directory ? "▸ " : "") + value.title
             case "logical": text.stringValue = value.kind == .regularFile || value.kind == .directory ? storageMetricText(value.value.bytes.dataLogical, files: value.value.counts.regularFiles) : "Not measured"
             case "allocated": text.stringValue = value.kind == .regularFile || value.kind == .directory ? storageMetricText(value.value.bytes.allForkAllocated, files: value.value.counts.regularFiles) : "Not measured"
+            case "share": text.stringValue = model?.measuredShare(for: value) ?? "—"
             case "recorded": text.stringValue = model?.recordedFolder(value.id) ?? ""
             case "files": text.stringValue = String(value.value.counts.regularFiles)
             default: text.stringValue = String(value.value.counts.directories)
             }
-            text.toolTip = key == "recorded" ? text.stringValue : value.kind == .directory ? "Double-click to inspect this folder’s stored observations" : nil
+            text.toolTip = switch key {
+            case "recorded": text.stringValue
+            case "share": text.stringValue == "—" ? nil : "\(text.stringValue) of measured size in this ranking"
+            case "name" where value.kind == .directory: "Double-click to inspect this folder’s stored observations"
+            case "name": model?.recordedFolder(value.id)
+            default: nil
+            }
             return text
         }
         @objc func openFolder(_ sender: NSTableView) {
-            guard rows.indices.contains(sender.clickedRow) else { return }
-            let row = rows[sender.clickedRow]
-            DispatchQueue.main.async { [weak model] in model?.open(row) }
+            guard !isUpdatingView, rows.indices.contains(sender.clickedRow) else { return }
+            let row = rows[sender.clickedRow], presentation = presentation
+            DispatchQueue.main.async { [weak model] in
+                guard let model, model.pagePresentation == presentation else { return }
+                model.open(row)
+            }
         }
     }
+}
+
+private struct StoredAnalysisRowIntent {
+    let row: UInt64
+    let presentation: UUID
 }
 
 @MainActor private final class StoredLocationMenuIntent: NSObject {
     weak var model: PagedAnalysisBrowserModel?
     let row: UInt64
+    let presentation: UUID
     let action: StoredLocationAction
-    init(model: PagedAnalysisBrowserModel, row: UInt64, action: StoredLocationAction) {
-        self.model = model; self.row = row; self.action = action
+    init(model: PagedAnalysisBrowserModel, row: UInt64, presentation: UUID, action: StoredLocationAction) {
+        self.model = model; self.row = row; self.presentation = presentation; self.action = action
     }
 }
 
 @MainActor final class StoredAnalysisNativeTable: NSTableView {
     var contextMenu: ((Int) -> NSMenu?)?
     private var largestColumns = false
+    private var largestMetric: AnalysisLargestFileMetric = .logical
+    private var largestHasShare = false
+    private var fittingLargest = false
     private var browseWidths: [NSUserInterfaceItemIdentifier: CGFloat] = [:]
-    func configureLargestColumns(_ largest: Bool) {
-        guard largestColumns != largest else { return }
+    func configureLargestColumns(_ largest: Bool, metric: AnalysisLargestFileMetric, showsShare: Bool) {
+        largestMetric = metric; largestHasShare = showsShare
+        guard largestColumns != largest else {
+            if largest { fitLargestColumns() }
+            return
+        }
         if largest { browseWidths = Dictionary(uniqueKeysWithValues: tableColumns.map { ($0.identifier, $0.width) }) }
         largestColumns = largest
         columnAutoresizingStyle = largest ? .noColumnAutoresizing : .lastColumnOnlyAutoresizingStyle
-        enclosingScrollView?.hasHorizontalScroller = !largest
         if let scroll = enclosingScrollView { scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView) }
         if !largest {
-            for column in tableColumns { if let width = browseWidths[column.identifier] { column.width = width } }
+            enclosingScrollView?.hasHorizontalScroller = true
+            for column in tableColumns {
+                column.isHidden = ["recorded", "share"].contains(column.identifier.rawValue)
+                if let width = browseWidths[column.identifier] { column.width = width }
+            }
             browseWidths = [:]
-        }
+        } else { fitLargestColumns() }
         needsLayout = true
     }
     override func layout() {
@@ -542,15 +1726,31 @@ private struct StoredAnalysisTable: NSViewRepresentable {
         fitLargestColumns()
     }
     func fitLargestColumns() {
-        guard largestColumns, let scroll = enclosingScrollView else { return }
-        let width = min(scroll.contentSize.width, scroll.contentView.visibleRect.width)
-        guard width > 400 else { return }
-        let name = min(280, max(170, width * 0.28))
-        let spacing = max(0, intercellSpacing.width) * 4 + 2
-        let desired = ["name": name, "logical": CGFloat(105), "allocated": CGFloat(105), "recorded": max(100, width - name - 210 - spacing)]
+        guard largestColumns, !fittingLargest, let scroll = enclosingScrollView else { return }
+        let width = scroll.contentView.bounds.width
+        guard width > 0 else { return }
+        fittingLargest = true
+        defer { fittingLargest = false }
+        let primary = largestMetric == .logical ? "logical" : "allocated"
+        let secondary = primary == "logical" ? "allocated" : "logical"
+        var desired: [String: CGFloat] = [primary: 96]
+        if width >= 525, largestHasShare { desired["share"] = 76 }
+        if width >= (desired["share"] == nil ? 455 : 620) { desired[secondary] = 96 }
+        let includesPath = width >= 365
+        let visibleCount = desired.count + (includesPath ? 2 : 1)
+        let spacing = max(0, intercellSpacing.width) * CGFloat(visibleCount) + 2
+        let room = width - desired.values.reduce(0, +) - spacing
+        let name = includesPath ? min(280, max(140, room * 0.55)) : max(140, room)
+        desired["name"] = name
+        if includesPath { desired["recorded"] = max(60, room - name) }
         for column in tableColumns {
-            if let width = desired[column.identifier.rawValue], abs(column.width - width) > 0.5 { column.width = width }
+            let size = desired[column.identifier.rawValue]
+            if column.isHidden != (size == nil) { column.isHidden = size == nil }
+            if let size, abs(column.width - size) > 0.5 { column.width = size }
         }
+        let total = tableColumns.filter { !$0.isHidden }.reduce(spacing) { $0 + $1.width }
+        let needsScroller = total - width >= 1 / (window?.backingScaleFactor ?? 1)
+        if scroll.hasHorizontalScroller != needsScroller { scroll.hasHorizontalScroller = needsScroller }
     }
     func revealCurrentRows(_ model: PagedAnalysisBrowserModel) {
         guard model.allowsPageMotion(), model.pageMotionMode() != .off else { return }
@@ -565,6 +1765,7 @@ private struct StoredAnalysisTable: NSViewRepresentable {
     }
     #if DEBUG
     var installedRowIDsForQualification: [UInt64] = []
+    var installedPresentationForQualification: UUID?
     #endif
     override func menu(for event: NSEvent) -> NSMenu? {
         let index = row(at: convert(event.locationInWindow, from: nil))

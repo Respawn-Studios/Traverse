@@ -1,6 +1,6 @@
 import AppKit
-import ExplorerCore
-@_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
 
 /// Session-only navigation identity. A row focuses an existing tab; it cannot
 /// create a session, mount, credential claim or filesystem-operation URL.
@@ -14,6 +14,35 @@ struct BrowserConnectedLocation: Equatable {
     let name: String, status: String
     let location: BrowserLocation
     var savedTarget: WorkspaceConnectionBookmark? = nil
+}
+
+struct BrowserCloudConnectionTile: Equatable {
+    enum Target: Equatable {
+        case live(BrowserLocation)
+        case savedGoogleDrive(GoogleDriveAccountVault.SavedShortcut)
+        case savedOneDrive(OneDriveSavedSignIn.SavedShortcut)
+        case savedDropbox(DropboxSavedConnection.SavedShortcut)
+        case savedWebDAV(WebDAVSavedConnections.SavedShortcut)
+        case savedSeafile(SeafileSavedConnection.SavedShortcut)
+        case savedS3(S3SavedConnection.SavedShortcut)
+    }
+    let target: Target
+    let name: String
+    let detail: String
+    let syncedDrive: MacSyncedCloudDrive?
+
+    @MainActor var providerMark: BrowserProviderMark? {
+        if let syncedDrive { return BrowserProviderMark.synced(syncedDrive) }
+        return switch target {
+        case .live(let location): BrowserProviderMark.forLocation(location)
+        case .savedGoogleDrive: .googleDrive
+        case .savedOneDrive: .oneDrive
+        case .savedDropbox: .dropbox
+        case .savedWebDAV(let shortcut): .webDAV(shortcut.provider)
+        case .savedSeafile: .seafile
+        case .savedS3(let shortcut): .objectStorage(shortcut.provider.service)
+        }
+    }
 }
 
 @MainActor extension BrowserViewController {
@@ -263,39 +292,82 @@ struct BrowserConnectedLocation: Equatable {
 /// as drives. The parent supplies one scroll document for both categories.
 @MainActor final class ConnectedServersView: NSView, NSCollectionViewDataSource, NSCollectionViewDelegate {
     private enum TileID: Hashable {
-        case connection(BrowserConnectionIdentity), saved(WorkspaceConnectionBookmark)
+        case connection(BrowserConnectionIdentity), saved(WorkspaceConnectionBookmark), cloud(BrowserLocation), savedGoogleDrive(UUID), savedOneDrive(UUID)
+        case savedDropbox(UUID)
+        case savedWebDAV(UUID)
+        case savedSeafile(UUID)
+        case savedS3(UUID)
     }
     private struct Entry {
         let id: TileID, source: ServerLocationTile.Source
     }
     var onOpen: ((BrowserConnectionIdentity) -> Void)?
     var onOpenSaved: ((WorkspaceConnectionBookmark) -> Void)?
+    var onOpenCloud: ((BrowserCloudConnectionTile.Target) -> Bool)?
+    var onCloudMenu: ((BrowserCloudConnectionTile.Target) -> NSMenu?)?
     var onMenu: ((BrowserConnectionIdentity) -> NSMenu?)?
     var onSavedMenu: ((WorkspaceConnectionBookmark) -> NSMenu?)?
+    var onAdd: (() -> Void)?
+    var onHideEmpty: (() -> Void)?
+    var onToggleExpansion: (() -> Void)?
     var onBack: (() -> Void)? { didSet { collection.onBack = onBack } }
     var behavior = BrowserBehaviorPreferences.explorer { didSet { collection.behavior = behavior } }
     var motion = BrowserMotionPreferences() { didSet { visibleTiles.forEach { $0.motion = motion } } }
-    private let heading = label("Servers", size: 15, weight: .medium)
+    private let disclosure = NSButton(title: "Network Storage", target: nil, action: nil)
+    private let addButton = NSButton()
     private let collection = VolumeCollectionView()
     private let flow = BrowserLocationFlowLayout()
     private let noticeLabel = NSTextField(wrappingLabelWithString: "")
     private static let identifier = NSUserInterfaceItemIdentifier("ServerLocationTile")
     private(set) var values: [BrowserConnectedLocation] = []
     private(set) var saved: [WorkspaceConnectionBookmark] = []
+    private var cloud: [BrowserCloudConnectionTile] = []
     private var progress: [WorkspaceConnectionBookmark: String] = [:]
     private var entries: [Entry] = []
     private var notice = ""
+    private var expanded = true
+    private lazy var emptyMenu: NSMenu = {
+        let menu = NSMenu()
+        menu.addItem(BrowserMenus.item("Hide Empty Network Storage Section", #selector(hideEmpty(_:)), target: self))
+        return menu
+    }()
     var itemCount: Int { entries.count + (notice.isEmpty ? 0 : 1) }
     var visibleTiles: [ServerLocationTile] { collection.visibleItems().compactMap { $0 as? ServerLocationTile } }
+
+    func captureGridReflow(relativeTo reference: NSView) -> [ObjectIdentifier: NSPoint] {
+        guard !collection.isHiddenOrHasHiddenAncestor else { return [:] }
+        return WorkspaceReflowAnimation.capture(in: collection, relativeTo: reference)
+    }
+
+    func playGridReflow(_ positions: [ObjectIdentifier: NSPoint], relativeTo reference: NSView) {
+        guard !positions.isEmpty, WorkspaceReflowAnimation.isEnabled(in: collection, motion: motion) else { return }
+        WorkspaceReflowAnimation.finish(self)
+        WorkspaceReflowAnimation.moveCapturedItems(in: collection, relativeTo: reference, from: positions, motion: motion)
+    }
     nonisolated override var isFlipped: Bool { true }
     override init(frame: NSRect) {
         super.init(frame: frame)
+        disclosure.isBordered = false
+        disclosure.alignment = .left
+        disclosure.imagePosition = .imageLeading
+        disclosure.target = self
+        disclosure.action = #selector(toggle(_:))
+        InterfaceMetrics.setFont(disclosure, base: .systemFont(ofSize: 15, weight: .medium))
+        addButton.bezelStyle = .rounded
+        addButton.controlSize = .small
+        addButton.image = symbol("plus", "Add Connection")
+        addButton.imagePosition = .imageOnly
+        addButton.setAccessibilityLabel("Add Connection")
+        addButton.setAccessibilityIdentifier("network-storage-add")
+        addButton.toolTip = "Add Connection…"
+        addButton.target = self
+        addButton.action = #selector(addConnection(_:))
         collection.collectionViewLayout = flow; collection.dataSource = self; collection.delegate = self
         flow.configure(width: 300)
         collection.frame = NSRect(x: 0, y: 28, width: 300, height: 76)
         collection.isSelectable = true; collection.allowsMultipleSelection = false
         collection.backgroundColors = [.clear]; collection.register(ServerLocationTile.self, forItemWithIdentifier: Self.identifier)
-        collection.setAccessibilityLabel("Saved and connected servers")
+        collection.setAccessibilityLabel("Network connections")
         collection.onOpenSelection = { [weak self] in
             guard let self, let index = self.collection.selectionIndexPaths.first?.item else { return }
             _ = self.open(index)
@@ -303,15 +375,17 @@ struct BrowserConnectedLocation: Equatable {
         collection.onContextMenu = { [weak self] event in self?.serverMenu(for: event) }
         collection.onFocusChange = { [weak self] in self?.refreshSelectionAppearance() }
         noticeLabel.textColor = .secondaryLabelColor; InterfaceMetrics.setFont(noticeLabel, base: .systemFont(ofSize: 12))
-        for child in [heading, collection, noticeLabel] { addSubview(child) }
-        noticeLabel.isHidden = true
+        for child in [disclosure, addButton, collection, noticeLabel] { addSubview(child) }
+        updateChrome()
     }
     required init?(coder: NSCoder) { nil }
     func refreshSelectionAppearance() { visibleTiles.forEach { $0.refreshAppearance() } }
     func preferredHeight(for width: CGFloat) -> CGFloat {
         flow.configure(width: width)
-        return InterfaceMetrics.points(28) + flow.contentHeight(items: entries.count, width: width)
-            + (notice.isEmpty ? 0 : InterfaceMetrics.points(8) + noticeHeight(width))
+        let header = InterfaceMetrics.points(28)
+        guard expanded else { return header }
+        return header + flow.contentHeight(items: entries.count, width: width)
+            + (noticeLabel.isHidden ? 0 : InterfaceMetrics.points(6) + noticeHeight(width))
     }
     private func noticeHeight(_ width: CGFloat) -> CGFloat {
         max(InterfaceMetrics.points(16), noticeLabel.cell?.cellSize(forBounds:
@@ -319,15 +393,63 @@ struct BrowserConnectedLocation: Equatable {
     }
     override func layout() {
         super.layout(); flow.configure(width: bounds.width)
-        heading.frame = NSRect(x: 0, y: 0, width: bounds.width, height: InterfaceMetrics.points(20))
-        collection.frame = NSRect(x: 0, y: InterfaceMetrics.points(28), width: bounds.width,
-            height: flow.contentHeight(items: entries.count, width: bounds.width))
-        noticeLabel.frame = NSRect(x: 0, y: collection.frame.maxY + InterfaceMetrics.points(8),
+        let addWidth = InterfaceMetrics.points(30)
+        let gap = InterfaceMetrics.points(7)
+        let titleWidth = min(disclosure.intrinsicContentSize.width + InterfaceMetrics.points(4), max(0, bounds.width - addWidth - gap))
+        disclosure.frame = NSRect(x: 0, y: 0, width: titleWidth, height: InterfaceMetrics.points(26))
+        addButton.frame = NSRect(x: disclosure.frame.maxX + gap, y: 0, width: addWidth, height: InterfaceMetrics.points(25))
+        collection.updateGridFrame(NSRect(x: 0, y: InterfaceMetrics.points(28), width: bounds.width,
+            height: flow.contentHeight(items: entries.count, width: bounds.width)), flow: flow, motion: motion)
+        noticeLabel.frame = NSRect(x: 0, y: collection.frame.maxY + InterfaceMetrics.points(6),
             width: bounds.width, height: noticeHeight(bounds.width))
     }
+
+    func setExpanded(_ value: Bool) {
+        guard expanded != value else { return }
+        if !value, let responder = window?.firstResponder as? NSView, responder.isDescendant(of: collection) {
+            window?.makeFirstResponder(disclosure)
+        }
+        expanded = value
+        updateChrome()
+    }
+
+    private func updateChrome() {
+        disclosure.title = entries.isEmpty ? "Network Storage" : "Network Storage (\(entries.count))"
+        disclosure.image = symbol(expanded ? "chevron.down" : "chevron.right", "")
+        disclosure.setAccessibilityLabel(disclosure.title)
+        disclosure.setAccessibilityExpanded(expanded)
+        collection.isHidden = !expanded
+        noticeLabel.stringValue = entries.isEmpty && notice.isEmpty ? "No connections yet" : notice
+        noticeLabel.isHidden = !expanded || noticeLabel.stringValue.isEmpty
+        let menu = itemCount == 0 ? emptyMenu : nil
+        self.menu = menu
+        disclosure.menu = menu
+        addButton.menu = menu
+        noticeLabel.menu = menu
+        needsLayout = true
+    }
+
+    @objc private func addConnection(_ sender: Any?) { onAdd?() }
+    @objc private func toggle(_ sender: Any?) { onToggleExpansion?() }
+    @objc private func hideEmpty(_ sender: Any?) {
+        guard itemCount == 0 else { return }
+        onHideEmpty?()
+    }
+
     func update(_ values: [BrowserConnectedLocation], saved: [WorkspaceConnectionBookmark] = [],
                 notice: String = "", progress: [WorkspaceConnectionBookmark: String] = [:]) {
         guard self.values != values || self.saved != saved || self.notice != notice || self.progress != progress else { return }
+        self.values = values; self.saved = saved; self.notice = notice; self.progress = progress
+        rebuildEntries()
+    }
+
+    func updateCloud(_ values: [BrowserCloudConnectionTile]) {
+        guard cloud != values else { return }
+        cloud = values
+        rebuildEntries()
+    }
+
+    private func rebuildEntries() {
         var proposed: [Entry] = [], used = Set<TileID>()
         for value in values {
             var id = value.savedTarget.map(TileID.saved) ?? .connection(value.id)
@@ -340,6 +462,18 @@ struct BrowserConnectedLocation: Equatable {
         for value in saved where used.insert(.saved(value)).inserted {
             proposed.append(.init(id: .saved(value), source: .saved(value, progress: progress[value])))
         }
+        for value in cloud {
+            let id: TileID = switch value.target {
+            case .live(let location): .cloud(location)
+            case .savedGoogleDrive(let shortcut): .savedGoogleDrive(shortcut.id)
+            case .savedOneDrive(let shortcut): .savedOneDrive(shortcut.id)
+            case .savedDropbox(let shortcut): .savedDropbox(shortcut.id)
+            case .savedWebDAV(let shortcut): .savedWebDAV(shortcut.id)
+            case .savedSeafile(let shortcut): .savedSeafile(shortcut.id)
+            case .savedS3(let shortcut): .savedS3(shortcut.id)
+            }
+            if used.insert(id).inserted { proposed.append(.init(id: id, source: .cloud(value))) }
+        }
         // Connecting and disconnecting change the tile's state, not its place.
         // New servers append; explicitly removed records disappear normally.
         let previousIDs = Set(entries.map(\.id))
@@ -347,9 +481,7 @@ struct BrowserConnectedLocation: Equatable {
         let next = entries.compactMap { current[$0.id] } + proposed.filter { !previousIDs.contains($0.id) }
         let structural = entries.map(\.id) != next.map(\.id)
         entries = next
-        self.values = values; self.saved = saved; self.notice = notice; self.progress = progress
-        heading.stringValue = "Servers (\(entries.count))"
-        noticeLabel.stringValue = notice; noticeLabel.isHidden = notice.isEmpty
+        updateChrome()
         if structural { collection.reloadData() }
         else {
             for tile in visibleTiles {
@@ -381,6 +513,7 @@ struct BrowserConnectedLocation: Equatable {
         switch source {
         case .connected(let value): guard let onOpen else { return false }; onOpen(value.id)
         case .saved(let value, _): guard let onOpenSaved else { return false }; onOpenSaved(value)
+        case .cloud(let value): return onOpenCloud?(value.target) ?? false
         }
         return true
     }
@@ -390,6 +523,7 @@ struct BrowserConnectedLocation: Equatable {
         switch source {
         case .connected(let value): return onMenu?(value.id)
         case .saved(let value, _): return onSavedMenu?(value)
+        case .cloud(let value): return onCloudMenu?(value.target)
         }
     }
 }

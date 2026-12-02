@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-@testable import FileOperations
+@_spi(ApplicationOwnership) @testable import FileOperations
 import Testing
 
 @Suite struct FolderComparisonTests {
@@ -235,6 +235,9 @@ import Testing
         let extraRow = try #require(report.rows.first { $0.relativePath == "Shared/Extra.txt" })
         let copy = try #require(report.missingFileCopy(for: [row.id, extraRow.id]))
         let reverse = try #require(report.rows.first { $0.relativePath == "Shared/Peer.txt" })
+        #expect(report.relatedMissingFiles(to: row.id, in: report.rows) == .rows([row.id, extraRow.id]))
+        #expect(report.relatedMissingFiles(to: row.id, in: [row, reverse]) == .rows([row.id]))
+        #expect(report.relatedMissingFiles(to: row.id, in: [extraRow, reverse]) == nil)
         #expect(report.missingFileCopy(for: [reverse.id])?.destinationSide == .left)
         #expect(report.missingFileCopy(for: [row.id, reverse.id]) == nil)
         let elsewhere = try #require(report.rows.first { $0.relativePath == "Elsewhere/Single.txt" })
@@ -315,7 +318,7 @@ import Testing
         #expect(try Data(contentsOf: peer) == Data("peer".utf8))
     }
 
-    @Test func lateOccupiedNameRetainsPartialReviewAndKeepsTheNewOccupant() async throws {
+    @Test func lateOccupiedNameRetainsUndoForOnlyTheVerifiedCopy() async throws {
         let folders = try Folders()
         defer { folders.remove() }
         let first = try folders.file("A.txt", in: folders.left, contents: "a")
@@ -340,9 +343,9 @@ import Testing
         let cold = RecoverableFileOperations(journalDirectory: journal)
         let history = try await cold.inspectExistingHistory()
         let partial = try #require(history.records.first { $0.id == record })
-        #expect(partial.state == "needsReview" && partial.canRecover && !partial.canUndo)
-        #expect(await cold.undo(recordID: record).result.disposition == .failed)
-        #expect(try Data(contentsOf: aTarget) == Data("a".utf8))
+        #expect(partial.state == "committed" && !partial.canRecover && partial.canUndo)
+        #expect(await cold.undo(recordID: record).result.disposition == .succeeded)
+        #expect(!FileManager().fileExists(atPath: aTarget.path))
         #expect(try Data(contentsOf: bTarget) == occupant)
         #expect(try Data(contentsOf: first) == Data("a".utf8))
         #expect(try Data(contentsOf: second) == Data("b".utf8))

@@ -11,6 +11,7 @@ import tarfile
 import unittest
 from unittest import mock
 import uuid
+from dev import local_directory
 from distribution import source_capsule as capsule
 from distribution import source_release
 from distribution import source_kit
@@ -109,14 +110,14 @@ class SourceManifestTests(unittest.TestCase):
         for path in ['../App/F.swift', '/App/F.swift', 'App/../F.swift', 'App//F.swift', 'App/./F.swift',
                      'App/F.swift\n', 'App\\F.swift', 'Personal/F.swift', 'App/key.pem', 'App/F.txt', 'Workers/Private.json',
                      'Distribution/PrivateSecrets.json', 'Distribution/Other.txt', 'Distribution/Other.xcprivacy',
-                     'App/MacExplorer/Resources/Other.icns', 'Vendor/smb2/Other.json',
+                     'App/MacExplorer/Resources/Other.icns', 'App/MacExplorer/Resources/Other.png', 'Vendor/smb2/Other.json',
                      'Vendor/smb2/Other.patch',
                      'Vendor/smb2/Other.swift', 'MacExplorer.xcodeproj/Other.swift',
                      'MacExplorer.xcodeproj/Other.pbxproj', 'MacExplorer.xcodeproj/Package.resolved', 'App']:
             with self.subTest(path=path), self.assertRaises(ValueError):
                 capsule.manifest({path: digest})
         for value in [{}, [], {'App/F.swift': 'x'*64}, {'App/F.swift': digest.upper()},
-                      {'App/'+str(i)+'.swift': digest for i in range(2049)}]:
+                      {'App/'+str(i)+'.swift': digest for i in range(capsule.MAX_FILES + 1)}]:
             with self.assertRaises(ValueError):
                 capsule.manifest(value)
 
@@ -132,16 +133,18 @@ class SourceManifestTests(unittest.TestCase):
                 self.assertLessEqual((repo / name).stat().st_size, capsule.file_limit(name))
 
 
-class SourceKitTests(unittest.TestCase):
+class GeneratedSourceTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(__file__).resolve().parents[2]/'.build/fixtures'/('source-kit-'+str(uuid.uuid4()))
-        self.root.mkdir(mode=0o700, parents=True)
+        self.root = local_directory('fixtures') / f'{type(self).__name__}-{uuid.uuid4()}'
+        self.root.mkdir(mode=0o700)
 
     def tearDown(self):
         result = self._outcome.result
         if not any(test is self for test, _ in result.errors + result.failures):
             shutil.rmtree(self.root)
 
+
+class SourceKitTests(GeneratedSourceTests):
     def archive(self, values):
         output = io.BytesIO()
         with tarfile.open(fileobj=output, mode='w:gz') as archive:
@@ -238,14 +241,9 @@ class SourceKitTests(unittest.TestCase):
             source_kit.create_source_kit(self.root)
 
 
-class SourceCapsuleTests(unittest.TestCase):
+class SourceCapsuleTests(GeneratedSourceTests):
     def setUp(self):
-        root = Path(os.environ['TRAVERSE_CAPSULE_TEST_ROOT'])
-        self.assertEqual(root.resolve(), root)
-        self.assertEqual(root.name, 'source')
-        self.assertTrue((root.parent/'reservation.json').is_file())
-        self.root = root/str(uuid.uuid4()).upper()
-        self.root.mkdir(mode=0o700)
+        super().setUp()
         (self.root/'App').mkdir(mode=0o700)
         self.source = self.root/'App/Report.swift'
         self.data = b'// Generated source only.\nstruct Report {}\n'

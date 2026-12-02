@@ -121,6 +121,23 @@ def editor_release_artifacts(product):
     return [app]+[product/name for name in sorted(names)]
 
 
+def retain_editor_release_artifacts(artifacts, destination):
+    """Keep the exact product and symbols, leaving compiler objects in the cache."""
+    directory(destination)
+    if not all(p.is_dir() and not p.is_symlink() and p.resolve() == p for p in artifacts):
+        raise RuntimeError('Expected sealed review app and matching symbols')
+    for artifact in artifacts:
+        before = compiled_tree_receipt(artifact)
+        retained = destination / artifact.name
+        shutil.copytree(artifact, retained, symlinks=True)
+        if compiled_tree_receipt(retained) != before:
+            raise RuntimeError('Retained review artifact differs from compiled product')
+    for artifact in artifacts:
+        if compiled_tree_receipt(artifact) != compiled_tree_receipt(destination / artifact.name):
+            raise RuntimeError('Compiled artifact changed before cache disposal')
+        shutil.rmtree(artifact)
+
+
 def remote_editor_case(case):
     from distribution import remote_editor_qa
     return json.loads((case/'reservation.json').read_bytes()).get('action') in (
@@ -652,22 +669,7 @@ def build(case=None,repair=False,features=False,editor_release=False,remote_edit
             failure_detail=dict(type=type(error).__name__,signer='developer-id' if developer_id else 'adhoc')
     if child.returncode==0 and failure is None:
         if remote_editor_release:
-            directory(retained_product)
-            artifacts=editor_release_artifacts(product)
-            if not all(p.is_dir() and not p.is_symlink() and p.resolve()==p for p in artifacts):
-                raise RuntimeError('Expected sealed review app and matching symbols')
-            for artifact in artifacts:
-                before=compiled_tree_receipt(artifact)
-                destination=retained_product/artifact.name
-                shutil.copytree(artifact,destination,symlinks=True)
-                if compiled_tree_receipt(destination)!=before:
-                    raise RuntimeError('Retained review artifact differs from compiled product')
-            # Only the exact just-copied compiler artifacts are disposable.
-            # Keep linker/module products for the next incremental build.
-            for artifact in artifacts:
-                if compiled_tree_receipt(artifact)!=compiled_tree_receipt(retained_product/artifact.name):
-                    raise RuntimeError('Compiled artifact changed before cache disposal')
-                shutil.rmtree(artifact)
+            retain_editor_release_artifacts(editor_release_artifacts(product), retained_product)
     receipt=inspect(case,editor_release) if child.returncode==0 and failure is None else dict(passed=False,failure=failure or 'Build failed')
     receipt=complete_build_receipt(receipt,case=case,editor_release=editor_release,
         actual_exit=child.returncode,elapsed=time.monotonic()-began,failure_detail=failure_detail)

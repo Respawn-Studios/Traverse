@@ -19,6 +19,7 @@ sys.path.insert(0,str(REPO/'tools'))
 from bundle_helper import publish
 from distribution import helper_symbols
 from distribution import remote_editor_qa
+from distribution.traverse_packet import audit as audit_release
 from ssh_profiles import packet as profile_packet
 from build_architecture import selected
 
@@ -38,15 +39,6 @@ RELEASE_TOOLING=REPO/'.build/traverse-release/tooling'
 OUTPUT=ARCHITECTURE.cache_directory((profile_packet.TOOLING/'ordinary-release-worker')if RELEASE else profile_packet.TOOLING/'ordinary-worker')
 PROJECT=REPO/'tools/sftp_reader/qualification'
 IDENTIFIER='local.macexplorer.sftp.metadata'
-def profile_audit():
-    if 'TRAVERSE_COMPLETION_HELPER_CASE_ID' not in os.environ:
-        return profile_packet.audit()
-    # A claimed completion build must validate its private case and live
-    # xcodebuild ancestry. Invalid claims fail rather than use another ledger.
-    import completion_helper_gate
-    if not completion_helper_gate.admitted():
-        raise RuntimeError('Completion helper gate unavailable')
-    return profile_packet.completion_helper_audit()
 def digest(path):
     result=hashlib.sha256()
     with path.open('rb') as source:
@@ -63,7 +55,18 @@ def inputs():
     return dict(version=10,target=ARCHITECTURE.clang_target,features=list(FEATURES),inPlaceStartup=[3,7,1],metadataProtocolRemainsBodyFree=True,symbols=helper_symbols.POLICY if RELEASE else None,compilerSHA256=digest(TOOLCHAIN/'bin/rustc'),
         sdk=subprocess.check_output(['/usr/bin/xcrun','--show-sdk-path'],text=True).strip(),sourceSHA256={str(p.relative_to(REPO)):digest(p) for p in sources if p.is_file()},
         **helper_symbols.rust_source_path_fingerprint(RELEASE))
-def compilation_audit(child,target,temporary):
+def audit_build_outputs(*, direct_shipping):
+    if RELEASE:
+        audit()
+        audit_release()
+    if RELEASE and not direct_shipping:
+        profile_packet.audit()
+    else:
+        # The ordinary workers use their own toolchain and cache. The direct
+        # shipping build also owns release storage, independent of old fixtures.
+        profile_packet.audit_tooling()
+
+def compilation_audit(child, target, temporary, *, direct_shipping):
     """Retry full snapshots when active compiler-owned output disappears.
 
     This never ignores an unsafe path/quota failure. The usual final audits run
@@ -74,10 +77,7 @@ def compilation_audit(child,target,temporary):
        or not stat.S_ISDIR(anchor.st_mode)or not stat.S_ISDIR(scratch.st_mode)or anchor.st_uid!=os.getuid()or scratch.st_uid!=os.getuid():raise RuntimeError('Owned compiler roots required')
     for attempt in range(3):
         try:
-            audit();profile_audit()
-            if RELEASE:
-                from distribution.traverse_packet import audit as release_audit
-                release_audit()
+            audit_build_outputs(direct_shipping=direct_shipping)
             return attempt
         except FileNotFoundError as error:
             missing=Path(error.filename or '')
@@ -89,13 +89,15 @@ def compilation_audit(child,target,temporary):
                or not(generated_target or assembly)or attempt==2:
                 raise
             time.sleep(.01)
-def build():
+def build(*, direct_shipping=False):
+    if 'TRAVERSE_COMPLETION_HELPER_CASE_ID' in os.environ:
+        raise RuntimeError('Retired helper build request. Use tools/dev.py.')
     profile_packet.prepare();profile_packet.directory(OUTPUT);wanted=inputs();cache=OUTPUT/'build.json';binary=OUTPUT/'sftp-metadata-worker'
+    if direct_shipping:
+        audit_build_outputs(direct_shipping=True)
     if cache.is_file() and not cache.is_symlink() and cache.stat().st_size<MIB:
         saved=json.loads(cache.read_bytes())
         if saved.get('inputs')==wanted and binary.is_file() and not binary.is_symlink() and binary.stat().st_nlink==1 and binary.stat().st_size<=8*MIB and saved.get('sha256')==digest(binary):
-            if 'TRAVERSE_COMPLETION_HELPER_CASE_ID' in os.environ:
-                audit();profile_audit()
             if RELEASE:helper_symbols.validate(binary,binary.with_name(binary.name+'.dSYM'))
             return binary
     label=str(time.time_ns());log=OUTPUT/('build-'+label+'.log')
@@ -117,7 +119,7 @@ def build():
         try:
             while child.poll() is None:
                 if time.monotonic()-began>180 or log.stat().st_size>MIB:raise RuntimeError('Bounded ordinary SFTP build')
-                compilation_audit(child,Path(env['CARGO_TARGET_DIR']),Path(env['TMPDIR']))
+                compilation_audit(child, Path(env['CARGO_TARGET_DIR']), Path(env['TMPDIR']), direct_shipping=direct_shipping)
                 time.sleep(.5)
             if child.returncode:raise RuntimeError('Ordinary SFTP build failed; inspect its owned log')
         finally:
@@ -133,7 +135,9 @@ def build():
     if inputs()!=wanted:raise RuntimeError('SFTP source changed during compilation')
     value=dict(inputs=wanted,sha256=digest(binary));stage=cache.with_name('build-'+label+'.json')
     with stage.open('x') as stream:json.dump(value,stream,sort_keys=True,indent=2);stream.write('\n');stream.flush();os.fsync(stream.fileno())
-    stage.replace(cache);audit();profile_audit();return binary
+    stage.replace(cache)
+    audit_build_outputs(direct_shipping=direct_shipping)
+    return binary
 def embed(app):
     if app.resolve()!=app or not app.is_relative_to(REPO/'.build') or app.suffix!='.app':raise RuntimeError('SFTP product must stay in the isolated repo build root')
     for directory_path in [app,app/'Contents',app/'Contents/Helpers',app/'Contents/Resources']:
@@ -147,6 +151,7 @@ def embed(app):
     qa_case=remote_editor_qa.admitted_build(os.environ)
     if not store and not qa_case and parent!='local.macexplorer.development':raise RuntimeError('Separate reviewed SFTP distribution identity required')
     identity=store_helpers.configuration(app,os.environ) if store else remote_editor_qa.signer(qa_case)[0] if qa_case else os.environ.get('EXPANDED_CODE_SIGN_IDENTITY')
+    direct_shipping = store and os.environ.get('MAC_EXPLORER_TRAVERSE_BUILD') == 'developer-id-local-user-public-shipping-v1'
     if not identity:raise RuntimeError('Explicit Xcode signing identity required')
     team=os.environ.get('DEVELOPMENT_TEAM','') if identity!='-' else 'adhoc'
     if team!='adhoc' and (len(team)!=10 or not team.isascii() or not team.isalnum() or team!=team.upper()):raise RuntimeError('Configured signing team required')
@@ -156,7 +161,7 @@ def embed(app):
     if os.environ.get('ENABLE_APP_SANDBOX')=='YES':arguments+=['--entitlements',str(REPO/'Distribution/HelperInherit.entitlements')]
     env=os.environ.copy();env.pop('CFFIXED_USER_HOME',None)
     if env.get('HOME')==str(REPO/'.build/xcode-user'):env.pop('HOME')
-    source=build()
+    source=build(direct_shipping=direct_shipping)
     publish(source,helper,staging_root=app.parent/'.mac-explorer-helper-staging',signing_arguments=arguments,signing_environment=env,strip_debug=RELEASE)
     helper_symbols.publish_for_xcode(source,helper,os.environ)
     manifest=app/'Contents/Resources/SFTPHelperManifest.plist'

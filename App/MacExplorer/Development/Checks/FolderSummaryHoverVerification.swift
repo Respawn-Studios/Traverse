@@ -183,8 +183,20 @@ enum FolderSummaryHoverVerification {
         await ApplicationStorageAnalysis.shared.stopAndDrain()
         try UIVerification.require(!browser.folderSummary.isVisible && ApplicationFileActivity.gate.activeCount == 0,
             "Hover cancellation retained a card or I/O activity")
+        let activity = FolderSummaryCard(name: "Generated activity")
+        let running = FolderSummaryValue(counts: nil, bytes: nil, isRunning: true, isComplete: false,
+            message: "Reading folder metadata", observedAt: Date())
+        activity.render(running)
+        try UIVerification.require(!activity.showsActivityForVerification, "Brief hover showed immediate activity")
+        activity.render(.waiting("Generated result"))
+        try await Task.sleep(for: InterfaceFeedback.briefDelay + .milliseconds(40))
+        try UIVerification.require(!activity.showsActivityForVerification, "Completed hover revived delayed activity")
+        activity.render(running)
+        try await wait("A held hover never showed its activity") { activity.showsActivityForVerification }
+        activity.stopActivity()
+        try UIVerification.require(!activity.showsActivityForVerification, "Retired hover kept its spinner")
         return ["passed": true, "checks": ["actual table mouseMoved callback presents two-file summary", "repeated complete hover reuses exact access revision with zero new scanner starts",
-            "return with Properties retained", "return with Settings and Properties retained", "disabled refuses delivery", "re-enable presents summary", "cancel drains actual worker"],
+            "return with Properties retained", "return with Settings and Properties retained", "disabled refuses delivery", "re-enable presents summary", "cancel drains actual worker", "brief work stays quiet; a held read shows and retires its activity"],
             "physical_pointer_qualified": false, "source_bodies_read": false,
             "scannerStarts": analysis.allScanStartsForSessionReuseVerification - starts,
             "readability100And150": readability, "gate_active": ApplicationFileActivity.gate.activeCount]

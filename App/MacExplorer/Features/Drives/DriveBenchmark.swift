@@ -31,7 +31,13 @@ enum DriveBenchmarkFeature {
     @Published private(set) var isWorking = false
     @Published private(set) var isChoosing = false
     @Published private(set) var isStopping = false
-    @Published private(set) var activeWorkload: DriveBenchmarkWorkload?
+    struct ActiveStage {
+        let workload: DriveBenchmarkWorkload
+        let index: Int
+        let count: Int
+    }
+    @Published private(set) var activeStage: ActiveStage?
+    var activeWorkload: DriveBenchmarkWorkload? { activeStage?.workload }
     private let reader = DriveFileBenchmark()
     private var controller: NSWindowController?
     private weak var embeddedWindow: NSWindow?
@@ -39,11 +45,12 @@ enum DriveBenchmarkFeature {
     private weak var health: ApplicationDriveDetails?
     private var access: FolderAccessController?
     private var operations: ApplicationOperationCoordinator?
-    private var selectedLease: FolderAccessLease?
+    private var selectedAccess: FileAccessLifetimes?
     private var selection: DriveBenchmarkDirectory?
     private var selectionID: UUID?
     private var selectedVolumeGroup: UInt64?
     private var selectedDevice: Int64? { selection?.fileSystemID }
+    var availableBytesAtSelection: UInt64? { selection?.availableBytesAtSelection }
     private var target: ManagedVolume?
     private var work: Task<Void, Never>?
     private var runID: UUID?
@@ -55,7 +62,7 @@ enum DriveBenchmarkFeature {
     func isEmbedded(in parent: NSWindow) -> Bool { embeddedWindow === parent }
     var hasPendingWork: Bool { work != nil || choosing != nil }
     var canRun: Bool {
-        !hasPendingWork && folder != nil && selectedLease != nil && selectionIsCurrent
+        !hasPendingWork && folder != nil && selectedAccess != nil && selectionIsCurrent
     }
     enum CopyFormat { case summary, json, metricsTable, suiteSummary, suiteJSON, suiteMetricsTable, comparisonSummary }
     var canCopyResults: Bool { !hasPendingWork && !isWorking && !isChoosing && selectedRun != nil }
@@ -107,7 +114,7 @@ enum DriveBenchmarkFeature {
     var chooseForVerification: ((NSWindow) async -> FolderAccessChoice?)?
     var stageFinishedForVerification: ((DriveBenchmarkWorkload) -> Void)?
     func addRecordedComparisonsForVerification(_ runs: [DriveBenchmarkRun]) {
-        precondition(!hasPendingWork && history.count + runs.count <= 8)
+        precondition(!hasPendingWork && history.count + runs.count <= DriveBenchmarkRun.historyLimit)
         history.append(contentsOf: runs)
     }
     #endif
@@ -132,7 +139,7 @@ enum DriveBenchmarkFeature {
             ToolWindowChrome.install(in: window, settings: browser.settings)
             ToolWindowChrome.position(window, relativeTo: browser.view.window)
             window.delegate = self; controller = NSWindowController(window: window)
-            window.makeKeyAndOrderFront(nil); ToolContentMotion.reveal(window.contentView!, effect: .windows)
+            window.makeKeyAndOrderFront(nil)
         } else { reveal() }
     }
     @discardableResult
@@ -197,13 +204,8 @@ enum DriveBenchmarkFeature {
     }
 
     func chooseFolder() {
-        guard !hasPendingWork, let native = window, native.attachedSheet == nil, let access else { return }
-        isChoosing = true; notice = ""; closeWhenDrained = false
-        choosing = Task { [self] in
-            defer {
-                isChoosing = false; choosing = nil
-                finishDeferredClose()
-            }
+        guard let access else { return }
+        selectFolder { [self] native in
             let choice: FolderAccessChoice?
             #if DEBUG
             if let chooseForVerification { choice = await chooseForVerification(native) }
@@ -211,8 +213,45 @@ enum DriveBenchmarkFeature {
             #else
             choice = await access.chooseFolder(in: native, initialDirectory: target?.url ?? folder, remember: false, purpose: .fileOperation)
             #endif
-            guard let choice, !Task.isCancelled else { return }
-            let url = choice.selection.url
+            guard let choice else { return nil }
+            return (choice.selection.url, .init(leases: [choice.lease]), choice.remembering)
+        }
+    }
+
+    private var browserFolder: (url: URL, access: FileAccessLifetimes)? {
+        guard let browser, !browser.isBrowserSuspended, !browser.isReadOnlyFileSession,
+              !browser.metadataSearch.isShowingResults, !browser.isOfflineCurrentFolder,
+              let url = browser.location.directoryURL, let access = browser.summaryBrowsingAccess,
+              url.standardizedFileURL.path != folder?.standardizedFileURL.path,
+              let drives = operations?.drives,
+              let containingVolume = drives.volumes.filter({ volume in
+                  guard let root = volume.url else { return false }
+                  return url.pathComponents.starts(with: root.pathComponents)
+              }).max(by: { ($0.url?.path.count ?? 0) < ($1.url?.path.count ?? 0) }),
+              matchesSelectedDrive(containingVolume, current: drives.volumes) else { return nil }
+        return (url, access)
+    }
+
+    var browserFolderName: String? { browserFolder.map { $0.url.lastPathComponent } }
+
+    func useBrowserFolder() {
+        guard let candidate = browserFolder else { return }
+        selectFolder { _ in (candidate.url, candidate.access, .notRequested) }
+    }
+
+    private typealias FolderChoice = (url: URL, access: FileAccessLifetimes, remembering: FolderAccessChoice.Remembering)
+
+    private func selectFolder(_ resolve: @escaping @MainActor (NSWindow) async -> FolderChoice?) {
+        guard !hasPendingWork, let native = window, native.attachedSheet == nil else { return }
+        isChoosing = true; notice = ""; closeWhenDrained = false
+        choosing = Task { [self] in
+            defer {
+                isChoosing = false; choosing = nil
+                finishDeferredClose()
+            }
+            guard let choice = await resolve(native), !Task.isCancelled else { return }
+            defer { withExtendedLifetime(choice.access) {} }
+            let url = choice.url
             let selected: DriveBenchmarkDirectory
             do { selected = try await DriveFileBenchmark.prepareDirectory(url) }
             catch {
@@ -220,7 +259,7 @@ enum DriveBenchmarkFeature {
                 return
             }
             let device = selected.fileSystemID
-            guard !Task.isCancelled, window != nil else { return }
+            guard !Task.isCancelled, window === native else { return }
             guard let drives = operations?.drives,
                   let volume = drives.volumes.first(where: { $0.fileSystemID == device && $0.url != nil }),
                   matchesSelectedDrive(volume, current: drives.volumes) else {
@@ -231,7 +270,7 @@ enum DriveBenchmarkFeature {
                 notice = "This drive is protected, or its protection settings are not ready. Review it in Drives before starting a benchmark."
                 return
             }
-            folder = url; selection = selected; selectedLease = choice.lease; volumeName = volume.name
+            folder = url; selection = selected; selectedAccess = choice.access; volumeName = volume.name
             selectionID = UUID()
             selectedVolumeGroup = volume.group; clearResult()
             if case .failed = choice.remembering { notice = "Folder chosen for this session. Its access could not be remembered." }
@@ -242,11 +281,8 @@ enum DriveBenchmarkFeature {
         guard canRun, let selectedRun, let target = selectedRun.repeatTarget,
               target.selection == selectionID, selectedRun.result.outcome == .completed,
               selectedRun.result.scratchURL == nil else { return nil }
-        if target.configuration.preset == .quickMix {
-            guard let selectedSuite, selectedSuite.sequential.result.outcome == .completed,
-                  selectedSuite.sequential.result.scratchURL == nil,
-                  selectedSuite.random4K?.result.outcome == .completed,
-                  selectedSuite.random4K?.result.scratchURL == nil else { return nil }
+        if target.configuration.preset.suitePreset != nil {
+            guard selectedSuite?.isComplete == true else { return nil }
         }
         return selectedRun
     }
@@ -261,7 +297,7 @@ enum DriveBenchmarkFeature {
     func run() { run(configuration, comparingTo: nil) }
 
     private func run(_ requested: DriveBenchmarkConfiguration, comparingTo reference: DriveBenchmarkRun?) {
-        guard canRun, let selection, let selectionID, let lease = selectedLease,
+        guard canRun, let selection, let selectionID, let access = selectedAccess,
               let operations else { return }
         let owner = UUID()
         guard operations.begin(owner: owner) else {
@@ -272,33 +308,35 @@ enum DriveBenchmarkFeature {
         catch { operations.finish(owner: owner); notice = "A drive task is finishing. Try again when it completes."; return }
         let volumeName = volumeName, group = selectedVolumeGroup
         let steps = requested.steps
-        let suiteID: UUID? = requested.preset == .quickMix ? owner : nil
+        let suitePreset = requested.preset.suitePreset
+        let suiteID = suitePreset.map { _ in owner }
         let diagnostic = ApplicationDiagnostics.shared.workflow(.driveBenchmark, context: .init(.driveBenchmark))
         runID = owner
         configuration = requested
         isWorking = true; isStopping = false; notice = ""; clearResult(); closeWhenDrained = false
         work = Task { [self] in
             defer {
-                withExtendedLifetime(lease) {}; withExtendedLifetime(activity) {}
+                withExtendedLifetime(access) {}; withExtendedLifetime(activity) {}
                 operations.finish(owner: owner)
-                runID = nil; activeWorkload = nil; isWorking = false; isStopping = false; work = nil
+                runID = nil; activeStage = nil; isWorking = false; isStopping = false; work = nil
                 finishDeferredClose()
             }
             diagnostic.event(.admitted, context: .init(.driveBenchmark))
             var lastResult: DriveBenchmarkResult?
             var completedSteps = 0
             for (index, step) in steps.enumerated() {
-                // One owner and activity lease span the pair. The previous
+                // One owner and activity lease span all stages. The previous
                 // guarded cleanup must return before the next stage starts.
                 if index > 0 {
                     if Task.isCancelled { break }
                     guard selectionIsCurrent else {
-                        notice = "The selected drive or its protection changed. Quick Mix stopped before the next test file was created."
+                        notice = "The selected drive or its protection changed. The benchmark stopped before creating the next test file."
                         stop()
                         break
                     }
                 }
-                activeWorkload = step.workload; progress = nil; samples = []
+                activeStage = .init(workload: step.workload, index: index, count: steps.count)
+                progress = nil; samples = []
                 let started = Date()
                 let updates = AsyncStream.makeStream(of: DriveBenchmarkProgress.self, bufferingPolicy: .bufferingNewest(1))
                 let presentation = Task { @MainActor [weak self] in
@@ -341,20 +379,20 @@ enum DriveBenchmarkFeature {
                     ? health?.healthHistory.filter { $0.capturedAt >= started } ?? [] : []
                 let record = DriveBenchmarkRun(date: started, volumeName: volumeName, fileSystemID: selection.fileSystemID,
                     result: measured, healthSamples: captured, suiteID: suiteID,
+                    suitePreset: suitePreset ?? .quickMix,
                     repeatTarget: .init(selection: selectionID, configuration: requested))
                 selectedRun = record
                 comparisonRunID = nil; comparisonSuiteID = nil
-                history.insert(record, at: 0)
-                if history.count > 8 { history.removeLast(history.count - 8) }
+                history = DriveBenchmarkRun.retainedHistory([record] + history, keeping: reference?.historyGroupID)
                 #if DEBUG
                 stageFinishedForVerification?(step.workload)
                 #endif
                 guard measured.outcome == .completed, measured.scratchURL == nil else { break }
             }
             let phase: DiagnosticPhase = Task.isCancelled || lastResult?.outcome == .cancelled ? .cancelled
-                : completedSteps == steps.count && lastResult?.outcome == .completed ? .completed : .failed
+                : completedSteps == steps.count && lastResult?.outcome == .completed && lastResult?.scratchURL == nil ? .completed : .failed
             if phase == .completed, let reference {
-                if let baseline = reference.suiteID, suiteComparisonCandidates.contains(where: { $0.sequential.suiteID == baseline }) {
+                if let baseline = reference.suiteID, suiteComparisonCandidates.contains(where: { $0.id == baseline }) {
                     comparisonSuiteID = baseline
                 } else if reference.suiteID == nil, comparisonCandidates.contains(where: { $0.id == reference.id }) {
                     comparisonRunID = reference.id
@@ -382,18 +420,16 @@ enum DriveBenchmarkFeature {
     }
     private func clearResult() {
         result = nil; selectedRun = nil; comparisonRunID = nil; comparisonSuiteID = nil
-        progress = nil; samples = []; activeWorkload = nil
+        progress = nil; samples = []; activeStage = nil
     }
     private func clearSelection() {
-        folder = nil; selectedLease = nil; selection = nil; selectionID = nil; selectedVolumeGroup = nil
+        folder = nil; selectedAccess = nil; selection = nil; selectionID = nil; selectedVolumeGroup = nil
         clearResult()
     }
     var recentRuns: [DriveBenchmarkRun] { history.filter { $0.fileSystemID == selectedDevice } }
     var selectedSuite: DriveBenchmarkSuite? {
-        guard let suiteID = selectedRun?.suiteID,
-              let first = recentRuns.first(where: { $0.suiteID == suiteID && $0.result.workload == .sequential }) else { return nil }
-        let second = recentRuns.first { $0.suiteID == suiteID && $0.result.workload == .random4K }
-        return .init(sequential: first, random4K: second)
+        guard let suiteID = selectedRun?.suiteID else { return nil }
+        return .init(runs: recentRuns.filter { $0.suiteID == suiteID })
     }
     var comparisonCandidates: [DriveBenchmarkRun] {
         guard let selectedRun else { return [] }
@@ -405,16 +441,15 @@ enum DriveBenchmarkFeature {
     }
     var suiteComparisonCandidates: [DriveBenchmarkSuite] {
         guard let selectedSuite else { return [] }
-        let runs = history
-        return runs.filter { $0.suiteID != nil && $0.result.workload == .sequential }.compactMap { first in
-            let second = runs.first { $0.suiteID == first.suiteID && $0.result.workload == .random4K }
-            let candidate = DriveBenchmarkSuite(sequential: first, random4K: second)
+        return history.compactMap { first in
+            guard let id = first.suiteID, first.result.workload == .sequential,
+                  let candidate = DriveBenchmarkSuite(runs: history.filter { $0.suiteID == id }) else { return nil }
             return DriveBenchmarkSuiteComparison(selected: selectedSuite, reference: candidate, acrossVolumes: true) == nil ? nil : candidate
         }
     }
     var suiteComparison: DriveBenchmarkSuiteComparison? {
         guard let selectedSuite,
-              let reference = suiteComparisonCandidates.first(where: { $0.sequential.suiteID == comparisonSuiteID }) else { return nil }
+              let reference = suiteComparisonCandidates.first(where: { $0.id == comparisonSuiteID }) else { return nil }
         return .init(selected: selectedSuite, reference: reference, acrossVolumes: true)
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -477,18 +512,26 @@ struct DriveBenchmarkView: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    Button(model.folder == nil ? "Choose Test Folder…" : "Change Folder…", action: model.chooseFolder)
-                        .disabled(model.hasPendingWork)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if let name = model.browserFolderName {
+                            Button("Use Browser Folder", action: model.useBrowserFolder)
+                                .help("Choose \(name) as the test folder")
+                        }
+                        Button(model.folder == nil ? "Choose Test Folder…" : "Change Folder…", action: model.chooseFolder)
+                    }.disabled(model.hasPendingWork)
                 }
                 Picker("Run", selection: $model.configuration.preset) {
                     Text("Selected workload").tag(DriveBenchmarkPreset.selected)
-                    Text("Quick Mix · sequential + random 4 KiB").tag(DriveBenchmarkPreset.quickMix)
+                    ForEach(DriveBenchmarkSuitePreset.allCases, id: \.self) { preset in
+                        Text(preset.title).tag(DriveBenchmarkPreset.suite(preset))
+                    }
                 }.disabled(model.hasPendingWork)
                 if model.configuration.preset == .selected {
-                    AdaptiveToolColumns(settings: settings, minimumWidth: 480) {
+                    AdaptiveToolColumns(minimumWidth: 480) {
                         Picker("Workload", selection: $model.configuration.workload) {
-                            Text("Sequential · large transfers").tag(DriveBenchmarkWorkload.sequential)
-                            Text("Random · 4 KiB access").tag(DriveBenchmarkWorkload.random4K)
+                            ForEach(DriveBenchmarkWorkload.allCases, id: \.self) { workload in
+                                Text(workload.title).tag(workload)
+                            }
                         }.disabled(model.hasPendingWork)
                     } trailing: {
                         Picker("Test size", selection: $model.configuration.size) {
@@ -498,42 +541,39 @@ struct DriveBenchmarkView: View {
                             Text("Extended · 1 GiB").tag(DriveBenchmarkSize.extended)
                         }.disabled(model.hasPendingWork)
                     }
-                    AdaptiveToolColumns(settings: settings, minimumWidth: 480) {
-                        Picker("Sequential block", selection: $model.configuration.sequentialBlockSize) {
-                            ForEach(DriveSequentialBlockSize.allCases, id: \.self) { block in
-                                Text(block.title).tag(block)
-                            }
-                        }.disabled(model.hasPendingWork || model.configuration.workload == .random4K)
-                    } trailing: { cachePicker }
+                    if model.configuration.workload.isRandom { cachePicker }
+                    else {
+                        AdaptiveToolColumns(minimumWidth: 480) {
+                            Picker("Sequential block", selection: $model.configuration.sequentialBlockSize) {
+                                ForEach(DriveSequentialBlockSize.allCases, id: \.self) { block in
+                                    Text(block.title).tag(block)
+                                }
+                            }.disabled(model.hasPendingWork)
+                        } trailing: { cachePicker }
+                    }
                 } else { cachePicker }
-                Text(model.configuration.preset == .quickMix
-                    ? "One click: 64 MiB sequential at 1 MiB, then 16 MiB random at 4 KiB and one outstanding I/O. Each stage flushes, verifies and removes its own test file; random preparation writes another 16 MiB."
-                    : model.configuration.workload == .random4K
-                        ? "4 KiB blocks · one operation at a time · preparation writes one extra test-file size."
-                        : "\(model.configuration.sequentialBlockSize.title) blocks · large sequential transfers · every byte verified.")
+                Text(workloadDescription)
                     .interfaceFont(.caption).foregroundStyle(.secondary)
-                Text("Cache choice applies only to the generated test file. Neither mode clears macOS caches or measures a cold raw device.")
+                storageRequirements
+                Text("The cache setting applies to the test file. Device caches may still affect the result.")
                     .interfaceFont(.caption).foregroundStyle(.secondary)
-                if let suite = model.selectedSuite {
+                let suite = model.selectedSuite
+                if let preset = suite?.preset ?? (model.isWorking ? model.configuration.preset.suitePreset : nil) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Label("Quick Mix results", systemImage: "chart.bar.xaxis").interfaceFont(.headline)
-                        suiteRow("Sequential · 64 MiB", run: suite.sequential)
-                        if let random = suite.random4K {
-                            suiteRow("Random 4 KiB · 16 MiB", run: random)
-                        } else {
-                            Text("Random 4 KiB was not started. The sequential stage did not complete or Stop was requested.")
-                                .interfaceFont(.callout).foregroundStyle(.secondary)
+                        Label(preset.title + " results", systemImage: "chart.bar.xaxis").interfaceFont(.headline)
+                        ForEach(preset.steps, id: \.workload) { step in
+                            suiteRow(step, run: suite?.runs.first { $0.result.workload == step.workload })
                         }
-                        Text("Each row is a separate generated-file run. Select an individual run below to inspect or compare matching measurements.")
+                        Text("Select a stage to inspect its full measurements.")
                             .interfaceFont(.caption).foregroundStyle(.secondary)
                     }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                         .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 14))
                 }
                 if !model.isWorking, !model.suiteComparisonCandidates.isEmpty {
-                    Picker("Compare Quick Mix with", selection: $model.comparisonSuiteID) {
+                    Picker("Compare \(model.selectedSuite?.preset.title ?? "suite") with", selection: $model.comparisonSuiteID) {
                         Text("No suite comparison").tag(nil as UUID?)
-                        ForEach(model.suiteComparisonCandidates, id: \.sequential.id) { suite in
-                            Text(suite.sequential.comparisonLabel).tag(suite.sequential.suiteID)
+                        ForEach(model.suiteComparisonCandidates) { suite in
+                            Text(suite.sequential.comparisonLabel).tag(Optional(suite.id))
                         }
                     }.disabled(model.hasPendingWork)
                 }
@@ -553,7 +593,7 @@ struct DriveBenchmarkView: View {
                         DriveHealthTrend(model: health, recordedPoints: model.selectedRun?.healthSamples)
                     }
                 } else if let comparison = model.comparison {
-                    DriveBenchmarkComparisonView(comparison: comparison, settings: settings)
+                    DriveBenchmarkComparisonView(comparison: comparison)
                         .transition(.identity)
                     if let health {
                         DriveHealthTrend(model: health, recordedPoints: model.selectedRun?.healthSamples)
@@ -565,7 +605,7 @@ struct DriveBenchmarkView: View {
                     metric("Read & verify", writing: false)
                 }
                 if let health {
-                    AdaptiveToolColumns(settings: settings, minimumWidth: 620) {
+                    AdaptiveToolColumns(minimumWidth: 620) {
                         DriveBenchmarkChart(samples: model.samples, workload: workload)
                     } trailing: {
                         DriveHealthTrend(model: health, recordedPoints: model.selectedRun?.healthSamples)
@@ -582,10 +622,10 @@ struct DriveBenchmarkView: View {
                     }
                 } else if let result = model.result {
                     if let run = model.selectedRun {
-                        Text("\(run.volumeName) · \(run.result.workload == .random4K ? "Random 4 KiB" : "Sequential") · \(FileSizeText.string(run.result.bytesWritten)) · \(run.displayTimestamp)")
+                        Text("\(run.volumeName) · \(run.result.workload.title) · \(FileSizeText.string(run.result.bytesWritten)) · \(run.displayTimestamp)")
                             .interfaceFont(.caption).foregroundStyle(.secondary)
                     }
-                    let suiteComplete = model.selectedSuite.map { $0.sequential.result.outcome == .completed && $0.random4K?.result.outcome == .completed } ?? true
+                    let suiteComplete = model.selectedSuite?.isComplete ?? true
                     Label(result.outcome == .completed && suiteComplete ? "Benchmark complete" : result.outcome == .cancelled ? "Benchmark stopped" : "Benchmark incomplete",
                           systemImage: result.outcome == .completed && suiteComplete ? "checkmark.circle" : "exclamationmark.circle")
                         .interfaceFont(.headline)
@@ -599,7 +639,7 @@ struct DriveBenchmarkView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             DriveBenchmarkResultMetrics(result: result)
                             Divider().padding(.vertical, 6)
-                            Text("\(result.workload == .random4K ? "Random" : "Sequential") · \(result.blockBytes.formatted())-byte blocks · one outstanding I/O")
+                            Text("\(result.workload.title) · \(result.blockBytes.formatted())-byte blocks · one outstanding I/O")
                             Text("Written: \(FileSizeText.string(result.bytesWritten)) · Read: \(FileSizeText.string(result.bytesRead))")
                             if result.preparationBytesWritten > 0 {
                                 Text("Preparation wrote \(FileSizeText.string(result.preparationBytesWritten)) in \(result.preparationSeconds.formatted(.number.precision(.fractionLength(2)))) s, outside the measured phases.")
@@ -620,8 +660,8 @@ struct DriveBenchmarkView: View {
                                 Button { model.review(run) } label: {
                                     HStack {
                                         Text(run.displayTimestamp)
-                                        if run.suiteID != nil { Text("Quick Mix ·").foregroundStyle(.secondary) }
-                                        Text(run.result.workload == .random4K ? "Random 4 KiB" : "Sequential")
+                                        if run.suiteID != nil { Text(run.suitePreset.title + " ·").foregroundStyle(.secondary) }
+                                        Text(run.result.workload.title)
                                         Spacer()
                                         Text(run.result.outcome == .completed ? "Completed" : run.result.outcome == .cancelled ? "Stopped" : "Failed")
                                     }.interfaceFont(.caption)
@@ -637,8 +677,8 @@ struct DriveBenchmarkView: View {
           }
           .onChange(of: model.comparisonSuiteID) { _, selected in
               guard selected != nil, model.suiteComparison != nil else { return }
-              withAnimation(reduceMotion || !settings.motion.allows(.pages) ? nil
-                  : .easeOut(duration: 0.16 * settings.motion.mode.durationScale)) {
+              withAnimation(ToolPageMotionPolicy.detailAnimation(.valueChange, motion: settings.motion,
+                  reduceMotion: reduceMotion)) {
                   scroll.scrollTo("benchmark-suite-comparison", anchor: .top)
               }
           }
@@ -649,18 +689,18 @@ struct DriveBenchmarkView: View {
                   Button("Selected run summary") { model.copyResults(.summary) }
                   Button("Selected run JSON") { model.copyResults(.json) }
                   Button("Selected run metrics table") { model.copyResults(.metricsTable) }
-                  if model.selectedSuite != nil {
+                  if let suite = model.selectedSuite {
                       Divider()
-                      Button("Quick Mix summary") { model.copyResults(.suiteSummary) }
-                      Button("Quick Mix JSON") { model.copyResults(.suiteJSON) }
-                      Button("Quick Mix metrics table") { model.copyResults(.suiteMetricsTable) }
+                      Button(suite.preset.title + " summary") { model.copyResults(.suiteSummary) }
+                      Button(suite.preset.title + " JSON") { model.copyResults(.suiteJSON) }
+                      Button(suite.preset.title + " metrics table") { model.copyResults(.suiteMetricsTable) }
                   }
                   if model.canCopyComparison {
                       Divider()
                       Button("Comparison table") { model.copyResults(.comparisonSummary) }
                   }
               }.disabled(!model.canCopyResults).fixedSize()
-                  .help("Copy individual or Quick Mix generated-file results without volume names, paths or hardware identifiers.")
+                  .help("Copy individual or suite results without volume names, paths or hardware identifiers.")
               Spacer()
               if model.selectedRun != nil {
                   Button("Repeat Benchmark", systemImage: "arrow.clockwise", action: model.repeatSelected)
@@ -668,9 +708,10 @@ struct DriveBenchmarkView: View {
                       .help("Repeat this result’s settings in the current selected folder.")
               }
               if model.isWorking { Button("Stop", action: model.stop).disabled(model.isStopping) }
-              else { Button(model.configuration.preset == .quickMix ? "Run Quick Mix" : "Run Benchmark", action: model.run).buttonStyle(.borderedProminent).disabled(!model.canRun) }
+              else { Button("Run " + (model.configuration.preset.suitePreset?.title ?? "Benchmark"), action: model.run).buttonStyle(.borderedProminent).disabled(!model.canRun) }
           }.padding(.horizontal, 24).padding(.vertical, 14)
-        }.animation(reduceMotion || !settings.motion.allows(.pages) ? nil : .easeOut(duration: 0.16 * settings.motion.mode.durationScale), value: model.isWorking)
+        }.animation(ToolPageMotionPolicy.detailAnimation(.valueChange, motion: settings.motion,
+            reduceMotion: reduceMotion), value: model.isWorking)
             // Interpolating the replacement's geometry moves lower labels
             // through the new cards. Blend the committed native page instead.
             .animation(nil, value: model.comparisonRunID)
@@ -678,16 +719,17 @@ struct DriveBenchmarkView: View {
             .toolPageCrossfade(model.comparisonRunID, motion: settings.motion)
     }
     private var fraction: Double {
-        guard let p = model.progress, p.totalBytes > 0 else {
-            return model.configuration.preset == .quickMix && model.activeWorkload == .random4K ? 0.5 : 0
-        }
-        let part = Double(p.completedBytes) / Double(p.totalBytes)
+        guard let active = model.activeStage else { return 0 }
+        guard let p = model.progress, p.totalBytes > 0 else { return Double(active.index) / Double(active.count) }
+        let part = min(1, max(0, Double(p.completedBytes) / Double(p.totalBytes)))
         let stage: Double
         switch p.phase { case .preparing: stage = 0; case .writing: stage = part * 0.45; case .flushing: stage = 0.45; case .reading: stage = 0.5 + part * 0.48; case .cleaningUp: stage = 0.99 }
-        return model.configuration.preset == .quickMix ? (model.activeWorkload == .random4K ? 0.5 : 0) + stage * 0.5 : stage
+        return (Double(active.index) + stage) / Double(active.count)
     }
     private var phaseTitle: String {
-        let stage = model.configuration.preset == .quickMix ? (model.activeWorkload == .random4K ? "Random 4 KiB · " : "Sequential · ") : ""
+        let stage = model.activeStage.flatMap { active in
+            active.count > 1 ? "\(active.index + 1) of \(active.count) · \(active.workload.title) · " : nil
+        } ?? ""
         switch model.progress?.phase {
         case .preparing, nil: return stage + "Preparing test file…"
         case .writing: return stage + "Writing test data…"
@@ -696,6 +738,33 @@ struct DriveBenchmarkView: View {
         case .cleaningUp: return stage + "Removing test file…"
         }
     }
+    private var workloadDescription: String {
+        let configuration = model.configuration
+        if let suite = configuration.preset.suitePreset {
+            return suite.steps.map(\.title).joined(separator: ", then ")
+                + ". Each random stage writes an additional test-file size during preparation."
+        }
+        if configuration.workload.isRandom {
+            return "\(configuration.workload.blockBytes / 1024) KiB blocks · one operation at a time · preparation writes one extra test-file size."
+        }
+        return "\(configuration.sequentialBlockSize.title) blocks · large sequential transfers · every byte verified."
+    }
+    private var storageRequirements: some View {
+        let minimum = model.configuration.minimumAvailableBytes
+        let mibibytes = (minimum / (1 << 20)).formatted()
+        let available = model.availableBytesAtSelection
+        let estimate = available.map { " · \(FileSizeText.unsigned($0)) available when selected" } ?? ""
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("Needs \(mibibytes) MiB free" + estimate)
+            if let available, available < minimum {
+                Label("Choose a smaller test or another folder.", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(InterfaceStatusTone.warning.textColor)
+            }
+        }
+        .interfaceFont(.caption)
+        .foregroundStyle(.secondary)
+    }
+
     private var cachePicker: some View {
         Picker("File caching", selection: $model.configuration.cacheMode) {
             Text("Normal system caching").tag(DriveBenchmarkCacheMode.normal)
@@ -703,26 +772,43 @@ struct DriveBenchmarkView: View {
         }.disabled(model.hasPendingWork)
     }
     private var workload: DriveBenchmarkWorkload {
-        model.activeWorkload ?? model.result?.workload
-            ?? (model.configuration.preset == .quickMix ? .sequential : model.configuration.workload)
+        model.activeStage?.workload ?? model.result?.workload ?? model.configuration.steps[0].workload
     }
 
-    private func suiteRow(_ title: String, run: DriveBenchmarkRun) -> some View {
-        let result = run.result
-        let metric = result.workload.primaryMetric
-        return HStack(alignment: .firstTextBaseline, spacing: 18) {
-            Text(title).interfaceFont(.callout.bold()).frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Write + flush").interfaceFont(.caption).foregroundStyle(.secondary)
-                Text("\(metric.displayValue(metric.completedRate(result, writing: true))) \(metric.unit)")
-                    .monospacedDigit().interfaceFont(.callout)
+    private func suiteRow(_ step: DriveBenchmarkSuitePreset.Step, run: DriveBenchmarkRun?) -> some View {
+        let metric = step.workload.primaryMetric
+        let selected = run != nil && model.selectedRun?.id == run?.id
+        let write = run.flatMap { metric.completedRate($0.result, writing: true) }
+        let read = run.flatMap { metric.completedRate($0.result, writing: false) }
+        let state: String
+        if !model.isWorking { state = "Not started" }
+        else { state = model.activeWorkload == step.workload ? "Running" : "Pending" }
+        return Button { if let run { model.review(run) } } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(step.title).interfaceFont(.callout.bold())
+                    if run == nil { Text(state).interfaceFont(.caption).foregroundStyle(.secondary) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Write + flush").interfaceFont(.caption).foregroundStyle(.secondary)
+                    Text("\(metric.displayValue(write)) \(metric.unit)").monospacedDigit().interfaceFont(.callout)
+                }
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Read + verify").interfaceFont(.caption).foregroundStyle(.secondary)
+                    Text("\(metric.displayValue(read)) \(metric.unit)").monospacedDigit().interfaceFont(.callout)
+                }
+                Image(systemName: selected ? "checkmark.circle.fill" : "chevron.right")
+                    .interfaceFont(.callout).frame(width: InterfaceMetrics.points(16))
+                    .foregroundStyle(selected ? InterfaceAccent.color : .secondary)
+                    .opacity(run == nil ? 0 : 1).accessibilityHidden(true)
             }
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Read + verify").interfaceFont(.caption).foregroundStyle(.secondary)
-                Text("\(metric.displayValue(metric.completedRate(result, writing: false))) \(metric.unit)")
-                    .monospacedDigit().interfaceFont(.callout)
-            }
-        }
+            .padding(8)
+            .background(selected ? InterfaceAccent.color.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(model.hasPendingWork || run == nil)
+            .accessibilityLabel(run == nil ? step.title : "Review \(step.workload.title) benchmark")
+            .accessibilityValue(run == nil ? state : "Write and flush \(metric.accessibilityValue(write)). Read and verify \(metric.accessibilityValue(read)).")
+            .accessibilityAddTraits(selected ? .isSelected : [])
     }
     private func metric(_ title: String, writing: Bool) -> some View {
         let metric = workload.primaryMetric

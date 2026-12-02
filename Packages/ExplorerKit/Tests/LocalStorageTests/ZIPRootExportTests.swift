@@ -134,6 +134,39 @@ private struct EmptyReceivedFile: ArchiveFileProducer {
 }
 
 final class ZIPRootExportTests: XCTestCase, @unchecked Sendable {
+    func testArchiveExtractionRefusesCloudDestinationBeforeStaging() async throws {
+        let fixture = try ExportFixture([
+            .init(name: "Folder/Child.txt", body: Data("generated child".utf8)),
+            .init(name: "Single.txt", body: Data("generated file".utf8))
+        ])
+        let engine = fixture.engine()
+        let destination = try await engine.observeDirectory(fixture.parent)
+        let source = try await engine.observeSelection([fixture.source], preventingMaterialization: true)
+        let roots = try await fixture.selection(["Folder", "Single.txt"])
+        XCTAssertEqual(roots.count, 2)
+        for selected in roots {
+            do {
+                _ = try await engine.prepareZIPRootExport(selected, parent: fixture.parent, name: selected.name,
+                    observing: destination, chosenCloudRoots: [fixture.parent])
+                XCTFail("A selected archive root admitted a chosen cloud destination")
+            } catch { XCTAssertEqual(error as? FileOperationFailure, .cloudOperationUnsupported) }
+        }
+        do {
+            _ = try await engine.prepareZIPExtraction(source: fixture.source, parent: fixture.parent, name: "Whole",
+                observing: source, observingParent: destination, chosenCloudRoots: [fixture.parent])
+            XCTFail("Whole archive extraction admitted a chosen cloud destination")
+        } catch { XCTAssertEqual(error as? FileOperationFailure, .cloudOperationUnsupported) }
+        let known = fixture.root.appendingPathComponent("FileProvider", isDirectory: true)
+        try FileManager().createDirectory(at: known, withIntermediateDirectories: false)
+        do {
+            _ = try await engine.observeArchiveExtractionDestination(known)
+            XCTFail("Archive extraction preflight admitted a known cloud location")
+        } catch { XCTAssertEqual(error as? FileOperationFailure, .cloudOperationUnsupported) }
+        XCTAssertTrue(try FileManager().contentsOfDirectory(atPath: fixture.parent.path).isEmpty)
+        XCTAssertTrue(try FileManager().contentsOfDirectory(atPath: known.path).isEmpty)
+        XCTAssertFalse(FileManager().fileExists(atPath: fixture.history.path))
+    }
+
     func testFlattenedOfferNamesAreStableUniqueAndDoNotChangeRootIdentity() async throws {
         let f = try ExportFixture([.init(name: "A/Report.txt", body: Data("first".utf8)),
             .init(name: "B/report.txt", body: Data("second".utf8)), .init(name: "C/Report (2).txt", body: Data())])
@@ -512,6 +545,38 @@ final class ZIPRootExportTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(after.requiresPublicQuarantine, typed.requiresPublicQuarantine)
         XCTAssertFalse(FileManager().fileExists(atPath: plan.destination.path))
         XCTAssertTrue(FileManager().fileExists(atPath: f.source.path))
+    }
+
+    func testPublicZIPMemberStagesInPrivateStorage() async throws {
+        let body = Data("Generated marked file".utf8)
+        let fixture = try ExportFixture([.init(name: "Report.txt", body: body)])
+        let mark = Data("0086;65000001;Traverse-Generated;".utf8)
+        XCTAssertEqual(mark.withUnsafeBytes { setxattr(fixture.source.path, "com.apple.quarantine", $0.baseAddress,
+            $0.count, 0, XATTR_CREATE) }, 0)
+        let state = fixture.root.appendingPathComponent("Private state", isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let history = state.appendingPathComponent("journal")
+        func engine() -> RecoverableFileOperations {
+            .init(journalDirectory: history, protecting: [state], prefersPrivateTransferStorage: true,
+                zipOneFilePublicExtractionPolicy: .sourceQualification)
+        }
+        let selected = try required(try await fixture.selection(["Report.txt"]).first)
+        let writer = engine()
+        let plan = try await fixture.publicFilePlan(selected, writer)
+        let result = await writer.performZIPRootExport(plan)
+        XCTAssertEqual(result.result.disposition, .succeeded)
+        let id = try required(result.recordID)
+        let record = try required(OperationJournal(history).inspectRecord(id))
+        XCTAssertEqual(record.version, 15)
+        XCTAssertNotNil(record.areas.first?.privateProductionRoot)
+        XCTAssertEqual(record.areas.first?.url.deletingLastPathComponent().path, PrivateTransferStorage.url(for: history).path)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.parent.path), ["Report.txt"])
+        XCTAssertEqual(try Data(contentsOf: plan.destination), body)
+        XCTAssertNotNil(try plan.destination.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+        let undone = await engine().undo(recordID: id)
+        XCTAssertEqual(undone.result.disposition, .succeeded)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.parent.path).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.source.path))
     }
 
     func testPublicOneFileColdUndoAccessDenialBeforeInverseKeepsCommittedRecord() async throws {

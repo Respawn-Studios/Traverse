@@ -130,6 +130,18 @@ public struct PaneLayout: Codable, Equatable, Sendable {
         nodes[index].content = .split(axis: axis, fraction: fraction, first: second, second: first)
     }
 
+    /// Keep each split allocation and exchange the two leaves in their slots.
+    public mutating func swapPanes(_ first: UUID, _ second: UUID) throws {
+        guard first != second, case .pane? = node(first)?.content, case .pane? = node(second)?.content else {
+            throw Failure.missingPane
+        }
+        replaceReferences { id in
+            if id == first { return second }
+            if id == second { return first }
+            return id
+        }
+    }
+
     public mutating func rotateSplit(_ split: UUID) throws {
         guard let index = nodes.firstIndex(where: { $0.id == split }),
               case .split(let axis, let fraction, let first, let second) = nodes[index].content else { throw Failure.missingPane }
@@ -138,11 +150,14 @@ public struct PaneLayout: Codable, Equatable, Sendable {
     }
 
     private mutating func replaceReference(_ old: UUID, with replacement: UUID) {
-        if rootID == old { rootID = replacement }
+        replaceReferences { $0 == old ? replacement : $0 }
+    }
+
+    private mutating func replaceReferences(_ replacement: (UUID) -> UUID) {
+        rootID = replacement(rootID)
         for index in nodes.indices {
             if case .split(let axis, let fraction, let first, let second) = nodes[index].content {
-                nodes[index].content = .split(axis: axis, fraction: fraction,
-                    first: first == old ? replacement : first, second: second == old ? replacement : second)
+                nodes[index].content = .split(axis: axis, fraction: fraction, first: replacement(first), second: replacement(second))
             }
         }
     }

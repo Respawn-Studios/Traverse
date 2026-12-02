@@ -53,6 +53,39 @@ struct EditorDiffContextPlan: Sendable {
         guard appendUnchanged(to: limits.before, limits.after) else { return nil }
         sections = built
     }
+
+    /// Use the same exact line spans and context as the unified table. The
+    /// clipboard text has generic side labels and carries no file authority.
+    func clipboardText(from plan: EditorComparisonPlan) throws -> String? {
+        let left = plan.before.text as NSString, right = plan.current.text as NSString
+        var result = "--- Before\n+++ After\n"
+        var wroteChange = false
+        for hunk in sections.split(whereSeparator: \.canFold) {
+            try Task.checkCancellation()
+            guard let changeIndex = hunk.lazy.compactMap(\.change).first else { continue }
+            let change = plan.changes[changeIndex]
+            let oldCount = hunk.reduce(0) { $0 + ($1.before == nil ? 0 : $1.count) }
+            let newCount = hunk.reduce(0) { $0 + ($1.after == nil ? 0 : $1.count) }
+            let oldStart = hunk.lazy.compactMap(\.before).first.map { $0 + 1 } ?? change.beforeLines.lowerBound
+            let newStart = hunk.lazy.compactMap(\.after).first.map { $0 + 1 } ?? change.currentLines.lowerBound
+            result += "@@ -\(oldStart),\(oldCount) +\(newStart),\(newCount) @@\n"
+            for section in hunk {
+                let isOld = section.before != nil
+                let text = isOld ? left : right
+                let index = isOld ? plan.beforeIndex : plan.currentIndex
+                let prefix = section.before == nil ? "+" : section.after == nil ? "-" : " "
+                guard let start = section.before ?? section.after else { return nil }
+                for line in start..<(start + section.count) {
+                    try Task.checkCancellation()
+                    guard let range = index.contentRange(at: line) else { return nil }
+                    result += prefix + text.substring(with: range) + "\n"
+                    if line + 1 == index.starts.count { result += "\\ No newline at end of file\n" }
+                }
+            }
+            wroteChange = true
+        }
+        return wroteChange ? result : nil
+    }
 }
 
 @MainActor final class EditorDiffContextView: NSView, NSTableViewDataSource, NSTableViewDelegate {
@@ -68,6 +101,17 @@ struct EditorDiffContextPlan: Sendable {
         let row: Row
         let location: Location
     }
+    private struct LinePreview {
+        let text: String
+        let source: NSRange
+        let leading: Int
+
+        func range(for mark: NSRange, after prefix: Int) -> NSRange? {
+            let clipped = NSIntersectionRange(source, mark)
+            guard clipped.length > 0 else { return nil }
+            return .init(location: prefix + leading + clipped.location - source.location, length: clipped.length)
+        }
+    }
 
     private let scroll = NSScrollView()
     private let table = EditorDiffContextTable()
@@ -82,8 +126,10 @@ struct EditorDiffContextPlan: Sendable {
     private var firstRows: [Int] = []
     private var match: Match?
     private var pointSize: CGFloat = 12
+    private var contentFont = EditorFontFamily.system.nativeFont(ofSize: 12)
     private var scale: CGFloat = 1
     private var findColor = NSColor.systemBlue
+    private var showsLineDetails = true
     private var focusesOnAttach = false
     var didSelectChange: ((Int) -> Void)?
 
@@ -109,7 +155,7 @@ struct EditorDiffContextPlan: Sendable {
         scroll.hasVerticalScroller = true
         scroll.documentView = table
         addSubview(scroll)
-        updateMetrics(pointSize: pointSize, scale: scale, findColor: findColor)
+        updateMetrics(font: contentFont, scale: scale, findColor: findColor)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -129,13 +175,34 @@ struct EditorDiffContextPlan: Sendable {
         if let currentMatch, keepsMatchVisible { refreshMatchRow(currentMatch) }
     }
 
-    func updateMetrics(pointSize: CGFloat, scale: CGFloat, findColor: NSColor) {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshVisibleText()
+        table.needsDisplay = true
+    }
+
+    func setShowsLineDetails(_ value: Bool) {
+        guard showsLineDetails != value else { return }
+        showsLineDetails = value
+        refreshVisibleText()
+    }
+
+    private func refreshVisibleText() {
+        let rows = table.rows(in: scroll.documentVisibleRect)
+        guard rows.location != NSNotFound, rows.length > 0, NSMaxRange(rows) <= rowCount else { return }
+        table.reloadData(forRowIndexes: IndexSet(integersIn: rows.location..<NSMaxRange(rows)),
+                         columnIndexes: IndexSet(integer: 2))
+    }
+
+    func updateMetrics(font: NSFont, scale: CGFloat, findColor: NSColor) {
         let selection = selectedRow
         let visible = table.rows(in: scroll.documentVisibleRect)
         let anchor = (0..<rowCount).contains(visible.location) ? visible.location : nil
         let offset = anchor.map { scroll.documentVisibleRect.minY - table.rect(ofRow: $0).minY } ?? 0
         let previousHeight = table.rowHeight
+        let pointSize = font.pointSize
         self.pointSize = pointSize
+        contentFont = font
         self.scale = scale
         self.findColor = findColor
         for column in [beforeColumn, afterColumn] {
@@ -389,7 +456,7 @@ struct EditorDiffContextPlan: Sendable {
         let accent: EditorComparisonBackground.Accent? = section.change == nil ? nil : section.after == nil ? .removed : .inserted
         let prefix = (accent?.sign ?? " ") + "  "
         let field = NSTextField(labelWithString: "")
-        let font = NSFont.monospacedSystemFont(ofSize: pointSize, weight: .regular)
+        let font = contentFont
         field.font = font
         field.maximumNumberOfLines = 1
         field.lineBreakMode = .byTruncatingTail
@@ -397,19 +464,27 @@ struct EditorDiffContextPlan: Sendable {
         let content = NSMutableAttributedString(string: prefix + displayed.text,
             attributes: [.font: font, .foregroundColor: NSColor.labelColor])
         if let accent {
-            content.addAttribute(.foregroundColor, value: accent.color, range: .init(location: 0, length: 1))
+            let tint = EditorComparisonBackground.Tint(accent, appearance: effectiveAppearance)
+            content.addAttribute(.foregroundColor, value: tint.readableForeground(accent.color), range: .init(location: 0, length: 1))
+            if showsLineDetails, let source {
+                let details = location.side == .before ? source.beforeDetails : source.currentDetails
+                for mark in EditorTextViewport.ranges(details, overlapping: displayed.source) {
+                    if let range = displayed.range(for: mark, after: prefix.utf16.count) {
+                        content.addAttribute(.backgroundColor, value: tint.inline, range: range)
+                    }
+                }
+            }
         }
-        if let highlight = displayed.highlight {
-            content.addAttribute(.backgroundColor, value: findColor.withAlphaComponent(0.36),
-                range: .init(location: prefix.utf16.count + highlight.location, length: highlight.length))
+        if let found, let highlight = displayed.range(for: found.range, after: prefix.utf16.count) {
+            content.addAttribute(.backgroundColor, value: EditorFindHighlights.attributedBackground(findColor), range: highlight)
         }
         field.attributedStringValue = content
         return field
     }
 
-    private func linePreview(at location: Location, highlighting found: NSRange?) -> (text: String, highlight: NSRange?) {
+    private func linePreview(at location: Location, highlighting found: NSRange?) -> LinePreview {
         let source = text(from: location.side), range = location.range
-        guard range.length > 0 else { return ("", nil) }
+        guard range.length > 0 else { return .init(text: "", source: range, leading: 0) }
         let visible = max(12, Int(textColumn.width / (pointSize * 0.68)) - 6)
         let overlap = found.map { NSIntersectionRange($0, range) }.flatMap { $0.length > 0 ? $0 : nil }
         let focus = overlap?.location ?? found.flatMap {
@@ -425,12 +500,10 @@ struct EditorDiffContextPlan: Sendable {
         let exact = source.rangeOfComposedCharacterSequences(for: .init(location: from, length: end - from))
         // One malformed or enormous grapheme must not set the cost of every
         // visible table row. The exact line remains available in Split Diff.
-        guard exact.length <= 1024 else { return ("…", nil) }
+        guard exact.length <= 1024 else { return .init(text: "…", source: .init(location: 0, length: 0), leading: 1) }
         let prefix = exact.location == range.location ? "" : "…"
         let suffix = NSMaxRange(exact) == NSMaxRange(range) ? "" : "…"
-        let visibleMatch = overlap.map { NSIntersectionRange($0, exact) }.flatMap { $0.length > 0 ? $0 : nil }
-        let highlight = visibleMatch.map { NSRange(location: prefix.utf16.count + $0.location - exact.location, length: $0.length) }
-        return (prefix + source.substring(with: exact) + suffix, highlight)
+        return .init(text: prefix + source.substring(with: exact) + suffix, source: exact, leading: prefix.utf16.count)
     }
 
     #if DEBUG
@@ -465,6 +538,8 @@ struct EditorDiffContextPlan: Sendable {
         super.init(frame: .zero)
     }
     required init?(coder: NSCoder) { nil }
+    // Selection outlines the existing tint, so the cells keep their regular text color.
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
     override func drawBackground(in dirtyRect: NSRect) {
         super.drawBackground(in: dirtyRect)
         EditorComparisonBackground.Tint(accent, appearance: effectiveAppearance).fill(bounds, clippedTo: dirtyRect)
@@ -472,7 +547,7 @@ struct EditorDiffContextPlan: Sendable {
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        (contrast ? NSColor.labelColor : NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 1 : 0.65)).setStroke()
+        (contrast ? NSColor.labelColor : InterfaceAccent.nativeColor.withAlphaComponent(isEmphasized ? 1 : 0.65)).setStroke()
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1),
                                 xRadius: 3, yRadius: 3)
         path.lineWidth = contrast ? 2 : 1

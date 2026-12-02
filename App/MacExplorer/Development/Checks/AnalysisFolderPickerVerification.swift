@@ -199,6 +199,7 @@ enum AnalysisFolderPickerVerification {
         try UIVerification.require(old.analysisFolderPicker == .system, "Old settings acquired a custom picker default")
         try await controlled(root: root)
         try await pathDraft(root: root, settings: settings)
+        try await cloudFolder(root: root, settings: settings)
         let access = FolderAccessController()
         let model = AnalysisFolderPickerModel(initialDirectory: root, volumes: [], access: access)
         let picker = AnalysisFolderPickerController(model: model, settings: settings, style: .explorer)
@@ -242,6 +243,29 @@ enum AnalysisFolderPickerVerification {
         return ["Both native picker layouts: actual shallow folder-only listing, current/selected confirmation, preserved table tracking, empty Columns child/ancestry, exact path and invalid-input controls",
                 "Picker model: one active read plus latest demand; stale selection/partial/refusal states and cancellation wait for actual read completion; unsubmitted paths survive late listing/focus changes and cannot confirm an old selection; no file mutations or access prompts",
                 "Picker preferences: System remains default, all three styles round-trip, v13 defaults migrate to v14 without filesystem persistence"]
+    }
+
+    private static func cloudFolder(root: URL, settings: BrowserSettings) async throws {
+        let storage = root.appendingPathComponent("CloudStorage", isDirectory: true)
+        let supported = storage.appendingPathComponent("GoogleDrive-Example", isDirectory: true)
+        let excluded = storage.appendingPathComponent(".ssh", isDirectory: true)
+        let reader = Reader()
+        let model = AnalysisFolderPickerModel(initialDirectory: storage, volumes: [], access: FolderAccessController(),
+            purpose: .cloud(roots: [storage]), reader: reader)
+        let picker = AnalysisFolderPickerController(model: model, settings: settings, style: .columns, title: "Open Google Drive",
+            cloudSelection: .init(allowsFolder: { $0 == supported }, chooseWithSystem: { _, _, _ in nil }))
+        picker.startForVerification()
+        try await waitForLive("Cloud picker lists the chosen metadata root") { reader.reads.count == 1 }
+        reader.reads[0].finish([.init(url: supported, name: supported.lastPathComponent, kind: .directory)])
+        try await waitForLive("Cloud picker displays the provider directory") { model.isDrained }
+        try UIVerification.require(!picker.chooseButton.isEnabled, "The cloud picker accepted the container instead of the provider root")
+        model.select(supported)
+        try UIVerification.require(picker.chooseButton.isEnabled, "The listed provider root could not be selected")
+        model.navigate(.directory(excluded))
+        try UIVerification.require(model.confirmationURL == nil && reader.reads.count == 1 && !picker.chooseButton.isEnabled,
+            "The cloud picker admitted a private metadata location")
+        await model.cancelAndDrain()
+        picker.close()
     }
 
     private static func pathDraft(root: URL, settings: BrowserSettings) async throws {

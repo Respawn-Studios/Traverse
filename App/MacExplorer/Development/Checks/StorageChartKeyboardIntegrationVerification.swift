@@ -58,7 +58,7 @@ import StorageAnalysis
             try await wait("Properties keyboard Back") { surface.frames.count == expected && !surface.isAnimating && !drill.loading }
         }
         properties.model.openFullAnalysis()
-        try await wait("Keyboard same-result handoff") { coordinator.toolWindow?.pagedReadyForVerification == true
+        try await wait("Keyboard same-result handoff") { coordinator.toolWindow?.pagedResultReadyForVerification == true
             && StorageDimensionalChartProbe.latest?.window === coordinator.toolWindow?.window }
         guard let tool = coordinator.toolWindow, let fullWindow = tool.window, let full = StorageDimensionalChartProbe.latest else { throw StorageScanFailure.invalidOutput }
         full.forceVisiblePresentationForQualification = true

@@ -104,7 +104,7 @@ internal enum TextCheckpointMutationUncertain10:Error {case enteredTransaction}
 public enum LocalTextCapacityReason: String, Sendable, Codable, Error {
     case checkpointRequired, unfinishedPreparation, unknownNativePrefix, pendingMaintenance
     case sourceChanged, storeCapacity, upgradeRequired, metadataUnavailable, stalePlan, nothingToCheckpoint
-    case legacyHistoryRequiresReview
+    case legacyHistoryRequiresReview, requiresLocalFile
 }
 public struct LocalTextCapacityInspection: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let epochID: UUID?, generation: Int

@@ -166,7 +166,7 @@ enum DriveLifecycleVerification {
         guard let value else { throw UIVerification.Failure(message: "Missing generated drive observation") }; return value
     }
 
-    private final class Backend: VolumeLifecycleManaging, @unchecked Sendable {
+    final class Backend: VolumeLifecycleManaging, @unchecked Sendable {
         let updates: AsyncStream<[ManagedVolume]>
         private let output: AsyncStream<[ManagedVolume]>.Continuation
         private let lock = NSLock()

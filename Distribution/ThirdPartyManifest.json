@@ -3527,6 +3527,15 @@
       "version": "1.9.1"
     }
   ],
+  "dataNotices": [
+    {
+      "license": "CC-BY-4.0",
+      "name": "exFAT up-case table",
+      "sha256": "8344f27a410a16df14ad98decde32b48c4db0b8e7fa8b9dc4394b58ced972f11",
+      "source": "Packages/ExplorerKit/Sources/FileOperations/ExFATUpcaseTable.swift",
+      "upstream": "https://learn.microsoft.com/windows/win32/fileio/exfat-specification#7251-recommended-up-case-table"
+    }
+  ],
   "dependencyGraphs": [
     {
       "path": "tools/smb_reader/smb2-browser/Cargo.lock",
@@ -3557,7 +3566,7 @@
   "includesBuildDependencies": true,
   "localAbsolutePathsIncluded": false,
   "lockSHA256": "11a1f4fe39cbfe55aaa0c46ea3d18115f70e63cd407178742841a6e5e3b41255",
-  "noticeSHA256": "a80b2c39d1d14c4bdc334e54ea8990a36255ffb897b9b58876de2be6be93f3d9",
+  "noticeSHA256": "6e903e50a745bd30eaa46bb6ec3b29fa78bc1e7413e983a72391cefd23de6e9f",
   "rustLibraryCopyrightSHA256": "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27",
   "rustToolchainManifestSHA256": "733b8e71695f1ccd29195946bd118bbc506c9b0de1e22868bcebd167805ce305",
   "targets": [

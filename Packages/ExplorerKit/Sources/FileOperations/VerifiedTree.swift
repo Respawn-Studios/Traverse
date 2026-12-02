@@ -64,12 +64,34 @@ internal struct VerifiedTree: Codable, Equatable, Sendable {
 
 /// Reads only explicitly operated-on objects. Digests are private journal guards, never an index.
 /// Unsupported or unrepresentable metadata fails closed before source retirement.
-internal func verifiedTree(_ url: URL, cancellation: OperationCancellation, beforeRootValidation: (@Sendable () -> Void)? = nil, budget: TraversalBudget? = nil, copyComparison: CopyComparison? = nil, guarded: GuardedTrashPolicy? = nil, requiresMaterialized: Bool = false, expectedFileContents: [String: Data]? = nil, expectedIdentities: [String: EntrySnapshot]? = nil, expectedQuarantines: [String: Data]? = nil, nativeTrashFamilyCollector: NativeTrashFamilyCollector? = nil, nativeTrashWalkMeter: NativeTrashWalkMeter? = nil, nativeTrashSyntheticRootMetadata: NativeTrashSyntheticRootMetadata? = nil, osManagedSecurityV1: Bool = false, publicTreeRequiresEveryNode: Bool? = nil) throws -> VerifiedTree {
+internal func verifiedTree(_ url: URL, cancellation: OperationCancellation, beforeRootValidation: (@Sendable () -> Void)? = nil,
+                           budget: TraversalBudget? = nil, copyComparison: CopyComparison? = nil, guarded: GuardedTrashPolicy? = nil,
+                           requiresMaterialized: Bool = false, expectedFileContents: [String: Data]? = nil,
+                           expectedIdentities: [String: EntrySnapshot]? = nil, expectedQuarantines: [String: Data]? = nil,
+                           nativeTrashFamilyCollector: NativeTrashFamilyCollector? = nil, nativeTrashWalkMeter: NativeTrashWalkMeter? = nil,
+                           nativeTrashSyntheticRootMetadata: NativeTrashSyntheticRootMetadata? = nil, osManagedSecurityV1: Bool = false,
+                           publicTreeRequiresEveryNode: Bool? = nil, ordinaryCloudAccess: OrdinaryCloudAccess? = nil) throws -> VerifiedTree {
+    try ordinaryCloudAccess?.requirePath(url.deletingLastPathComponent())
     let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
-    return try verifiedTree(parent: parent.fd, name: url.lastPathComponent, cancellation: cancellation, beforeRootValidation: beforeRootValidation, budget: budget, copyComparison: copyComparison, guarded: guarded, rootURL: url, requiresMaterialized: requiresMaterialized, expectedFileContents: expectedFileContents, expectedIdentities: expectedIdentities, expectedQuarantines: expectedQuarantines, nativeTrashFamilyCollector: nativeTrashFamilyCollector, nativeTrashWalkMeter: nativeTrashWalkMeter, nativeTrashSyntheticRootMetadata: nativeTrashSyntheticRootMetadata, osManagedSecurityV1: osManagedSecurityV1, publicTreeRequiresEveryNode: publicTreeRequiresEveryNode)
+    try ordinaryCloudAccess?.requireDirectory(parent)
+    let ordinarySource = ordinaryCloudAccess.map { OrdinaryCloudSource(root: url, access: $0) }
+    return try verifiedTree(parent: parent.fd, name: url.lastPathComponent, cancellation: cancellation,
+        beforeRootValidation: beforeRootValidation, budget: budget, copyComparison: copyComparison, guarded: guarded, rootURL: url,
+        requiresMaterialized: requiresMaterialized, expectedFileContents: expectedFileContents, expectedIdentities: expectedIdentities,
+        expectedQuarantines: expectedQuarantines, nativeTrashFamilyCollector: nativeTrashFamilyCollector,
+        nativeTrashWalkMeter: nativeTrashWalkMeter, nativeTrashSyntheticRootMetadata: nativeTrashSyntheticRootMetadata,
+        osManagedSecurityV1: osManagedSecurityV1, publicTreeRequiresEveryNode: publicTreeRequiresEveryNode, ordinarySource: ordinarySource)
 }
 
-internal func verifiedTree(parent: Int32, name: String, cancellation: OperationCancellation, beforeRootValidation: (@Sendable () -> Void)? = nil, budget: TraversalBudget? = nil, copyComparison: CopyComparison? = nil, guarded: GuardedTrashPolicy? = nil, rootURL: URL? = nil, requiresMaterialized: Bool = false, expectedFileContents: [String: Data]? = nil, expectedIdentities: [String: EntrySnapshot]? = nil, expectedQuarantines: [String: Data]? = nil, nativeRename: NativeRenameSecurityProjection? = nil, nativeTrashFamilyCollector: NativeTrashFamilyCollector? = nil, nativeTrashWalkMeter: NativeTrashWalkMeter? = nil, nativeTrashSyntheticRootMetadata: NativeTrashSyntheticRootMetadata? = nil, osManagedSecurityV1: Bool = false, publicTreeRequiresEveryNode: Bool? = nil) throws -> VerifiedTree {
+internal func verifiedTree(parent: Int32, name: String, cancellation: OperationCancellation,
+                           beforeRootValidation: (@Sendable () -> Void)? = nil, budget: TraversalBudget? = nil,
+                           copyComparison: CopyComparison? = nil, guarded: GuardedTrashPolicy? = nil, rootURL: URL? = nil,
+                           requiresMaterialized: Bool = false, expectedFileContents: [String: Data]? = nil,
+                           expectedIdentities: [String: EntrySnapshot]? = nil, expectedQuarantines: [String: Data]? = nil,
+                           nativeRename: NativeRenameSecurityProjection? = nil, nativeTrashFamilyCollector: NativeTrashFamilyCollector? = nil,
+                           nativeTrashWalkMeter: NativeTrashWalkMeter? = nil, nativeTrashSyntheticRootMetadata: NativeTrashSyntheticRootMetadata? = nil,
+                           osManagedSecurityV1: Bool = false, publicTreeRequiresEveryNode: Bool? = nil,
+                           ordinarySource: OrdinaryCloudSource? = nil) throws -> VerifiedTree {
     guard !osManagedSecurityV1 || expectedQuarantines == nil && copyComparison == nil && guarded == nil && nativeTrashFamilyCollector == nil else {
         throw FileOperationFailure.invalidRequest
     }
@@ -109,6 +131,7 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
             let url = relative.isEmpty ? rootURL : rootURL.appendingPathComponent(String(relative.dropFirst()))
             try guarded.validateBeforeOpen(parent: parent, name: name, url: url, root: root)
         }
+        try ordinarySource?.requireEntry(parent: parent, name: name, relative: relative, matching: before)
         let flags = before.isDirectory ? O_RDONLY | O_DIRECTORY | O_NOFOLLOW
             : before.type == S_IFLNK ? O_RDONLY | O_SYMLINK : O_RDONLY | O_NOFOLLOW
         let fd = openat(parent, name, flags | O_NONBLOCK | O_CLOEXEC)

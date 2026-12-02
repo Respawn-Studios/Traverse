@@ -136,13 +136,7 @@ final class BrowserFolderSummaryController {
         card.frame = NSRect(x: x, y: y, width: width, height: height)
         host.addSubview(card, positioned: .above, relativeTo: nil)
         self.card = card
-        if browser.settings.motion.allows(.pages), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            card.alphaValue = browser.settings.motion.mode.initialOpacity(0)
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.14 * browser.settings.motion.mode.durationScale
-                card.animator().alphaValue = 1
-            }
-        }
+        ToolContentMotion.reveal(card, movesContent: false, motion: browser.settings.motion)
     }
 
     func cancel(reason: DiagnosticStateFlag? = nil) {
@@ -153,11 +147,15 @@ final class BrowserFolderSummaryController {
         ApplicationStorageAnalysis.shared.endHover(owner: owner)
         guard let old = card else { return }
         card = nil
+        old.stopActivity()
         fade?.cancel(); fadingCard?.removeFromSuperview(); fadingCard = old
+        let opacity = old.layer?.presentation()?.opacity
+        ToolContentMotion.finishEntrance(in: old)
         let motion = browser?.settings.motion ?? .init()
         if !motion.allows(.pages) || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             old.removeFromSuperview(); fadingCard = nil
         } else {
+            if let opacity { old.alphaValue = CGFloat(opacity) }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.12 * motion.mode.durationScale; old.animator().alphaValue = 0
             }
@@ -177,8 +175,10 @@ final class FolderSummaryCard: NSVisualEffectView {
     private let sizeLabel = label("Calculating…", size: 12)
     private let countsLabel = label("Reading folder metadata", size: 11, color: .secondaryLabelColor)
     private let stateLabel = NSTextField(wrappingLabelWithString: "Values update while you hover")
-    private let spinner = NSProgressIndicator()
+    private let spinner = NativeActivityIndicator()
+    private let activity = UUID()
     #if DEBUG
+    var showsActivityForVerification: Bool { spinner.showsActivityForVerification }
     var valueTextsForVerification: (size: String, counts: String) {
         (sizeLabel.stringValue, countsLabel.stringValue)
     }
@@ -197,13 +197,13 @@ final class FolderSummaryCard: NSVisualEffectView {
         super.init(frame: .zero)
         material = .popover; blendingMode = .withinWindow; state = .active
         wantsLayer = true; layer?.cornerRadius = 10
-        layer?.borderColor = NSColor.separatorColor.cgColor; layer?.borderWidth = 1
+        layer?.borderWidth = 1
+        updateBorder()
         title.stringValue = name; title.lineBreakMode = .byTruncatingMiddle
         InterfaceMetrics.setFont(sizeLabel, base: .monospacedDigitSystemFont(ofSize: 12, weight: .regular))
         spinner.style = .spinning; spinner.controlSize = .small; spinner.isDisplayedWhenStopped = false
         spinner.widthAnchor.constraint(equalToConstant: 14).interfaceScaled.isActive = true
         spinner.heightAnchor.constraint(equalToConstant: 14).interfaceScaled.isActive = true
-        spinner.startAnimation(nil)
         InterfaceMetrics.setFont(stateLabel, base: .systemFont(ofSize: 11)); stateLabel.textColor = .secondaryLabelColor
         stateLabel.maximumNumberOfLines = 2
         let header = stack([title, spinner], orientation: .horizontal)
@@ -214,6 +214,20 @@ final class FolderSummaryCard: NSVisualEffectView {
     }
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorder()
+    }
+
+    private func updateBorder() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layer?.borderColor = NSColor.separatorColor.cgColor
+            CATransaction.commit()
+        }
+    }
+
+    func stopActivity() { spinner.show(false) }
 
     func render(_ value: FolderSummaryValue) {
         if let counts = value.counts {
@@ -228,7 +242,7 @@ final class FolderSummaryCard: NSVisualEffectView {
             sizeLabel.stringValue = value.isRunning ? "Calculating…" : "Size not calculated"
         }
         stateLabel.stringValue = value.message
-        if value.isRunning { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        spinner.show(value.isRunning, delayingFor: activity)
         stateLabel.preferredMaxLayoutWidth = max(220, bounds.width - 24)
         stateLabel.invalidateIntrinsicContentSize()
     }

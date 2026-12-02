@@ -165,7 +165,8 @@ struct SFTPJumpHostEditor: View {
                         .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }.padding(12).background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 11))
             }
-        }.animation(reduceMotion || !settings.motion.allows(.pages) ? nil : .easeInOut(duration: 0.25 * settings.motion.mode.durationScale), value: model.enabled)
+        }.animation(ToolPageMotionPolicy.detailAnimation(.disclosure, motion: settings.motion, reduceMotion: reduceMotion),
+                    value: model.enabled)
             .toolPageCrossfade(model.method, motion: settings.motion)
     }
 }

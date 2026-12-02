@@ -18,7 +18,7 @@ public struct SerialTransferQueue: Sendable {
 
     /// A clean terminal outcome permits advancement. Stopped or unresolved work
     /// pauses later jobs until the user explicitly resumes the queue.
-    public enum Disposition: Equatable, Sendable { case succeeded, cancelled, needsReview }
+    public enum Disposition: Equatable, Sendable { case succeeded, completedWithIssues, cancelled, needsReview }
 
     public struct State: Equatable, Sendable {
         public let active: ActiveJob?
@@ -104,7 +104,7 @@ public struct SerialTransferQueue: Sendable {
     public mutating func finish(_ id: UUID, disposition: Disposition) -> Bool {
         guard active?.id == id else { return false }
         active = nil
-        if disposition != .succeeded { isPaused = true }
+        if disposition == .cancelled || disposition == .needsReview { isPaused = true }
         return true
     }
 

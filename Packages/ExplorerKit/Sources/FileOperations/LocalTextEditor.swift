@@ -29,14 +29,25 @@ public struct LocalTextReadToken: Sendable, CustomStringConvertible, CustomDebug
     public var description: String { "Local text read token (private evidence omitted)" }
     public var debugDescription: String { description }
 
+    /// Reuse an existing draft only when its saved source is the selected object.
+    @_spi(ApplicationOwnership)
+    public func matchesSelectedObject(_ selection: LocalTextOpenSelection) -> Bool {
+        url.path.utf8.elementsEqual(selection.url.path.utf8)
+            && matchesSavedIdentity(parent: selection.parent, entry: selection.file)
+    }
+
     /// Verify a saved-text observation for another local reader without
     /// transferring the editor's Save authority.
     package func matchesSavedFile(_ bytes: Data, at candidate: URL, parent observedParent: EntrySnapshot,
                                   entry: EntrySnapshot) -> Bool {
-        url.path.utf8.elementsEqual(candidate.path.utf8) && parent.sameObject(as: observedParent)
+        url.path.utf8.elementsEqual(candidate.path.utf8) && matchesSavedIdentity(parent: observedParent, entry: entry)
+            && witness.bytes == UInt64(bytes.count) && witness.body == .bytes(bytes)
+    }
+
+    func matchesSavedIdentity(parent observedParent: EntrySnapshot, entry: EntrySnapshot) -> Bool {
+        parent.sameObject(as: observedParent) && entry.type == S_IFREG
             && witness.device == UInt64(UInt32(bitPattern: entry.device)) && witness.inode == entry.inode
             && witness.birth.seconds == Int64(entry.birthSeconds) && witness.birth.nanos == entry.birthNanos
-            && witness.bytes == UInt64(bytes.count) && witness.body == .bytes(bytes)
     }
 }
 public struct LocalTextDocumentRead: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -113,7 +124,8 @@ public struct LocalTextHistoryUpgradeResult: Sendable, CustomStringConvertible, 
 public struct LocalTextRecoveryPlan: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let recordID: UUID
     public let attemptID: UUID, direction: LocalTextRevisionDirection
-    internal let engine: UUID, destination: URL, parent: EntrySnapshot
+    internal let engine: UUID, destinationScope: LocalFilePublicationDirectory
+    internal var destination: URL { destinationScope.url }
     internal let names: [String], sources: [URL], expected: [RevisionWitness]
     internal let claim: TextPlanClaimV2
     internal let epochStamp: TextEpochStamp10?
@@ -174,12 +186,39 @@ extension RecoverableFileOperations {
         try await worker { cancellation in
             try withoutMaterialization {
                 if let selection, !url.path.utf8.elementsEqual(selection.url.path.utf8) { throw FileOperationFailure.invalidRequest }
-                try self.textRequireSource(url, cancellation: cancellation)
-                let file = try TextPinnedFileV2(url, cancellation: cancellation, matching: selection)
-                let contents = try TextDocumentValue.original(file.bytes)
+                let file = try self.textOpenForEditing(url, cancellation: cancellation, matching: selection)
+                let contents = try TextDocumentValue.originalLocal(file.bytes)
                 try file.validate(cancellation: cancellation)
+                try file.validateEditableLocation()
                 if let selection { try file.validateOpeningSelection(selection) }
                 return LocalTextDocumentRead(contents: contents, token: self.textToken(file))
+            }
+        }
+    }
+
+    /// An advisory check for already-open editors. It only reads file
+    /// metadata and cannot issue a replacement read or Save token.
+    public func localTextMetadataDiffers(from token: LocalTextReadToken) async throws -> Bool {
+        guard token.engine == continuationSession else { throw FileOperationFailure.invalidRequest }
+        return try await worker { cancellation in
+            try withoutMaterialization {
+                try cancellation.check()
+                let parent = try DirectoryAnchor(token.url.deletingLastPathComponent(), resolve: false)
+                guard parent.isOnLocalVolume else { throw FileOperationFailure.unsupported }
+                guard token.parent.sameObject(as: parent.identity) else { return true }
+                var observed = stat()
+                guard fstatat(parent.fd, token.url.lastPathComponent, &observed, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    throw posixFailure()
+                }
+                try parent.validate()
+                try cancellation.check()
+                let entry = EntrySnapshot(observed)
+                let saved = token.witness
+                return !token.matchesSavedIdentity(parent: parent.identity, entry: entry)
+                    || saved.bytes != UInt64(exactly: entry.size) || saved.links != observed.st_nlink
+                    || saved.modified != .init(seconds: Int64(entry.modifiedSeconds), nanos: entry.modifiedNanos)
+                    || saved.changed != .init(seconds: Int64(entry.changedSeconds), nanos: entry.changedNanos)
+                    || saved.flags != observed.st_flags
             }
         }
     }
@@ -197,9 +236,8 @@ extension RecoverableFileOperations {
         return try await worker { cancellation in
             try withoutMaterialization {
                 guard token.engine == self.continuationSession else { throw FileOperationFailure.invalidRequest }
-                _ = try TextDocumentValue.original(bytes)
-                try self.textRequireSource(token.url, cancellation: cancellation)
-                let file = try TextPinnedFileV2(token.url, cancellation: cancellation)
+                _ = try TextDocumentValue.originalLocal(bytes)
+                let file = try self.textOpenForEditing(token.url, cancellation: cancellation)
                 try self.textValidate(token, file: file)
                 let choice = try self.textSelectedSlot(url: token.url, parent: file.parent.identity,
                     witness: file.witness, cancellation: cancellation)
@@ -239,8 +277,7 @@ extension RecoverableFileOperations {
             result = try await worker(progress: reporter) { cancellation in
                 try withoutMaterialization {
                     guard plan.token.engine == self.continuationSession, plan.claim.claim() else { throw FileOperationFailure.invalidRequest }
-                    try self.textRequireSource(plan.token.url, cancellation: cancellation)
-                    let file = try TextPinnedFileV2(plan.token.url, cancellation: cancellation)
+                    let file = try self.textOpenForEditing(plan.token.url, cancellation: cancellation)
                     try self.textValidate(plan.token, file: file)
                     let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
                     let choice = try journal.textSelectedSlotV4(target: file.url, parent: file.parent.identity, witness: file.witness)
@@ -261,6 +298,7 @@ extension RecoverableFileOperations {
                     for settlement in plan.settlements { _ = try self.textSettleBeforeIntent(settlement.id, journal: journal) }
                     let current = try journal.textHeadV2(slot: plan.base.slot) ?? expected
                     guard current == expected else { throw FileOperationFailure.sourceChanged }
+                    try file.validateEditableLocation()
                     if plan.bytes == file.bytes && plan.baseline == nil {
                         return .unchanged(LocalTextSaveReceipt(generation: plan.generation, recordID: nil, token: self.textToken(file)))
                     }
@@ -281,7 +319,7 @@ extension RecoverableFileOperations {
                         }
                         if plan.bytes == file.bytes {
                             _ = try journal.appendTextV2(record, event: .stoppedBeforeEntry)
-                            try file.validate(cancellation: cancellation.draining())
+                            try file.validate(cancellation: cancellation.draining()); try file.validateEditableLocation()
                             return .unchanged(LocalTextSaveReceipt(generation: plan.generation, recordID: id,
                                 token: self.textToken(file), baselineAdopted: true))
                         }
@@ -291,7 +329,7 @@ extension RecoverableFileOperations {
                             bytes: plan.bytes, direction: .forward, cancellation: cancellation)
                         record = try journal.appendTextV2(record, event: .custody(custody))
                         record = try self.textPerformNative(record, journal: journal, currentHead: plan.base, cancellation: cancellation)
-                        let saved = try TextPinnedFileV2(file.url, cancellation: cancellation.draining())
+                        let saved = try TextPinnedFileV2(file.url, cancellation: cancellation.draining(), forEditing: true)
                         guard try record.project().forward?.output == saved.witness else { throw FileOperationFailure.recoveryUncertain }
                         return .saved(LocalTextSaveReceipt(generation: plan.generation, recordID: id, token: self.textToken(saved), baselineAdopted: plan.baseline != nil))
                     } catch {
@@ -352,7 +390,7 @@ extension RecoverableFileOperations {
                     }
                     return copy
                 }
-                let result = try pins.map { try TextDocumentValue.original($0.bytes) }
+                let result = try pins.map { try TextDocumentValue.originalLocal($0.bytes) }
                 for pin in pins { try pin.validate(cancellation: cancellation) }
                 try area.validate()
                 try cancellation.check()
@@ -394,18 +432,18 @@ extension RecoverableFileOperations {
 
     public func prepareLocalTextRecoveryCopies(recordID: UUID, destinationDirectory: URL,
                                                beforeName: String, submittedName: String,
-                                               attemptID: UUID? = nil) async throws -> LocalTextRecoveryPlan {
+                                               attemptID: UUID? = nil, chosenCloudRoots: [URL] = []) async throws -> LocalTextRecoveryPlan {
         try await worker { cancellation in
             try withoutMaterialization {
                 try validateName(beforeName); try validateName(submittedName)
                 guard beforeName != submittedName else { throw FileOperationFailure.invalidRequest }
+                let destination = try LocalFilePublicationDirectory.open(destinationDirectory, chosenCloudRoots: chosenCloudRoots)
                 let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
                 let record = try journal.textRecordV2(recordID)
                 let attempts = try record.project().attempts
                 guard let attempt = attempts.last(where: { $0.custody != nil && (attemptID == nil || $0.preparation.id == attemptID) }),
                       let custody = attempt.custody else { throw FileOperationFailure.recoveryUncertain }
                 let area = try self.textAttemptArea(record, attempt: attempt)
-                let destination = try DirectoryAnchor(destinationDirectory, resolve: false)
                 let protection = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
                 try protection.requireDirectory(destination)
                 let names = [beforeName, submittedName]
@@ -422,8 +460,9 @@ extension RecoverableFileOperations {
                 }
                 _ = try journal.textNextExportOrdinal10(recordID)
                 return LocalTextRecoveryPlan(recordID: recordID, attemptID: attempt.preparation.id,
-                    direction: attempt.preparation.direction, engine: self.continuationSession, destination: destination.url,
-                    parent: destination.identity, names: names, sources: sources, expected: expected, claim: TextPlanClaimV2(),
+                    direction: attempt.preparation.direction, engine: self.continuationSession,
+                    destinationScope: .init(destination, chosenCloudRoots: chosenCloudRoots),
+                    names: names, sources: sources, expected: expected, claim: TextPlanClaimV2(),
                     epochStamp:try journal.textStamp10(slot:record.manifest.slot))
             }
         }
@@ -442,8 +481,7 @@ extension RecoverableFileOperations {
                           plan.sources == [attempt.preparation.directory(in: record).appendingPathComponent("before"), attempt.preparation.directory(in: record).appendingPathComponent("submitted")],
                           plan.expected == [custody.before.copy, custody.submitted.edited] else { throw FileOperationFailure.recoveryUncertain }
                     _ = try self.textAttemptArea(record, attempt: attempt)
-                    let destination = try DirectoryAnchor(plan.destination, resolve: false)
-                    guard destination.identity.sameObject(as: plan.parent) else { throw FileOperationFailure.destinationChanged }
+                    let destination = try plan.destinationScope.validate()
                     let protection = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
                     try protection.requireDirectory(destination)
                     for name in plan.names {
@@ -471,7 +509,9 @@ extension RecoverableFileOperations {
                                 throw FileOperationFailure.recoveryUncertain
                             }
                             try self.hooks.textEditor.boundary?("beforeRecoveryPublish", record.id)
-                            try cancellation.check(); try destination.validate(); try textRequirePrivateDirectory(stage)
+                            try cancellation.check()
+                            try plan.destinationScope.requireEligible(destination)
+                            try textRequirePrivateDirectory(stage)
                             // Durable intent precedes publication. A crash or lost
                             // acknowledgement can only leave this version unconfirmed.
                             var states = export.states; states[index] = .publicationUnconfirmed
@@ -480,7 +520,9 @@ extension RecoverableFileOperations {
                                 destination: export.destination, parent: export.parent, names: export.names,
                                 sources: export.sources, expected: export.expected, completed: export.completed, states: states)
                             try journal.writeTextExportV2(pending, replacing: export); export = pending
-                            try cancellation.check(); try destination.validate(); try textRequirePrivateDirectory(stage)
+                            try cancellation.check()
+                            try plan.destinationScope.requireEligible(destination)
+                            try textRequirePrivateDirectory(stage)
                             try exclusiveRename(from: stage.fd, name: name, to: destination.fd, name: plan.names[index])
                             try self.hooks.textEditor.boundary?("afterRecoveryPublish", record.id)
                             let url = destination.url.appendingPathComponent(plan.names[index])
@@ -600,6 +642,13 @@ extension RecoverableFileOperations {
         try protection.requireEntry(url)
         guard !url.pathComponents.contains(where: { $0.hasPrefix(".traverse-text-") || $0.hasPrefix(".traverse-text-export-") }) else { throw FileOperationFailure.protectedLocation }
     }
+
+    internal func textOpenForEditing(_ url: URL, cancellation: OperationCancellation,
+                                    matching selection: LocalTextOpenSelection? = nil) throws -> TextPinnedFileV2 {
+        try TextPinnedFileV2.requireEditablePath(url)
+        try textRequireSource(url, cancellation: cancellation)
+        return try TextPinnedFileV2(url, cancellation: cancellation, matching: selection, forEditing: true)
+    }
     internal func textToken(_ file: TextPinnedFileV2) -> LocalTextReadToken {
         LocalTextReadToken(engine: continuationSession, url: file.url, parent: file.parent.identity, witness: file.witness)
     }
@@ -670,7 +719,8 @@ extension RecoverableFileOperations {
         let candidateURL = area.url.appendingPathComponent(names[2])
         try cancellation.check()
         let candidate = try textPrivateCopy(submittedURL, candidateURL, cancellation: cancellation)
-        let original = try TextPinnedFileV2(record.manifest.target, cancellation: cancellation)
+        let forEditing = custody.direction == .forward
+        let original = try TextPinnedFileV2(record.manifest.target, cancellation: cancellation, forEditing: forEditing)
         guard try record.manifest.matchesPersisted(record.manifest.parent, current: original.parent.identity, in: original.parent),
               record.manifest.matchesPersisted(currentHead.witness, file: original),
               custody.before.source == original.witness else { throw FileOperationFailure.sourceChanged }
@@ -681,6 +731,7 @@ extension RecoverableFileOperations {
         try intent.validate(custody: custody)
         let coordinator = NSFileCoordinator(filePresenter: nil)
         var coordinationError: NSError?, operationError: Error?, entered = false
+        if forEditing { try original.validateEditableLocation() }
         coordinator.coordinate(writingItemAt: original.url, options: .forReplacing, error: &coordinationError) { accessor in
             do {
                 guard OperationJournal.sameURLRepresentation(accessor, original.url),
@@ -689,10 +740,12 @@ extension RecoverableFileOperations {
                 try cancellation.check()
                 try self.hooks.textEditor.boundary?("beforeIntent", record.id)
                 try cancellation.check()
+                if forEditing { try original.validateEditableLocation() }
                 record = try journal.appendTextV2(record, event: .intent(intent))
                 try self.hooks.textEditor.boundary?("beforeNative", record.id)
                 try cancellation.check()
                 try original.validate(); try pinnedCandidate.validate(); try retained.validate(); try submitted.validate()
+                if forEditing { try original.validateEditableLocation() }
                 entered = true
                 _ = try FileManager().replaceItemAt(accessor, withItemAt: candidateURL, backupItemName: nil, options: [.usingNewMetadataOnly])
                 try self.hooks.textEditor.boundary?("afterNative", record.id)

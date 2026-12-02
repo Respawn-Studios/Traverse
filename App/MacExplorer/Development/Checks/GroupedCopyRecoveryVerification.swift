@@ -111,7 +111,7 @@ extension UIVerification {
         let deselected = try await engine.prepareGroupedRecovery(recordID: recordID)
         try require(deselected.revision == before.revision && browser.operationTask == nil,
                     "A stale copied-file action changed evidence or acquired the writer")
-        history.requestSelection(recordID: recordID); history.verificationReviewCopiedFiles()
+        history.selectKnownRecordForVerification(recordID); history.verificationReviewCopiedFiles()
         await controller.inspectionTask?.value
         guard let refreshed = controller.review else { throw Failure(message: "Explicit reselected copied-file review did not refresh") }
 
@@ -182,7 +182,7 @@ extension UIVerification {
             if closedHistory {
                 browser.recoveryWindow?.close(); browser.recoveryWindow = nil
             } else if let other {
-                browser.recoveryWindow?.requestSelection(recordID: other.id)
+                browser.recoveryWindow?.selectKnownRecordForVerification(other.id)
                 try require(browser.recoveryWindow?.selectedRecordID == other.id,
                             "Grouped Undo regression did not select its other real history record")
             }

@@ -323,11 +323,132 @@ import LocalStorage
 @MainActor enum TARMemberVerification {
     private typealias Probe = ArchiveTextEditorVerification
     private enum Transfer { case cut, copy, drag }
+
+    static func checkUnshownXZAddition(in root: URL) async throws -> String {
+        let settings = BrowserSettings(persist: false)
+        settings.motion.mode = .off
+        settings.reviewsRecoveryAtStartup = false
+        let owner = BrowserWindowController(settings: settings), browser = owner.browser
+        try Probe.need(browser.isControlledVerification && owner.window?.isVisible == false && InlineArchiveFeature.available
+            && TARXZCreationFeature.policy == .developmentNativeCreate, "tar-xz-unshown-development-scope")
+        browser.permitsBackgroundVerification = true
+        browser.folderAccess = FolderAccessController(stateDirectory: nil)
+        let archiveRoot = root.appendingPathComponent("XZ Add", isDirectory: true)
+        let originalInput = archiveRoot.appendingPathComponent("Original.txt")
+        let added = archiveRoot.appendingPathComponent("Added.bin")
+        let addedMark = try await Task.detached {
+            try FileManager().createDirectory(at: archiveRoot, withIntermediateDirectories: false)
+            try Data("Generated XZ Add original.\n".utf8).write(to: originalInput, options: .withoutOverwriting)
+            try Data([0, 1, 255]).write(to: added, options: .withoutOverwriting)
+            return try ArchiveCreationVerification.markGeneratedSource(added)
+        }.value
+        let journal = root.appendingPathComponent("xz-add-state/operation-recovery", isDirectory: true)
+        let engine = browser.operationCoordinator.engine(at: journal)
+        browser.recoverableFileOperations = engine
+        let archives = ApplicationCompressedArchives.shared
+        try Probe.need(archives.cacheDirectoryForVerification == nil, "tar-xz-unshown-cache-owner")
+        archives.cacheDirectoryForVerification = root.appendingPathComponent("xz-add-cache")
+        defer { archives.cacheDirectoryForVerification = nil }
+        do {
+            try await browser.operationCoordinator.prepareOperationState(for: engine)
+            let file = try await engine.observeSelection([originalInput])
+            let plan = try await engine.prepareTARCreation(sources: [originalInput], parent: archiveRoot,
+                name: "Add Review.tar.xz", compression: .xz, observing: file)
+            let created = await engine.performArchiveCreation(plan)
+            try Probe.need(created.result.disposition == .succeeded, "tar-xz-unshown-create")
+            let source = plan.destination
+            let before = try await Task.detached {
+                _ = try ArchiveCreationVerification.markGeneratedSource(source)
+                return try Data(contentsOf: source)
+            }.value
+            let cold = RecoverableFileOperations(journalDirectory: journal)
+            let result = try await checkXZAddInCopy(source: source, browser: browser, added: added, addedMark: addedMark,
+                original: before, cold: cold, remainsUnshown: true)
+            await ArchiveTabCatalogPool.shared.closeAndDrain()
+            try Probe.need(await archives.closeAndDrain(), "tar-xz-unshown-cache-drain")
+            try UIVerification.requireControlledWindowsHidden("TAR.xz Add in Copy")
+            owner.close()
+            return result
+        } catch {
+            await ApplicationArchiveCreation.shared.closeAndDrain()
+            await ArchiveTabCatalogPool.shared.closeAndDrain()
+            _ = await archives.closeAndDrain()
+            owner.close()
+            throw error
+        }
+    }
+
+    private static func checkXZAddInCopy(source: URL, browser: BrowserViewController, added: URL,
+        addedMark: ArchiveCreationMarkState, original: Data, cold: RecoverableFileOperations,
+        remainsUnshown: Bool = false) async throws -> String {
+        let context = try await TARMemberActionDriver.open(source, browser: browser)
+        let originalMark = try await Task.detached { try ArchiveCreationMarkState.observe(source) }.value
+        let originalPaths = try await TARMemberActionDriver.paths(source)
+        guard let item = UIVerification.viewTree(from: context.owner.view).compactMap({ $0 as? NSPopUpButton })
+            .compactMap({ $0.menu?.item(withTitle: ArchiveActionNames.addFileToXZCopy) }).first,
+            let action = item.action, (item.target as? NSMenuItemValidation)?.validateMenuItem(item) == true else {
+            throw Probe.Failure(stage: "tar-xz-add-copy-menu")
+        }
+        try Probe.need(context.model.canAddFileToXZCopy && NSApp.sendAction(action, to: item.target, from: item),
+                       "tar-xz-add-copy-command")
+        let shown = try await TARMemberActionDriver.review()
+        try Probe.need(!remainsUnshown || shown.window?.isVisible == false, "tar-xz-add-copy-review-was-ordered")
+        var admitsOneResidentFile = false
+        shown.model.chooseSourcesForVerification = { panel in
+            admitsOneResidentFile = panel.canChooseFiles && !panel.canChooseDirectories && !panel.allowsMultipleSelection
+                && !panel.resolvesAliases && !panel.canDownloadUbiquitousContents && !panel.canResolveUbiquitousConflicts
+            return [added]
+        }
+        shown.model.chooseAdditions()
+        do {
+            try await Probe.wait("tar-xz-add-copy-preview") {
+                !shown.model.isChoosing && shown.model.canCreate && shown.model.preparedAdditions.count == 1
+            }
+        } catch { throw Probe.Failure(stage: "tar-xz-add-copy-preview: \(shown.model.notice)") }
+        try Probe.need(admitsOneResidentFile && !shown.model.updatesOriginal && shown.model.additionCollisions == .keepBoth,
+                       "tar-xz-add-copy-isolated-review")
+        let id = try await TARMemberActionDriver.commit(shown)
+        guard let copy = shown.model.outcome?.result.items.first?.destination, copy != source,
+              copy.deletingLastPathComponent() == source.deletingLastPathComponent() else {
+            throw Probe.Failure(stage: "tar-xz-add-copy-destination")
+        }
+        let reader = ApplicationCompressedArchives.shared.reader(excluding: [])
+        let session = try await reader.prepareCompressed(copy)
+        do {
+            let listed = try await session.searchNames("")
+            guard let file = listed.items.first(where: { $0.path == "Added.bin" }) else {
+                throw Probe.Failure(stage: "tar-xz-add-copy-member")
+            }
+            let body = try await reader.previewBytes(session.selectionForTextPreview(file.id))
+            try Probe.need(Set(listed.items.map(\.path)) == originalPaths.union(["Added.bin"])
+                && body.byteCount == 3 && body.hexadecimalText.hasPrefix("00000000  00 01 FF"), "tar-xz-add-copy-content")
+        } catch { await session.close(); throw error }
+        await session.close()
+        try Probe.need(try await Task.detached {
+            try Data(contentsOf: source) == original && ArchiveCreationMarkState.observe(source) == originalMark
+                && Data(contentsOf: added) == Data([0, 1, 255]) && ArchiveCreationMarkState.observe(added) == addedMark
+                && ArchiveCreationMarkState.observe(copy).publiclyMarked
+        }.value, "tar-xz-add-copy-mark-and-originals")
+        browser.navigate(to: .directory(source.deletingLastPathComponent()))
+        try await Probe.wait("tar-members-undo-local-page") { !browser.isLoading && browser.rowsByURL[source] != nil }
+        await browser.recoveryInspectionTask?.value
+        let undone = await cold.undo(recordID: id)
+        let removed = try await Task.detached {
+            try !FileManager().fileExists(atPath: copy.path) && Data(contentsOf: source) == original
+        }.value
+        try Probe.need(undone.result.disposition == .succeeded && removed, "tar-xz-add-copy-undo")
+        return "Add File in TAR.xz Copy uses the ordinary menu and resident one-file chooser settings, preserves both marked inputs, and supports Undo from a reopened engine."
+    }
+
     static func check(source: URL, browser: BrowserViewController,
         cold: RecoverableFileOperations, root: URL) async throws -> [String] {
         let before = try await Task.detached { try Data(contentsOf: source) }.value
+        let marksAddedInputs = ProcessInfo.processInfo.arguments.contains("--xz-tar-editor")
         let added = source.deletingLastPathComponent().appendingPathComponent("Added.bin")
-        try await Task.detached { try Data([0, 1, 255]).write(to: added, options: .withoutOverwriting) }.value
+        let addedMark = try await Task.detached {
+            try Data([0, 1, 255]).write(to: added, options: .withoutOverwriting)
+            return marksAddedInputs ? try ArchiveCreationVerification.markGeneratedSource(added) : nil
+        }.value
         let board = NSPasteboard(name: .init("Traverse.TAR.MemberCheck." + UUID().uuidString))
         let previousBoard = browser.transferPasteboard
         let interactive = ProcessInfo.processInfo.arguments.contains("--interactive-tar-member-drag")
@@ -370,6 +491,11 @@ import LocalStorage
         func paths() async throws -> Set<String> {
             try await TARMemberActionDriver.paths(source)
         }
+        var copyChecks: [String] = []
+        if let addedMark, browser.isControlledVerification {
+            copyChecks.append(try await checkXZAddInCopy(source: source, browser: browser, added: added,
+                addedMark: addedMark, original: before, cold: cold))
+        }
         for (action, names, name, expected) in actions {
             let (owner, model, table) = try await openRoot()
             try choose(names, model: model, table: table)
@@ -397,7 +523,7 @@ import LocalStorage
             shown = try await review()
             if !name.isEmpty { try await typeName(name, in: shown) }
             if action == .rename, names.count > 1 { shown.model.batchOptions.prefix = "Batch " }
-            if action == .add, TARBrowserModel.isCompressed(source) {
+            if action == .add, TARBrowserModel.isCompressed(source), model.formatName != "TAR.xz" {
                 shown.model.keepsCurrentTARCompression = false
                 shown.model.tarCompression = model.formatName == "TAR.bz2" ? .bzip2Fast : .gzipFast
             }
@@ -408,20 +534,29 @@ import LocalStorage
                 try await GlassVerification.captureOwnedWindow(window, to: root.appendingPathComponent("evidence/tar-\(label).png"))
             }
             let id = try await commit(shown)
-            if action == .add, TARBrowserModel.isCompressed(source) {
+            if action == .add, TARBrowserModel.isCompressed(source), model.formatName != "TAR.xz" {
                 let bytes = try await Task.detached { try Data(contentsOf: source) }.value
                 try Probe.need(model.formatName == "TAR.bz2" ? bytes.count >= 4 && bytes[3] == 49
                     : bytes.count >= 10 && bytes[8] == 4, "tar-members-selected-compression-applied")
             }
             try Probe.need(try await paths() == expected, "tar-members-exact-paths")
+            if action == .add, let addedMark {
+                let verified = try await Task.detached {
+                    try ArchiveCreationMarkState.observe(source).publiclyMarked
+                        && ArchiveCreationMarkState.observe(added) == addedMark
+                        && Data(contentsOf: added) == Data([0, 1, 255])
+                }.value
+                try Probe.need(verified, "tar-members-add-retains-marked-input-and-protects-output")
+            }
             try await undo(id, expected: before)
         }
         let replacementParent = root.appendingPathComponent("source/Replacement Inputs")
         let replacement = replacementParent.appendingPathComponent("Generated.json")
         let replacementText = "{\"replacement\":true}\n"
-        try await Task.detached {
+        let replacementMark = try await Task.detached {
             try FileManager().createDirectory(at: replacementParent, withIntermediateDirectories: false)
             try Data(replacementText.utf8).write(to: replacement, options: .withoutOverwriting)
+            return marksAddedInputs ? try ArchiveCreationVerification.markGeneratedSource(replacement) : nil
         }.value
         for cancel in [true, false] {
             let (_, model, _) = try await openRoot()
@@ -434,6 +569,9 @@ import LocalStorage
             try await Probe.wait("tar-members-explicit-replacement-plan") {
                 shown.model.canCreate && shown.model.replacedFileCount == 1 && shown.model.summary?.files == 2
             }
+            guard let reviewWindow = shown.window else { throw Probe.Failure(stage: "tar-replacement-review-window") }
+            try Probe.need(reviewWindow.contentLayoutRect.height <= 540 * shown.model.settings.interfaceSize.scale,
+                "tar-replacement-review-uses-compact-viewport")
             if cancel {
                 await ApplicationArchiveCreation.shared.closeAndDrain()
                 let cancelled = try await Task.detached { try Data(contentsOf: source) }.value
@@ -460,6 +598,14 @@ import LocalStorage
                 let text = try await replacedText(), currentPaths = try await paths()
                 try Probe.need(text == replacementText && currentPaths == Set(["Generated.json", "Other.json"]),
                     "tar-members-exact-replaced-content")
+                if let replacementMark {
+                    let verified = try await Task.detached {
+                        try ArchiveCreationMarkState.observe(source).publiclyMarked
+                            && ArchiveCreationMarkState.observe(replacement) == replacementMark
+                            && Data(contentsOf: replacement) == Data(replacementText.utf8)
+                    }.value
+                    try Probe.need(verified, "tar-members-replacement-retains-marked-input-and-protects-output")
+                }
                 try await undo(id, expected: before)
             }
         }
@@ -532,6 +678,8 @@ import LocalStorage
             "Native TAR Cut/Copy → navigate → Paste uses an opaque private marker, rejects changed-board and same-folder Cut, keeps Cancel repeatable, refreshes the complete result and retires the marker only after publication; same-process reopened-engine Undo restores both edits",
             interactive ? "The actual native pointer drag from Generated.json onto Destination opens the shared Move review, publishes the exact namespace and same-process Undo restores both edits" :
             "TAR local Add and same-archive Move pass the real table delegate callbacks with a private generated drag input and reject duplicate delivery callbacks; actual pointer gestures remain separate acceptance"]
+            + (marksAddedInputs ? ["TAR.xz Add and Replace keep marked inputs intact and publish macOS quarantine even when the archive began unmarked"] : [])
+            + copyChecks
     }
 }
 #endif

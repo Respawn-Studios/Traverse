@@ -37,7 +37,7 @@ enum WorkspaceNavigationVerification {
         let clips: [[String: Any]]
     }
     static func run(in testRoot: URL, settings inheritedSettings: BrowserSettings? = nil,
-                    gitOnly: Bool = false, gitIndexOnly: Bool = false) async throws -> Outcome {
+                    gitOnly: Bool = false, gitIndexOnly: Bool = false, gitCommitOnly: Bool = false) async throws -> Outcome {
         guard let declared = ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"],
               testRoot.standardizedFileURL == URL(fileURLWithPath: declared, isDirectory: true).standardizedFileURL,
               testRoot.standardizedFileURL == testRoot.resolvingSymlinksInPath().standardizedFileURL else {
@@ -49,6 +49,10 @@ enum WorkspaceNavigationVerification {
         let alternateFolder = owned.appendingPathComponent("Folder C", isDirectory: true)
         let firstFile = firstFolder.appendingPathComponent("alpha Café.txt")
         let secondFile = secondFolder.appendingPathComponent("beta.txt")
+        let recordsMotion = ProcessInfo.processInfo.arguments.contains("pane-motion")
+            && !ProcessInfo.processInfo.arguments.contains("--offscreen")
+        let swapFolder = owned.appendingPathComponent("Swap Source", isDirectory: true)
+        let swapFile = swapFolder.appendingPathComponent("Swap sample.txt")
         try await Task.detached {
             let manager = FileManager()
             try manager.createDirectory(at: owned, withIntermediateDirectories: false)
@@ -60,13 +64,15 @@ enum WorkspaceNavigationVerification {
             try Data("generated workspace B".utf8).write(to: secondFile, options: .withoutOverwriting)
             try Data("generated hidden item".utf8).write(to: firstFolder.appendingPathComponent(".Hidden"),
                 options: .withoutOverwriting)
+            if recordsMotion {
+                try manager.createDirectory(at: swapFolder, withIntermediateDirectories: false)
+                try Data("generated pane swap".utf8).write(to: swapFile, options: .withoutOverwriting)
+            }
         }.value
         let settings = inheritedSettings ?? BrowserSettings(persist: false)
         settings.autoRefreshFolders = false
         settings.reviewsRecoveryAtStartup = false
         settings.showsDockProgress = false
-        let recordsMotion = ProcessInfo.processInfo.arguments.contains("pane-motion")
-            && !ProcessInfo.processInfo.arguments.contains("--offscreen")
         let primary = BrowserViewController(settings: settings)
         primary.permitsBackgroundVerification = true
         primary.pinsController = BrowserPinsController(stateDirectory: nil)
@@ -102,7 +108,7 @@ enum WorkspaceNavigationVerification {
             }
             return ["stage": stage, "host": rect(host), "browser": rect(browser.view),
                     "body": rect(browser.paneBody), "navigation": rect(browser.navigationSurface),
-                    "split": rect(browser.splitController.view)]
+                    "content": rect(browser.paneContentView)]
         }
         workspace.didConstructPaneHostForVerification = { host, browser in
             constructedHostCount += 1
@@ -123,6 +129,8 @@ enum WorkspaceNavigationVerification {
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.workspace = workspace
+        window.browser = primary
+        workspace.onActiveBrowserChanged = { [weak window] in window?.browser = $0 }
         window.acceptsMouseMovedEvents = true
         defer {
             workspace.isClosing = true
@@ -156,9 +164,10 @@ enum WorkspaceNavigationVerification {
             && !ProcessInfo.processInfo.arguments.contains("--offscreen")
         if visibleFilterQualification { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
         var clips: [[String: Any]] = []
-        func prepareMotionFrame() -> () -> Void {
+        var tallerWorkspaceChecks: [String] = []
+        let compactMotionSize = NSSize(width: 1120, height: 740)
+        func prepareMotionFrame(_ contentSize: NSSize) -> () -> Void {
             let originalFrame = window.frame
-            let contentSize = NSSize(width: 1120, height: 740)
             guard recordsMotion, window.contentRect(forFrameRect: originalFrame).size != contentSize else { return {} }
             window.setContentSize(contentSize)
             window.contentView?.layoutSubtreeIfNeeded()
@@ -168,13 +177,24 @@ enum WorkspaceNavigationVerification {
             }
         }
         func record(_ label: String, field: NSView? = nil, comparisonPane: NSView? = nil, includeBackdrop: Bool = false,
+                    minimumContentHeight: CGFloat = 0,
                     settled: (() throws -> Void)? = nil, action: @MainActor () throws -> Void) async throws {
             guard recordsMotion else { try action(); return }
             try require(workspace.browsers.values.allSatisfy { $0.volumes == sampleVolumes && $0.readVolumesForVerification != nil },
                         "Workspace capture has observations outside the generated volume fixture")
-            // Keep the wide functional control intact. Only the recorded
-            // action uses this compact, admitted WindowServer canvas.
-            let restoreFrame = prepareMotionFrame()
+            // A split may reserve more room for the expanded footer, even
+            // while the footer is compact. Keep the geometry assertions at
+            // the settled size if the required window cannot be recorded.
+            let contentSize = NSSize(width: compactMotionSize.width,
+                height: max(compactMotionSize.height, window.contentMinSize.height, minimumContentHeight))
+            let recordFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize))
+            guard recordFrame.height.rounded(.up) <= NativeMotionRecorder.maximumToolWindowHeight else {
+                try action()
+                try settled?()
+                tallerWorkspaceChecks.append(label)
+                return
+            }
+            let restoreFrame = prepareMotionFrame(contentSize)
             defer { restoreFrame() }
             let fieldPresent = field.map { $0.window === window && !$0.isHiddenOrHasHiddenAncestor } ?? false
             window.title = "Panes · generated review · motion audit"
@@ -211,7 +231,7 @@ enum WorkspaceNavigationVerification {
             primary.recoverableFileOperations = RecoverableFileOperations(
                 journalDirectory: owned.appendingPathComponent("comparison-history", isDirectory: true))
             return .init(checks: try await GitBrowserVerification.run(in: workspace, window: window, owned: owned,
-                indexOnly: gitIndexOnly), clips: [])
+                indexOnly: gitIndexOnly, commitOnly: gitCommitOnly), clips: [])
         }
         var checks: [String] = []
         checks.append("The real pane is constructed at 400 by 220 before content is pinned; early native layout fills its inset and subsequent ancestor layout preserves containment, with numeric observations retained")
@@ -287,6 +307,48 @@ enum WorkspaceNavigationVerification {
             name: singleName.width, date: singleDate.width, scale: InterfaceMetrics.scale)
         let paneMotion = visibleFilterQualification && settings.motion.allows(.panes)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if recordsMotion && paneMotion && InterfaceMetrics.scale == 1 {
+            primary.selectTab(spare.id)
+            try await waitUntil("Generated drive cards") {
+                primary.location == .computer && primary.volumeBrowser.tileCount == sampleVolumes.count
+            }
+            let grid = primary.volumeBrowser.collectionView
+            let firstCard = IndexPath(item: 0, section: 0), secondCard = IndexPath(item: 1, section: 0)
+            var retained: NSCollectionViewItem?
+            try await record("this-mac-drive-cards-split") {
+                window.contentView?.layoutSubtreeIfNeeded()
+                primary.volumeBrowser.layoutSubtreeIfNeeded()
+                guard let first = grid.item(at: firstCard), let second = grid.item(at: secondCard) else {
+                    throw UIVerification.Failure(message: "The generated drive tiles are not visible")
+                }
+                retained = second
+                try require(abs(first.view.frame.midY - second.view.frame.midY) < 1,
+                            "The wide pane did not put both drive cards on one row")
+                try require(workspace.splitActive(at: .trailing, showing: .directory(secondFolder)),
+                            "The This Mac pane did not split")
+                window.contentView?.layoutSubtreeIfNeeded()
+                primary.volumeBrowser.layoutSubtreeIfNeeded()
+                try require(grid.item(at: secondCard) === second && abs(first.view.frame.midY - second.view.frame.midY) > 10
+                    && second.view.layer?.animation(forKey: "workspaceReflow") != nil,
+                    "The retained drive card did not animate onto its new row during split")
+            }
+            let closingTab = workspace.activeBrowser.activeID
+            try await record("this-mac-drive-cards-close") {
+                try require(workspace.closeActivePane(), "The sibling of This Mac did not close")
+                window.contentView?.layoutSubtreeIfNeeded()
+                primary.volumeBrowser.layoutSubtreeIfNeeded()
+                guard let first = grid.item(at: firstCard), let second = grid.item(at: secondCard) else {
+                    throw UIVerification.Failure(message: "Closing the sibling discarded the drive tiles")
+                }
+                try require(second === retained && abs(first.view.frame.midY - second.view.frame.midY) < 1
+                    && second.view.layer?.animation(forKey: "workspaceReflow") != nil,
+                    "The same drive card did not animate up into the widened pane")
+            }
+            primary.closeTab(id: closingTab)
+            primary.selectTab(history.id)
+            try await waitUntil("Restored generated pane listing") { primary.rowsByURL[firstFile] != nil && !primary.isLoading }
+            checks.append("This Mac retains the same drive cards and animates their new row during native pane split and close")
+        }
         try require(NativeForegroundSnapshot.fits([.init(width: 740, height: 950), .init(width: 740, height: 950)], scale: 2)
             && !NativeForegroundSnapshot.fits([.init(width: 1480, height: 950), .init(width: 740, height: 950)], scale: 2)
             && !NativeForegroundSnapshot.fits([.init(width: 2880, height: 1620)], scale: 2),
@@ -325,7 +387,8 @@ enum WorkspaceNavigationVerification {
                     && peer.statusSurface?.superview === workspace.activeFooterHost, "Workspace did not host exactly the active sidebar/footer")
         try require(!workspace.canMoveTab(peer.activeID, from: peer, beside: peer.paneID, edge: .leading), "Last-tab self split was admitted")
         try exerciseResizeGeometry(workspace, window: window, stage: "two panes")
-        try await verifyResponsiveColumns(workspace, window: window, owned: owned, singlePane: singlePaneColumns)
+        try await verifyResponsiveColumns(workspace, window: window, owned: owned, singlePane: singlePaneColumns,
+                                          composited: recordsMotion)
         var hoverTarget: NSButton?
         var hoverEvents: [String] = []
         var recordingHover = false
@@ -342,7 +405,7 @@ enum WorkspaceNavigationVerification {
         defer { if let hoverMonitor { NSEvent.removeMonitor(hoverMonitor) } }
         // Keep one geometry and the same native control through hover and retirement.
         do {
-            let restoreFrame = prepareMotionFrame()
+            let restoreFrame = prepareMotionFrame(compactMotionSize)
             defer { recordingHover = false; restoreFrame() }
             func hoverState() -> String {
                 "key=\(window.isKeyWindow) alpha=\(hoverTarget?.superview?.alphaValue ?? -1) nativeEvents=\(hoverEvents)"
@@ -363,25 +426,50 @@ enum WorkspaceNavigationVerification {
                 try require(workspace.isPaneDividerButton(at: center), "Moving onto a displayed divider control dismissed it")
             }
             if recordsMotion {
+                var rehover: Task<Void, Error>?
+                defer { rehover?.cancel() }
                 try await record("pane-divider-retirement", settled: {
                     try require(hoverTarget?.isHiddenOrHasHiddenAncestor == true, "Divider retirement did not hide its native control")
                 }) {
                     guard let button = hoverTarget, button.window === window, !button.isHiddenOrHasHiddenAncestor,
-                          (button.superview?.alphaValue ?? 0) > 0.95 else {
+                          let shelf = button.superview, shelf.alphaValue > 0.95 else {
                         throw UIVerification.Failure(message: "The divider control was unavailable before the recorded retirement. " + hoverState())
                     }
                     let center = button.convert(.init(x: button.bounds.midX, y: button.bounds.midY), to: nil)
                     let away = workspace.paneTreeHost.convert(.init(x: 40, y: workspace.paneTreeHost.bounds.midY), to: nil)
                     workspace.updatePaneDividerHover(at: away)
                     try require(!workspace.isPaneDividerButton(at: center), "Leaving the divider retained its old click target")
+                    if paneMotion {
+                        let duration = 0.10 * settings.motion.mode.durationScale
+                        rehover = Task { @MainActor in
+                            try await Task.sleep(for: .seconds(duration * 0.36))
+                            let interrupted = shelf.alphaValue
+                            workspace.updatePaneDividerHover(at: center)
+                            try require(workspace.isPaneDividerButton(at: center) && abs(shelf.alphaValue - interrupted) < 0.01,
+                                "Re-entering did not restore the hit target from the displayed opacity")
+                            try await Task.sleep(for: .seconds(duration * 0.43))
+                            let latest = shelf.alphaValue
+                            workspace.updatePaneDividerHover(at: away)
+                            try require(!workspace.isPaneDividerButton(at: center) && abs(shelf.alphaValue - latest) < 0.01,
+                                "The second exit kept a hit target or jumped to a different opacity")
+                            try await Task.sleep(for: .seconds(duration * 0.50))
+                            try require(!button.isHiddenOrHasHiddenAncestor && shelf.alphaValue > 0,
+                                "An earlier divider animation hid the shelf during the latest exit")
+                        }
+                    }
+                }
+                if let rehover {
+                    try await rehover.value
+                    checks.append("A repeat divider hover immediately restores its hit target and the newest exit owns the fade to hidden")
                 }
             }
         }
         workspace.dismissPaneDividerControls()
         try verifyCompactDividerControls(in: workspace)
-        checks.append("Pane controls straddle either divider orientation, leave resizing outside the centered group and keep overflow in a native More menu.")
+        try verifyDividerResize(workspace.layout.rootID, in: workspace, window: window)
+        checks.append("Pane controls centre on either divider orientation, leave an exposed resize target and keep overflow in a native More menu.")
         checks.append("Actual side-by-side native tables retain readable Name columns at100/150%, shrink default metadata first, scroll constrained columns, and retain native synthetic header resize choices; physical pointer input is not exercised")
-        try await capture(workspace, window: window, owned: owned, name: "two-panes")
+        try await capture(workspace, window: window, owned: owned, name: "two-panes", composited: recordsMotion)
         workspace.activate(primary)
         primary.setFileSelection([])
         try require(!primary.commandEnabled(BrowserCommand.compareFolders.selector),
@@ -421,12 +509,46 @@ enum WorkspaceNavigationVerification {
         guard let nativeSplit = workspace.paneHosts[primary.paneID]?.superview as? NSSplitView else {
             throw UIVerification.Failure(message: "Swapped leaves lost their native split owner")
         }
-        try dragUncoveredDivider(rootSplit, split: nativeSplit, in: workspace, window: window)
+        nativeSplit.setPosition(nativeSplit.bounds.width * 0.57, ofDividerAt: 0)
         try require(workspace.canPerformDividerAction(.balance), "The native divider could not resize after swapping")
         try await record("pane-balance-columns") { try pressDivider(.balance, split: rootSplit, in: workspace) }
         try require(!workspace.canPerformDividerAction(.balance) && workspace.layout.paneIDs == originals,
                     "Balance changed pane order or left the split unbalanced")
         checks.append("Native divider controls leave a resize corridor, retain tabs, visits, selection and first responder through Swap, and balance a manually resized split. View exposes the same swap command.")
+        func verifyPaneResize(_ active: BrowserViewController, with inactive: BrowserViewController) throws {
+            let oldLayout = workspace.layout
+            let responder = window.firstResponder
+            let selection = active.orderedSelectedURLs
+            let menu = BrowserMenus.menu(.view, target: active)
+            func length() -> CGFloat {
+                guard let host = workspace.paneHosts[active.paneID] else { return 0 }
+                return nativeSplit.isVertical ? host.frame.width : host.frame.height
+            }
+            try require(!inactive.commandEnabled(BrowserCommand.enlargePane.selector), "An inactive pane could invoke the keyboard resize")
+            let before = length()
+            var enlarged: CGFloat?
+            for command in [BrowserCommand.enlargePane, .shrinkPane] {
+                guard let item = BrowserMenus.commandItem(command.selector, in: menu), active.validateMenuItem(item),
+                      NSApp.sendAction(command.selector, to: active, from: item) else {
+                    throw UIVerification.Failure(message: "The active pane could not resize through View")
+                }
+                workspace.view.layoutSubtreeIfNeeded()
+                let updated = length()
+                if let enlarged {
+                    try require(updated < enlarged, "Shrink did not make the active side smaller")
+                } else {
+                    try require(updated > before, "Enlarge did not give the active side more room")
+                    enlarged = updated
+                }
+                try require(workspace.activeBrowser === active && window.firstResponder === responder
+                    && active.orderedSelectedURLs == selection && workspace.browsers.mapValues(\.sessionID) == paneVisits,
+                    "Keyboard resize changed a visit, focus or selection")
+                try verifyGeometry(workspace, stage: "Keyboard resize")
+            }
+            if workspace.canPerformDividerAction(.balance) { workspace.performDividerAction(.balance) }
+            try require(workspace.layout == oldLayout, "Balance after keyboard resize did not restore the divider")
+        }
+        try verifyPaneResize(primary, with: peer)
         let originalLayout = workspace.layout
         try await record("pane-stack") {
             let responder = window.firstResponder
@@ -448,8 +570,10 @@ enum WorkspaceNavigationVerification {
             }
             try verifyGeometry(workspace, stage: "rotated rows")
         }
-        try dragUncoveredDivider(rootSplit, split: nativeSplit, in: workspace, window: window)
-        try pressDivider(.balance, split: rootSplit, in: workspace)
+        workspace.activate(peer); peer.focusBrowserContent()
+        try verifyPaneResize(peer, with: primary)
+        workspace.activate(primary); primary.focusBrowserContent()
+        checks.append("The View pane resize commands give space to the active side in columns and rows while preserving focus, selection and visits.")
         try await record("pane-side-by-side") {
             guard let rotate = viewMenu.items.first(where: { $0.action == BrowserCommand.rotatePaneSplit.selector }),
                   primary.validateMenuItem(rotate), NSApp.sendAction(BrowserCommand.rotatePaneSplit.selector, to: primary, from: rotate) else {
@@ -627,6 +751,8 @@ enum WorkspaceNavigationVerification {
             let untouchedFrame = untouched.convert(untouched.bounds, to: workspace.paneTreeHost)
             authenticated.draggingLocation = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.minY + 8), to: nil)
             try require(host.performDragOperation(authenticated), "Authenticated edge drop failed")
+            try require(!host.isSnapVisibleForVerification && workspace.activeBrowser.overlay.isHidden,
+                        "A committed drop showed its old snap or a premature empty result")
             if paneMotion {
                 try require(untouched.convert(untouched.bounds, to: workspace.paneTreeHost) == untouchedFrame
                     && workspace.paneTransitionFramesForVerification[primary.paneID] == nil
@@ -653,6 +779,8 @@ enum WorkspaceNavigationVerification {
             throw UIVerification.Failure(message: "Transferred pane has no row divider")
         }
         try verifyAdjacentDividerSegments(in: workspace)
+        try verifyDividerResize(rowSplit, in: workspace, window: window)
+        checks.append("Constructed native drags through both divider axes resize the panes with controls displayed, then return the generated layout to its prior position")
         let beforeRows = workspace.layout.paneIDs
         let beforeRefusal = workspace.layout
         try require(!workspace.canPerformDividerAction(.rotate, split: rowSplit)
@@ -692,8 +820,14 @@ enum WorkspaceNavigationVerification {
         checks.append("Foreign source strings, stale drag sequences and center drops have no split authority; all four edge outlines stay inside the pane")
 
         var fourthVisitBeforeLoading: UUID?
+        var fourPaneLayout = workspace.layout
+        try fourPaneLayout.split(workspace.activeBrowser.paneID, inserting: UUID(), at: .top)
+        let contentInset = max(0, (window.contentView?.bounds.height ?? window.contentLayoutRect.height)
+            - window.contentLayoutRect.height)
+        let fourPaneContentHeight = workspace.minimumWorkspaceSizeForVerification(fourPaneLayout).height + contentInset
         try await record("pane-split-unaffected", field: peer.navigationSurface,
-                         comparisonPane: workspace.paneHosts[primary.paneID], includeBackdrop: true) {
+                         comparisonPane: workspace.paneHosts[primary.paneID], includeBackdrop: true,
+                         minimumContentHeight: fourPaneContentHeight) {
             guard let stable = workspace.paneHosts[primary.paneID] else {
                 throw UIVerification.Failure(message: "Unchanged pane disappeared before fourth split")
             }
@@ -738,7 +872,8 @@ enum WorkspaceNavigationVerification {
         var staleDestinations = destinations
         let staleDestination = destinations[1]
         staleDestinations[1] = .init(pane: staleDestination.pane, tab: staleDestination.tab,
-                                     visit: UUID(), directory: staleDestination.directory, title: staleDestination.title)
+                                     visit: UUID(), directoryVisit: staleDestination.directoryVisit,
+                                     directory: staleDestination.directory, title: staleDestination.title)
         let refused = LocalPaneDestination.choose(staleDestinations, from: fourthPane, in: fourthPane.table, title: "Choose a Pane") {
             menu, _ in menu.performActionForItem(at: 1)
         }
@@ -750,7 +885,92 @@ enum WorkspaceNavigationVerification {
                     "Stale or single-pane destinations missed their native selection policy")
         checks.append("Shared Download to Pane uses a native menu for multiple choices, refuses stale visits, and bypasses the menu for one choice")
         try exerciseResizeGeometry(workspace, window: window, stage: "four panes")
-        try await capture(workspace, window: window, owned: owned, name: "four-panes")
+        try verifyOuterDividerWithThreeNeighbours(in: workspace, shared: primary.paneID,
+                                                   neighbours: [peer.paneID, moved.paneID, fourthPane.paneID])
+        checks.append("Each visible segment of the four-pane outer divider centres its actions between the exact pair, even when the pointer enters away from the midpoint")
+        do {
+            let sourceLocation = fourthPane.location
+            if recordsMotion {
+                // The split duplicates its original folder. Use a distinct row
+                // to tell the moving copy from the stationary sibling on video.
+                fourthPane.navigate(to: .directory(swapFolder))
+                try await waitUntil("Distinct moving pane row") {
+                    fourthPane.rowsByURL[swapFile] != nil && fourthPane.canvasTransition == nil
+                        && !fourthPane.isLoading && fourthPane.orderingTask == nil
+                }
+                fourthPane.setFileSelection([swapFile])
+            }
+            let tree = workspace.paneTreeHost, root = workspace.layout.rootID
+            let original = workspace.layout
+            let affected: Set<UUID> = [primary.paneID, fourthPane.paneID]
+            guard let controls = tree.subviews.compactMap({ $0 as? WorkspaceDividerControls }).first else {
+                throw UIVerification.Failure(message: "The four-pane swap lacks its native divider")
+            }
+            let visits = workspace.browsers.mapValues(\.sessionID)
+            let parents = workspace.paneHosts.compactMapValues(\.superview)
+            workspace.activate(fourthPane)
+            func press(_ expected: WorkspaceDividerControls.PanePair) throws {
+                guard let outer = controls.dividers(nil, nil).first(where: { $0.id == root }),
+                      let neighbour = workspace.paneHosts[expected.second] else {
+                    throw UIVerification.Failure(message: "The current swap pair lacks its native divider")
+                }
+                let center = neighbour.convert(.init(x: neighbour.bounds.midX, y: neighbour.bounds.midY), to: tree)
+                let point = NSPoint(x: outer.line.midX, y: center.y)
+                workspace.updatePaneDividerHover(at: controls.convert(point, to: nil))
+                let buttons = controls.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }
+                guard controls.dividers(point, nil).first(where: { $0.id == root })?.panes == expected,
+                      let swap = buttons.first(where: { !$0.isHiddenOrHasHiddenAncestor && $0.toolTip == WorkspaceDividerAction.swap.title }),
+                      let action = swap.action else { throw UIVerification.Failure(message: "Swap does not belong to the hovered pair") }
+                try require(NSApp.sendAction(action, to: swap.target, from: swap), "The native swap button did not dispatch")
+            }
+            try await record("pane-swap-adjacent", comparisonPane: workspace.paneHosts[peer.paneID]) {
+                let focus = window.firstResponder
+                let start = workspace.paneHosts.mapValues { $0.convert($0.bounds, to: tree) }
+                try press(.init(first: primary.paneID, second: fourthPane.paneID))
+                let end = workspace.paneHosts.mapValues { $0.convert($0.bounds, to: tree) }
+                try require(end[primary.paneID] == start[fourthPane.paneID] && end[fourthPane.paneID] == start[primary.paneID]
+                    && workspace.activeBrowser === fourthPane && window.firstResponder === focus
+                    && workspace.browsers.mapValues(\.sessionID) == visits,
+                    "Swapping the adjacent leaves changed a visit, focus or their split allocations")
+                for id in start.keys where !affected.contains(id) {
+                    try require(end[id] == start[id] && workspace.paneHosts[id]?.superview === parents[id],
+                        "An unrelated pane moved or detached during the swap")
+                }
+                if paneMotion {
+                    try require(workspace.paneTransitionCapturedForVerification == affected, "The card motion captured an unrelated pane")
+                    for (id, frame) in start {
+                        let rect = frame.insetBy(dx: 2, dy: 2)
+                        let points = [NSPoint(x: rect.midX, y: rect.midY), NSPoint(x: rect.minX, y: rect.minY),
+                                      NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.maxX, y: rect.minY),
+                                      NSPoint(x: rect.maxX, y: rect.maxY)]
+                        for point in points {
+                            try require(workspace.paneTransitionStageContainsForVerification(point) == affected.contains(id),
+                                "Swap mask at \(point) did not match its pane at \(frame), moving \(affected.contains(id))")
+                        }
+                    }
+                }
+            }
+            try await waitUntil("Exact pane cards finish") { workspace.paneTransitionCapturedForVerification.isEmpty }
+            try press(.init(first: fourthPane.paneID, second: primary.paneID))
+            try await waitUntil("Reverse pair swap finishes") { workspace.paneTransitionCapturedForVerification.isEmpty }
+            let changedSplits = original.nodes.compactMap { before -> String? in
+                guard workspace.layout.node(before.id)?.content != before.content else { return nil }
+                guard case .split(let axis, let fraction, _, _) = before.content,
+                      case .split(_, let observed, _, _)? = workspace.layout.node(before.id)?.content else { return "Structure changed" }
+                return "\(axis) \(fraction) → \(observed)"
+            }
+            try require(workspace.layout == original && workspace.browsers.mapValues(\.sessionID) == visits,
+                "A second swap did not restore the original layout and visits. Layout changes: \(changedSplits.joined(separator: ", ")). Visits match: \(workspace.browsers.mapValues(\.sessionID) == visits).")
+            if recordsMotion {
+                fourthPane.goBack(nil)
+                try await waitUntil("Moving pane restores its original folder") {
+                    fourthPane.location == sourceLocation && fourthPane.canvasTransition == nil
+                        && !fourthPane.isLoading && fourthPane.orderingTask == nil
+                }
+            }
+        }
+        checks.append("The actual outer-divider Swap action exchanges only the two hovered leaves and clips the cards to their slots. The other panes, visits, focus and split ratios stay steady.")
+        try await capture(workspace, window: window, owned: owned, name: "four-panes", composited: recordsMotion)
         do {
             let fullContentSize = window.contentView?.bounds.size ?? workspace.view.bounds.size
             let progressOwner = workspace.activeBrowser
@@ -899,7 +1119,7 @@ enum WorkspaceNavigationVerification {
         try require(rejectedAdditionalSplit && workspace.layout == (admittedSecondAtActualSize ? refusalLayout : narrow)
                     && !workspace.activeBrowser.status.stringValue.isEmpty,
                     "A narrow window admitted unreadable panes or gave no explanation: didSplit=\(didSplitNarrow), before {\(narrowBefore)}, after {\(narrowAfter)}")
-        try await capture(workspace, window: window, owned: owned, name: "narrow-native-fitting")
+        try await capture(workspace, window: window, owned: owned, name: "narrow-native-fitting", composited: recordsMotion)
         try require(!BrowserWorkspaceController.fits(minimum: NSSize(width: 1002, height: 500), in: NSSize(width: 900, height: 600)),
                     "Too-small available screen admitted minimum pane geometry")
         checks.append("Close Pane merges every tab without loss and protects the final pane; narrow or too-small available geometry refuses a split with a visible reason")
@@ -976,11 +1196,11 @@ enum WorkspaceNavigationVerification {
                     try require(!compare.validateMenuItem(open) && !compare.validateMenuItem(copy) && !compare.validateMenuItem(reviewCopy),
                                 "A comparison file action enabled before selecting a file")
                     try await verifyFolderPathFilter(compare, in: comparisonWindow, report: hidden, first: row,
-                                                     second: reverseRow, owned: owned)
+                                                     related: hiddenRow, second: reverseRow, owned: owned)
                     guard let table = UIVerification.nativeTables(in: comparisonWindow.contentView).first else {
                         throw UIVerification.Failure(message: "Closing the folder filter did not restore its native table")
                     }
-                    checks.append("Folder Comparison filters the captured report by ordinary typed path and direction. Hidden selections lose Copy authority, Down selects a visible row and Escape restores the table at enlarged size.")
+                    checks.append("Folder Comparison filters by path and direction. Select Related Missing Files groups only visible eligible siblings. Down selects a visible row and Escape restores the table at enlarged size.")
                     try await UIVerification.clickRow(row, in: table)
                     try require(compare.validateMenuItem(open) && NSApp.sendAction(action, to: compare, from: open),
                         "The selected folder difference did not open the shared text viewer")
@@ -1183,6 +1403,9 @@ enum WorkspaceNavigationVerification {
                 checks += try await GitBrowserVerification.run(in: workspace, window: window, owned: owned)
             }
         }
+        if !tallerWorkspaceChecks.isEmpty {
+            checks.append("Checked geometry and transitions at the full native window size without video for \(tallerWorkspaceChecks.joined(separator: ", "))")
+        }
         return .init(checks: checks, clips: clips)
     }
 
@@ -1341,13 +1564,21 @@ enum WorkspaceNavigationVerification {
     }
 
     private static func verifyFolderPathFilter(_ comparison: FolderComparisonWindow, in window: NSWindow,
-                                               report: FolderComparisonReport, first: Int, second: Int, owned: URL) async throws {
+                                               report: FolderComparisonReport, first: Int, related: Int, second: Int, owned: URL) async throws {
         let session = comparison.session
-        guard let table = UIVerification.nativeTables(in: window.contentView).first else {
-            throw UIVerification.Failure(message: "Folder comparison has no native table to filter")
+        guard let table = UIVerification.nativeTables(in: window.contentView).first,
+              let selectRelated = UIVerification.menuItem("File", "Select Related Missing Files"),
+              let selectAction = selectRelated.action else {
+            throw UIVerification.Failure(message: "Folder comparison has no native table or related-selection command")
         }
         try await UIVerification.clickRow(first, in: table)
         try require(session.selectedRows == [first] && session.selectedCopy != nil, "Folder filter had no original selection to preserve")
+        try require(comparison.validateMenuItem(selectRelated) && NSApp.sendAction(selectAction, to: comparison, from: selectRelated),
+                    "The native related-selection command did not run")
+        try await waitUntil("Related missing files in the native table") {
+            session.selectedRows == [first, related] && session.selectedCopy?.sources.count == 2 && !session.isCopying
+                && table.numberOfSelectedRows == 2
+        }
         let command = UIVerification.key("f", code: 3, flags: .command, window: window)
         try require(NSApp.mainMenu?.performKeyEquivalent(with: command) == true, "Folder path filter was unavailable from the keyboard")
         try await waitUntil("Folder comparison's native filter field") {
@@ -1359,10 +1590,20 @@ enum WorkspaceNavigationVerification {
                 && UIVerification.nativeTables(in: window.contentView).first?.numberOfRows == 1
         }
         try require(session.selectedRows.isEmpty && session.selectedCopy == nil && session.selectedText == nil
-            && session.displayedReport?.rows.count == report.rows.count, "Filtering gave an invisible row action authority or changed the report")
+            && !comparison.validateMenuItem(selectRelated) && session.displayedReport?.rows.count == report.rows.count,
+            "Filtering gave an invisible row action authority or changed the report")
         window.sendEvent(UIVerification.key("\u{f701}", code: 125, flags: [], window: window))
         try await waitUntil("Down selects the filtered path") { session.selectedRows == [second] && session.selectedCopy != nil }
         try await UIVerification.snapshot(window, to: owned.appendingPathComponent("folder-comparison-path-filter-150.png"))
+        session.setPathQuery("alpha")
+        try await waitUntil("Path filter excludes a related missing file") {
+            !session.isFiltering && session.visibleRows.map(\.id) == [first]
+        }
+        session.moveFilteredSelection(by: 1)
+        try require(comparison.validateMenuItem(selectRelated) && NSApp.sendAction(selectAction, to: comparison, from: selectRelated)
+                    && session.selectedRows == [first] && session.selectedCopy?.sources.count == 1,
+                    "Selecting related files included a hidden sibling")
+        session.setPathQuery("beta")
         session.setFilter(report.rows[second].difference == .onlyOnLeft ? .right : .left)
         try await waitUntil("Direction and path both constrain the result") { !session.isFiltering && session.visibleRows.isEmpty }
         try require(session.pathQuery == "beta" && session.selectedCopy == nil, "Changing direction discarded the query or retained Copy")
@@ -1380,6 +1621,47 @@ enum WorkspaceNavigationVerification {
         }
     }
 
+    static func verifyComparisonEditorJourney(in browser: BrowserViewController, root: URL) async throws {
+        guard !ProcessInfo.processInfo.arguments.contains("--offscreen"), let parent = browser.viewIfLoaded?.window else {
+            throw UIVerification.Failure(message: "The folder comparison editor needs its foreground fixture window")
+        }
+        let folders = ["Comparison Source", "Comparison Destination"].map { root.appendingPathComponent($0, isDirectory: true) }
+        let files = folders.map { $0.appendingPathComponent("Compared File.txt") }
+        let bodies = ["One generated line.\n", "Another generated line.\n"]
+        try await Task.detached {
+            for (file, body) in zip(files, bodies) {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: false)
+                try Data(body.utf8).write(to: file, options: .withoutOverwriting)
+            }
+        }.value
+        parent.center()
+        parent.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        browser.loadLocation()
+        try await waitUntil("List the two comparable folders") {
+            parent.isKeyWindow && !browser.isLoading && browser.orderingTask == nil && folders.allSatisfy { browser.rowsByURL[$0] != nil }
+        }
+        browser.focusBrowserContent()
+        browser.setFileSelection(Set(folders))
+        browser.fileSelectionDidChange()
+        let selected = browser.orderedSelectedURLs
+        try require(Set(selected) == Set(folders), "The native browser did not select the comparison pair")
+        let comparison = try startComparison(in: BrowserMenus.menu(.file, target: browser), from: browser, left: selected[0], right: selected[1])
+        defer { comparison.close() }
+        let report = try await comparisonResult(comparison)
+        guard let window = comparison.window, let pair = report.rows.first(where: { $0.relativePath == files[0].lastPathComponent })
+        else { throw UIVerification.Failure(message: "The comparison did not show both generated files") }
+        try await waitUntil("Compare Folders displays the native table") {
+            window.isKeyWindow && UIVerification.nativeTables(in: window.contentView).first?.numberOfRows == report.rows.count
+        }
+        guard let table = UIVerification.nativeTables(in: window.contentView).first else {
+            throw UIVerification.Failure(message: "The comparison fixture lost its table")
+        }
+        try await UIVerification.clickRow(pair.id, in: table)
+        let order = selected[0] == folders[0] ? [0, 1] : [1, 0]
+        try await verifyComparisonEditorOpen(comparison, in: window, files: order.map { files[$0] }, contents: order.map { bodies[$0] })
+    }
+
     private static func verifyComparisonEditorOpen(_ comparison: FolderComparisonWindow, in window: NSWindow,
                                                    files: [URL], contents: [String]) async throws {
         guard let left = UIVerification.menuItem("File", "Open Left File in Editor"),
@@ -1392,9 +1674,19 @@ enum WorkspaceNavigationVerification {
             let file = files[index]
             try require(comparison.validateMenuItem(item) && NSApp.sendAction(action, to: comparison, from: item),
                 "The comparison could not open the requested side")
-            try await waitUntil("The selected side is ready in its native editor") {
-                guard let editor = editors.documentForVerification(at: file) else { return false }
-                return !editor.hasPendingFileWork && editor.window.window?.isKeyWindow == true
+            do {
+                try await waitUntil("The selected side is ready in its native editor") {
+                    guard let editor = editors.documentForVerification(at: file) else { return false }
+                    return !editor.hasPendingFileWork && editor.window.window?.isKeyWindow == true
+                }
+            } catch {
+                let editor = editors.documentForVerification(at: file)
+                let focusedType = NSApp.keyWindow.map { String(describing: type(of: $0)) } ?? "none"
+                throw UIVerification.Failure(message:
+                    "Compared side \(index + 1) did not open. Document \(editor != nil), key \(editor?.window.window?.isKeyWindow == true), "
+                    + "pending \(editor?.hasPendingFileWork == true), comparison key \(window.isKeyWindow), "
+                    + "app active \(NSApp.isActive), key window type \(focusedType), selection unchanged \(initialSelection == comparison.session.selectedRows). "
+                    + (comparison.session.notice ?? "No comparison notice."))
             }
             guard let editor = editors.documentForVerification(at: file), let native = editor.window.window else {
                 throw UIVerification.Failure(message: "The requested file did not open")
@@ -1480,7 +1772,8 @@ enum WorkspaceNavigationVerification {
         try await run("Folder B", mode: .replace, expected: [first], cancel: true)
     }
 
-    private static func capture(_ workspace: BrowserWorkspaceController, window: NSWindow, owned: URL, name: String) async throws {
+    private static func capture(_ workspace: BrowserWorkspaceController, window: NSWindow, owned: URL,
+                                name: String, composited: Bool) async throws {
         func facts(_ view: NSView?) -> [String: Any] {
             guard let view else { return ["present": false] }
             return ["present": true, "bounds": NSStringFromRect(view.bounds), "frame": NSStringFromRect(view.frame),
@@ -1502,6 +1795,12 @@ enum WorkspaceNavigationVerification {
             workspace.view.needsDisplay = true
             workspace.view.layoutSubtreeIfNeeded()
             for browser in workspace.browsers.values { browser.updateMaterialSurfaces() }
+            if composited {
+                // Allow the active appearance and material crossfade to settle
+                // before taking the static rendered frame.
+                window.displayIfNeeded()
+                try await Task.sleep(for: .milliseconds(700))
+            }
             try verifyGeometry(workspace, stage: name + " " + label)
             try require(workspace.view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == appearance,
                         "Native fixture appearance did not propagate for " + label)
@@ -1510,28 +1809,44 @@ enum WorkspaceNavigationVerification {
                 return ["pane": index + 1, "active": workspace.activePaneID == id,
                         "host": facts(workspace.paneHosts[id]), "browser": facts(browser.view),
                         "navigationSurface": facts(browser.navigationSurface), "pathContainer": facts(browser.pathContainer),
-                        "splitView": facts(browser.splitController.view), "statusSurface": facts(browser.statusSurface),
+                        "paneContent": facts(browser.paneContentView), "statusSurface": facts(browser.statusSurface),
                         "paneBody": facts(browser.paneBody)]
             }
+            let captureLabel = name + "-" + label
+            let pngName = captureLabel + (composited ? ".png" : "-appkit-layout.png")
+            let png: Data?
+            if composited {
+                window.title = "Panes · generated review · motion audit"
+                let data: Data
+                do {
+                    data = try await NativeMotionRecorder.compositedPNG(window: window, root: owned.deletingLastPathComponent(),
+                                                                       label: captureLabel)
+                } catch {
+                    throw UIVerification.Failure(message: "Could not capture the \(captureLabel) generated window: \(error)")
+                }
+                try require(workspace.view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == appearance,
+                            "Workspace appearance changed during its composited capture")
+                png = data
+            } else if let bitmap = workspace.view.bitmapImageRepForCachingDisplay(in: workspace.view.bounds) {
+                workspace.view.cacheDisplay(in: workspace.view.bounds, to: bitmap)
+                png = bitmap.representation(using: .png, properties: [:])
+            } else { png = nil }
             let geometry: [String: Any] = ["appearance": label, "effectiveAppearance": workspace.view.effectiveAppearance.name.rawValue,
                 "windowContent": facts(window.contentView),
                 "workspace": facts(workspace.view), "paneTree": facts(workspace.paneTreeHost),
                 "sidebar": facts(workspace.sidebarHost), "footer": facts(workspace.footerHost),
                 "minimumWidth": workspace.minimumWorkspaceSize.width, "minimumHeight": workspace.minimumWorkspaceSize.height,
-                "panes": panes, "capture": "native view cache; not WindowServer compositing"]
+                "panes": panes, "capture": composited ? "ScreenCaptureKit current-process window" : "AppKit layout cache",
+                "image": png == nil ? "" : pngName]
             let json = try JSONSerialization.data(withJSONObject: geometry, options: [.prettyPrinted, .sortedKeys])
-            try await Task.detached { try json.write(to: owned.appendingPathComponent(name + "-" + label + "-geometry.json"), options: .withoutOverwriting) }.value
-            workspace.view.layoutSubtreeIfNeeded()
-            if let bitmap = workspace.view.bitmapImageRepForCachingDisplay(in: workspace.view.bounds) {
-                workspace.view.cacheDisplay(in: workspace.view.bounds, to: bitmap)
-                if let data = bitmap.representation(using: .png, properties: [:]) {
-                    try await Task.detached { try data.write(to: owned.appendingPathComponent(name + "-" + label + ".png"), options: .withoutOverwriting) }.value
-                }
-            }
+            try await Task.detached {
+                try png?.write(to: owned.appendingPathComponent(pngName), options: .withoutOverwriting)
+                try json.write(to: owned.appendingPathComponent(captureLabel + "-geometry.json"), options: .withoutOverwriting)
+            }.value
         }
     }
     private static func verifyResponsiveColumns(_ workspace: BrowserWorkspaceController, window: NSWindow, owned: URL,
-        singlePane: (viewport: CGFloat, name: CGFloat, date: CGFloat, scale: CGFloat)) async throws {
+        singlePane: (viewport: CGFloat, name: CGFloat, date: CGFloat, scale: CGFloat), composited: Bool) async throws {
         let browsers = Array(workspace.browsers.values), settings = workspace.activeBrowser.settings
         let previousBinding = InterfacePresentation.shared.settings, size = settings.interfaceSize
         let initial = window.contentView!.bounds.size
@@ -1576,17 +1891,18 @@ enum WorkspaceNavigationVerification {
                       let date = visible.first(where: { $0.identifier.rawValue == "modified" }) else {
                     throw UIVerification.Failure(message: "Responsive pane lost its required columns")
                 }
-                let viewport = browser.folderScroll.contentSize.width
-                let edge = visible.reduce(CGFloat.zero) { $0 + $1.width + table.intercellSpacing.width }
+                let viewport = browser.folderScroll.contentView.bounds.width
+                let edge = visible.reduce(CGFloat.zero) { $0 + $1.width } + CGFloat(visible.count) * table.intercellSpacing.width
+                let overflows = edge - viewport >= 1 / (table.window?.backingScaleFactor ?? 1)
                 if label.hasSuffix("all-columns") {
                     try require(Set(visible.map { $0.identifier.rawValue }) == Set(BrowserColumn.allCases.map(\.rawValue)),
                         "All-column layout omitted an optional metadata column")
                 }
                 try require(name.width >= 180 * InterfaceMetrics.scale - 1 && table.frame.width >= edge - 1
-                    && browser.folderScroll.hasHorizontalScroller && browser.selectedURLs == selections[index],
-                    "Responsive pane collapsed Name, clipped optional columns, or changed selection at \(label)")
+                    && browser.folderScroll.hasHorizontalScroller == overflows && browser.selectedURLs == selections[index],
+                    "Responsive pane misfit its columns or scroller, or changed selection at \(label)")
                 observations.append(["stage": label, "pane": index, "percent": percent, "viewport": viewport,
-                    "name": name.width, "date": date.width, "document": table.frame.width, "columnsEdge": edge,
+                    "name": name.width, "date": date.width, "document": table.frame.width, "columnsEdge": edge, "overflows": overflows,
                     "visibleColumns": visible.map { $0.identifier.rawValue }])
             }
         }
@@ -1599,7 +1915,7 @@ enum WorkspaceNavigationVerification {
                 "Split pane did not let default Date yield from its single-pane control, or Date grew while narrowing")
         }
         try await layout(150, narrow: true, label: "narrow-large-default")
-        try await capture(workspace, window: window, owned: owned, name: "columns-narrow-150")
+        try await capture(workspace, window: window, owned: owned, name: "columns-narrow-150", composited: composited)
         settings.showsCreatedColumn = true; settings.showsAccessedColumn = true; settings.showsExtensionColumn = true
         try await layout(150, narrow: true, label: "narrow-large-all-columns")
         try await layout(150, narrow: false, label: "wide-large-all-columns")
@@ -1631,7 +1947,14 @@ enum WorkspaceNavigationVerification {
         }
         let original = table.tableColumns[index].width, rect = header.headerRect(ofColumn: index)
         let start = header.convert(.init(x: rect.maxX - 1, y: rect.midY), to: nil)
-        let end = NSPoint(x: start.x + delta, y: start.y), stamp = ProcessInfo.processInfo.systemUptime
+        try sendResizeDrag(in: window, from: start, to: .init(x: start.x + delta, y: start.y), down: header.mouseDown)
+        try require(abs(table.tableColumns[index].width - original - delta) <= 2,
+            "Native synthetic header tracking did not resize \(key) by its actual requested distance")
+    }
+
+    private static func sendResizeDrag(in window: NSWindow, from start: NSPoint, to end: NSPoint,
+                                       down: (NSEvent) -> Void) throws {
+        let stamp = ProcessInfo.processInfo.systemUptime
         func event(_ type: NSEvent.EventType, _ point: NSPoint, _ offset: Double) throws -> NSEvent {
             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: stamp + offset,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 946, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
@@ -1641,14 +1964,12 @@ enum WorkspaceNavigationVerification {
         }
         let move = try event(.leftMouseDragged, end, 0.02), up = try event(.leftMouseUp, end, 0.04)
         NSApp.postEvent(up, atStart: true); NSApp.postEvent(move, atStart: true)
-        header.mouseDown(with: try event(.leftMouseDown, start, 0))
+        down(try event(.leftMouseDown, start, 0))
         for (mask, own) in [(NSEvent.EventTypeMask.leftMouseDragged, move), (.leftMouseUp, up)] {
             if let pending = NSApp.nextEvent(matching: mask, until: .distantPast, inMode: .default, dequeue: false),
                pending.windowNumber == own.windowNumber && pending.timestamp == own.timestamp && pending.eventNumber == own.eventNumber,
                let release = NSApp.nextEvent(matching: mask, until: .distantPast, inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
         }
-        try require(abs(table.tableColumns[index].width - original - delta) <= 2,
-            "Native synthetic header tracking did not resize \(key) by its actual requested distance")
     }
 
     private static func verifyLinkedNavigation(_ workspace: BrowserWorkspaceController, first: BrowserViewController,
@@ -1757,33 +2078,6 @@ enum WorkspaceNavigationVerification {
         return button
     }
 
-    private static func dragUncoveredDivider(_ id: UUID, split: NSSplitView, in workspace: BrowserWorkspaceController,
-                                             window: NSWindow) throws {
-        let host = workspace.paneTreeHost
-        guard let controls = host.subviews.compactMap({ $0 as? WorkspaceDividerControls }).first,
-              let divider = controls.dividers(nil, id).first, let first = split.arrangedSubviews.first else {
-            throw UIVerification.Failure(message: "The generated divider resize target is missing")
-        }
-        let vertical = divider.axis == .columns
-        let exposed = vertical ? NSPoint(x: divider.line.midX, y: divider.line.minY + 0.2 * divider.line.height)
-            : NSPoint(x: divider.line.minX + 0.2 * divider.line.width, y: divider.line.midY)
-        let local = split.convert(exposed, from: controls)
-        let start = split.convert(local, to: nil)
-        let before = vertical ? first.frame.maxX : first.frame.maxY
-        let available = split.maxPossiblePositionOfDivider(at: 0) - before
-        let delta: CGFloat = available >= 16 ? 16 : -16
-        let end = split.convert(.init(x: local.x + (vertical ? delta : 0), y: local.y + (vertical ? 0 : delta)), to: nil)
-        workspace.updatePaneDividerHover(at: start)
-        let content = window.contentView
-        let hit = content?.hitTest(content?.superview?.convert(start, from: nil) ?? start)
-        try require(!workspace.isPaneDividerButton(at: start) && hit === split,
-                    "The \(divider.axis) divider lost its resize hit to \(String(describing: hit.map { type(of: $0) }))")
-        try UIVerification.chromeDrag(split, window: window, from: start, to: end)
-        let after = vertical ? first.frame.maxX : first.frame.maxY
-        try require(abs(after - before - delta) <= 2, "Dragging beside the centered pane controls did not resize the split")
-        workspace.dismissPaneDividerControls()
-    }
-
     private static func verifyDividerFrames(_ buttons: [NSButton], beside divider: WorkspaceDividerControls.Divider,
                                             in controls: WorkspaceDividerControls) throws {
         let visible = buttons.filter { !$0.isHiddenOrHasHiddenAncestor }
@@ -1842,6 +2136,33 @@ enum WorkspaceNavigationVerification {
         }
     }
 
+    private static func verifyOuterDividerWithThreeNeighbours(in workspace: BrowserWorkspaceController,
+                                                               shared: UUID, neighbours: [UUID]) throws {
+        let tree = workspace.paneTreeHost, root = workspace.layout.rootID
+        guard let controls = tree.subviews.compactMap({ $0 as? WorkspaceDividerControls }).first,
+              let outer = controls.dividers(nil, nil).first(where: { $0.id == root }), outer.axis == .columns else {
+            throw UIVerification.Failure(message: "Missing native shared divider for four panes")
+        }
+        defer { workspace.dismissPaneDividerControls() }
+        let candidates = controls.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }
+        for neighbour in neighbours {
+            guard let host = workspace.paneHosts[neighbour] else {
+                throw UIVerification.Failure(message: "Missing native neighbour at the outer divider")
+            }
+            let actualPane = host.convert(host.bounds, to: controls)
+            let point = NSPoint(x: outer.line.midX, y: actualPane.minY + actualPane.height * 0.2)
+            guard let segment = controls.dividers(point, nil).first(where: { $0.id == root }) else {
+                throw UIVerification.Failure(message: "Pointer over a visible pane did not resolve its divider segment")
+            }
+            try require(segment.panes == .init(first: shared, second: neighbour)
+                && abs(segment.line.minY - actualPane.minY) < 1
+                && abs(segment.line.maxY - actualPane.maxY) < 1, "Outer divider segment extended past its native neighbour")
+            let hover = controls.convert(point, to: nil)
+            workspace.updatePaneDividerHover(at: hover)
+            try verifyDividerFrames(candidates, beside: segment, in: controls)
+        }
+    }
+
     private static func verifyCompactDividerControls(in workspace: BrowserWorkspaceController) throws {
         let host = workspace.paneTreeHost
         let controls = WorkspaceDividerControls(frame: host.bounds)
@@ -1870,6 +2191,40 @@ enum WorkspaceNavigationVerification {
             try require(controls.button(at: controls.convert(center, to: nil)) === button, "The gap between the line and its controls dismisses the shelf")
             controls.dismiss(animated: false)
         }
+    }
+
+    private static func verifyDividerResize(_ id: UUID, in workspace: BrowserWorkspaceController, window: NSWindow) throws {
+        guard let controls = workspace.paneTreeHost.subviews.compactMap({ $0 as? WorkspaceDividerControls }).first,
+              let divider = controls.dividers(nil, id).first, let pair = divider.panes,
+              let split = workspace.paneHosts[pair.first]?.superview as? NSSplitView,
+              let first = split.arrangedSubviews.first, split.window === window else {
+            throw UIVerification.Failure(message: "Missing two-leaf split for the native resize check")
+        }
+        let vertical = divider.axis == .columns
+        let original = vertical ? first.frame.maxX : first.frame.maxY
+        let increase = split.maxPossiblePositionOfDivider(at: 0) - original
+        let decrease = original - split.minPossiblePositionOfDivider(at: 0)
+        let delta: CGFloat = increase >= decrease ? min(24, increase) : -min(24, decrease)
+        try require(abs(delta) >= 8, "The generated divider has insufficient travel for a drag")
+        let line = divider.line
+        let exposed = vertical ? NSPoint(x: line.midX, y: line.minY + line.height * 0.2)
+            : NSPoint(x: line.minX + line.width * 0.2, y: line.midY)
+        let local = split.convert(exposed, from: controls)
+        let start = split.convert(local, to: nil)
+        let target = vertical ? NSPoint(x: local.x + delta, y: local.y) : NSPoint(x: local.x, y: local.y + delta)
+        defer { split.setPosition(original, ofDividerAt: 0); workspace.dismissPaneDividerControls() }
+        workspace.updatePaneDividerHover(at: start)
+        try require(!workspace.isPaneDividerButton(at: start), "An action occupies the native resize corridor")
+        let buttons = controls.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }
+        try verifyDividerFrames(buttons, beside: divider, in: controls)
+        let hit = window.contentView.flatMap { view in
+            view.hitTest(view.superview?.convert(start, from: nil) ?? start)
+        }
+        try require(hit === split, "The split did not own its divider hit. Hit \(String(describing: hit.map { type(of: $0) })).")
+        try sendResizeDrag(in: window, from: start, to: split.convert(target, to: nil), down: split.mouseDown)
+        let after = vertical ? first.frame.maxX : first.frame.maxY
+        try require(abs(after - original - delta) <= 2,
+            "The pane did not reach the requested divider position (before \(original), delta \(delta), after \(after)).")
     }
 
     private static func sendDividerMouseMove(to point: NSPoint, in workspace: BrowserWorkspaceController, window: NSWindow) {

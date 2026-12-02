@@ -2,7 +2,7 @@
 import AppKit
 import Combine
 import ExplorerCore
-import LocalStorage
+@_spi(ApplicationOwnership) import LocalStorage
 
 /// Generated metadata and app-owned state only. Does not open a real chooser,
 /// System Settings, a server, Keychain, a personal catalog or a protected folder.
@@ -122,6 +122,12 @@ import LocalStorage
             guard let window = browserWindow.window else { throw UIVerification.Failure(message: "Missing generated window") }
             window.title = "Traverse access · generated review"; window.setContentSize(.init(width: 900, height: 520)); window.center()
             browserWindow.showWindow(nil); NSApplication.shared.activate(ignoringOtherApps: true)
+            try await Task.detached {
+                for name in ["Desktop", "Downloads"] {
+                    try FileManager().createDirectory(at: selected.appendingPathComponent(name, isDirectory: true),
+                        withIntermediateDirectories: false)
+                }
+            }.value
             try await BrowsingHome.withGeneratedHome(selected, root: root) {
                 browser.rebuildSidebar()
                 let favorites = browser.sidebarRoots.first { $0.title == "Places" }?.children ?? []
@@ -137,8 +143,28 @@ import LocalStorage
                     try await Task.sleep(for: .milliseconds(10))
                 }
                 try require(!browser.isLoading && browser.orderingTask == nil, "Generated Home navigation did not drain")
+                window.makeKeyAndOrderFront(nil)
+                try await UIVerification.waitUntil("Generated folder-access window is key") { window.isKeyWindow }
+                let standard = StandardFolderAccess.shared, owner = UUID()
+                standard.check(in: window, owner: owner)
+                try require(standard.isChecking, "Start the standard folder check")
+                try await UIVerification.waitUntil("Standard folder checks finish") { !standard.isChecking }
+                guard let report = standard.observation else {
+                    throw UIVerification.Failure(message: "The standard folder status was not published")
+                }
+                try require(report.results == [.desktop: .available, .documents: .unavailable, .downloads: .available],
+                    "Standard folder access did not keep all three outcomes in one observation")
+                let text = SupportDetailsSnapshot.current(settings: settings).text
+                try require(text.contains("Standard folder access checked: " + report.checkedAt.formatted(date: .abbreviated, time: .shortened))
+                    && text.contains("Documents access: Unavailable to check") && !text.contains(selected.path),
+                    "Diagnostic Details lost the exact last check or disclosed its folder path")
+                standard.check(in: window, owner: owner)
+                standard.stop(owner: owner)
+                try await UIVerification.waitUntil("Retired standard folder check drains") { !standard.isChecking }
+                try require(standard.observation == report, "A retired check replaced the last complete observation")
             }
             checks.append("Real account lookup stays separate; Sidebar/Go Home/typed tilde navigation use only a generated browsing home")
+            checks.append("One dated permissions report includes available and missing generated folders, reaches Diagnostic Details without paths, and survives a retired check")
             let model = FolderAccessManagementModel(access: access)
             try require(model.remember && !model.busy, "Owner-selected remember default was not enabled")
             try require(settings.startupMode == .lastSession && settings.restoresSession && settings.automaticUpdateChecks

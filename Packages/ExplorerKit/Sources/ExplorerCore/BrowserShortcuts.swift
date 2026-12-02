@@ -11,7 +11,7 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
     case newTab, closeTab, duplicateTab, reopenTab, tabLeft, tabRight, nextTab, previousTab
     case tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9
     case nextFocus, previousFocus, splitRight, splitBelow, closePane, nextPane, swapPaneSides, balancePaneSizes
-    case rotatePaneSplit, linkPaneNavigation, selectMatchingPaneItem
+    case enlargePane, shrinkPane, rotatePaneSplit, linkPaneNavigation, selectMatchingPaneItem
     case previewPane, hiddenFiles, pathBar, compactRows, extensions, foldersFirst, details, list, icons
     case queue, progress, stop, results, continueRemaining, recovery, openTrash, drives, driveManagement, driveBenchmark
     case rememberFolder, pinFolder, renamePin, removePin, pinUp, pinDown
@@ -19,7 +19,7 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
     case saveFolderView, applyFolderView, forgetFolderView, folderViews
     case connectServer, disconnectServer
     case switchLaunchProfile
-    case copyToPane, moveToPane, moveOnServer, copyOnServer
+    case copyToPane, moveToPane, moveOnServer, copyOnServer, copyLocalFilesToICloud, copyLocalFolderToICloud
     case findCommand, selectionMenu, openTerminal, compareFiles, compareFolders, selectByName, compareTextFiles, compareGitRevisions
     case gitFileHistory, gitFolderHistory, reviewStagedChanges, compareGitWorkingFolder, compareGitWorkingFile
     case compareGitFileRevisions, browseGitWorktrees, compareGitCheckouts, stageGitFile, unstageGitFile
@@ -47,6 +47,7 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
         case .nextFocus: "Next Browser Control"; case .previousFocus: "Previous Browser Control"
         case .splitRight: "Split Pane Right"; case .splitBelow: "Split Pane Below"; case .closePane: "Close Pane (Keep Tabs)"; case .nextPane: "Focus Next Pane"
         case .swapPaneSides: "Swap Pane Sides"; case .balancePaneSizes: "Balance Pane Sizes"
+        case .enlargePane: "Enlarge Active Pane"; case .shrinkPane: "Shrink Active Pane"
         case .rotatePaneSplit: "Change Pane Split Direction"
         case .linkPaneNavigation: "Link Pane Navigation"
         case .selectMatchingPaneItem: "Select Matching Item in Other Pane"
@@ -61,7 +62,7 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
         case .pinUp: "Move Pin Up"; case .pinDown: "Move Pin Down"
         case .launchProfiles: "Launch Profiles"; case .browseArchive: "Browse Archive"
         case .extractArchive: "Extract Archive to New Folder"
-        case .createZIP: "Create ZIP"
+        case .createZIP: "Compress…"
         case .batchRename: "Rename Multiple Items"
         case .namesAndLabels: "Names & Labels"; case .rememberedItems: "Remembered Items"; case .storageAnalysis: "Storage Analysis"
         case .saveFolderView: "Save View for This Folder"; case .applyFolderView: "Apply Saved Folder View"
@@ -71,6 +72,8 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
         case .copyToPane: "Copy to Other Pane"; case .moveToPane: "Move to Other Pane"
         case .moveOnServer: "Move to Server Folder"
         case .copyOnServer: "Copy to Server Folder"
+        case .copyLocalFilesToICloud: "Copy Local Files to iCloud"
+        case .copyLocalFolderToICloud: "Copy Local Folder to iCloud"
         case .findCommand: "Find a Command"
         case .selectionMenu: "Show Context Menu"
         case .openTerminal: "Open Terminal Here"

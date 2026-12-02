@@ -103,6 +103,15 @@ struct AnalysisPolicyBinding: Sendable {
     let storedLocationRevision: Int?
     let sortedPageRevision: Int?
     let largestFilesRevision: Int?
+    let supportsFolderLargestFiles: Bool
+    let supportsLargestFilesByExtension: Bool
+    let supportsCombinedLargestFilters: Bool
+    let supportsExtensionBreakdown: Bool
+    let supportsLargestDirectFolders: Bool
+    let supportsLargestFolderTypeFilter: Bool
+    let supportsLargestFolderExtensionFilter: Bool
+    let supportsTopLevelFolderExtensionFilter: Bool
+    let supportsExpandedLargestFiles: Bool
     let chartOverviewRevision: Int?
     let purposeJourneyRevision: Int?
     let isStartupPair: Bool
@@ -112,7 +121,7 @@ struct AnalysisPolicyBinding: Sendable {
     // hierarchy; that row is not a filesystem path component.
     var maximumStoredHierarchyDepth: Int { maximumPathComponents + (isStartupPair ? 1 : 0) }
     static let standard = AnalysisPolicyBinding()
-    private init() { policy = .standard; policyAware = false; classificationRevision = .v2; applicationLayoutRevision = nil; storedLocationRevision = nil; sortedPageRevision = nil; largestFilesRevision = nil; chartOverviewRevision = nil; purposeJourneyRevision = nil; isStartupPair = false; maximumPathComponents = 64; adaptiveCheckpoints = false }
+    private init() { policy = .standard; policyAware = false; classificationRevision = .v2; applicationLayoutRevision = nil; storedLocationRevision = nil; sortedPageRevision = nil; largestFilesRevision = nil; supportsFolderLargestFiles = false; supportsLargestFilesByExtension = false; supportsCombinedLargestFilters = false; supportsExtensionBreakdown = false; supportsLargestDirectFolders = false; supportsLargestFolderTypeFilter = false; supportsLargestFolderExtensionFilter = false; supportsTopLevelFolderExtensionFilter = false; supportsExpandedLargestFiles = false; chartOverviewRevision = nil; purposeJourneyRevision = nil; isStartupPair = false; maximumPathComponents = 64; adaptiveCheckpoints = false }
     /// Exact inactive retained v4 profile; Rust still verifies the stored
     /// profile/session/policy in its existing read-result query path.
     init(retained record: RetainedAnalysisRecord) throws {
@@ -124,6 +133,16 @@ struct AnalysisPolicyBinding: Sendable {
         storedLocationRevision = record.profile.storedLocations
         sortedPageRevision = record.profile.sortedPages
         largestFilesRevision = record.profile.largestFiles
+        // The current bundled reader can walk the already indexed v4 catalog.
+        supportsFolderLargestFiles = largestFilesRevision == 1
+        supportsLargestFilesByExtension = largestFilesRevision == 1
+        supportsCombinedLargestFilters = largestFilesRevision == 1
+        supportsExtensionBreakdown = largestFilesRevision == 1
+        supportsLargestDirectFolders = largestFilesRevision == 1
+        supportsLargestFolderTypeFilter = supportsLargestDirectFolders
+        supportsLargestFolderExtensionFilter = supportsLargestDirectFolders
+        supportsTopLevelFolderExtensionFilter = supportsLargestDirectFolders
+        supportsExpandedLargestFiles = largestFilesRevision == 1
         chartOverviewRevision = record.profile.chartOverview
         purposeJourneyRevision = record.profile.purposeJourney
         isStartupPair = record.scope.isStartup; maximumPathComponents = 128; adaptiveCheckpoints = true
@@ -164,6 +183,50 @@ struct AnalysisPolicyBinding: Sendable {
             guard classificationRevision.supportsApplicationRules, sortedPageRevision == 1, strictInteger(revision) == 1 else { throw StorageScanFailure.invalidOutput }
             largestFilesRevision = 1
         } else { largestFilesRevision = nil }
+        if let revision = header["largest_folder_files_revision"] {
+            guard largestFilesRevision == 1, strictInteger(revision) == 1 else { throw StorageScanFailure.invalidOutput }
+            supportsFolderLargestFiles = true
+        } else { supportsFolderLargestFiles = false }
+        if let revision = header["largest_file_extension_revision"] {
+            guard classificationRevision == .v4, largestFilesRevision == 1,
+                  strictInteger(revision) == 1 else { throw StorageScanFailure.invalidOutput }
+            supportsLargestFilesByExtension = true
+        } else { supportsLargestFilesByExtension = false }
+        if let revision = header["largest_combined_filters_revision"] {
+            guard supportsLargestFilesByExtension, strictInteger(revision) == 1 else { throw StorageScanFailure.invalidOutput }
+            supportsCombinedLargestFilters = true
+        } else { supportsCombinedLargestFilters = false }
+        if let revision = header["extension_breakdown_revision"] {
+            guard supportsLargestFilesByExtension, supportsFolderLargestFiles, strictInteger(revision) == 1 else {
+                throw StorageScanFailure.invalidOutput
+            }
+            supportsExtensionBreakdown = true
+        } else { supportsExtensionBreakdown = false }
+        if let revision = header["largest_direct_folders_revision"] {
+            guard supportsFolderLargestFiles, classificationRevision == .v4, let revision = strictInteger(revision),
+                  (1...3).contains(revision) else {
+                throw StorageScanFailure.invalidOutput
+            }
+            supportsLargestDirectFolders = true
+            supportsLargestFolderTypeFilter = revision >= 2
+            supportsLargestFolderExtensionFilter = revision >= 3
+        } else {
+            supportsLargestDirectFolders = false
+            supportsLargestFolderTypeFilter = false
+            supportsLargestFolderExtensionFilter = false
+        }
+        if let revision = header["top_level_folder_extension_revision"] {
+            guard supportsFolderLargestFiles, supportsLargestFilesByExtension, strictInteger(revision) == 1 else {
+                throw StorageScanFailure.invalidOutput
+            }
+            supportsTopLevelFolderExtensionFilter = true
+        } else { supportsTopLevelFolderExtensionFilter = false }
+        if let revision = header["expanded_largest_files_revision"] {
+            guard classificationRevision == .v4, largestFilesRevision == 1, strictInteger(revision) == 1 else {
+                throw StorageScanFailure.invalidOutput
+            }
+            supportsExpandedLargestFiles = true
+        } else { supportsExpandedLargestFiles = false }
         if let revision = header["chart_overview_revision"] {
             guard classificationRevision == .v4, strictInteger(revision) == 1 else { throw StorageScanFailure.invalidOutput }
             chartOverviewRevision = 1

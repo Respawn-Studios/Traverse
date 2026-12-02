@@ -5,24 +5,22 @@ import SwiftUI
 /// Shared by the inline browser and the standalone archive window.
 struct CompressedArchivePreparationView: View {
     @ObservedObject var model: TARBrowserModel
+    var showsInlineActivity = true
+    private var isPreparing: Bool { model.busy && !model.requiresPreparation }
     var body: some View {
         VStack(spacing: 12) {
             Image(systemName: "archivebox").interfaceFont(.system(size: 38)).foregroundStyle(.secondary)
-            Text(model.busy ? "Preparing your archive" : "Browse this compressed archive").interfaceFont(.title3.weight(.semibold))
-            Text("Traverse prepares a temporary copy on this Mac so you can explore folders and preview files. The original archive stays unchanged.")
-                .interfaceFont(.callout).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-            if model.busy {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(model.notice).interfaceFont(.callout).foregroundStyle(.secondary)
-                }.accessibilityElement(children: .combine)
-            } else {
-                Button("Prepare Archive", action: model.prepareCompressed)
-                    .disabled(!model.canPrepareCompressed)
-                    .accessibilityIdentifier("archive-prepare-compressed")
-                    .help("Reads the compressed archive and prepares up to 128 MiB of temporary data. The original archive stays unchanged.")
-            }
+            Text(isPreparing ? "Preparing your archive" : "Browse this compressed archive").interfaceFont(.title3.weight(.semibold))
+            HStack(spacing: 8) {
+                if showsInlineActivity, isPreparing { DelayedActivityIndicator(active: true) }
+                Text(model.notice).interfaceFont(.callout).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            }.accessibilityElement(children: .combine)
+            Button("Prepare Archive", action: model.prepareCompressed)
+                .disabled(!model.canPrepareCompressed)
+                .opacity(isPreparing ? 0 : 1).accessibilityHidden(isPreparing)
+                .accessibilityIdentifier("archive-prepare-compressed")
+                .help("Reads the compressed archive and prepares up to 128 MiB of temporary data. The original archive stays unchanged.")
         }
         .frame(maxWidth: 460).padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -43,10 +41,13 @@ private struct TARBrowserView:View {
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                         .help("Archive is the original compressed size. Prepared TAR includes headers and padding. Files is the sum of recorded member sizes.")
                 }
-                Spacer();if model.busy{ProgressView().controlSize(.small)}
+                Spacer()
+                DelayedActivityIndicator(active: model.busy && !model.showsCompressedPreparation)
                 Button("Refresh",action:model.refresh).disabled(model.suspended)
                 Button("Extract All…"){model.extract(selected:false)}.disabled(!model.canExtract)
+                    .help(model.publicationUnavailableHelp ?? "Review extraction of the entire archive.")
                 Button("Extract Selected…"){model.extract(selected:true)}.disabled(!model.canExtract || !model.selectedSupported)
+                    .help(model.publicationUnavailableHelp ?? "Review extraction of the selected members.")
             }
             HStack(spacing:6) {
                 Button(action:model.back){Image(systemName:"chevron.left")}.help("Back").disabled(!model.canBack)
@@ -69,14 +70,20 @@ private struct TARBrowserView:View {
                 TARBrowserRows(model:model,settings:settings,clipboard:clipboard).frame(minHeight:200)
             }
             HStack {
-                Text(model.current ? "\(model.total==0 ? 0:model.offset+1)–\(model.offset+model.items.count) of \(model.total.formatted()) items":" ")
+                Text(model.current ? ArchiveBrowsingGuidance.pageText(offset: model.offset, count: model.items.count,
+                    total: model.total, matching: !model.query.allSatisfy(\.isWhitespace)) : " ")
                     .interfaceFont(.caption).foregroundStyle(.secondary)
                 Spacer()
+                if ArchiveContentCheckActivation.available, model.summary != nil {
+                    Button(ArchiveActionNames.tarContentCheck, action: model.checkContents)
+                        .disabled(!model.canCheckContents).help(ArchiveActionNames.tarContentCheckHelp)
+                }
                 Button("Previous"){model.page(false)}.disabled(!model.current || model.busy || model.offset==0)
                 Button("Next"){model.page(true)}.disabled(!model.current || model.busy || !model.hasNext)
                 if model.busy{Button("Stop",action:model.stop)}
             }
-            Text(model.notice).interfaceFont(.callout).foregroundStyle(.secondary).frame(maxWidth:.infinity,minHeight:36,alignment:.leading)
+            Text(model.showsCompressedPreparation ? "" : (model.notice.isEmpty ? model.publicationUnavailableHelp ?? "" : model.notice))
+                .interfaceFont(.callout).foregroundStyle(.secondary).frame(maxWidth:.infinity,minHeight:36,alignment:.leading)
                 .help("TAR records names and sizes. It has no per-file content checksum. Extraction verifies the bytes copied into the new folder and preserves download-security information.")
         }.padding(18)
     }
@@ -129,7 +136,10 @@ private struct TARBrowserView:View {
         if TARArchiveEditingFeature.available { table.registerForDraggedTypes([.fileURL, ArchiveMemberDragSource.pasteboardType]) }
         table.setDraggingSourceOperationMask(TARArchiveEditingFeature.available ? [.copy, .move] : .copy, forLocal: true)
         table.setDraggingSourceOperationMask(TARPromiseExportFeature.available ? .copy : [], forLocal: false)
-        table.target=self;table.doubleAction = #selector(openSelected(_:));table.onOpen={[weak self]in self?.model?.openSelection()}
+        table.target=self;table.doubleAction = #selector(openSelected(_:));table.onOpen={[weak self]in
+            guard let self else { return }
+            self.model?.openSelection(relativeTo: window)
+        }
         table.onRename = { [weak self] in self?.model?.reviewMutation(.rename) }
         table.nameClickRenameEnabled = { [weak model] in
             model?.settings.renamesSelectedNameOnClick == true && model?.canModifySelectedMembers == true && model?.selection.count == 1
@@ -139,7 +149,7 @@ private struct TARBrowserView:View {
         table.onUp = { [weak self] in self?.model?.up() }
         table.onForward = { [weak self] in self?.model?.forward() }
         table.onRefresh = { [weak self] in self?.model?.refresh() }
-        table.setAccessibilityLabel("TAR archive members. Open folders or preview selected files.")
+        table.setAccessibilityLabel("TAR archive members. Open folders, preview files or inspect link targets.")
         let menu=NSMenu();menu.addItem(withTitle:"Open",action:#selector(openSelected(_:)),keyEquivalent:"").target=self
         if TARArchiveEditingFeature.available {
             menu.addItem(withTitle: "Edit in Traverse", action: #selector(editText(_:)), keyEquivalent: "").target = self
@@ -157,7 +167,14 @@ private struct TARBrowserView:View {
                 ("Add Files…", #selector(addMembers(_:)))] {
                 menu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
             }
+            if TARXZCreationFeature.removalCopyAvailable {
+                menu.addItem(withTitle: ArchiveActionNames.removeFromXZCopy, action: #selector(removeMemberInCopy(_:)), keyEquivalent: "").target = self
+            }
+            if TARXZCreationFeature.additionCopyAvailable {
+                menu.addItem(withTitle: ArchiveActionNames.addFileToXZCopy, action: #selector(addFileToXZCopy(_:)), keyEquivalent: "").target = self
+            }
         }
+        menu.addItem(withTitle: ArchiveActionNames.quickMemberExtraction, action: #selector(extractBesideArchive(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle:"Extract Selected…",action:#selector(extractSelected(_:)),keyEquivalent:"").target=self
         menu.addItem(withTitle:"Properties…",action:#selector(showMemberProperties(_:)),keyEquivalent:"").target=self
         table.menu=menu
@@ -172,9 +189,10 @@ private struct TARBrowserView:View {
             guard let self else { return nil }
             return NativeContextMenu.arrange(table.menu,
                 groups: [[#selector(openSelected(_:)), #selector(editText(_:)), #selector(compareText(_:)), #selector(previewText(_:)), #selector(previewHex(_:))],
-                         [#selector(cutMembers(_:)), #selector(copyMembers(_:)), #selector(pasteMembers(_:)), #selector(duplicateMember(_:)), #selector(renameMember(_:)), #selector(removeMember(_:))],
+                         [#selector(cutMembers(_:)), #selector(copyMembers(_:)), #selector(pasteMembers(_:)), #selector(duplicateMember(_:)),
+                          #selector(renameMember(_:)), #selector(removeMember(_:)), #selector(removeMemberInCopy(_:))],
                          [#selector(groupMembers(_:)), #selector(createMember(_:)), #selector(createFolder(_:)), #selector(addMembers(_:))],
-                         [#selector(extractSelected(_:)), #selector(showMemberProperties(_:))]],
+                         [#selector(extractBesideArchive(_:)), #selector(extractSelected(_:)), #selector(showMemberProperties(_:))]],
                 allows: validateMenuItem)
         }
         scroll.documentView=table;scroll.hasVerticalScroller=true;scroll.hasHorizontalScroller=true;scroll.autohidesScrollers=true
@@ -295,7 +313,7 @@ private struct TARBrowserView:View {
             cell.textField?.stringValue = item.modification?.displayText ?? "—"
             cell.toolTip = item.modification?.explanation
             return cell
-        case "kind":cell.textField?.stringValue=item.kind == .file ? "File":item.kind == .directory ? "Folder":"Unsupported item"
+        case "kind":cell.textField?.stringValue=ArchiveMemberObservation.Kind(tar: item.kind).title
         default:return nil
         }
         cell.toolTip=item.path;return cell
@@ -305,31 +323,51 @@ private struct TARBrowserView:View {
         guard !updating,let value=table.sortDescriptors.first,let key=value.key,let field=TARArchiveOrder.Field(rawValue:key)else{return}
         model?.order(by:.init(field,descending:!value.ascending))
     }
-    @objc private func openSelected(_ sender:Any?){model?.openSelection()}
+    @objc private func openSelected(_ sender: Any?) { model?.openSelection(relativeTo: window) }
     @objc private func previewText(_ sender:Any?){model?.previewSelected()}
-    @objc private func editText(_ sender: Any?) { model?.editSelectedText() }
+    @objc private func editText(_ sender: Any?) {
+        guard let model else { return }
+        model.editSelectedText(inCopy: model.offersEditInXZCopy)
+    }
     @objc private func compareText(_ sender: Any?) { model?.compareSelectedText(relativeTo: window) }
     @objc private func duplicateMember(_ sender: Any?) { model?.reviewMutation(.duplicate) }
-    @objc private func renameMember(_ sender: Any?) { model?.reviewMutation(.rename) }
+    @objc private func renameMember(_ sender: Any?) {
+        guard let model else { return }
+        model.reviewMutation(.rename, updateOriginal: !model.offersRenameInXZCopy)
+    }
     @objc private func removeMember(_ sender: Any?) { model?.reviewMutation(.remove) }
+    @objc private func removeMemberInCopy(_ sender: Any?) {
+        guard let model, model.offersRemovalInXZCopy else { return }
+        model.reviewMutation(.remove, updateOriginal: false)
+    }
     @objc private func groupMembers(_ sender: Any?) { model?.reviewMutation(.group) }
     @objc private func createMember(_ sender: Any?) { model?.reviewMutation(.newFile) }
     @objc private func createFolder(_ sender: Any?) { model?.reviewMutation(.newFolder) }
     @objc private func addMembers(_ sender: Any?) { model?.reviewMutation(.add) }
+    @objc private func addFileToXZCopy(_ sender: Any?) { model?.reviewFileAdditionToXZCopy() }
     @objc private func previewHex(_ sender:Any?){model?.previewSelectedAsBytes()}
     @objc private func cutMembers(_ sender: Any?) { if canCaptureClipboard?(.move) == true { onCut?() } }
     @objc private func copyMembers(_ sender: Any?) { if canCaptureClipboard?(.copy) == true { onCopyMembers?() } }
     @objc private func pasteMembers(_ sender: Any?) { if canPaste?() == true { onPaste?() } }
+    @objc private func extractBesideArchive(_ sender: Any?) { model?.extract(selected: true, presentation: .direct) }
     @objc private func extractSelected(_ sender:Any?){model?.extract(selected:true)}
     @objc private func showMemberProperties(_ sender: Any?) { model?.showMemberProperties(relativeTo: window) }
     func validateMenuItem(_ item:NSMenuItem)->Bool {
         guard let model else{return false}
-        if item.action == #selector(openSelected(_:)){return model.current && !model.busy && !model.isPreparingPreview && model.selection.count==1 && (items.contains{model.selection.contains($0.id) && $0.folder != nil} || model.canPreviewSelected)}
+        if item.action == #selector(openSelected(_:)) { return model.canOpenSelectedMember }
         if item.action == #selector(previewText(_:)) { item.title = model.preferredPreview.commandTitle; return model.canPreviewSelected }
-        if item.action == #selector(editText(_:)) { return model.canEditSelectedText }
+        if item.action == #selector(editText(_:)) {
+            item.title = model.offersEditInXZCopy ? ArchiveActionNames.editTextInXZCopy : "Edit in Traverse"
+            return model.offersEditInXZCopy ? model.canEditSelectedTextInCopy : model.canEditSelectedText
+        }
         if item.action == #selector(compareText(_:)) { return model.canCompareSelectedText }
-        if item.action == #selector(renameMember(_:)) { return model.canModifySelectedMembers }
+        if item.action == #selector(renameMember(_:)) {
+            item.title = model.offersRenameInXZCopy ? "Rename in TAR.xz Copy…" : "Rename…"
+            return model.offersRenameInXZCopy ? model.canRenameSelectedMemberInCopy : model.canModifySelectedMembers
+        }
         if item.action == #selector(duplicateMember(_:)) || item.action == #selector(removeMember(_:)) { return model.canModifySelectedMembers }
+        if item.action == #selector(removeMemberInCopy(_:)) { return model.offersRemovalInXZCopy && model.canRemoveSelectedMembersInCopy }
+        if item.action == #selector(addFileToXZCopy(_:)) { return model.canAddFileToXZCopy }
         if item.action == #selector(groupMembers(_:)) { return model.canGroupMembers }
         if let action = item.action, [#selector(createMember(_:)), #selector(createFolder(_:)), #selector(addMembers(_:))].contains(action) { return model.canCreateMember }
         if item.action == #selector(previewHex(_:)){return model.canPreviewSelected}
@@ -337,7 +375,8 @@ private struct TARBrowserView:View {
         if item.action == #selector(copyMembers(_:)) { return canCaptureClipboard?(.copy) == true }
         if item.action == #selector(pasteMembers(_:)) { return canPaste?() == true }
         if item.action == #selector(showMemberProperties(_:)) { return model.observedMember != nil }
-        return item.action == #selector(extractSelected(_:)) && model.canExtract && model.selectedSupported
+        if item.action == #selector(extractBesideArchive(_:)) { return model.canExtractSelected(presentation: .direct) }
+        return item.action == #selector(extractSelected(_:)) && model.canExtractSelected()
     }
 }
 @MainActor final class TARBrowserWindowController:NSWindowController,NSWindowDelegate {

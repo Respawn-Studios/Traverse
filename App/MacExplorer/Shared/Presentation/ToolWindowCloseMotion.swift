@@ -44,8 +44,15 @@ import QuartzCore
         }
         // A document has already made its close decision before the accepted
         // gate. Resigning its editor here could commit text after that decision.
-        if case .native = exit.kind { window.makeFirstResponder(nil) }
+        if case .native = exit.kind, !window.makeFirstResponder(nil) {
+            cancel(key, id: exit.id)
+            return
+        }
         guard exits[key] === exit else { return }
+        guard window.attachedSheet == nil, window.sheetParent == nil else {
+            cancel(key, id: exit.id)
+            return
+        }
         window.ignoresMouseEvents = true
         let id = exit.id
         NSAnimationContext.runAnimationGroup { context in
@@ -73,7 +80,7 @@ import QuartzCore
     static func prepareAcceptedClose(_ window: NSWindow) async -> Bool {
         pruneStale()
         let key = ObjectIdentifier(window)
-        guard !Task.isCancelled, exits[key] == nil else { return false }
+        guard !Task.isCancelled, exits[key] == nil, window.attachedSheet == nil, window.sheetParent == nil else { return false }
         let motion = motion(for: window)
         guard mayAnimate(window, motion: motion) else { return !Task.isCancelled }
         let id = UUID()
@@ -83,7 +90,9 @@ import QuartzCore
                 start(window, exit: Exit(window, id: id, kind: .accepted, motion: motion,
                     continuation: continuation))
             }
-            if Task.isCancelled { cancel(key, id: id); return false }
+            if Task.isCancelled || window.attachedSheet != nil || window.sheetParent != nil {
+                cancel(key, id: id); return false
+            }
             guard completed, let exit = exits[key], exit.id == id,
                   exit.prepared, case .accepted = exit.kind else { return false }
             return true
@@ -128,6 +137,9 @@ import QuartzCore
     private static func finish(_ key: ObjectIdentifier, id: UUID) {
         guard let exit = exits[key], exit.id == id else { return }
         guard let window = exit.window else { cancel(key, id: id); return }
+        // A sheet can arrive as the responder resigns or while the fade runs.
+        // Keep the window live so that AppKit can finish the sheet first.
+        guard window.attachedSheet == nil, window.sheetParent == nil else { cancel(key, id: id); return }
         switch exit.kind {
         case .accepted:
             guard !exit.prepared else { return }
@@ -184,7 +196,7 @@ import QuartzCore
         if acceptedMouseEvents == nil { ToolWindowCloseMotion.cancel(self) }
         let native = animationBehavior
         animationBehavior = .none
-        super.close()
+        performNativeClose { super.close() }
         animationBehavior = native
         if let acceptedMouseEvents { ignoresMouseEvents = acceptedMouseEvents }
         alphaValue = 1
@@ -194,8 +206,9 @@ import QuartzCore
         super.performClose(sender)
     }
     override func close() {
-        ToolWindowOrdering.close(self, userInitiated: userClose) { super.close() }
+        ToolWindowOrdering.close(self, userInitiated: userClose) { performNativeClose { super.close() } }
     }
+    func performNativeClose(_ close: () -> Void) { close() }
     override func sendEvent(_ event: NSEvent) {
         guard !ToolWindowCloseMotion.isClosing(self) else { return }
         super.sendEvent(event)

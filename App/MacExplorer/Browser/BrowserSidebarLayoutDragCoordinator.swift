@@ -140,7 +140,7 @@ final class BrowserSidebarLayoutDragCoordinator: NSObject, NSDraggingSource {
             let card = NSBezierPath(roundedRect: NSRect(origin: .zero, size: frame.size).insetBy(dx: 2, dy: 1), xRadius: 7, yRadius: 7)
             NSColor.windowBackgroundColor.withAlphaComponent(0.90).setFill(); card.fill()
             for (rect, bitmap) in rows { bitmap.draw(in: rect) }
-            NSColor.controlAccentColor.withAlphaComponent(0.45).setStroke(); card.lineWidth = 1; card.stroke()
+            InterfaceAccent.nativeColor.withAlphaComponent(0.45).setStroke(); card.lineWidth = 1; card.stroke()
             return true
         }
         return (frame, image)

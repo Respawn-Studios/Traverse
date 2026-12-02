@@ -233,8 +233,8 @@ enum SettingsNavigationVerification {
             }
             checks.append("The native sizing slider retains identity and focus through scale and width reflows in Full, Reduced and Off motion")
             if settings.motion.allows(.pages) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                try await verifyNativePageRetirement(window: created, settings: settings)
-                checks.append("Live page hosts settle on the current form before resizing, restyling or disabling page motion")
+                try await verifyNativePageEntrance(window: created, settings: settings)
+                checks.append("Live forms fade through a shared handoff. The incoming form settles before sizing, restyling or disabling page motion.")
                 try verifySizingRetiresPageFade(window: created, settings: settings)
                 checks.append("Interface sizing retires an active outgoing page fade before revealing the current layout")
                 try await verifyAppearanceRetiresContentFade(window: created, settings: settings)
@@ -429,8 +429,8 @@ enum SettingsNavigationVerification {
         try require(window.makeFirstResponder(table), "validated-field-can-resign")
         field.delegate = oldFieldDelegate
     }
-    private static func verifyNativePageRetirement(window: NSWindow, settings: BrowserSettings) async throws {
-        guard let viewport = find(NSView.self, identifier: "tool-page-viewport", in: window) else {
+    private static func verifyNativePageEntrance(window: NSWindow, settings: BrowserSettings) async throws {
+        guard let viewport = find(NativeToolPageViewport.self, identifier: "tool-page-viewport", in: window) else {
             throw Failure(stage: "live-page-viewport")
         }
         let size = settings.interfaceSize, appearance = settings.appearance, motion = settings.motion
@@ -441,14 +441,33 @@ enum SettingsNavigationVerification {
         }
         func begin(_ page: BrowserSettingsView.Page) async throws -> NSView {
             try await wait("prior-native-page-did-not-settle") { viewport.subviews.count == 1 }
+            let previous = viewport.subviews.first
             try await select(page, window: window)
-            try await wait("live-page-overlap-not-observed") { viewport.subviews.count == 2 }
+            try await wait("native-form-handoff-not-observed") { viewport.isAnimatingPage && viewport.subviews.count == 2 }
             guard let incoming = viewport.subviews.last else { throw Failure(stage: "live-page-incoming") }
+            try require(incoming !== previous && previous?.isAccessibilityHidden() == true,
+                "outgoing-page-remained-interactive")
             return incoming
         }
         func finished(_ incoming: NSView, _ stage: String) throws {
-            try require(viewport.subviews == [incoming] && incoming.alphaValue == 1, stage)
+            try require(viewport.subviews == [incoming] && incoming.alphaValue == 1
+                && !viewport.isAnimatingPage, stage)
         }
+        let privacy = try await begin(.privacy)
+        var observedFade = false
+        let fadeDeadline = CACurrentMediaTime() + 2
+        while viewport.isAnimatingPage {
+            try require(CACurrentMediaTime() < fadeDeadline, "native-form-did-not-complete")
+            if let old = viewport.subviews.first?.layer?.presentation()?.opacity,
+               let new = privacy.layer?.presentation()?.opacity {
+                try require(min(old, new) <= 0.02, "native-form-glyphs-overlapped")
+                observedFade = observedFade || (0.05..<0.95).contains(max(old, new))
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try require(observedFade, "native-form-fractional-opacity-missing")
+        try finished(privacy, "native-form-natural-completion")
+
         let keyboard = try await begin(.keyboard)
         let independent = CABasicAnimation(keyPath: "transform.scale")
         independent.fromValue = 1; independent.toValue = 1; independent.duration = 5

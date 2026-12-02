@@ -1,4 +1,5 @@
 import Darwin
+@_spi(ApplicationOwnership) import ExplorerCore
 import Foundation
 
 public struct RecoveryRetentionArea: Sendable {
@@ -7,6 +8,16 @@ public struct RecoveryRetentionArea: Sendable {
     public let logicalBytes: Int64?
     public let verified: Bool
     public let protectionReason: String?
+    /// True or false only when the area's retained payloads were verified.
+    public let containsRetainedItems: Bool?
+
+    init(url: URL, logicalBytes: Int64?, verified: Bool, protectionReason: String?, containsRetainedItems: Bool? = nil) {
+        self.url = url
+        self.logicalBytes = logicalBytes
+        self.verified = verified
+        self.protectionReason = protectionReason
+        self.containsRetainedItems = containsRetainedItems
+    }
 }
 
 public struct RecoveryRetentionRecord: Identifiable, Sendable {
@@ -18,6 +29,35 @@ public struct RecoveryRetentionRecord: Identifiable, Sendable {
     public let logicalBytes: Int64?
     public let canCleanup: Bool
     public let protectionReason: String?
+    var cleanupSelection: RecoveryRetentionSelection? = nil
+
+    public var holdsOnlyEmptyStaging: Bool {
+        !areas.isEmpty && areas.allSatisfy { $0.verified && $0.containsRetainedItems == false }
+    }
+}
+
+struct RecoveryRetentionSelection: Equatable, Sendable {
+    private enum Kind: Equatable, Sendable { case ordinary(Int), groupedCopy, selectionGroup }
+
+    private let session: UUID
+    private let owner: UUID
+    private let revision: Int
+    private let kind: Kind
+
+    init?(record: OperationCatalogRecord, session: UUID) {
+        self.session = session
+        switch record {
+        case .groupedCopyV1(let group):
+            owner = group.head.owner; revision = group.head.revision; kind = .groupedCopy
+        case .selectionGroupV2(let group):
+            owner = group.manifest.owner; revision = group.revision; kind = .selectionGroup
+        default:
+            guard let ordinary = record.legacy else { return nil }
+            owner = ordinary.owner; revision = ordinary.revision; kind = .ordinary(ordinary.version)
+        }
+    }
+
+    func belongs(to session: UUID) -> Bool { self.session == session }
 }
 
 public struct RecoveryRetentionInspection: Sendable {
@@ -34,6 +74,49 @@ public struct RecoveryJournalMaintenance: Sendable {
 }
 
 extension RecoverableFileOperations {
+    @_spi(ApplicationOwnership)
+    public static func canLookUpRecoveryFolder(_ entry: FileEntry) -> Bool {
+        entry.url.isFileURL && entry.hasListedDirectoryIdentity && !entry.isDataless
+            && recoveryAreaID(for: entry.url.lastPathComponent) != nil
+    }
+
+    /// Recognize a selected legacy staging folder without opening its backups.
+    @_spi(ApplicationOwnership)
+    public func recoveryRecordID(for folder: FileEntry, excluding chosenCloudRoots: [URL]) async throws -> UUID? {
+        guard Self.canLookUpRecoveryFolder(folder) else { return nil }
+        let cloud = OrdinaryCloudAccess(chosenCloudRoots: chosenCloudRoots)
+        return try await worker(archiveAction: .read, preventingMaterialization: true) { cancellation in
+            try cancellation.check()
+            try cloud.requirePath(folder.url)
+            let anchor = try DirectoryAnchor(folder.url, resolve: false)
+            func requireSelectedFolder() throws {
+                try textRequirePrivateDirectory(anchor)
+                try cloud.requireDirectory(anchor)
+                var current = stat()
+                guard fstat(anchor.fd, &current) == 0, folder.matchesListedDirectory(current)
+                else { throw FileOperationFailure.sourceChanged }
+            }
+            try requireSelectedFolder()
+            let maximum = recoveryMarker(for: UUID()).count
+            let marker: Data
+            do {
+                marker = try OperationJournal.readPrivateRecord(name: recoveryMarkerName, anchor: anchor, maximumBytes: maximum)
+            } catch FileOperationFailure.notFound { return nil }
+            let lines = String(decoding: marker, as: UTF8.self).split(separator: "\n")
+            guard lines.count == 3, let id = UUID(uuidString: String(lines[1])), marker == recoveryMarker(for: id),
+                  let record = try OperationHistoryInspector.recordIfPresent(self.directory, id: id, cancellation: cancellation)?.legacy,
+                  let area = try retainedAreas(record, cancellation: cancellation).first(where: {
+                      OperationJournal.sameURLRepresentation($0.url, anchor.url)
+                  }),
+                  try record.matchesPersisted(area.identity, anchor.identity, in: anchor) else { return nil }
+            try cancellation.check()
+            guard try OperationJournal.readPrivateRecord(name: recoveryMarkerName, anchor: anchor, maximumBytes: maximum) == marker
+            else { throw FileOperationFailure.sourceChanged }
+            try requireSelectedFolder()
+            return id
+        }
+    }
+
     /// Verify only the selected job; opening the summary list need not hash every backup.
     public func retentionRecord(recordID: UUID) async throws -> RecoveryRetentionRecord {
         try await worker { cancellation in
@@ -75,48 +158,68 @@ extension RecoverableFileOperations {
         await cleanupRecovery(recordID: recordID, progress: progress, journalHooks: hooks.journalHooks)
     }
 
+    /// Use the exact report shown for review. A later journal revision needs a
+    /// fresh check and separate confirmation before any Undo authority ends.
+    public func cleanupRecovery(_ reviewed: RecoveryRetentionRecord,
+        progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
+        guard reviewed.canCleanup, let selection = reviewed.cleanupSelection,
+              selection.belongs(to: continuationSession) else {
+            return cleanupFailure(reviewed.id, error: FileOperationFailure.sourceChanged)
+        }
+        return await cleanupRecovery(recordID: reviewed.id, progress: progress, journalHooks: hooks.journalHooks, expecting: selection)
+    }
+
     internal func cleanupRecovery(recordID: UUID, progress: (@Sendable (OperationProgress) -> Void)?,
-                                  journalHooks: JournalStorageHooks) async -> RecoverableOperationResult {
+        journalHooks: JournalStorageHooks, expecting selection: RecoveryRetentionSelection? = nil) async -> RecoverableOperationResult {
         let reporter = OperationProgressReporter(jobID: recordID, callback: progress)
         do {
             let result = try await worker(progress: reporter) { cancellation in
                 guard self.nativeTrashPolicy == .existingVerifiedPaths else { throw FileOperationFailure.unsupported }
-                return try self.cleanupRetainedRecord(recordID, cancellation: cancellation, journalHooks: journalHooks)
+                return try self.cleanupRetainedRecord(recordID, expecting: selection, cancellation: cancellation, journalHooks: journalHooks)
             }
             reporter.finish(success: result.result.disposition == .succeeded)
             return result
         } catch {
             reporter.finish(success: false)
-            return RecoverableOperationResult(result: FileOperationResult(items: [
-                FileOperationOutcome(source: nil, destination: nil, status: operationStatus(error), recoveryURLs: [])
-            ], cancellationRequested: error is CancellationError), recordID: recordID)
+            return cleanupFailure(recordID, error: error)
         }
     }
 
+    private func cleanupFailure(_ id: UUID, error: any Error) -> RecoverableOperationResult {
+        RecoverableOperationResult(result: FileOperationResult(items: [
+            FileOperationOutcome(source: nil, destination: nil, status: operationStatus(error), recoveryURLs: [])
+        ], cancellationRequested: error is CancellationError), recordID: id)
+    }
+
     private func retentionRecord(_ record: OperationCatalogRecord, cancellation: OperationCancellation) throws -> RecoveryRetentionRecord {
+        var reviewed: RecoveryRetentionRecord
         switch record {
         case .treeV1(let ordinary), .nameRenameV2(let ordinary),
              .treeV3(let ordinary), .nameRenameV4(let ordinary),
              .archiveUpdateV5(let ordinary), .archiveStrictCloneV6(let ordinary),
-             .archiveNativeUpdateV13(let ordinary), .tarNativeUpdateV18(let ordinary), .tarGzipNativeUpdateV19(let ordinary), .tarBzip2NativeUpdateV20(let ordinary),
+             .nativeArchiveUpdate(let ordinary),
              .receivedPublicDownloadV14(let ordinary),
              .publicZIPExtractionFileV15(let ordinary),
              .publicProducedTreeV16(let ordinary),
              .publicTARExtractionFileV17(let ordinary),
              .downloadAdoptionV7(let ordinary), .treeTrashRootAddV9(let ordinary),
              .treeNativeTrashV11(let ordinary), .treeNativeTrashV12(let ordinary):
-            return try retentionRecord(ordinary, cancellation: cancellation)
+            reviewed = try retentionRecord(ordinary, cancellation: cancellation)
         case .groupedCopyV1(let grouped):
-            return try groupedRetentionRecord(grouped, cancellation: cancellation)
+            reviewed = try groupedRetentionRecord(grouped, cancellation: cancellation)
         case .selectionGroupV2(let grouped):
-            return try selectionRetentionRecord(grouped, cancellation: cancellation)
+            reviewed = try selectionRetentionRecord(grouped, cancellation: cancellation)
         case .textRevisionV3(let record):
-            return try textRetentionRecord(record, cancellation: cancellation)
+            reviewed = try textRetentionRecord(record, cancellation: cancellation)
         case .ownedTrashV8(let record), .ownedTrashRootAddDeleteV10(let record):
-            return RecoveryRetentionRecord(id: record.id, operation: record.operation, createdAt: record.createdAt,
+            reviewed = RecoveryRetentionRecord(id: record.id, operation: record.operation, createdAt: record.createdAt,
                 state: record.state, areas: [], logicalBytes: nil, canCleanup: false,
                 protectionReason: "This Trash group has a separate permanent-deletion review.")
         }
+        if reviewed.canCleanup {
+            reviewed.cleanupSelection = RecoveryRetentionSelection(record: record, session: continuationSession)
+        }
+        return reviewed
     }
 
     private func retentionRecord(_ record: JournalRecord, cancellation: OperationCancellation) throws -> RecoveryRetentionRecord {
@@ -142,19 +245,21 @@ extension RecoverableFileOperations {
             for area in projected {
                 try cancellation.check()
                 do {
-                    let validated = try validateRetainedArea(area, record: record, cancellation: cancellation)
+                    try requireExternalRetentionArea(at: area.url, record: record)
+                    let counted = outer.contains(area.url)
+                    let start = budget.bytes
+                    let validated = try validateRetainedArea(area, record: record, cancellation: cancellation,
+                        measuring: counted ? budget : nil)
                     var bytes: Int64?
-                    if outer.contains(area.url) {
-                        let start = budget.bytes
-                        try inventoryBytes(area.url, budget: budget, cancellation: cancellation)
-                        bytes = budget.bytes - start
-                        let (sum, overflow) = outerBytes.addingReportingOverflow(bytes!)
+                    if counted {
+                        let measured = budget.bytes - start
+                        bytes = measured
+                        let (sum, overflow) = outerBytes.addingReportingOverflow(measured)
                         guard !overflow else { throw FileOperationFailure.unsupported }
                         outerBytes = sum
                     }
-                    _ = validated
-                    areas.append(RecoveryRetentionArea(url: area.url, logicalBytes: bytes, verified: reason == nil,
-                                                       protectionReason: reason))
+                    areas.append(RecoveryRetentionArea(url: area.url, logicalBytes: bytes, verified: true,
+                        protectionReason: nil, containsRetainedItems: validated.containsRetainedItems))
                 } catch {
                     if error is CancellationError { throw error }
                     protected = "A retained area is changed, unavailable or cannot be verified safely."
@@ -174,29 +279,46 @@ extension RecoverableFileOperations {
             canCleanup: protected == nil, protectionReason: protected)
     }
 
-    private func cleanupRetainedRecord(_ id: UUID, cancellation: OperationCancellation,
+    private func requireExternalRetentionArea(at url: URL, record: JournalRecord) throws {
+        guard ExternalCopyStorage.contains(url) else { return }
+        guard let saved = record.areas.first(where: { $0.url == url }) else { throw FileOperationFailure.recoveryUncertain }
+        try withoutMaterialization { try ExternalCopyStorage.validateOwnedArea(saved, record: record, journalDirectory: directory) }
+    }
+
+    private func cleanupRetainedRecord(_ id: UUID, expecting selection: RecoveryRetentionSelection?, cancellation: OperationCancellation,
                                        journalHooks: JournalStorageHooks) throws -> RecoverableOperationResult {
         let journal = try OperationJournal(directory, hooks: journalHooks, cancellation: cancellation)
         try journal.validateWritableCatalog()
-        if case .textRevisionV3? = try journal.inspectCatalogRecord(id) { throw FileOperationFailure.unsupported }
-        if case .selectionGroupV2(let grouped)? = try journal.inspectCatalogRecord(id) {
+        let current = try journal.inspectCatalogRecord(id)
+        if let selection {
+            guard let current, RecoveryRetentionSelection(record: current, session: continuationSession) == selection else {
+                throw FileOperationFailure.sourceChanged
+            }
+        }
+        if case .textRevisionV3? = current { throw FileOperationFailure.unsupported }
+        if case .selectionGroupV2(let grouped)? = current {
             return cleanupSelectionGroupRecord(grouped, journal: journal, cancellation: cancellation)
         }
-        if case .groupedCopyV1? = try journal.inspectCatalogRecord(id) {
+        if case .groupedCopyV1? = current {
             guard let grouped = try journal.openGroupedEdit(id) else { throw FileOperationFailure.recoveryUncertain }
             return cleanupGroupedRecord(grouped, journal: journal, cancellation: cancellation)
         }
-        if let selected = try journal.inspectCatalogRecord(id),
-           selected.legacy.map({ [8, 10].contains($0.version) }) == true {
+        if current?.legacy.map({ [8, 10].contains($0.version) }) == true {
             throw FileOperationFailure.unsupported
         }
         guard let record = try journal.openEdit(id), cleanupEligibilityReason(record.snapshot) == nil else {
             throw FileOperationFailure.recoveryUncertain
         }
-        let areas = try retainedAreas(record.snapshot, cancellation: cancellation)
+        // The Copy record proves original stage ownership. Cleanup adds its
+        // own Trash intents, which are evidence of cleanup rather than Copy.
+        let retentionBasis = record.snapshot
+        let areas = try retainedAreas(retentionBasis, cancellation: cancellation)
         guard !areas.isEmpty else { throw FileOperationFailure.invalidRequest }
         // Verify every nested area as well as its container before the first mutation.
-        for area in areas { _ = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation) }
+        for area in areas {
+            try requireExternalRetentionArea(at: area.url, record: retentionBasis)
+            _ = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation)
+        }
         let roots = outermost(areas.map(\.url))
         try OperationJournal.validateCapacity(steps: record.steps.count + roots.count, areas: record.areas.count,
             locations: record.locations.count + roots.count * 2, trashIntents: record.trashIntents.count + roots.count)
@@ -213,7 +335,7 @@ extension RecoverableFileOperations {
                                               items: roots.count)
                 guard let area = areas.first(where: { $0.url == url }) else { throw FileOperationFailure.recoveryUncertain }
                 // Fresh recursive guards are required at each mutation boundary.
-                let before = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation)
+                let before = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation).tree
                 let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
                 guard before.identity.device == parent.identity.device else { throw FileOperationFailure.unsupported }
                 record.setFailureStage("cleanup-trash-intent")
@@ -223,9 +345,10 @@ extension RecoverableFileOperations {
                 hooks.afterIntent?()
                 // Journal synchronization can take time. Recheck the full retained tree
                 // after the durable intent, immediately before admission to native Trash.
-                guard before.matches(try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation)) else {
+                guard before.matches(try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation).tree) else {
                     throw FileOperationFailure.sourceChanged
                 }
+                try requireExternalRetentionArea(at: area.url, record: retentionBasis)
                 try parent.validate()
                 try cancellation.check()
                 // Once the native call starts, drain its returned location, validation and
@@ -233,7 +356,9 @@ extension RecoverableFileOperations {
                 let draining = cancellation.draining()
                 record.setFailureStage("cleanup-native-trash")
                 let native = legacy.execute(.trash(sources: [url]),
-                    observing: FileOperationSelection(urls: [url], identities: [before.identity]), cancellation: draining)
+                    observing: FileOperationSelection(urls: [url], identities: [before.identity]), cancellation: draining) {
+                        try self.requireExternalRetentionArea(at: area.url, record: retentionBasis)
+                    }
                 guard let item = native.items.first else { throw FileOperationFailure.recoveryUncertain }
                 let known = [item.destination].compactMap { $0 } + item.recoveryURLs
                 try record.appendNewLocations(known)
@@ -277,13 +402,14 @@ private struct RetainedArea {
 
 /// Every inverse needs durable materialization evidence; flags alone do not locate objects.
 private func cleanupEligibilityReason(_ record: JournalRecord) -> String? {
-    if record.version == 7 { return "This adopted Download retains a separate spool handoff and has no qualified recovery cleanup." }
-    if [18, 19, 20].contains(record.version) { return "This TAR update keeps its earlier archive for Undo. Cleanup is not available yet." }
-    if record.version == 13 { return "This native ZIP update retains its original until cleanup is separately qualified." }
-    if record.version == 14 { return "This public-mark Download candidate retains its private recovery area until cleanup is separately qualified." }
-    if record.version == 15 { return "This ZIP extraction candidate retains its private recovery area until cleanup is separately qualified." }
-    if record.version == 16 { return "This produced tree retains its private recovery area until cleanup is separately qualified." }
-    if record.version == 17 { return "This TAR extraction retains its private recovery area until cleanup is separately qualified." }
+    if record.version == 7 { return "Traverse keeps this download’s recovery data to verify its outcome." }
+    if record.version == 13 { return "The earlier ZIP archive is kept here for Undo." }
+    if ArchiveUpdateProfile.isNativeUpdate(record.version) {
+        return "The earlier TAR archive is kept here for Undo."
+    }
+    if JournalRecord.isPublicProduction(record.version) {
+        return "Traverse keeps this operation’s recovery folder for verification and Undo."
+    }
     if record.nameRename != nil { return "This name-only Rename retains no backup data. Undo keeps current contents while identity remains verifiable." }
     if [5, 6].contains(record.version) && !["committed", "undone"].contains(record.state) {
         return "This ZIP update is unresolved. Its retained original may be the only surviving copy."
@@ -295,7 +421,9 @@ private func cleanupEligibilityReason(_ record: JournalRecord) -> String? {
         guard !record.steps.isEmpty, record.steps.allSatisfy({ $0.undone }) else {
             return "The journal does not prove completed Undo."
         }
-    } else if !record.steps.allSatisfy({ !$0.undone && $0.after != nil }) {
+    } else if !record.creationDidNotPublish && !record.steps.allSatisfy({ step in
+        !step.undone && step.after != nil || record.hasSettledTransferBeforePublication && step.undone && step.after == nil
+    }) {
         return "The journal contains an uncertain operation boundary."
     }
     guard record.trashIntents.allSatisfy({ intent in
@@ -355,7 +483,8 @@ private func outermost(_ urls: [URL]) -> [URL] {
 }
 
 private func validateRetainedArea(_ area: RetainedArea, record: JournalRecord,
-                                  cancellation: OperationCancellation) throws -> VerifiedTree {
+                                  cancellation: OperationCancellation,
+                                  measuring budget: TraversalBudget? = nil) throws -> (tree: VerifiedTree, containsRetainedItems: Bool) {
     try cancellation.check()
     let anchor = try DirectoryAnchor(area.url, resolve: false)
     var attributes = stat()
@@ -420,46 +549,10 @@ private func validateRetainedArea(_ area: RetainedArea, record: JournalRecord,
         }
     }
     if let current = stagedCurrent, let proof = area.stagingProof {
-        let nodes = try snapshotTree(parent: anchor.fd, name: current.lastPathComponent, cancellation: cancellation)
-        let volume: PersistentVolumeBinding?
-        if proof.version == 2 {
-            let observed = try PersistentVolumeBinding.qualified(in: anchor)
-            guard let observed, observed.uuid == proof.volumeUUID,
-                  nodes.values.allSatisfy({ $0.snapshot.device == observed.device }) else {
-                throw FileOperationFailure.sourceChanged
-            }
-            volume = observed
-        } else { volume = nil }
-        guard nodes.count == proof.nodeCount,
-              stagingIdentityDigest(nodes, persistentVolume: volume) == proof.identityDigest else {
-            throw FileOperationFailure.sourceChanged
-        }
+        try proof.requireIdentities(in: anchor, name: current.lastPathComponent, cancellation: cancellation)
     }
     try anchor.validate()
-    let rootAfter = try verifiedTree(area.url, cancellation: cancellation)
+    let rootAfter = try verifiedTree(area.url, cancellation: cancellation, budget: budget)
     guard rootBefore.matches(rootAfter) else { throw FileOperationFailure.sourceChanged }
-    return rootAfter
-}
-
-/// Metadata-only logical size observation; no following symlinks or other volumes.
-private func inventoryBytes(_ url: URL, budget: TraversalBudget, cancellation: OperationCancellation) throws {
-    let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
-    let device = try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent).device
-    func visit(_ parentFD: Int32, name: String, depth: Int) throws {
-        try cancellation.check()
-        let before = try EntrySnapshot(parent: parentFD, name: name)
-        guard before.device == device, [S_IFREG, S_IFDIR, S_IFLNK].contains(before.type) else { throw FileOperationFailure.unsupported }
-        try budget.consume(before, depth: depth)
-        if before.isDirectory {
-            let fd = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { throw posixFailure() }
-            defer { close(fd) }
-            for child in try childNames(in: fd, cancellation: cancellation, limit: budget.remaining) {
-                try visit(fd, name: child, depth: depth + 1)
-            }
-            guard try EntrySnapshot(fd: fd) == before else { throw FileOperationFailure.sourceChanged }
-        }
-        guard try EntrySnapshot(parent: parentFD, name: name) == before else { throw FileOperationFailure.sourceChanged }
-    }
-    try visit(parent.fd, name: url.lastPathComponent, depth: 0)
+    return (rootAfter, !expected.isEmpty)
 }

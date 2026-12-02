@@ -50,25 +50,18 @@ def prepare():
         directory(TOOLING / area)
 
 
-def _with_profile_limit(value):
+def audit_tooling():
     own = d.measure(TOOLING)
     if own['allocatedBytes'] > 2 << 30 or own['entries'] > 32768:
         raise RuntimeError('SSH-profile isolated tooling limit reached')
-    value['sshProfileTooling'] = own
-    return value
+    return own
 
 
 def audit():
     # Existing qualification callers retain the legacy development ledger.
-    return _with_profile_limit(d.audit())
-
-
-def completion_helper_audit():
-    # Only the separately gated Stage5 ordinary-helper build calls this.
-    import completion_resources_2026_10_29 as completion
-    if Path(completion.__file__).resolve() != REPO / 'tools/completion_resources_2026_10_29.py':
-        raise RuntimeError('Completion audit module changed')
-    return _with_profile_limit(completion.audit())
+    value = d.audit()
+    value['sshProfileTooling'] = audit_tooling()
+    return value
 
 
 def environment(root):

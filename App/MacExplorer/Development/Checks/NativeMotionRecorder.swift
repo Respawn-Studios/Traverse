@@ -9,6 +9,8 @@ import ScreenCaptureKit
 /// application-wide capture, audio, permission request, or ordinary startup hook.
 /// Native callbacks, encoding and output files stay on one bounded owner queue.
 final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    static let maximumToolWindowHeight: CGFloat = 800
+
     struct Frame: Codable, Sendable {
         let presentationSeconds: Double
         let receivedUptimeSeconds: Double
@@ -37,7 +39,7 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let failureCode: Int?
         let captureGeometry: [String: Double]
     }
-    enum Failure: String, Error { case scope, unavailable, recording }
+    enum Failure: String, Error { case scope, unavailable, recording, paneStillScope, paneStillSize }
     private let queue = DispatchQueue(label: "MacExplorer.GeneratedMotionRecorder", qos: .utility)
     private var capture: SCStream?
     private var writer: AVAssetWriter?
@@ -86,6 +88,48 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         return backdrop
     }
 
+    /// A settled WindowServer frame from the same generated-window boundary
+    /// as the motion recording. AppKit's view cache omits some live materials.
+    @MainActor static func compositedPNG(window: NSWindow, root: URL, label: String) async throws -> Data {
+        try validateScope(window: window, root: root, label: label, paneLayout: true)
+        return try await compositedOwnedWindowPNG(window)
+    }
+
+    /// For generated callers that already checked their own fixture and evidence paths.
+    @MainActor static func compositedOwnedWindowPNG(_ window: NSWindow) async throws -> Data {
+        let frame = window.frame, appearance = window.effectiveAppearance.name
+        guard NSApp.windows.contains(where: { $0 === window }),
+              let id = CGWindowID(exactly: window.windowNumber), id > 0 else { throw Failure.scope }
+        func isCurrent() -> Bool {
+            NSApp.isActive && NSApp.keyWindow === window && window.isVisible && window.isOnActiveSpace
+                && window.windowNumber == Int(id) && window.attachedSheet == nil && window.frame == frame
+                && window.effectiveAppearance.name == appearance
+        }
+        guard isCurrent() else { throw Failure.unavailable }
+        let content = try await SCShareableContent.currentProcess
+        try Task.checkCancellation()
+        guard isCurrent(), let owned = content.windows.first(where: { $0.windowID == id && $0.isOnScreen }),
+              owned.owningApplication?.processID == getpid(),
+              abs(owned.frame.width - frame.width) <= 2, abs(owned.frame.height - frame.height) <= 2 else {
+            throw Failure.unavailable
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: owned)
+        let scale = CGFloat(filter.pointPixelScale)
+        let width = (filter.contentRect.width * scale).rounded(), height = (filter.contentRect.height * scale).rounded()
+        guard width > 0, height > 0, width * height <= 8_000_000 else { throw Failure.paneStillSize }
+        let config = SCStreamConfiguration()
+        config.width = Int(width); config.height = Int(height)
+        config.showsCursor = false; config.capturesAudio = false
+        config.includeChildWindows = false; config.ignoreShadowsSingleWindow = true
+        config.ignoreGlobalClipSingleWindow = true
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        try Task.checkCancellation()
+        guard isCurrent(), image.width == config.width, image.height == config.height,
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
+              png.count <= 4 << 20 else { throw Failure.recording }
+        return png
+    }
+
     @MainActor static func record(window: NSWindow, over background: NSWindow? = nil, root: URL, label: String,
                                   sampling: Sampling = .standard, includingChildWindows: Bool = true,
                                   fixedWindow: Bool = false,
@@ -126,7 +170,7 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             throw error
         }
     }
-    @MainActor static func validateScope(window: NSWindow, root: URL, label: String) throws {
+    @MainActor static func validateScope(window: NSWindow, root: URL, label: String, paneLayout: Bool = false) throws {
         let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let arguments = Set(ProcessInfo.processInfo.arguments)
         guard root.path == ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"],
@@ -176,13 +220,22 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let browserTaskCase = releaseRole("--check-browser-tasks", "traverse-browser-tasks")
         let headerHoverCase = releaseRole("--check-header-hover", "traverse-header-hover")
         let propertiesStorageCase = releaseRole("--check-properties-storage", "traverse-properties-storage")
-        let folderOpenerCase = releaseRole("--check-folder-opener", "traverse-folder-opener")
         let archiveBytesCase = releaseRole("--check-archive-byte-preview", "traverse-archive-bytes-ui")
         let helpCase = releaseRole("--check-help-diagnostics", "traverse-native-help-diagnostics")
         let testerCase = releaseRole("--check-tester-repairs", "traverse-tester-repair-qualification")
         let developmentCase = arguments.contains("--check-development-motion")
             && development
             && reservation?["packet"] as? String == "traverse-development-v1"
+        if paneLayout {
+            let layouts = ["columns-narrow-150", "two-panes", "four-panes", "narrow-native-fitting"]
+            guard developmentCase, arguments.contains("pane-motion"), !arguments.contains("--offscreen"),
+                  reservedAction == "motion-audit", window.title == "Panes · generated review · motion audit",
+                  layouts.contains(where: { label == $0 + "-light" || label == $0 + "-dark" }) else {
+                throw Failure.paneStillScope
+            }
+            guard window.frame.width <= 1440, window.frame.height <= 960 else { throw Failure.paneStillSize }
+            return
+        }
         let routedFolderCase = arguments.contains("--check-sftp-routed-upload")
             && arguments.contains("--folder-upload") && reservedAction == "routed-folder-upload-native"
             && development
@@ -220,7 +273,7 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             || arguments.contains("--check-sftp-routed-upload") && arguments.contains("--folder-upload") && reservedAction == "routed-folder-upload-native"
             || arguments.contains("--check-connection-fields") && reservedAction == "native-connection-fields"
             || arguments.contains("--check-drive-benchmark-native") && reservedAction == "native-drive-benchmark"
-                && ["drive-benchmark-run", "drive-benchmark-suite-comparison", "drive-benchmark-suite-comparison-reduced",
+                && ["drive-benchmark-reflow", "drive-benchmark-run", "drive-benchmark-suite-comparison", "drive-benchmark-suite-comparison-reduced",
                     "drive-benchmark-suite-comparison-off", "drive-benchmark-comparison", "drive-benchmark-comparison-size",
                     "drive-benchmark-size-only", "drive-benchmark-appearance-only", "drive-benchmark-layout-off"].contains(label)
             || tarCase || zipRenameCase || smbGroupCase || sftpActionCase || smbDestinationCase)
@@ -322,7 +375,7 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         guard legacyFlags.contains(where: arguments.contains) || tallerTool || uploadCase || accessCase
             || commandCase || profileCase || queueCase || searchCase || largestCase || archivePaneCase
             || archiveSearchCase || privateLabelsCase || archiveDragCase || archiveOrderCase || headerHoverCase
-            || propertiesStorageCase || folderOpenerCase || archiveBytesCase || helpCase || testerCase
+            || propertiesStorageCase || archiveBytesCase || helpCase || testerCase
             || folderDownloadCase || smbFolderCase || driveStatusCase || tarCase || folderDefaultCase
             || recordedAnalysisCase else { throw Failure.scope }
 
@@ -331,8 +384,8 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let extendedHeight = tallerTool || folderDownloadCase || smbFolderCase || driveStatusCase
             || recordedAnalysisCase || tarCase
         let maximumWidth: CGFloat = extendedWidth ? 1280 : tallerTool ? 1152 : downloadCase ? 1024 : 960
-        let maximumHeight: CGFloat = downloadBatchCase ? 800 : folderDefaultCase ? 692
-            : extendedHeight ? 800 : patchCase || accessCase || helpCase ? 700 : 640
+        let maximumHeight: CGFloat = downloadBatchCase ? maximumToolWindowHeight : folderDefaultCase ? 692
+            : extendedHeight ? maximumToolWindowHeight : patchCase || accessCase || helpCase ? 700 : 640
         guard window.frame.width <= maximumWidth, window.frame.height <= maximumHeight else { throw Failure.scope }
     }
 
@@ -346,6 +399,39 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
             }
         }
     }
+
+    static func ownedSceneFilter(window: SCWindow, over background: SCWindow? = nil,
+                                 displays: [SCDisplay], backdropMargin: CGFloat = 0) throws
+        -> (filter: SCContentFilter, crop: CGRect, leadingMargin: CGFloat, trailingMargin: CGFloat) {
+        guard window.owningApplication?.processID == getpid(),
+              (0...16).contains(backdropMargin),
+              let display = displays.first(where: { $0.frame.contains(window.frame) }) else { throw Failure.scope }
+        var included = [window]
+        var frame = window.frame
+        var leading: CGFloat = 0, trailing: CGFloat = 0
+        if let background {
+            guard background.owningApplication?.processID == getpid(), background.windowID != window.windowID,
+                  background.frame.contains(window.frame) else { throw Failure.scope }
+            included.insert(background, at: 0)
+            if backdropMargin > 0 {
+                // Only the visible part of the exact generated background can
+                // be added. Keep the vertical crop identical to the front window.
+                let bounds = background.frame.intersection(display.frame)
+                if bounds.minX <= frame.minX - backdropMargin { leading = backdropMargin }
+                if bounds.maxX >= frame.maxX + backdropMargin { trailing = backdropMargin }
+                guard leading > 0 || trailing > 0 else { throw Failure.scope }
+                frame.origin.x -= leading
+                frame.size.width += leading + trailing
+                guard bounds.contains(frame) else { throw Failure.scope }
+            }
+        } else if backdropMargin > 0 {
+            throw Failure.scope
+        }
+        let filter = SCContentFilter(display: display, including: included)
+        filter.includeMenuBar = false
+        return (filter, frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY), leading, trailing)
+    }
+
     // A newly ordered window can precede WindowServer's current-process list.
     // Retry only that exact ID/geometry, on this queue, at most fifty times;
     // errors remain terminal. Never enumerate another app or capture a whole display.
@@ -391,26 +477,23 @@ final class NativeMotionRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @u
                 let filter: SCContentFilter
                 let crop: CGRect?
                 if let background {
-                    guard let under = observation.content?.windows.first(where: { $0.windowID == background }),
-                          under.owningApplication?.processID == getpid(), under.frame.contains(window.frame),
-                          let display = observation.content?.displays.first(where: { $0.frame.contains(window.frame) }) else { throw Failure.scope }
+                    guard let content = observation.content,
+                          let under = content.windows.first(where: { $0.windowID == background }) else { throw Failure.scope }
                     // Including these two exact current-process IDs excludes
                     // all other windows, the desktop and Dock. Only the closing
                     // window's original rectangle reaches the video encoder.
-                    filter = SCContentFilter(display: display, including: [under, window])
-                    filter.includeMenuBar = false
-                    crop = window.frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+                    let scene = try Self.ownedSceneFilter(window: window, over: under, displays: content.displays)
+                    filter = scene.filter
+                    crop = scene.crop
                     sourceDescription = "ScreenCaptureKit.currentProcess/two-window-closing-crop"
                 } else if !includingChildWindows && !fixedWindow {
-                    guard let display = observation.content?.displays.first(where: { $0.frame.contains(window.frame) }) else {
-                        throw Failure.scope
-                    }
+                    guard let content = observation.content else { throw Failure.scope }
                     // Desktop-independent capture grows to include a popover,
                     // rescaling the parent's pixels mid-clip. An exact ID list
                     // and parent-frame crop keep the same region throughout.
-                    filter = SCContentFilter(display: display, including: [window])
-                    filter.includeMenuBar = false
-                    crop = window.frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+                    let scene = try Self.ownedSceneFilter(window: window, displays: content.displays)
+                    filter = scene.filter
+                    crop = scene.crop
                     sourceDescription = "ScreenCaptureKit.currentProcess/single-window-fixed-crop"
                 } else {
                     filter = SCContentFilter(desktopIndependentWindow: window)

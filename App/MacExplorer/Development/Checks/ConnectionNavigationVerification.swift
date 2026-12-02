@@ -69,11 +69,13 @@ import ExplorerCore
             let args = ProcessInfo.processInfo.arguments
             guard args.filter({ $0 == "--verify-ui" }).count == 1,
                   args.filter({ $0 == "--check-connection-navigation" }).count == 1,
-                  let chosen = argument("--connection-phase"), ["address", "find", "selection", "persistence", "completion", "escape", "viewport", "pin-readiness"].contains(chosen),
+                  let chosen = argument("--connection-phase"),
+                  ["address", "find", "selection", "persistence", "completion", "escape", "viewport", "pin-readiness", "storage-space"].contains(chosen),
                   let raw = ProcessInfo.processInfo.environment["MAC_EXPLORER_TEST_ROOT"] else {
                 throw Failure.stage("scope-arguments")
             }
             phase = chosen
+            let hidden = phase == "storage-space" && args.contains("--offscreen")
             let admitted = URL(fileURLWithPath: raw)
             let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             let marker = try JSONSerialization.jsonObject(with: Data(contentsOf: admitted.appendingPathComponent("reservation.json"))) as? [String: Any]
@@ -101,7 +103,8 @@ import ExplorerCore
                 host.contentViewController = workspace
             } else { host.contentViewController = controller }
             host.title = "Connection navigation · generated metadata"
-            host.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+            if hidden { host.contentView?.layoutSubtreeIfNeeded() }
+            else { host.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
             if let composition {
                 try require(composition.splitActive(at: .trailing), "selection-second-pane-not-created")
                 maximumBrowserOwners = composition.browsers.count
@@ -114,12 +117,13 @@ import ExplorerCore
             controller.navigate(to: .directory(admitted.appendingPathComponent("source")))
             try await wait("generated-local-row-before-remote") { controller.displayedEntries.contains { $0.name == "GeneratedMetadataOnly.txt" } }
             controller.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            let actor = Transport(); transport = actor
+            let actor = Transport(storageSpace: phase == "storage-space"); transport = actor
             let session = SFTPBrowserSession(id: UUID(), transport: actor)
             let address = try SFTPConnectionAddress((phase == "persistence" || phase == "pin-readiness") ? "sftp://generated.invalid" : "sftp://generated.invalid/")
             let draft = try SFTPServerDraft(name: "Generated connection", address: address, account: "generated")
             let startingDirectory = phase == "persistence" ? try SFTPDefaultDirectory(field: "/InitialDefault", root: .server) : nil
             let connection = SFTPTabController(session: session, address: address, title: "Generated connection",
+                showUploadHistory: { _, _ in boundary.observations["remote-footer-review", default: 0] += 1 },
                 defaultDirectory: startingDirectory, presentation: draft)
             owner = connection; controller.installSFTPTab(connection)
             try await wait("initial-metadata-page") { connection.rows.cache.retainedCount == 3 && connection.navigationAdmittedForVerification }
@@ -131,12 +135,29 @@ import ExplorerCore
                 checks.append("Initial saved server-root default opens independently of the original Home sign-in address")
             }
             host.contentView?.layoutSubtreeIfNeeded()
-            try require(host.makeFirstResponder(connection.rows.table)
-                && host.firstResponder === connection.rows.table, "remote-table-not-focused")
+            if !hidden {
+                try require(host.makeFirstResponder(connection.rows.table)
+                    && host.firstResponder === connection.rows.table, "remote-table-not-focused")
+            }
             checks.append("Concrete SFTP owner loaded three generated metadata observations")
             let originalTab = controller.activeID, count = controller.tabs.count, sessionID = connection.session.id
             switch phase {
             case "address":
+                try await wait("remote-footer-ready") { host.isKeyWindow
+                    && controller.statusContext.stringValue.contains("Last read")
+                    && controller.statusContextButton.title == "Details…" }
+                connection.showTransferOutcome("Generated transfer awaits review.", needsAttention: true)
+                guard let reviewAction = controller.statusContextButton.actionHandler else {
+                    throw Failure.stage("remote-footer-review-missing")
+                }
+                try require(controller.statusContextButton.title == "Review…" && controller.statusContextButton.acceptsFirstResponder,
+                    "remote-footer-review-not-reachable")
+                controller.statusContextButton.performClick(nil)
+                connection.showTransferOutcome("")
+                reviewAction()
+                try require(boundary.observations["remote-footer-review"] == 1 && controller.statusContextButton.title == "Details…",
+                    "remote-footer-duplicated-or-retained-review")
+                checks.append("SFTP footer shows observed read time, Details, and one current Review action for an unsettled transfer")
                 connection.rows.table.keyDown(with: try key("l", code: 37, window: host))
                 try require(!controller.pathField.isHidden && controller.pathField.currentEditor() != nil
                     && host.firstResponder === controller.pathField.currentEditor(), "remote-address-editor-not-focused")
@@ -176,6 +197,27 @@ import ExplorerCore
                 checks += try await ConnectionPersistenceVerification.run(root: admitted, browser: controller, owner: connection)
             case "pin-readiness":
                 checks += try await ConnectionPersistenceVerification.runPinReadiness(root: admitted, browser: controller, owner: connection)
+            case "storage-space":
+                try await wait("space-action-ready") { controller.statusContextButton.title == "Check Space" }
+                connection.checkStorageSpace()
+                try require(controller.statusContext.stringValue.contains("Checking server space"), "space-in-progress")
+                try await wait("space-result") {
+                    controller.statusContext.stringValue.contains(FileSizeText.unsigned(3 << 30) + " available")
+                }
+                let folder = try connection.directoryLocation(components: [SFTPRemoteName(Data("Folder".utf8))])
+                controller.navigate(to: .sftp(folder))
+                try await wait("space-next-folder") {
+                    connection.navigationAdmittedForVerification && controller.statusContextButton.title == "Check Space"
+                }
+                try require(!controller.statusContext.stringValue.contains("available"), "space-carried-to-new-folder")
+                connection.checkStorageSpace()
+                try await wait("space-not-reported") {
+                    controller.statusContext.stringValue.contains("Space unavailable") && connection.navigationAdmittedForVerification
+                }
+                let spaceChecks = await actor.spaceChecks(), transportCounts = await actor.counts()
+                try require(spaceChecks == 2 && transportCounts[2] == 0, "space-read-or-disconnect-count")
+                try require(!hidden || !host.isVisible, "space-window-ordered-front")
+                checks.append("The SFTP footer shows a measured value for the current folder and keeps browsing available when the next folder has no space report")
             default: throw Failure.stage("scope-phase")
             }
             try require(controller.activeID == originalTab && controller.tabs.count == count
@@ -609,12 +651,22 @@ import ExplorerCore
     }
 
     private actor Transport: SFTPDirectoryTransport {
+        nonisolated let supportsStorageSpace: Bool
+        private var spaceRequests = 0
         private var generation = UUID()
         private var opens = 0, pages = 0, closes = 0, finds = 0
         private var paths: [String] = [], pageHistory: [UInt64] = [], holding = false, closed = false
         private var held: CheckedContinuation<Void, Never>?
         private var holdingFind = false, heldFind: CheckedContinuation<Void, Never>?
         private var selectedFind: SFTPDirectoryFindResult?
+        init(storageSpace: Bool = false) { supportsStorageSpace = storageSpace }
+        func spaceChecks() -> Int { spaceRequests }
+        func checkStorageSpace(_ request: UUID, generation: UUID, snapshot: SFTPStoredSnapshot) async throws -> SFTPServerStorageSpace? {
+            guard supportsStorageSpace, generation == self.generation, !closed else { throw SFTPProtocolFailure.stale }
+            spaceRequests += 1
+            guard spaceRequests == 1 else { return nil }
+            return try .init(availableBytes: 3 << 30, totalBytes: 10 << 30, isReadOnly: false)
+        }
         func lastPath() -> String { paths.last ?? "" }
         func pageOffsets() -> [UInt64] { pageHistory }
         func holdNextPage() { if !closed { holding = true } }

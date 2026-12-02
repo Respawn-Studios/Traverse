@@ -137,7 +137,7 @@ extension DiagnosticErrorCode {
                         "textValue.quota", "textRecordStart.cancelled"][Int(code - 301)]
             }
             base = 1; names = ["invalidRequest","conflict","sourceChanged","destinationChanged","accessDenied","notFound",
-                "copyContentMismatch","copyMetadataMismatch","copyOwnershipMismatch","operationHistoryProtected","protectedLocation",
+                "copyContentMismatch","copyMetadataMismatch","copyOwnershipMismatch","operationHistoryProtected","protectedLocation","copyStorageUnavailable",
                 "crossVolumeMoveUnsupported","unsupported","unavailable","outOfSpace","quotaExceeded","ioFailure","recoveryUncertain",
                 "undoEndedByCheckpoint","textUndoCapacityReached","legacyTextHistoryRequiresReview"]
         case .access:

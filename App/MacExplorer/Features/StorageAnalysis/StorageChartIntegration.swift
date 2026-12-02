@@ -19,6 +19,7 @@ enum StorageChartIntegration {
         case .folder(let id): "folder-\(id)"
         case .steamLibraries: "steam"
         case .filtered(let folder, let facet, let key): "filtered-\(folder)-\(facet.rawValue)-\(key)"
+        case .matchingExtension(let folder, let suffix): "extension-\(folder)-\(suffix.value)"
         }
     }
     static func key(_ target: StoredPurposeJourneyTarget) -> String {

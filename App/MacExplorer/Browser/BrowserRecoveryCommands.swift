@@ -1,5 +1,6 @@
 import AppKit
-import FileOperations
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
 
 @MainActor
 extension BrowserViewController {
@@ -8,10 +9,12 @@ extension BrowserViewController {
     // undoing an unrelated older operation. The typed facade rechecks authority.
     private enum FileUndoCandidate {
         case ordinary(OperationRecoveryRecord)
+        case review(OperationRecoveryRecord)
         case grouping(OperationRecoveryRecord, undo: Bool)
         case textVersions(OperationRecoveryRecord)
     }
     private var nextFileUndoCandidate: FileUndoCandidate? {
+        guard !isRecoveryHistoryOutdated else { return nil }
         for record in recoveryRecords {
             if record.kind == .textRevision {
                 if ["undone", "notApplied"].contains(record.state) { continue }
@@ -22,8 +25,19 @@ extension BrowserViewController {
                 return .grouping(record, undo: record.state == "completed")
             }
             if record.canUndo { return .ordinary(record) }
+            // A recorded change or inverse may still need verification. An
+            // explicit Undo should address that operation before older work.
+            if ["mutating", "needsReview", "undoing"].contains(record.state),
+               record.locationCheck != nil || record.canRecover || record.canRestoreOriginalArchive
+                   || record.requiresManualTrashReview || record.selectedTrashRestoreNeedsCheck {
+                return .review(record)
+            }
         }
         return nil
+    }
+    var fileUndoCommandTitle: String {
+        if case .review? = nextFileUndoCandidate { return "Review Latest File Operation…" }
+        return "Undo File Operation"
     }
     var canUndoFileOperation: Bool {
         if case .ordinary(let record)? = nextFileUndoCandidate,
@@ -43,64 +57,130 @@ extension BrowserViewController {
         operationCoordinator.refreshRecoveryHistory(for: engine, including: self)
     }
 
+    private func openRecoveryReviews(for engine: RecoverableFileOperations) -> [BrowserViewController] {
+        let panes = workspace.map { Array($0.browsers.values) } ?? [self]
+        return panes.filter { !$0.isBrowserSuspended && $0.recoverableFileOperations === engine && $0.recoveryWindow?.isClosed == false }
+    }
+
     /// Pagination belongs to this workspace; a changed journal head is shared
     /// with every open window using the same engine.
     func readOperationRecovery(loadMore: Bool = false) {
         guard !isBrowserSuspended, !isReadOnlyFileSession, let engine = recoverableFileOperations else { return }
-        let cursor = loadMore ? recoveryNextCursor : nil
+        guard !loadMore || !isRecoveryHistoryOutdated else { return }
+        let showsAttention = recoveryWindow?.isShowingAttention == true
+        let reviews = openRecoveryReviews(for: engine)
+        let selections = Set(reviews.compactMap { $0.recoveryWindow?.recordIDToKeepOnRefresh })
+        let page: OperationRecoveryPage = if loadMore { showsAttention ? .attention : .history }
+            else { reviews.isEmpty ? .history : .historyWithAttention(keeping: selections) }
+        let cursor = loadMore ? (showsAttention ? operationHistory.attentionNextCursor : recoveryNextCursor) : nil
         if loadMore && cursor == nil { return }
         let inspectionWindow = view.window
         let hadWindow = inspectionWindow != nil
         guard let inspectionToken = operationCoordinator.beginInspection() else { return }
         let coordinator = operationCoordinator
         let history = operationHistory
+        let acknowledgements = Set(settings.operationReviewAcknowledgements)
         history.beginRecoveryInspection(inspectionToken, owner: paneID)
-        recoveryInspectionTask = Task { [weak self, weak inspectionWindow] in
+        history.recoveryInspectionTask = Task { [weak self, weak inspectionWindow] in
             defer {
                 coordinator.finishInspection(inspectionToken)
                 history.finishRecoveryInspection(inspectionToken)
             }
             do {
-                let inspection = try await engine.inspectExistingHistory(after: cursor)
+                let inspection = try await engine.inspectExistingHistory(after: cursor, acknowledging: acknowledgements, page: page)
                 #if DEBUG
                 if !Task.isCancelled, let barrier = self?.beforeRecoveryInspectionReturnsForVerification { await barrier() }
                 #endif
                 guard let self, !Task.isCancelled, !self.isBrowserSuspended,
                       self.recoverableFileOperations === engine, self.view.window === inspectionWindow,
                       !hadWindow || inspectionWindow != nil else { return }
-                self.applyRecoveryInspection(inspection, mode: loadMore ? .loadEarlier : .replace)
-                if self.recoveryWindow?.isClosed == false { self.inspectRecoveryRetention() }
+                if showsAttention && loadMore {
+                    guard case .available = inspection.readiness else {
+                        self.recoveryWindow?.showAttentionPageUnavailable()
+                        return
+                    }
+                    self.applyRecoveryInspection(inspection, from: engine, mode: .loadEarlierAttention)
+                } else {
+                    if !loadMore, case .available = inspection.readiness {
+                        let currentSelections = Set(self.openRecoveryReviews(for: engine).compactMap { $0.recoveryWindow?.recordIDToKeepOnRefresh })
+                        if !currentSelections.isSubset(of: selections.union(inspection.records.map(\.id))) {
+                            self.readOperationRecovery()
+                            return
+                        }
+                    }
+                    self.applyRecoveryInspection(inspection, from: engine, mode: loadMore ? .loadEarlier : .replace)
+                }
+                if case .available = inspection.readiness, self.recoveryWindow?.isClosed == false {
+                    self.inspectRecoveryRetention()
+                }
             } catch {
                 guard let self, !Task.isCancelled, !self.isBrowserSuspended,
                       self.recoverableFileOperations === engine, self.view.window === inspectionWindow,
                       !hadWindow || inspectionWindow != nil else { return }
-                self.status.stringValue = "Operation recovery could not be read. Existing records were preserved."
-                self.recoveryHistoryReadiness = .unavailable
-                self.refreshWorkspaceRecoveryPresentation()
+                if showsAttention && loadMore { self.recoveryWindow?.showAttentionPageUnavailable() }
+                else {
+                    self.recoveryHistoryReadiness = .unavailable
+                    self.refreshWorkspaceRecoveryPresentation()
+                }
             }
         }
     }
 
-    private enum RecoveryInspectionMode { case replace, loadEarlier, lookup }
+    private enum RecoveryInspectionMode { case replace, loadEarlier, loadEarlierAttention }
 
-    private func applyRecoveryInspection(_ inspection: OperationRecoveryInspection, mode: RecoveryInspectionMode) {
-        let hasLoadedRange = !recoveryRecords.isEmpty || recoveryNextCursor != nil
-        if mode != .replace {
+    private var isRecoveryHistoryOutdated: Bool {
+        guard let inspected = operationHistory.inspectedHistoryEngine, recoverableFileOperations === inspected else { return false }
+        switch recoveryHistoryReadiness {
+        case .busy, .changed, .inspectionLimited, .unavailable: return true
+        default: return false
+        }
+    }
+
+    private func applyRecoveryInspection(_ inspection: OperationRecoveryInspection,
+                                         from engine: RecoverableFileOperations, mode: RecoveryInspectionMode) {
+        recoveryHistoryReadiness = inspection.readiness
+        if isRecoveryHistoryOutdated {
+            refreshWorkspaceRecoveryPresentation()
+            return
+        }
+        if case .available = inspection.readiness { operationHistory.inspectedHistoryEngine = engine }
+        else { operationHistory.inspectedHistoryEngine = nil }
+        switch mode {
+        case .loadEarlierAttention:
+            let fresh = Set(inspection.records.map(\.id))
+            operationHistory.attentionRecords.removeAll { fresh.contains($0.id) }
+            operationHistory.attentionRecords += inspection.records
+            operationHistory.attentionNextCursor = inspection.nextCursor
+        case .loadEarlier:
             let fresh = Set(inspection.records.map(\.id))
             recoveryRecords.removeAll { fresh.contains($0.id) }
             recoveryRecords += inspection.records
             refusedRecoveryEntries = Array(Set(refusedRecoveryEntries + inspection.refusedEntries))
                 .sorted { $0.path < $1.path }
-        } else {
+        case .replace:
             recoveryRecords = inspection.records
+            operationHistory.retainedRecoverySelections = inspection.retainedSelections
             refusedRecoveryEntries = inspection.refusedEntries
+            operationHistory.attentionRecords = inspection.attentionRecords
+            operationHistory.attentionNextCursor = inspection.nextAttentionCursor
         }
         recoveryRecords.sort { $0.createdAt > $1.createdAt }
-        // Finding a particular job must not move a browser's established
-        // Load Earlier position. A fresh cache can adopt the first head page.
-        if mode != .lookup || !hasLoadedRange { recoveryNextCursor = inspection.nextCursor }
+        if mode != .loadEarlierAttention { recoveryNextCursor = inspection.nextCursor }
         recoveryUnfinishedCount = inspection.unfinishedCount
-        recoveryHistoryReadiness = inspection.readiness
+        operationHistory.currentReviewAcknowledgements = inspection.currentAcknowledgements
+        refreshWorkspaceRecoveryPresentation()
+    }
+
+    private func applyRequestedRecoveryRecord(_ record: OperationRecoveryRecord,
+                                              acknowledging acknowledgements: Set<OperationReviewAcknowledgement>) {
+        recoveryRecords.removeAll { $0.id == record.id }
+        recoveryRecords.append(record)
+        recoveryRecords.sort { $0.createdAt > $1.createdAt }
+        if let index = operationHistory.attentionRecords.firstIndex(where: { $0.id == record.id }) {
+            operationHistory.attentionRecords[index] = record
+        }
+        let current = operationHistory.currentReviewAcknowledgements
+        operationHistory.currentReviewAcknowledgements = current.filter { $0.recordID != record.id }.union(acknowledgements)
         refreshWorkspaceRecoveryPresentation()
     }
 
@@ -110,32 +190,153 @@ extension BrowserViewController {
     }
 
     func refreshRecoveryPresentation() {
-        recoveryWindow?.update(records: recoveryRecords, refusedEntries: refusedRecoveryEntries,
-                               hasMore: recoveryNextCursor != nil, unfinishedCount: recoveryUnfinishedCount,
+        var displayedRecords = recoveryRecords
+        if let id = recoveryWindow?.recordIDToKeepOnRefresh, !displayedRecords.contains(where: { $0.id == id }),
+           let record = operationHistory.retainedRecoverySelections.first(where: { $0.id == id }) {
+            displayedRecords.append(record)
+        }
+        recoveryWindow?.update(records: displayedRecords, refusedEntries: refusedRecoveryEntries,
+                               hasMore: recoveryNextCursor != nil, unfinishedCount: recoveryAttentionCount,
                                historyMessage: operationHistoryMessage,
-                               canPrepareHistory: operationHistoryNeedsPreparation)
-        if let message = operationHistoryMessage { status.stringValue = message }
+                               canPrepareHistory: operationHistoryNeedsPreparation, acknowledged: acknowledgedRecoveries,
+                               attentionRecords: operationHistory.attentionRecords,
+                               hasMoreAttention: operationHistory.attentionNextCursor != nil,
+                               historyNeedsRefresh: isRecoveryHistoryOutdated)
         // Startup is observational; sharing the view does not prepare history.
         validateNavigationButtons()
     }
 
     var hasRecoveryAttention: Bool {
         guard settings.reviewsRecoveryAtStartup, !isReadOnlyFileSession else { return false }
-        if recoveryUnfinishedCount > 0 || !refusedRecoveryEntries.isEmpty { return true }
-        switch recoveryHistoryReadiness {
-        case .absent, .available, .busy: return false
-        default: return true
+        return recoveryAttentionCount > 0 || recoveryHistoryReadiness == .recoveryRequired
+    }
+
+    private var acknowledgedRecoveries: Set<OperationReviewAcknowledgement> {
+        operationHistory.currentReviewAcknowledgements.intersection(settings.operationReviewAcknowledgements)
+    }
+
+    var recoveryAttentionCount: Int {
+        max(0, recoveryUnfinishedCount - acknowledgedRecoveries.count)
+    }
+
+    func recoverySummary(for id: UUID) -> OperationRecoveryRecord? {
+        recoveryRecords.first { $0.id == id } ?? operationHistory.attentionRecords.first { $0.id == id }
+            ?? operationHistory.retainedRecoverySelections.first { $0.id == id } ?? recoveryWindow?.acknowledgedSummary(for: id)
+    }
+
+    private func setRecoveryAcknowledged(_ records: [OperationRecoveryRecord], acknowledged: Bool) async throws
+        -> Set<OperationReviewAcknowledgement> {
+        let acknowledgements = Set(records.compactMap(\.acknowledgement))
+        guard !isBrowserSuspended, !isReadOnlyFileSession, !isRecoveryHistoryOutdated, recoveryWindow?.isClosed == false,
+              !acknowledgements.isEmpty, acknowledgements.count == records.count,
+              acknowledgements.count <= OperationReviewAcknowledgement.limit,
+              acknowledgements.allSatisfy({ recoverySummary(for: $0.recordID)?.acknowledgement == $0 }),
+              let review = recoveryWindow, let engine = recoverableFileOperations,
+              let task = operationCoordinator.beginInspection() else { throw FileOperationFailure.sourceChanged }
+        defer { operationCoordinator.finishInspection(task) }
+        let snapshot = try await engine.inspectExistingHistory(limit: 1, acknowledging: acknowledgements)
+        guard !Task.isCancelled, !isBrowserSuspended, !review.isClosed, recoveryWindow === review,
+              recoverableFileOperations === engine, case .available = snapshot.readiness else { throw FileOperationFailure.unavailable }
+        let current = snapshot.currentAcknowledgements.intersection(acknowledgements)
+        guard !current.isEmpty else { throw FileOperationFailure.sourceChanged }
+        guard settings.setOperationReviewsAcknowledged(current, acknowledged: acknowledged) else {
+            throw OperationRecoveryWindowController.ReminderFailure.capacity
         }
+        if acknowledged { operationHistory.currentReviewAcknowledgements.formUnion(current) }
+        else { operationHistory.currentReviewAcknowledgements.subtract(current) }
+        refreshWorkspaceRecoveryPresentation()
+        inspectOperationRecovery()
+        return current
+    }
+
+    private func dismissAllRecoveryReminders() async throws -> Set<OperationReviewAcknowledgement> {
+        guard !isBrowserSuspended, !isReadOnlyFileSession, !isRecoveryHistoryOutdated,
+              let review = recoveryWindow, !review.isClosed, let engine = recoverableFileOperations,
+              let task = operationCoordinator.beginInspection() else { throw FileOperationFailure.unavailable }
+        defer { operationCoordinator.finishInspection(task) }
+        let stored = Set(settings.operationReviewAcknowledgements)
+        let snapshot = try await engine.inspectExistingHistory(acknowledging: stored, page: .dismissibleReminders)
+        guard !Task.isCancelled, !isBrowserSuspended, !review.isClosed, recoveryWindow === review,
+              recoverableFileOperations === engine, Set(settings.operationReviewAcknowledgements) == stored,
+              case .available = snapshot.readiness, let batch = snapshot.reminderBatch else { throw FileOperationFailure.unavailable }
+        guard !batch.exceedsCapacity, settings.setOperationReviewsAcknowledged(batch.records, acknowledged: true,
+                discarding: batch.obsolete) else { throw OperationRecoveryWindowController.ReminderFailure.capacity }
+        operationHistory.currentReviewAcknowledgements = snapshot.currentAcknowledgements.union(batch.records)
+        refreshWorkspaceRecoveryPresentation()
+        inspectOperationRecovery()
+        return batch.records
     }
 
     @objc func showOperationRecovery(_ sender: Any?) {
         prepareOperationRecovery(presentingWindow: true)
     }
+
+    private var selectedRecoveryFolder: FileEntry? {
+        guard !metadataSearch.isShowingResults, !isOfflineCurrentFolder,
+              selectedURLs.count == 1, let url = selectedURLs.first, let index = rowsByURL[url],
+              displayedEntries.indices.contains(index), url.deletingLastPathComponent().path == location.directoryURL?.path,
+              !ordinaryOperationRequiresFinder([url]) else { return nil }
+        let entry = displayedEntries[index]
+        return entry.url == url && RecoverableFileOperations.canLookUpRecoveryFolder(entry) ? entry : nil
+    }
+
+    var canReviewSelectedRecoveryFolder: Bool {
+        !isBrowserSuspended && !isReadOnlyFileSession && !isLoading && isActiveCommandPane && canRunExclusiveFileCommand
+            && recoverableFileOperations != nil && viewIfLoaded?.window?.attachedSheet == nil && selectedRecoveryFolder != nil
+    }
+
+    @objc func reviewSelectedRecoveryFolder(_ sender: Any?) {
+        guard canReviewSelectedRecoveryFolder, let entry = selectedRecoveryFolder, let engine = recoverableFileOperations,
+              let window = viewIfLoaded?.window, window.isKeyWindow || isControlledVerification else { return }
+        let visit = sessionID, tab = activeID, roots = chosenCloudRoots
+        func ownsSelection() -> Bool {
+            !isBrowserSuspended && !isReadOnlyFileSession && isActiveCommandPane && sessionID == visit && activeID == tab
+                && recoverableFileOperations === engine && viewIfLoaded?.window === window && window.attachedSheet == nil
+                && (window.isKeyWindow || isControlledVerification) && selectedRecoveryFolder == entry
+        }
+        var checkedID: UUID?
+        prepareOperation(observing: [entry.url], preventingMaterialization: true, onFinish: { [weak self] in
+            guard let self, ownsSelection(), let checkedID else { return }
+            openOperationRecovery(recordID: checkedID)
+        }) { browser, _, _ in
+            guard ownsSelection(), !Task.isCancelled else { return }
+            do {
+                let recordID = try await engine.recoveryRecordID(for: entry, excluding: Array(Set(roots + browser.chosenCloudRoots)))
+                guard ownsSelection(), !Task.isCancelled else { return }
+                checkedID = recordID
+                if recordID == nil { browser.status.stringValue = "This folder doesn’t match an operation in Traverse’s history." }
+            } catch {
+                guard ownsSelection(), !Task.isCancelled else { return }
+                browser.status.stringValue = "Traverse couldn’t verify this recovery folder. Refresh the listing or review Operation Recovery."
+            }
+        }
+    }
+
+    var canShowOwnedTrash: Bool {
+        OwnedTrashFeature.browseAvailable && !isBrowserSuspended && !isReadOnlyFileSession && recoverableFileOperations != nil
+    }
+    func refreshTrashIndicator(afterChange: Bool = false) {
+        guard TrashIndicator.isAvailable, !isVerificationSession, !isBrowserSuspended, !isReadOnlyFileSession else { return }
+        operationCoordinator.trashIndicator.refresh(settings.trashIndicator, afterChange: afterChange)
+    }
+    func noteTrashContentsChanged() {
+        guard TrashIndicator.isAvailable, !isVerificationSession, !isBrowserSuspended, !isReadOnlyFileSession else { return }
+        operationCoordinator.trashIndicator.noteContentsChanged(settings.trashIndicator)
+    }
+    func renderTrashIndicator() {
+        guard !isBrowserSuspended else { return }
+        ownedTrash.updateHomeTrashStatus()
+        guard let node = sidebarLayout.root(for: .places)?.children?.first(where: { $0.action == .openTrash }) else { return }
+        let row = outline.row(forItem: node)
+        if row >= 0, !outline.tableColumns.isEmpty {
+            outline.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
+        }
+    }
     @objc func showOwnedTrash(_ sender: Any?) {
-        guard OwnedTrashFeature.browseAvailable else { return }
+        guard canShowOwnedTrash else { return }
         ownedTrash.show()
     }
-    private func prepareOperationRecovery(presentingWindow: Bool) {
+    private func prepareOperationRecovery(presentingWindow: Bool, refreshingHistory: Bool = true) {
         guard !isReadOnlyFileSession, recoverableFileOperations != nil else { return }
         if recoveryWindow == nil {
             recoveryWindow = OperationRecoveryWindowController(
@@ -153,40 +354,57 @@ extension BrowserViewController {
                     guard let self else { return }
                     ApplicationLocalTextEditors.shared.review(record, from: self, in: self.recoveryWindow?.window)
                 } : nil,
+                onCheckTrashRestore: OwnedTrashFeature.singleItemRestoreAvailable ? { [weak self] record in
+                    self?.ownedTrash.checkRestore(record)
+                } : nil,
+                onCheckLocations: { [weak self] record in
+                    guard let self else { throw FileOperationFailure.unavailable }
+                    return try await self.checkRecoveryLocations(record)
+                },
+                onVerifyOutcome: { [weak self] record, verification in
+                    guard let self else { throw FileOperationFailure.unavailable }
+                    try await self.verifyRecoveryOutcome(record, verification: verification)
+                },
                 onShowLogs: { [weak self] record in
                     guard let self else { return }
                     TraverseHelpController.shared.showOperationLogs(record.id, from: self)
+                }, onSetAcknowledged: { [weak self] records, acknowledged in
+                    guard let self else { throw FileOperationFailure.unavailable }
+                    return try await self.setRecoveryAcknowledged(records, acknowledged: acknowledged)
+                }, onDismissAllReminders: { [weak self] in
+                    guard let self else { throw FileOperationFailure.unavailable }
+                    return try await self.dismissAllRecoveryReminders()
                 })
             recoveryWindow?.onSelectedRecordChange = { [weak self] id in
-                guard let controller = self?.groupedCopyRecoveryWindow, controller.recordID != id else { return }
+                guard let self else { return }
+                if recoveryWindow?.selectedStorageRecordID == nil { retentionInspectionTask?.cancel() }
+                guard let controller = groupedCopyRecoveryWindow, controller.recordID != id else { return }
                 controller.showUnavailable("The selected operation changed. Select this job in Operation Recovery and open its review again.")
             }
             recoveryWindow?.onClose = { [weak self] in
                 // This snapshot also serves Undo in the browser's other panes.
                 // Closing its optional review must not cancel their refresh.
+                self?.recoveryLookupTask?.cancel()
                 self?.retentionInspectionTask?.cancel()
-                self?.retentionInspectionID = nil
                 self?.groupedCopyRecoveryWindow?.close()
                 self?.selectionGroupWindow?.close()
             }
         }
         recoveryWindow?.beginReview()
         if let window = recoveryWindow?.window { ToolWindowChrome.install(in: window, settings: settings) }
-        recoveryWindow?.update(records: recoveryRecords, refusedEntries: refusedRecoveryEntries,
-                               hasMore: recoveryNextCursor != nil, unfinishedCount: recoveryUnfinishedCount,
-                               historyMessage: operationHistoryMessage,
-                               canPrepareHistory: operationHistoryNeedsPreparation)
+        refreshRecoveryPresentation()
         if presentingWindow && !isControlledVerification {
             recoveryWindow?.showWindow(nil)
             recoveryWindow?.window?.makeKeyAndOrderFront(nil)
         }
-        inspectOperationRecovery()
+        if refreshingHistory { inspectOperationRecovery() }
     }
 
     @objc func undoFileOperation(_ sender: Any?) {
         guard canUndoFileOperation, let candidate = nextFileUndoCandidate else { return }
         switch candidate {
         case .ordinary(let record): startRecoveryOperation(record, rollback: false)
+        case .review(let record): openOperationRecovery(recordID: record.id)
         case .textVersions(let record): startRecoveryOperation(record, rollback: false)
         case .grouping(let record, let undo):
             if undo { beginSelectionGroupUndo(recordID: record.id) }
@@ -200,72 +418,63 @@ extension BrowserViewController {
                                onUnavailable: (() -> Void)? = nil,
                                onSelected: ((OperationRecoveryRecord) -> Void)? = nil) {
         guard !isBrowserSuspended, !isReadOnlyFileSession, canRunExclusiveFileCommand,
-              view.window?.attachedSheet == nil, let engine = recoverableFileOperations else { return }
-        prepareOperationRecovery(presentingWindow: presentingWindow)
-        guard let controller = recoveryWindow else { return }
-        controller.requestSelection(recordID: recordID)
-        guard let inspectionToken = operationCoordinator.beginInspection() else { return }
+              view.window?.attachedSheet == nil, let engine = recoverableFileOperations,
+              let inspectionToken = operationCoordinator.beginInspection() else { return }
+        prepareOperationRecovery(presentingWindow: presentingWindow, refreshingHistory: false)
         let coordinator = operationCoordinator
-        let history = operationHistory
-        history.beginRecoveryInspection(inspectionToken, owner: paneID)
-        recoveryInspectionTask = Task { [weak self, weak controller] in
+        guard let controller = recoveryWindow else { coordinator.finishInspection(inspectionToken); return }
+        controller.requestSelection(recordID: recordID)
+        let acknowledgements = Set(settings.operationReviewAcknowledgements)
+        let inspectionWindow = view.window
+        let hadWindow = inspectionWindow != nil
+        // An exact link belongs to this review window. Siblings and the
+        // workspace's recent-history refresh have separate lifetimes.
+        let previous = recoveryLookupTask
+        previous?.cancel()
+        recoveryLookupID = inspectionToken
+        recoveryLookupTask = Task { [weak self, weak controller, weak inspectionWindow] in
             defer {
                 coordinator.finishInspection(inspectionToken)
-                let current = history.finishRecoveryInspection(inspectionToken)
-                // The lookup replaced a browser snapshot read. If its optional
-                // review closed, restore that snapshot without touching a newer
-                // inspection or continuing the closed window's paged lookup.
-                if current, controller?.isClosed == true, let self,
-                   !self.isBrowserSuspended, self.recoverableFileOperations === engine {
-                    self.inspectOperationRecovery()
-                }
-            }
-            var records: [OperationRecoveryRecord] = []
-            var cursor: UUID?
-            do {
-                // A session retains at most sixteen jobs. Bound older-history
-                // lookup too; the existing Load Earlier action remains explicit.
-                for _ in 0..<16 {
-                    #if DEBUG
-                    let limit = min(64, max(1, self?.recoveryLookupPageSizeForVerification ?? 64))
-                    #else
-                    let limit = 64
-                    #endif
-                    let page = try await engine.inspectExistingHistory(after: cursor, limit: limit)
-                    #if DEBUG
-                    if !Task.isCancelled, let barrier = self?.beforeRecoveryInspectionReturnsForVerification { await barrier() }
-                    #endif
-                    guard let self, let controller, !Task.isCancelled, !self.isBrowserSuspended,
-                          !controller.isClosed, self.recoveryWindow === controller,
-                          self.recoverableFileOperations === engine else { return }
-                    let existing = Set(records.map(\.id))
-                    records += page.records.filter { !existing.contains($0.id) }
-                    cursor = page.nextCursor
-                    // A lookup is a bounded query, not a replacement of the
-                    // window's loaded history. Preserve older loaded rows and
-                    // replace matching rows only with this fresh observation.
-                    self.applyRecoveryInspection(page, mode: .lookup)
-                    if let record = records.first(where: { $0.id == recordID }) {
-                        self.inspectRecoveryRetention(recordID)
-                        if controller.selectedRecordID == recordID { onSelected?(record) }
-                        return
+                if let self, self.recoveryLookupID == inspectionToken {
+                    self.recoveryLookupID = nil
+                    self.recoveryLookupTask = nil
+                    if controller?.isClosed == true, !self.isBrowserSuspended,
+                       self.recoverableFileOperations === engine, self.view.window === inspectionWindow,
+                       !hadWindow || inspectionWindow != nil {
+                        self.inspectOperationRecovery()
                     }
-                    if cursor == nil { break }
                 }
-                guard let self, let controller, !Task.isCancelled, !self.isBrowserSuspended,
-                      !controller.isClosed, self.recoveryWindow === controller,
-                      self.recoverableFileOperations === engine else { return }
-                controller.showRequestedRecordUnavailable(cursor == nil
-                    ? "The requested operation is unavailable in this history. Its result and reported locations remain available; no recovery action has started."
-                    : "The requested operation was not found in the first 1,024 records. Use Load Earlier Operations to inspect older history. No recovery action has started.")
-                onUnavailable?()
-            } catch {
-                guard let self, let controller, !Task.isCancelled, !self.isBrowserSuspended,
-                      !controller.isClosed, self.recoveryWindow === controller,
-                      self.recoverableFileOperations === engine else { return }
-                controller.showRequestedRecordUnavailable("The requested operation could not be read. Existing data was preserved; no recovery action has started.")
-                onUnavailable?()
             }
+            await previous?.value
+            guard !Task.isCancelled, controller?.isRequestingRecord(recordID) == true else { return }
+            let inspection: OperationRecoveryInspection?
+            do {
+                inspection = try await engine.inspectExistingHistory(limit: 1, acknowledging: acknowledgements,
+                    page: .record(recordID))
+            } catch { inspection = nil }
+            #if DEBUG
+            if !Task.isCancelled, let barrier = self?.beforeRecoveryInspectionReturnsForVerification { await barrier() }
+            #endif
+            guard let self, let controller, !Task.isCancelled, !self.isBrowserSuspended, self.recoveryLookupID == inspectionToken,
+                  self.recoveryWindow === controller, self.recoverableFileOperations === engine,
+                  self.view.window === inspectionWindow, !hadWindow || inspectionWindow != nil,
+                  controller.isRequestingRecord(recordID) else { return }
+            if let inspection, case .available = inspection.readiness, let record = inspection.records.first, record.id == recordID {
+                controller.confirmRequestedRecord(recordID)
+                self.applyRequestedRecoveryRecord(record, acknowledging: inspection.currentAcknowledgements)
+                if controller.selectedRecordID == recordID {
+                    self.inspectRecoveryRetention(recordID)
+                    onSelected?(record)
+                }
+                return
+            }
+            let message = switch inspection?.readiness {
+            case .some(.available), .some(.absent): "The requested operation is unavailable in this history. Its result and reported locations remain available. No recovery action has started."
+            case .some(.busy): "Operation history is in use. Open this result again after the current work finishes."
+            default: "The requested operation could not be read. Existing data was preserved."
+            }
+            controller.showRequestedRecordUnavailable(message)
+            onUnavailable?()
         }
     }
 
@@ -275,11 +484,15 @@ extension BrowserViewController {
         case .available: "Earlier operation history is available. It will be updated only when you choose an operation."
         case .legacyImportRequired: "Earlier operation history is preserved and needs explicit preparation before review."
         case .initializationIncomplete: "Operation history setup is incomplete. Existing data was preserved."
-        case .busy: "Operation history is in use. Refresh when it is available."
+        case .busy: isRecoveryHistoryOutdated ? "Operation history is in use. Showing last checked results. Use Refresh to check again."
+            : "Operation history is in use. Refresh when it is available."
         case .recoveryRequired: "Operation history needs explicit recovery before it can be reviewed."
-        case .inspectionLimited: "Operation history inspection could not finish. Existing history was preserved."
-        case .changed: "Operation history changed during inspection. Refresh to inspect it again."
-        case .unavailable: "Operation history could not be read. Existing records were preserved."
+        case .inspectionLimited: isRecoveryHistoryOutdated ? "The check didn’t finish. Showing last checked results. Use Refresh to check again."
+            : "Operation history inspection could not finish. Existing history was preserved."
+        case .changed: isRecoveryHistoryOutdated ? "Operation history changed. Showing last checked results. Use Refresh to check again."
+            : "Operation history changed during inspection. Refresh to inspect it again."
+        case .unavailable: isRecoveryHistoryOutdated ? "Operation history couldn’t be read. Showing last checked results. Use Refresh to check again."
+            : "Operation history could not be read. Existing records were preserved."
         }
     }
 
@@ -293,6 +506,8 @@ extension BrowserViewController {
     func startRecoveryOperation(_ record: OperationRecoveryRecord, rollback: Bool,
                                 presentsResult: Bool = true,
                                 qaOwnedTrashOriginals: [URL]? = nil,
+                                ownedTrashEntryID: Int? = nil,
+                                ownedTrashAlternateName: String? = nil,
                                 onComplete: ((RecoverableOperationResult) -> Void)? = nil) {
         if !NativeLocalProtectionPolicy.permitsTrashRecovery(record) {
             status.stringValue = OrdinaryNativeTrashFeature.recoveryHoldMessage
@@ -300,6 +515,10 @@ extension BrowserViewController {
             return
         }
         let qaTrash = GeneratedSandboxReview.ownedTrashRequested
+        if ownedTrashEntryID != nil {
+            guard !rollback, OwnedTrashFeature.singleItemRestoreAvailable, record.kind == .ordinary,
+                  record.operation == "Move to Trash" else { return }
+        }
         if qaTrash {
             guard GeneratedSandboxReview.ownedTrashPhase == .resolve,
                   GeneratedSandboxReview.ownedTrashRuntimeReady,
@@ -344,8 +563,11 @@ extension BrowserViewController {
               let host = view.window, host.attachedSheet == nil,
               let engine = recoverableFileOperations,
               rollback ? (record.canRecover || record.canRestoreOriginalArchive) : record.canUndo else { return }
-        if !isControlledVerification { host.makeKeyAndOrderFront(nil) }
+        if !isControlledVerification && (presentsResult || TraverseAccessPolicy.requiresFolderSelection) {
+            host.makeKeyAndOrderFront(nil)
+        }
         let tab = activeID, visit = sessionID
+        let trashRestoreCloudRoots = record.operation == "Move to Trash" ? chosenCloudRoots : []
         let coordinator = operationCoordinator, preparation = UUID()
         guard coordinator.beginPreparation(owner: preparation) else { return }
         operationPreparationID = preparation
@@ -366,9 +588,14 @@ extension BrowserViewController {
             }
             do {
                 guard isCurrent(), let host else { throw CancellationError() }
-                let requirement = rollback ? nil : try await engine.undoAccessRequirement(recordID: record.id)
+                let selected: OwnedTrashRestorePlan? = if let ownedTrashEntryID {
+                    try await engine.prepareOwnedTrashRestore(recordID: record.id, entryID: ownedTrashEntryID,
+                        alternateName: ownedTrashAlternateName)
+                } else { nil }
+                let requirement = rollback || selected != nil ? nil : try await engine.undoAccessRequirement(recordID: record.id)
                 guard isCurrent() else { throw CancellationError() }
-                var leases = await self.accessLifetime(for: record.locations).leases
+                let locations = selected.map { [$0.destinationURL, $0.entry.trashedURL] } ?? record.locations
+                var leases = await self.accessLifetime(for: locations).leases
                 if let requirement {
                     var selectionRequired = TraverseAccessPolicy.requiresFolderSelection
                     #if DEBUG
@@ -411,7 +638,9 @@ extension BrowserViewController {
                 guard isCurrent() else { throw CancellationError() }
                 guard self.beginPreparedRecoveryOperation(record, rollback: rollback, engine: engine,
                     preparation: preparation, lifetime: .init(leases: leases), tab: tab, visit: visit,
-                    qaTrash: qaTrash, presentsResult: presentsResult, onComplete: onComplete) else {
+                    qaTrash: qaTrash, presentsResult: presentsResult, selectedTrashRestore: selected,
+                    trashRestoreCloudRoots: trashRestoreCloudRoots,
+                    onComplete: onComplete) else {
                     throw FileOperationFailure.unavailable
                 }
             } catch {
@@ -437,9 +666,11 @@ extension BrowserViewController {
                                                engine: RecoverableFileOperations, preparation: UUID,
                                                lifetime: FileAccessLifetimes, tab: UUID, visit: UUID,
                                                qaTrash: Bool, presentsResult: Bool,
+                                               selectedTrashRestore: OwnedTrashRestorePlan?,
+                                               trashRestoreCloudRoots: [URL],
                                                onComplete: ((RecoverableOperationResult) -> Void)?) -> Bool {
         let title = rollback ? (record.canRestoreOriginalArchive ? "Restoring original " + record.originalArchiveFormatName + "…" : "Restoring original state…")
-            : "Undoing file operation…"
+            : selectedTrashRestore != nil ? "Restoring selected Trash item…" : "Undoing file operation…"
         guard startOperationPresentation(title, preparation: preparation) else { return false }
         // Transfer the existing preparation to the operation without yielding.
         // The actual worker retains all scope-bearing URLs through its unwind.
@@ -449,7 +680,7 @@ extension BrowserViewController {
             defer { withExtendedLifetime(lifetime) {} }
             let archiveLocations: [URL]?
             do {
-                archiveLocations = try await engine.archiveUpdateReferenceLocations(recordID: record.id)
+                archiveLocations = selectedTrashRestore != nil ? nil : try await engine.archiveUpdateReferenceLocations(recordID: record.id)
                 if let archiveLocations {
                     try await ArchiveOriginalReferences.requireUnreferenced(archiveLocations,
                         names: self.privateNames, retaining: lifetime)
@@ -479,14 +710,20 @@ extension BrowserViewController {
                 onComplete?(outcome)
                 return
             }
-            let names = rollback ? nil : await self.privateNames.prepareMoveUndoNames(operationID: record.id, engine: engine)
+            let names = rollback || selectedTrashRestore != nil ? nil
+                : await self.privateNames.prepareMoveUndoNames(operationID: record.id, engine: engine)
             let outcome: RecoverableOperationResult
-            if rollback, record.canRestoreOriginalArchive {
+            if let selectedTrashRestore {
+                outcome = await engine.restoreOwnedTrashEntry(selectedTrashRestore,
+                    chosenCloudRoots: trashRestoreCloudRoots + self.chosenCloudRoots,
+                    progress: self.operationProgressSink)
+            } else if rollback, record.canRestoreOriginalArchive {
                 outcome = await engine.restoreInterruptedOriginalArchive(recordID: record.id, progress: self.operationProgressSink)
             } else if rollback {
                 outcome = await engine.recover(recordID: record.id, progress: self.operationProgressSink)
             } else {
-                outcome = await engine.undo(recordID: record.id, progress: self.operationProgressSink)
+                let roots = record.operation == "Move to Trash" ? trashRestoreCloudRoots + self.chosenCloudRoots : []
+                outcome = await engine.undo(recordID: record.id, chosenCloudRoots: roots, progress: self.operationProgressSink)
             }
             var qaCounted = true
             if qaTrash {
@@ -501,6 +738,7 @@ extension BrowserViewController {
                 v7ContainerVerified = await GeneratedSandboxReview.accountV7Container(phase: "after")
             }
             self.completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit, presentsResult: presentsResult)
+            if record.operation == "Move to Trash" { self.noteTrashContentsChanged() }
             if !v7ContainerVerified {
                 self.status.stringValue = "QA container accounting is incomplete after Undo. Stop this qualification and review the recorded result."
             }
@@ -530,7 +768,7 @@ extension BrowserViewController {
                     self?.startGroupedCopyRecovery(action: nil, review: review, presentationID: generation)
                 }, onRefresh: { [weak self] in
                     guard let self, let controller = self.groupedCopyRecoveryWindow,
-                          let record = self.recoveryRecords.first(where: { $0.id == controller.recordID }),
+                          let record = self.recoverySummary(for: controller.recordID),
                           let engine = self.recoverableFileOperations, let host = self.view.window,
                           let history = self.recoveryWindow else { return }
                     self.refreshGroupedCopyRecovery(record, controller: controller, engine: engine, host: host, history: history)
@@ -684,7 +922,7 @@ extension BrowserViewController {
                     self.workspace?.refreshRecoveryViews()
                 }
                 if self.groupedReviewIsCurrent(controller, engine: engine, host: host, history: history),
-                   let record = self.recoveryRecords.first(where: { $0.id == review.recordID }) {
+                   let record = self.recoverySummary(for: review.recordID) {
                     controller.showUnavailable("Reading the completed action’s current evidence…")
                     self.refreshGroupedCopyRecovery(record, controller: controller, engine: engine, host: host, history: history)
                 }
@@ -736,8 +974,8 @@ extension BrowserViewController {
             return
         default: break
         }
-        let tab = activeID, visit = sessionID
-        guard startOperationPresentation(title) else { return }
+        let tab = activeID, visit = sessionID, initialCloudRoots = chosenCloudRoots
+        guard startOperationPresentation(title, for: request) else { return }
         operationTask = Task { [weak self] in
             guard let self else { return }
             defer { self.inlineRename.creationOperationFinished(createdFolderRename) }
@@ -752,7 +990,8 @@ extension BrowserViewController {
                     // The spelling-aware engine distinguishes a case alias from
                     // another occupied entry. Legacy conflict preflight cannot.
                 } else {
-                    let conflicts = try await self.fileOperations.conflicts(for: request, observing: observation)
+                    let conflicts = try await self.fileOperations.conflicts(for: request, observing: observation,
+                        chosenCloudRoots: Array(Set(initialCloudRoots + self.chosenCloudRoots)))
                     guard conflicts.isEmpty else {
                         self.finishOperationPresentation()
                         self.showOperationError(FileOperationFailure.conflict)
@@ -790,7 +1029,10 @@ extension BrowserViewController {
                 }
                 let outcome: RecoverableOperationResult
                 if let guardedTrash { outcome = await engine.performGuardedTrash(guardedTrash, progress: self.operationProgressSink) }
-                else { outcome = await engine.perform(request, observing: observation, progress: self.operationProgressSink) }
+                else {
+                    outcome = await engine.perform(request, observing: observation,
+                        chosenCloudRoots: Array(Set(initialCloudRoots + self.chosenCloudRoots)), progress: self.operationProgressSink)
+                }
                 var qaCounted = true
                 if qaTrash { qaCounted = await GeneratedSandboxReview.accountOwnedTrashContainer(phase: "after") }
                 if qaTrash, outcome.result.disposition != .succeeded {
@@ -798,6 +1040,7 @@ extension BrowserViewController {
                 }
                 self.completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit, moveClipboard: moveClipboard,
                                                      createdFolderRename: createdFolderRename)
+                if case .trash = request { self.noteTrashContentsChanged() }
                 if !qaCounted {
                     self.status.stringValue = "QA container accounting is incomplete after Trash. Stop this qualification and review the recorded result."
                 }
@@ -811,19 +1054,22 @@ extension BrowserViewController {
 
     func completeRecoverablePresentation(_ outcome: RecoverableOperationResult, initiatingTab: UUID, visit: UUID,
                                         moveClipboard: MoveClipboardContext? = nil, recoveryAction: CopyRecoveryAction? = nil,
-                                        presentsResult: Bool = true, createdFolderRename: UUID? = nil) {
+                                        presentsResult: Bool = true, createdFolderRename: UUID? = nil, refreshOrigin: Bool = true) {
         let result = outcome.result
         lastOperationResult = result
+        operationHistory.transferIsSettled = outcome.transferIsSettled
         lastRecoveryAction = recoveryAction
         lastTransferContinuation = outcome.continuation
         continuationMoveClipboard = moveClipboard
         lastRecoveryRecordID = outcome.recordID
         finishOperationPresentation(result: result)
         consumeMoveClipboard(moveClipboard, after: result)
-        refreshDirectoryAfterOperation(result, initiatingTab: initiatingTab, visit: visit,
-                                       createdFolderRename: createdFolderRename)
+        if refreshOrigin {
+            refreshDirectoryAfterOperation(result, initiatingTab: initiatingTab, visit: visit,
+                                           createdFolderRename: createdFolderRename)
+        } else { operationCoordinator.reloadLocalDirectories(affectedBy: result, includingSources: false, excluding: nil) }
         inspectOperationRecovery()
-        if presentsResult { presentOperationResult(result, recoveryAction: recoveryAction) }
+        if presentsResult { presentOperationResult(result, recoveryAction: recoveryAction, transferIsSettled: outcome.transferIsSettled) }
     }
 
     func chooseTransferConflicts(_ conflicts: [TransferConflict]) async -> [UUID: TransferConflictResolution]? {

@@ -4,7 +4,7 @@ extension EditorFindHighlightColor {
     @MainActor var nativeColor: NSColor {
         switch self {
         case .blue: .systemBlue
-        case .accent: .controlAccentColor
+        case .accent: InterfaceAccent.nativeColor
         case .purple: .systemPurple
         case .teal: .systemTeal
         case .orange: .systemOrange
@@ -16,6 +16,10 @@ extension EditorFindHighlightColor {
 /// paragraph attributes and native Undo are never modified for Find styling.
 @MainActor
 enum EditorFindHighlights {
+    static func attributedBackground(_ color: NSColor) -> NSColor {
+        color.withAlphaComponent(NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.50 : 0.36)
+    }
+
     static func draw(_ ranges: [NSRange], current: NSRange?, color: NSColor,
                      text: NSTextView, dirtyRect: NSRect) {
         guard !ranges.isEmpty, let viewport = EditorTextViewport(text, drawing: dirtyRect) else { return }

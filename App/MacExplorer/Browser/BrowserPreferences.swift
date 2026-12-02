@@ -4,11 +4,18 @@ import Combine
 @MainActor
 extension BrowserViewController {
     func connectDisplayPreferences() {
+        Publishers.CombineLatest(settings.$showsEmptyNetworkStorage, settings.$expandsNetworkStorage)
+            .sink { [weak self] showsWhenEmpty, expanded in
+                self?.volumeBrowser.updateNetworkVisibility(showsWhenEmpty: showsWhenEmpty, expanded: expanded)
+            }.store(in: &subscriptions)
         settings.$showsTerminalButton.removeDuplicates().dropFirst().sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.validateNavigationButtons() }
         }.store(in: &subscriptions)
         settings.$showsGitControls.removeDuplicates().dropFirst().sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.gitControls.update() }
+        }.store(in: &subscriptions)
+        settings.$showsGitIndexCounts.removeDuplicates().dropFirst().sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.updateGitButton() }
         }.store(in: &subscriptions)
         settings.$showsGitFileBadges.removeDuplicates().dropFirst().sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.gitControls.badgePreferenceChanged() }
@@ -25,6 +32,11 @@ extension BrowserViewController {
                 self.iconBrowser.needsLayout = true
                 self.volumeBrowser.needsLayout = true
                 self.applyDisplayPreferences()
+                if let workspace = self.workspace, workspace.activeBrowser === self {
+                    workspace.settleStatusFooter()
+                } else {
+                    self.updateStatusFooter(showsOperation: !self.footerOperationButton.isHidden)
+                }
             }
         }.store(in: &subscriptions)
         settings.$motion.removeDuplicates().sink { [weak self] value in
@@ -32,6 +44,7 @@ extension BrowserViewController {
             self.tabStrip.motionEnabled = value.allows(.tabStrip)
             self.tabStrip.motionMode = value.mode
             self.volumeBrowser.motion = value
+            self.iconBrowser.motion = value
             self.footerOperationButton.motion = value; self.navigationOperationButton.motion = value
             self.workspace?.operationButton.motion = value
             (self.detailsHeader as? FileTableHeaderView)?.motionEnabled = value.allows(.sortIndicators)
@@ -41,6 +54,10 @@ extension BrowserViewController {
             for owner in self.smbTabs.values { owner.rows.configure(glass: self.contentSurface?.isGlassEnabled == true, motion: value.allows(.sortIndicators), mode: value.mode) }
             for owner in self.sftpTabs.values { owner.rows.configure(glass: self.contentSurface?.isGlassEnabled == true, motion: value.allows(.sortIndicators), mode: value.mode) }
             self.canvasTransition?.finish()
+            if let split = self.standaloneSidebarSplit, split.motion != value {
+                split.motion = value
+                split.finishAnimation()
+            }
             self.workspace?.applyMotionPreferences(value)
         }.store(in: &subscriptions)
         settings.$privateNamesAddressSuggestions.removeDuplicates().dropFirst().sink { [weak self] _ in

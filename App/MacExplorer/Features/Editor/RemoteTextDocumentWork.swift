@@ -31,10 +31,9 @@ import FileOperations
             let capture = try state.captureSave()
             capturedGeneration = capture.id
             noteSaveBoundary(.captured, generation: capture.id)
-            capturePresentationGeneration = (capture.id, state.currentGeneration)
             message = "Preparing captured text…"
             do { try preparation.submit(.save(capture: capture, text: raw)) }
-            catch { try? state.finishCancelledCapture(capture); capturePresentationGeneration = nil; throw error }
+            catch { try? state.finishCancelledCapture(capture); throw error }
         } catch {
             if let capturedGeneration { noteSaveBoundary(.captureFailed, generation: capturedGeneration) }
             message = "Save could not be prepared. Your text is kept."
@@ -148,7 +147,7 @@ import FileOperations
               !window.surface.textView.hasMarkedText(), let native = window.window,
               let binding = state.binding else { return }
         let raw = window.surface.textView.string
-        let capture = TextCopyCapture(binding: binding, surfaceGeneration: window.surface.generation, format: state.value.format)
+        let capture = TextCopyCapture(binding: binding, surfaceGeneration: window.surface.generation, format: state.draftFormat)
         choosing = true; copyNotice = "Choose a local text copy destination…"; refresh()
         work = Task { [self] in
             let target = await interactions.chooseCopy(native, displayName)

@@ -454,13 +454,15 @@ async fn execute(stream:UnixStream,state:Arc<Mutex<WriteState>>,mode:Mode,thread
             let supported=reader.as_ref().ok_or(Issue::Phase)?.supports_server_copy();
             guarded(&stop,output.event(214,&[u8::from(supported)])).await?;
         }
-        guarded(&stop,output.event(109,&[])).await?;
+        let advertises_space = mode.catalog() && reader.as_ref().is_some_and(|reader| reader.supports_path_space());
+        let ready: &[u8] = if advertises_space { &[1] } else { &[] };
+        guarded(&stop,output.event(109,ready)).await?;
         let reader=reader.as_mut().ok_or(Issue::Phase)?;let mut generation=None;let mut complete=false;
         let mut snapshot:Option<catalog::Snapshot>=None;
         let mut active_find:Option<([u8;16],[u8;16],catalog::Find)>=None;
         #[cfg(feature="folder-download-qualification")]let mut prepared:Option<crate::folder_download::Prepared>=None;
         #[cfg(feature="folder-download-qualification")]let mut folder_progress=None;
-        #[cfg(feature="upload-qualification")]let mut current_path=String::new();
+        let mut current_path = String::new();
         #[cfg(feature="original-edit-qualification")]let mut edit_baselines=original_control::Baselines::default();
         #[cfg(feature="inplace-edit-v1")]let mut inplace_baselines=inplace_control::Baselines::default();
         let mut next_ping=tokio::time::Instant::now()+Duration::from_secs(15);
@@ -470,6 +472,33 @@ async fn execute(stream:UnixStream,state:Arc<Mutex<WriteState>>,mode:Mode,thread
             #[cfg(feature="folder-download-qualification")]
             if prepared.is_some()&&!matches!(&command,Command::ReceiveFolder{..}|Command::ReleaseFolder{..}|Command::Page(_)){return Err(Issue::Phase)}
             match command{
+                Command::CheckSpace { request, generation: expected, read, revision, count, folders }
+                    if mode.catalog() => {
+                    let mut payload = request.to_vec();
+                    let selected = snapshot.filter(|value| value.read == read && value.revision == revision
+                        && value.count == count && value.folders == folders && value.state == catalog::State::Complete);
+                    let Some(current) = selected.filter(|_| generation == Some(expected) && complete) else {
+                        payload.push(1);
+                        guarded(&stop, output.event(222, &payload)).await?;
+                        continue;
+                    };
+                    let space = if advertises_space && crate::wire::exact_directory_path(current_path.as_bytes()) {
+                        guarded(&stop, async { Ok(ssh.observe_path_space(&current_path).await) }).await?
+                    } else {
+                        None
+                    };
+                    if let Some(space) = space {
+                        payload.push(0);
+                        payload.extend(expected);
+                        snapshot_bytes(&mut payload, current);
+                        payload.extend(space.available_bytes.to_be_bytes());
+                        payload.extend(space.total_bytes.to_be_bytes());
+                        payload.push(u8::from(space.read_only));
+                    } else {
+                        payload.push(2);
+                    }
+                    guarded(&stop, output.event(222, &payload)).await?;
+                },
                 #[cfg(feature="folder-download-qualification")]
                 Command::SummarizeFolder{request,generation:expected,read,revision,count,folders,state,observation}if mode.catalog()=>{
                     use crate::folder_size::{self as size,Failure,Unavailable};
@@ -744,7 +773,7 @@ async fn execute(stream:UnixStream,state:Arc<Mutex<WriteState>>,mode:Mode,thread
                     guarded(&stop,async{reader.close_directory().await.map_err(read_error)}).await?;
                     if directory_recovery{
                         generation=None;complete=false;
-                        #[cfg(feature="upload-qualification")]{current_path.clear();}
+                        current_path.clear();
                         if let Some(old)=snapshot.take(){
                             let w=writer.as_ref().ok_or(Issue::Storage)?;
                             if old.state==catalog::State::Loading{guarded(&stop,async{w.finish(catalog::State::Partial).await.map_err(|_|Issue::Storage)}).await?;}
@@ -771,7 +800,7 @@ async fn execute(stream:UnixStream,state:Arc<Mutex<WriteState>>,mode:Mode,thread
                         let mut bytes=next.to_vec();ipc::field(&mut bytes,canonical.as_bytes()).map_err(|_|Issue::Invalid)?;
                         guarded(&stop,output.event(103,&bytes)).await?;
                     }
-                    #[cfg(feature="upload-qualification")]{current_path=canonical;}
+                    current_path = canonical;
                     generation=Some(next);complete=false;
                 },
                 Command::Next(expected)if generation==Some(expected)&&!complete=>{

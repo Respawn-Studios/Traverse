@@ -119,7 +119,11 @@ private func locationFrame() -> [String: Any] {
         try FileManager().createDirectory(at: fixture.path("Folder"), withIntermediateDirectories: false)
         try Data("generated".utf8).write(to: fixture.path("Folder/Café.txt"))
         let scope = try fixture.scope(), steps = try [fixture.step("Folder", id: 1, parent: 0), fixture.step("Folder/Café.txt", id: 2, parent: 1)]
-        let result = try scope.resolve(.init(node: 2, source: 0, chain: steps), cancelled: { false })
+        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        let result = try scope.resolve(.init(node: 2, source: 0, chain: steps), cancelled: { false }, betweenChecks: {
+            #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        })
+        #expect(getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == previous)
         #expect(result.url == fixture.path("Folder/Café.txt") && result.kind == .regularFile && !result.isSourceRoot)
         #expect(try Data(contentsOf: result.url) == Data("generated".utf8))
         #expect(try scope.resolve(.init(node: 0, source: 0, chain: []), cancelled: { false }).isSourceRoot)

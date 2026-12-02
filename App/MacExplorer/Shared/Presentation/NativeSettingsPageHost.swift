@@ -2,15 +2,10 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// Isolated native form hosts prevent SwiftUI from reusing outgoing AppKit form
-/// controls inside an incoming opacity transaction. Only two live view trees
-/// overlap briefly; the outgoing one loses input and accessibility immediately.
-/// There are no captured bitmaps, persisted fields or delayed model commands.
-typealias NativeSettingsPageHost = NativeToolPageHost<BrowserSettingsView.Page>
-
 @MainActor
 final class NativeToolPageViewport: NSView {
     var finishPageTransition: (() -> Void)?
+    var isAnimatingPage = false
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil { finishPageTransition?() }
@@ -35,10 +30,12 @@ struct NativeToolPageHost<ID: Hashable>: NSViewControllerRepresentable {
     }
 
     @MainActor final class Controller: NSViewController {
+        private static var formFade: String { "traverse-tool-form-fade" }
         private final class PageContainer: NSView {
             var acceptsInput = true
             override func hitTest(_ point: NSPoint) -> NSView? {
-                acceptsInput ? super.hitTest(point) : nil
+                guard acceptsInput, (layer?.presentation()?.opacity ?? Float(alphaValue)) > 0.05 else { return nil }
+                return super.hitTest(point)
             }
         }
         private struct Entry {
@@ -104,36 +101,46 @@ struct NativeToolPageHost<ID: Hashable>: NSViewControllerRepresentable {
             }
             outgoing.container.acceptsInput = false
             outgoing.container.setAccessibilityHidden(true)
-            container.alphaValue = 0
+            view.layoutSubtreeIfNeeded()
             let id = UUID()
             transition = .init(id: id, outgoing: outgoing, incoming: incoming)
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = duration
-                context.timingFunction = ToolPageMotionPolicy.crossfadeTiming
-                context.allowsImplicitAnimation = true
-                outgoing.container.animator().alphaValue = 0
-                container.animator().alphaValue = 1
-            } completionHandler: { [weak self] in
-                MainActor.assumeIsolated {
+            (view as? NativeToolPageViewport)?.isAnimatingPage = true
+            // Both forms are laid out before the compositor starts. Their
+            // opacity intervals touch at zero, so glyphs never overlap.
+            let start = CACurrentMediaTime()
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                Task { @MainActor [weak self] in
                     guard self?.transition?.id == id else { return }
                     self?.finishTransition()
                 }
             }
+            fadeForm(outgoing.container, values: [1, 0, 0], duration: duration, start: start)
+            fadeForm(container, values: [0, 0, 1], duration: duration, start: start)
+            CATransaction.commit()
+        }
+        private func fadeForm(_ container: PageContainer, values: [Double], duration: TimeInterval, start: CFTimeInterval) {
+            guard let layer = container.layer else { return }
+            let animation = CAKeyframeAnimation(keyPath: "opacity")
+            animation.values = values
+            animation.keyTimes = [0, 0.34, 1]
+            animation.timingFunctions = [CAMediaTimingFunction(name: .easeIn), CAMediaTimingFunction(name: .easeOut)]
+            animation.beginTime = layer.convertTime(start, from: nil)
+            animation.duration = duration
+            animation.fillMode = .both
+            animation.isRemovedOnCompletion = false
+            layer.add(animation, forKey: Self.formFade)
         }
         func finishTransition() {
             guard let transition else { return }
             self.transition = nil
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0
-                transition.incoming.container.animator().alphaValue = 1
-                transition.outgoing.container.animator().alphaValue = 0
-            }
-            transition.incoming.container.acceptsInput = true
-            transition.incoming.container.setAccessibilityHidden(false)
+            (view as? NativeToolPageViewport)?.isAnimatingPage = false
             remove(transition.outgoing)
+            transition.incoming.container.layer?.removeAnimation(forKey: Self.formFade)
             current = transition.incoming
         }
         private func remove(_ entry: Entry) {
+            entry.container.layer?.removeAnimation(forKey: Self.formFade)
             entry.container.removeFromSuperview()
             entry.host.removeFromParent()
         }

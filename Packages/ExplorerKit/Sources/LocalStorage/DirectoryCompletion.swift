@@ -129,8 +129,12 @@ public final class DirectoryCompletionService: @unchecked Sendable {
                     let lease = try activityGate?.begin()
                     defer { withExtendedLifetime(lease) {} }
                     beforeEnumeration?()
-                    let value = try Self.read(work, afterDirectoryOpened: afterDirectoryOpened)
+                    let value = try DatalessFilePolicy.withoutMaterialization {
+                        try Self.read(work, afterDirectoryOpened: afterDirectoryOpened)
+                    }
                     work.state.finish(.success(value))
+                } catch is DatalessFilePolicy.Unavailable {
+                    work.state.finish(.failure(LocalStorageError.unavailable))
                 } catch { work.state.finish(.failure(error)) }
             }
             lock.withLock { if active[work.owner] === work.state { active.removeValue(forKey: work.owner) } }
@@ -259,6 +263,7 @@ public final class DirectoryCompletionService: @unchecked Sendable {
         case EACCES, EPERM: .accessDenied
         case ENOENT: .notFound
         case ENOTDIR: .notDirectory
+        case EDEADLK: .onlineOnly
         default: .unavailable
         }
     }

@@ -1,25 +1,99 @@
 import AppKit
-import FileOperations
-import LocalStorage
+import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
+@_spi(ApplicationOwnership) import LocalStorage
+
+struct ArchiveTextComparisonMember: Sendable {
+    let archive: URL
+    let path: String
+    let read: @Sendable (FileAccessLifetimes) async throws -> TextDocumentValue
+    let sourceIsCurrent: @Sendable () async -> Bool
+}
 
 @MainActor enum ArchiveTextReview {
     static func show(source: URL, left: String, right: String, from browser: BrowserViewController,
                      relativeTo parent: NSWindow?,
                      read: @escaping @Sendable (FileAccessLifetimes) async throws -> TextComparisonDocuments) {
-        guard let parent, let workspace = browser.workspace, !workspace.isClosing else { return }
         let labels = EditorComparisonWindow.Labels(title: "Compare Archive Text", source: source.lastPathComponent,
             left: left, right: right,
             detail: "Compare two members without extracting them. If the archive changes, select the members again to review the new versions.",
             refresh: "Refresh")
-        func language(_ name: String) -> TextSyntaxLanguage {
-            .inferred(extension: EditorOpeningSupport.key(forFilename: (name as NSString).lastPathComponent) ?? "")
-        }
-        workspace.presentTextComparison(relativeTo: parent, settings: browser.settings, labels: labels) { [access = browser.folderAccess] in
+        present(labels: labels, left: left, right: right, from: browser, relativeTo: parent) { [access = browser.folderAccess] in
             let lifetime = try await access.retainComparisonAccess(for: [source])
+            return try await read(lifetime)
+        }
+    }
+
+    static func show(_ left: ArchiveTextComparisonMember, _ right: ArchiveTextComparisonMember,
+                     from browser: BrowserViewController, peerAccess: FolderAccessController, relativeTo parent: NSWindow) {
+        let sharesName = left.archive.lastPathComponent == right.archive.lastPathComponent
+        func label(_ member: ArchiveTextComparisonMember) -> String {
+            let name = sharesName ? member.archive.path : member.archive.lastPathComponent
+            return "\(name) · \(member.path)"
+        }
+        let labels = EditorComparisonWindow.Labels(title: "Compare Archive Text", source: "Archive members",
+            left: label(left), right: label(right), detail: "Select the members again if either archive changes.", refresh: "Refresh")
+        present(labels: labels, left: left.path, right: right.path, from: browser, relativeTo: parent) { [access = browser.folderAccess] in
+            let lifetime = try await access.retainComparisonAccess(for: [left.archive], alongside: (peerAccess, right.archive))
+            defer { withExtendedLifetime(lifetime) {} }
+            let first = try await left.read(lifetime)
+            let second = try await right.read(lifetime)
+            try Task.checkCancellation()
+            guard await left.sourceIsCurrent(), await right.sourceIsCurrent() else {
+                try Task.checkCancellation()
+                throw EditorComparisonLoadFailure.unavailable("An archive changed. Select the members again to compare them.")
+            }
+            return .init(left: first, right: second)
+        }
+    }
+
+    static func show(_ member: ArchiveTextComparisonMember, file: FileEntry, archiveFirst: Bool,
+                     from browser: BrowserViewController, peerAccess: FolderAccessController, relativeTo parent: NSWindow) {
+        let memberLabel = "\(member.archive.lastPathComponent) · \(member.path)"
+        let labels = EditorComparisonWindow.Labels(title: "Compare Archive and File", source: "Archive member and file on this Mac",
+            left: archiveFirst ? memberLabel : file.name, right: archiveFirst ? file.name : memberLabel,
+            detail: "Select the member and file again if either source changes.", refresh: "Refresh")
+        let firstURL = archiveFirst ? member.archive : file.url, secondURL = archiveFirst ? file.url : member.archive
+        let left = archiveFirst ? member.path : file.name, right = archiveFirst ? file.name : member.path
+        var selection: LocalTextComparisonSelection?
+        present(labels: labels, left: left, right: right, from: browser, relativeTo: parent) {
+            [access = browser.folderAccess, fileSystem = browser.fileSystem] in
+            let lifetime = try await access.retainComparisonAccess(for: [firstURL], alongside: (peerAccess, secondURL))
+            defer { withExtendedLifetime(lifetime) {} }
             do {
-                return .init(documents: try await read(lifetime), leftLanguage: language(left), rightLanguage: language(right))
+                let source = try await fileSystem.observeSelectedTextComparison(file, expecting: selection, retaining: lifetime)
+                let archived = try await member.read(lifetime)
+                let selected = try await fileSystem.readSelectedTextComparison(file, expecting: source, retaining: lifetime)
+                guard await member.sourceIsCurrent() else {
+                    try Task.checkCancellation()
+                    throw EditorComparisonLoadFailure.unavailable("The archive changed. Select the member again to compare it.")
+                }
+                _ = try await fileSystem.observeSelectedTextComparison(file, expecting: source, retaining: lifetime)
+                selection = source
+                return archiveFirst ? .init(left: archived, right: selected) : .init(left: selected, right: archived)
+            } catch let failure as TextComparisonReadFailure {
+                throw EditorComparisonLoadFailure.unavailable(failure == .changed
+                    ? "The file changed. Select it again to compare the current version." : failure.userMessage)
+            } catch let failure as LocalStorageError {
+                throw EditorComparisonLoadFailure.unavailable(failure.userMessage)
+            }
+        }
+    }
+
+    private static func present(labels: EditorComparisonWindow.Labels, left: String, right: String,
+                                from browser: BrowserViewController, relativeTo parent: NSWindow?,
+                                read: @escaping @MainActor () async throws -> TextComparisonDocuments) {
+        guard let parent, let workspace = browser.workspace, !workspace.isClosing else { return }
+        func language(_ name: String) -> TextSyntaxLanguage {
+            EditorOpeningSupport.syntax(forFilename: (name as NSString).lastPathComponent)
+        }
+        workspace.presentTextComparison(relativeTo: parent, settings: browser.settings, labels: labels) {
+            do {
+                return .init(documents: try await read(), leftLanguage: language(left), rightLanguage: language(right))
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let failure as EditorComparisonLoadFailure {
+                throw failure
             } catch is TextDocumentFailure {
                 throw EditorComparisonLoadFailure.unavailable("Choose two UTF-8 members with consistent line endings.")
             } catch {
@@ -52,16 +126,19 @@ enum ZIPBytePreviewFeature {
 }
 
 enum ArchivePreviewMode: Sendable, Equatable {
-    case text, hexadecimal, image
+    case text, hexadecimal, image, pdf
 
     static func preferred(for filename: String?) -> Self {
-        filename.map(ArchiveImagePreview.supportsFilename) == true ? .image : .text
+        guard let filename else { return .text }
+        if (filename as NSString).pathExtension.lowercased() == "pdf" { return .pdf }
+        return ArchiveImagePreview.supportsFilename(filename) ? .image : .text
     }
+    var usesRasterCanvas: Bool { self == .image || self == .pdf }
     var title: String {
-        switch self { case .text: "Text Preview"; case .hexadecimal: "Hex Preview"; case .image: "Image Preview" }
+        switch self { case .text: "Text Preview"; case .hexadecimal: "Hex Preview"; case .image: "Image Preview"; case .pdf: "PDF Preview" }
     }
     var commandTitle: String {
-        switch self { case .text: "Preview Text"; case .hexadecimal: "Preview as Hex"; case .image: "Preview Image" }
+        switch self { case .text: "Preview Text"; case .hexadecimal: "Preview as Hex"; case .image: "Preview Image"; case .pdf: "Preview PDF" }
     }
 }
 
@@ -98,6 +175,7 @@ private enum ArchivePreviewDocument: Sendable {
         let lifetime: any Sendable
         let generation: UUID
         let mode: ArchivePreviewMode
+        let openHex: (() -> Bool)?
     }
     private let reader: Reader
     private let settings: BrowserSettings
@@ -119,20 +197,23 @@ private enum ArchivePreviewDocument: Sendable {
         self.settings = settings
     }
 
-    func open(_ selection: ZIPTextPreviewSelection, retaining lifetime: any Sendable, offscreen: Bool = false, mode: ArchivePreviewMode = .text) {
+    func open(_ selection: ZIPTextPreviewSelection, retaining lifetime: any Sendable, offscreen: Bool = false,
+              mode: ArchivePreviewMode = .text, openHex: (() -> Bool)? = nil) {
         guard case .zip = reader else { return }
-        open(.zip(selection), retaining: lifetime, offscreen: offscreen, mode: mode)
+        open(.zip(selection), retaining: lifetime, offscreen: offscreen, mode: mode, openHex: openHex)
     }
-    func open(_ selection: TARTextPreviewSelection, retaining lifetime: any Sendable, offscreen: Bool = false, mode: ArchivePreviewMode = .text) {
+    func open(_ selection: TARTextPreviewSelection, retaining lifetime: any Sendable, offscreen: Bool = false,
+              mode: ArchivePreviewMode = .text, openHex: (() -> Bool)? = nil) {
         guard case .tar = reader, TARTextPreviewFeature.available else { return }
-        open(.tar(selection), retaining: lifetime, offscreen: offscreen, mode: mode)
+        open(.tar(selection), retaining: lifetime, offscreen: offscreen, mode: mode, openHex: openHex)
     }
-    private func open(_ selection: Selection, retaining lifetime: any Sendable, offscreen: Bool, mode: ArchivePreviewMode) {
+    private func open(_ selection: Selection, retaining lifetime: any Sendable, offscreen: Bool, mode: ArchivePreviewMode,
+                      openHex: (() -> Bool)?) {
         guard !closed, !suspended, !ApplicationFileActivity.gate.isClosed,
               mode != .hexadecimal || ZIPBytePreviewFeature.available else { return }
         stopping = false
         generation = UUID()
-        desired = .init(selection: selection, lifetime: lifetime, generation: generation, mode: mode)
+        desired = .init(selection: selection, lifetime: lifetime, generation: generation, mode: mode, openHex: openHex)
         reading?.cancel()
         if controller == nil {
             let created = ArchiveTextPreviewWindowController(settings: settings)
@@ -145,16 +226,14 @@ private enum ArchivePreviewDocument: Sendable {
             }
             controller = created
         }
-        controller?.begin(name: selection.displayName, mode: mode)
+        controller?.begin(name: selection.displayName, mode: mode, visit: generation,
+                          fontFamily: settings.editorPreferences.fontFamily)
         if let window = controller?.window {
             if offscreen {
                 window.setFrameOrigin(.init(x: -12000, y: -12000))
             } else {
                 if !window.isVisible { ToolWindowChrome.position(window, relativeTo: NSApplication.shared.keyWindow) }
                 window.makeKeyAndOrderFront(nil)
-                if let view = (window.contentViewController as? ToolWindowChrome)?.contentHost {
-                    ToolContentMotion.reveal(view, effect: .windows)
-                }
             }
         }
         if work == nil {
@@ -178,11 +257,11 @@ private enum ArchivePreviewDocument: Sendable {
                 switch (reader, request.selection, request.mode) {
                 case (.zip(let reader), .zip(let selection), .text): return .text(try await reader.previewText(selection, retaining: request.lifetime))
                 case (.zip(let reader), .zip(let selection), .hexadecimal): return .bytes(try await reader.previewBytes(selection, retaining: request.lifetime))
-                case (.zip(let reader), .zip(let selection), .image):
+                case (.zip(let reader), .zip(let selection), .image), (.zip(let reader), .zip(let selection), .pdf):
                     return .image(try await reader.previewImage(selection, retaining: request.lifetime), checksumVerified: true)
                 case (.tar(let reader), .tar(let selection), .text): return .tarText(try await reader.previewText(selection, retaining: request.lifetime))
                 case (.tar(let reader), .tar(let selection), .hexadecimal): return .tarBytes(try await reader.previewBytes(selection, retaining: request.lifetime))
-                case (.tar(let reader), .tar(let selection), .image):
+                case (.tar(let reader), .tar(let selection), .image), (.tar(let reader), .tar(let selection), .pdf):
                     return .image(try await reader.previewImage(selection, retaining: request.lifetime), checksumVerified: false)
                 default: throw TARTextPreviewFailure.unsupported
                 }
@@ -197,7 +276,12 @@ private enum ArchivePreviewDocument: Sendable {
                 controller?.display(document)
             } catch {
                 guard !closed, !suspended, request.generation == generation else { continue }
-                controller?.fail(Self.message(error, mode: request.mode))
+                let showHex: (() -> Bool)?
+                switch error {
+                case ZIPTextPreviewFailure.notText, TARTextPreviewFailure.notText: showHex = request.openHex
+                default: showHex = nil
+                }
+                controller?.fail(Self.message(error, mode: request.mode), openHex: showHex)
             }
             reading = nil
         }
@@ -230,25 +314,26 @@ private enum ArchivePreviewDocument: Sendable {
     }
     static func message(_ error: Error, mode: ArchivePreviewMode = .text) -> String {
         switch error {
-        case ArchiveImagePreviewFailure.invalidImage: "This image could not be read. Its format may not match its name."
-        case ArchiveImagePreviewFailure.dimensionsTooLarge: "This image has too many pixels to preview in Traverse."
+        case ArchiveImagePreviewFailure.invalidImage:
+            mode == .pdf ? "Traverse could not read the first page of this PDF. It may be damaged or locked."
+                : "This image could not be read. Its format may not match its name."
+        case ArchiveImagePreviewFailure.dimensionsTooLarge:
+            mode == .pdf ? "This PDF page exceeds the preview limit." : "This image has too many pixels to preview in Traverse."
         case ZIPTextPreviewFailure.notText, TARTextPreviewFailure.notText:
-            ZIPBytePreviewFeature.available
-                ? "This member is not supported UTF-8 text, or contains unsupported control characters. Choose Preview as Hex for a byte view, or Extract Selected to open it separately."
-                : "This member is not supported UTF-8 text, or contains unsupported control characters. Use Extract Selected to open it separately."
+            "This member could not be shown as UTF-8 text."
         case ZIPTextPreviewFailure.tooLarge, ZIPTextPreviewFailure.limitReached, TARTextPreviewFailure.tooLarge, TARTextPreviewFailure.limitReached:
-            mode == .image ? "This image exceeds Traverse’s 16 MiB preview limit or took too long to read."
-                : "Selected preview supports complete files up to 256 KiB within its read limits. Use Extract Selected for this member."
+            mode.usesRasterCanvas ? "This file exceeds Traverse’s 16 MiB visual preview limit or took too long to read."
+                : "Selected preview supports complete files up to 256 KiB within its read limits."
         case ZIPTextPreviewFailure.unsupported:
             "Encrypted members, links and this compression method cannot be previewed."
         case TARTextPreviewFailure.unsupported:
-            "Only a selected regular file can be previewed. Use Extract Selected for other supported items."
+            "Select a regular file to preview it."
         case ZIPContentFailure.contentMismatch:
             "The selected member failed its length or checksum check. No content was shown."
         case ZIPContentFailure.unsupported, ZIPContentFailure.codecUnavailable:
             "The system decoder could not preview this member. No content was shown."
         case ZIPContentFailure.limitReached:
-            "The selected member exceeds the preview expansion limits. Use Extract Selected instead."
+            "The selected member exceeds the preview expansion limits."
         case ZIPArchiveFailure.stopped, TARArchiveFailure.stopped, is CancellationError:
             "Selected read stopped. Choose Preview to try again."
         case is TARArchiveFailure: TARBrowserModel.message(error)
@@ -296,15 +381,7 @@ private enum ArchivePreviewDocument: Sendable {
 @MainActor private final class ArchivePreviewWindow: ToolMotionWindow {
     weak var preview: ArchiveTextPreviewWindowController?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if modifiers == .command || modifiers == [.command, .shift], preview?.showsImage == true {
-            switch event.charactersIgnoringModifiers {
-            case "+", "=": preview?.imageView.zoomIn(); return true
-            case "-": preview?.imageView.zoomOut(); return true
-            case "0": preview?.imageView.fitImage(nil); return true
-            default: break
-            }
-        }
+        if let preview, preview.showsImage, preview.imageView.handleZoomKey(event) { return true }
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "f":
@@ -321,16 +398,18 @@ private enum ArchivePreviewDocument: Sendable {
 }
 
 @MainActor private final class ArchiveTextPreviewWindowController: NSWindowController, NSWindowDelegate {
-    let textView = NSTextView(frame: .init(x: 0, y: 0, width: 740, height: 450))
+    var textView: NSTextView { scroll.textView }
     let status = NSTextField(wrappingLabelWithString: "Reading selected text…")
     private let heading = NSTextField(labelWithString: "Text Preview")
     private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
     private let findButton = NSButton(title: "Find…", target: nil, action: nil)
-    private let progress = NSProgressIndicator()
-    private let scroll = NSScrollView()
+    private let hexButton = NSButton(title: ArchivePreviewMode.hexadecimal.commandTitle, target: nil, action: nil)
+    private let progress = NativeActivityIndicator()
+    private var openHex: (() -> Bool)?
+    private let scroll = TextPreviewView(accessibilityLabel: "Read-only selected archive text")
     let imageView = RasterPreviewView()
     private var mode: ArchivePreviewMode = .text
-    var showsImage: Bool { mode == .image && imageView.image != nil }
+    var showsImage: Bool { mode.usesRasterCanvas && imageView.image != nil }
     var displayedImageSize: NSSize? { imageView.image?.size }
     var onStop: (() -> Void)?, onClose: (() -> Void)?
     init(settings: BrowserSettings) {
@@ -361,42 +440,16 @@ private enum ArchivePreviewDocument: Sendable {
         stopButton.target = self
         stopButton.action = #selector(stopRead(_:))
         findButton.target = self; findButton.action = #selector(find(_:))
-        for button in [stopButton, findButton] {
+        hexButton.target = self; hexButton.action = #selector(showHex(_:))
+        hexButton.setAccessibilityIdentifier("archive-preview-as-hex")
+        for button in [stopButton, findButton, hexButton] {
             InterfaceMetrics.setFont(button, base: .systemFont(ofSize: 12))
         }
-        let top = NSStackView(views: [heading, NSView(), progress, stopButton, findButton])
+        let top = NSStackView(views: [heading, NSView(), progress, stopButton, findButton, hexButton])
         top.orientation = .horizontal
         top.alignment = .centerY
         top.spacing = 10
         top.setHuggingPriority(.required, for: .vertical)
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.drawsBackground = false
-        textView.isRichText = false
-        textView.importsGraphics = false
-        textView.allowsUndo = false
-        InterfaceMetrics.setFont(textView, base: .monospacedSystemFont(ofSize: 12, weight: .regular))
-        textView.textColor = .labelColor
-        textView.textContainerInset = .init(width: 10, height: 10)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        textView.layoutManager?.allowsNonContiguousLayout = true
-        textView.usesFindBar = true
-        textView.isIncrementalSearchingEnabled = true
-        textView.isAutomaticLinkDetectionEnabled = false
-        textView.isAutomaticTextReplacementEnabled = false
-        textView.isContinuousSpellCheckingEnabled = false
-        textView.isGrammarCheckingEnabled = false
-        textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.isAutomaticTextCompletionEnabled = false
-        textView.isAutomaticDataDetectionEnabled = false
-        textView.setAccessibilityLabel("Read-only selected archive text")
-        scroll.documentView = textView
         let viewport = NSView()
         pin(scroll, inside: viewport)
         imageView.setContentHuggingPriority(.init(rawValue: 100), for: .vertical)
@@ -428,27 +481,22 @@ private enum ArchivePreviewDocument: Sendable {
         ToolWindowChrome.install(in: window, settings: settings)
     }
     required init?(coder: NSCoder) { nil }
-    func begin(name: String, mode: ArchivePreviewMode) {
+    func begin(name: String, mode: ArchivePreviewMode, visit: UUID, fontFamily: EditorFontFamily) {
         clear()
         self.mode = mode
         heading.stringValue = name
         window?.title = name + " — " + mode.title
-        let showsImage = mode == .image
-        scroll.isHidden = showsImage; imageView.isHidden = !showsImage; findButton.isHidden = showsImage
+        let showsImage = mode.usesRasterCanvas
+        scroll.isHidden = showsImage; imageView.isHidden = !showsImage
         let hex = mode == .hexadecimal
-        scroll.hasHorizontalScroller = hex
-        textView.isHorizontallyResizable = hex
-        textView.autoresizingMask = hex ? [] : [.width]
-        textView.textContainer?.widthTracksTextView = !hex
-        if hex {
-            textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        } else if scroll.contentSize.width > 0 {
-            textView.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
-        }
+        scroll.setSourceFont(fontFamily)
+        scroll.setWrapping(!hex)
         textView.setAccessibilityLabel(hex ? "Read-only selected archive bytes" : "Read-only selected archive text")
-        status.stringValue = showsImage ? "Opening image…" : "Reading and checking the complete selected member…"
+        status.stringValue = showsImage
+            ? (mode == .pdf ? "Opening PDF preview…" : "Opening image…")
+            : "Reading and checking the complete selected member…"
         stopButton.isHidden = false
-        progress.startAnimation(nil)
+        progress.show(true, delayingFor: visit)
     }
     func display(_ document: ArchivePreviewDocument) {
         switch document {
@@ -469,34 +517,46 @@ private enum ArchivePreviewDocument: Sendable {
         case .image(let preview, let checksumVerified):
             let size = NSSize(width: preview.image.width, height: preview.image.height)
             imageView.image = NSImage(cgImage: preview.image, size: size)
-            let notes = [preview.showsFirstFrame ? "First image" : nil, preview.isDownsampled ? "Reduced preview" : nil].compactMap { $0 }
-            status.stringValue = (["\(preview.width.formatted()) × \(preview.height.formatted()) pixels"] + notes).joined(separator: " · ")
+            if let pages = preview.pdfPageCount {
+                status.stringValue = "Page 1 of \(pages.formatted())"
+            } else {
+                let notes = [preview.showsFirstFrame ? "First image" : nil, preview.isDownsampled ? "Reduced preview" : nil].compactMap { $0 }
+                status.stringValue = (["\(preview.width.formatted()) × \(preview.height.formatted()) pixels"] + notes).joined(separator: " · ")
+            }
             status.toolTip = checksumVerified ? "The selected ZIP member’s length and checksum were verified."
                 : "The source and complete TAR metadata were revalidated. TAR has no per-file content checksum."
         }
         stopButton.isHidden = true
-        progress.stopAnimation(nil)
-        if mode == .image { ToolContentMotion.reveal(imageView) }
+        findButton.isHidden = mode.usesRasterCanvas
+        progress.show(false)
+        if mode.usesRasterCanvas { ToolContentMotion.reveal(imageView) }
         else { ToolContentMotion.reveal(textView) }
     }
-    func fail(_ message: String) {
+    func fail(_ message: String, openHex: (() -> Bool)? = nil) {
         clear()
         status.stringValue = message
+        self.openHex = openHex
+        hexButton.isHidden = openHex == nil
     }
     func clear() {
         textView.string = ""
         imageView.image = nil
         status.toolTip = nil
-        progress.stopAnimation(nil)
-        stopButton.isHidden = true
+        progress.show(false)
+        stopButton.isHidden = true; findButton.isHidden = true; hexButton.isHidden = true
+        openHex = nil
+    }
+    @objc private func showHex(_ sender: Any?) {
+        guard let openHex else { return }
+        self.openHex = nil
+        hexButton.isHidden = true
+        if !openHex() { status.stringValue = "Select the current member in the archive and open Preview as Hex." }
     }
     @objc func stopRead(_ sender: Any?) { onStop?() }
     @objc func find(_ sender: Any?) {
-        guard mode != .image else { return }
+        guard !findButton.isHidden else { return }
         window?.makeFirstResponder(textView)
-        let command = NSMenuItem()
-        command.tag = NSTextFinder.Action.showFindInterface.rawValue
-        textView.performFindPanelAction(command)
+        scroll.showFindInterface()
     }
     func windowWillClose(_ notification: Notification) {
         clear()

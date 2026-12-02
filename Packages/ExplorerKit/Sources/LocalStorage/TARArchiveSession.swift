@@ -44,10 +44,12 @@ public actor TARArchiveSession {
     public nonisolated let compressedPreparation: TARCompressedPreparationSummary?
     private var storage:TARCatalogStorage?
     private var binding:TARSourceBinding?
+    private let allowsXZOriginalUpdate: Bool
     private struct Query: Equatable {let folder:Int?;let text:String;let symbols:Bool;let order:TARArchiveOrder}
     private var cached:(Query,[Int])?
-    internal init(_ storage:TARCatalogStorage,binding:TARSourceBinding?=nil){
+    internal init(_ storage:TARCatalogStorage,binding:TARSourceBinding?=nil, allowsXZOriginalUpdate: Bool = false){
         root = .init(owner:UUID(),node:0);summary=storage.summary;isCompressed=binding?.compressed != nil
+        self.allowsXZOriginalUpdate = allowsXZOriginalUpdate
         if let compressed = binding?.compressed {
             compressedPreparation = .init(compressedBytes: UInt64(compressed.original.stamp.size),
                                           decodedTARBytes: compressed.decodedBytes,
@@ -62,6 +64,10 @@ public actor TARArchiveSession {
               await PinnedLocalFileSource.isCurrentObservation(at: binding.source, observed: binding.stamp),
               storage != nil, !Task.isCancelled else { return false }
         do { try binding.compressed?.validate(); return true } catch { return false }
+    }
+    internal func contentCheckBinding() throws -> TARSourceBinding {
+        guard storage != nil, let binding else { throw TARArchiveFailure.closed }
+        return binding
     }
     /// Resolve a value-only navigation address in this exact immutable catalog.
     /// It is never a filesystem path or a persisted session capability.
@@ -135,8 +141,17 @@ public actor TARArchiveSession {
     public func selectionForMemberChanges(_ ids: Set<TARItemID>) throws -> TARMemberSelection {
         guard (1...128).contains(ids.count) else { throw TARArchiveFailure.invalidSelection }
         let selected = try selectionForExtraction(ids)
+        guard allowsXZOriginalUpdate || !selected.binding.usesXZ else { throw TARArchiveFailure.unsupported }
         return .init(binding: selected.binding, roots: selected.roots,
             coveredSelectionCount: ids.count - selected.roots.count)
+    }
+
+    public func selectionForSingleFileXZCopy(_ id: TARItemID) throws -> TARMemberSelection {
+        let selected = try selectionForExtraction([id])
+        guard selected.binding.usesXZ, selected.roots.count == 1, selected.roots.first?.kind == .file else {
+            throw TARArchiveFailure.unsupported
+        }
+        return .init(binding: selected.binding, roots: selected.roots, coveredSelectionCount: 0)
     }
 
     /// Immutable selected roots for a native export offer. A selected folder
@@ -150,9 +165,14 @@ public actor TARArchiveSession {
         }
     }
     public func destinationForMemberChanges(_ folder: TARFolderID) throws -> TARMemberDestination {
-        guard let binding else { throw TARArchiveFailure.unsupported }
+        guard let binding, allowsXZOriginalUpdate || !binding.usesXZ else { throw TARArchiveFailure.unsupported }
         let path = try folderPath(of: folder)
         return .init(binding: binding, virtualFolder: path.joined(separator: "/"))
+    }
+    public func destinationForAddingFileToXZCopy(_ folder: TARFolderID) throws -> TARMemberDestination {
+        guard let binding, binding.usesXZ else { throw TARArchiveFailure.unsupported }
+        let path = try folderPath(of: folder)
+        return .init(binding: binding, virtualFolder: path.joined(separator: "/"), copyAddsOneRegularFile: true)
     }
     public func selectionForWholeExtraction()throws->TARExtractionSelection{
         guard storage != nil else{throw TARArchiveFailure.closed}
@@ -212,7 +232,7 @@ public actor TARArchiveSession {
         return try ids[start..<end].map{index in
             try Task.checkCancellation();let node=nodes[index]
             return .init(id:.init(owner:root.owner,node:index),name:node.name,path:path(index,nodes:nodes),kind:node.kind,logicalBytes:node.logical,modification:node.record?.modification,
-                folder:node.kind == .directory ? .init(owner:root.owner,node:index):nil)
+                linkTarget:node.record?.linkTarget,folder:node.kind == .directory ? .init(owner:root.owner,node:index):nil)
         }
     }
     private func path(_ index:Int,nodes:[TARCatalogNode])->String{

@@ -56,6 +56,7 @@ enum StorageClassificationVerification {
                     && report.fileTypes.allSatisfy { $0.files == 0 || $0.storedTarget != nil }, "Other explanation lost its type filter")
                 let browser = PagedAnalysisBrowserModel(result: result, title: "Generated classification")
                 defer { browser.close() }
+                browser.start()
                 let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 760, height: 500), styleMask: [.titled, .closable], backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.contentView = NSHostingView(rootView: PagedAnalysisBrowser(model: browser).padding())

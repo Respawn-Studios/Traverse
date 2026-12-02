@@ -9,7 +9,7 @@ struct InterfaceSizePicker: View {
     @Environment(\.interfaceScale) private var scale
     @State private var initial: InterfaceSize?
     var body: some View {
-        AdaptiveToolColumns(settings: settings, minimumWidth: 520, onArrangementChanged: onArrangementChanged) {
+        AdaptiveToolColumns(minimumWidth: 520, onArrangementChanged: onArrangementChanged) {
             controls
         } trailing: {
             sample
@@ -76,7 +76,7 @@ struct InterfaceSizePicker: View {
             Text(size).foregroundStyle(.secondary).monospacedDigit()
         }
         .interfaceFont(.body).padding(.horizontal, 10).frame(minHeight: 29 * scale)
-        .background(selected ? Color.accentColor.opacity(0.15) : .clear)
+        .background(selected ? InterfaceAccent.color.opacity(0.15) : .clear)
         .help(name)
     }
 }

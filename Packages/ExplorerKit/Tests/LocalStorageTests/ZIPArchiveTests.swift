@@ -44,6 +44,40 @@ import Testing
     #expect(await !old.matchesCurrentSourceObservation())
 }
 
+@Test func selectingZIPContentsChecksOnlyTheCapturedMembers() async throws {
+    let root = try LocalStorageTestFixtures.directory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("Checked Selection.zip")
+    let body = Data("good".utf8)
+    var corrupt = GeneratedZIP.Member("Corrupted.txt", bytes: Data("right".utf8))
+    corrupt.packed = Data("wrong".utf8)
+    let original = GeneratedZIP.bytes([.init("Folder/Good.txt", bytes: body), corrupt])
+    try original.write(to: source, options: .withoutOverwriting)
+    let reader = ZIPArchiveReader(), archive = try await reader.open(source)
+    let listed = try await archive.page(in: archive.root)
+    let folder = try #require(listed.items.first { $0.name == "Folder" })
+    let folderID = try #require(folder.folder)
+    let nested = try await archive.page(in: folderID)
+    let member = try #require(nested.items.first)
+    let checked = try await reader.checkContents(in: archive, selected: [folder.id, member.id])
+    #expect(checked.files == 1 && checked.folders == 1 && checked.decodedBytes == UInt64(body.count))
+    let corruptID = try #require(listed.items.first { $0.name == "Corrupted.txt" }?.id)
+    for selection: Set<ZIPItemID>? in [[corruptID], nil] {
+        do {
+            _ = try await reader.checkContents(in: archive, selected: selection)
+            Issue.record("Corrupted selected bytes passed")
+        } catch let problem as ZIPContentProblem {
+            #expect(problem.member == "Corrupted.txt" && problem.reason == .contentMismatch)
+        }
+    }
+    let other = try await reader.open(source)
+    await #expect(throws: ZIPArchiveFailure.invalidFolder) {
+        try await reader.checkContents(in: other, selected: [member.id])
+    }
+    #expect(try Data(contentsOf: source) == original)
+    await other.close(); await archive.close()
+}
+
 enum GeneratedZIP {
     struct Member {
         var name: Data

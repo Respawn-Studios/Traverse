@@ -9,6 +9,10 @@ and choose the check that exercises the changed route. See the
 | Area | Existing entry |
 | --- | --- |
 | Local text editing | `native-check local-editor`, `editor-preferences`, `editor-lines` |
+| Cloud Preview routing and document Structure layout | `verify-ui --check-preview --offscreen --count 160` |
+| Cloud folders, checked Search Open and Google Drive controls | `check section cloud` or `verify-ui --check-search --offscreen --count 160` for the browser journey |
+| File Properties, including simulated cloud download status and Stop Checking | `verify-ui --offscreen --count 1003` |
+| Editor typing, pairing and Return | `native-check editor-lines --typing-only` |
 | Native text diff, exact match navigation and change previews | `check section editor-comparison` or `native-check editor-comparison` |
 | Text diff stacking and reflow while resizing | `native-check editor-comparison --motion` |
 | Local folder and pane comparison | `verify-ui --check-substantial --count 160` |
@@ -24,6 +28,9 @@ and choose the check that exercises the changed route. See the
 | Generated chart presentation | `native-check storage-chart` |
 | Support report review | `native-check support-details` |
 | Native Terminal and FileMerge handoff | `native-check external-tools --interactive` |
+| Generated My Drive or Shared Drives browser | `native-check operation-access --offscreen --operation-case drive-browser` or `shared-drives` |
+| Generated Move to Drive Trash, Restore, and activity review | `native-check operation-access --operation-case drive-trash` |
+| Generated move of one checked My Drive file between panes | `native-check operation-access --operation-case drive-pane-move` |
 | Shared tool windows | `native-check tool-windows` |
 | Settings, Help, Properties and Analyzer opening/closing | `native-check window-lifecycle` |
 | Pane motion, geometry and authenticated tab routing | `native-check pane-motion` |
@@ -36,9 +43,23 @@ Drives flows support normal, reduced and off motion, with enlarged/light options
 where offered. [Motion review](ui_motion/README.md) describes retained capture
 inspection and the cached decoder.
 
-Offscreen mode, where supported, exercises generated functional commands without
-visible-input or visual acceptance. Native focus, materials, motion and physical
-input require an unlocked foreground session and the exact generated app/window.
+Repeat `--editor-case` to run several exact editor cases in one build and app
+launch. The receipt must contain exactly the requested cases. Use `--offscreen`
+when every selected case is a supported model check.
+
+```sh
+python3 -B tools/dev.py native-check editor-lines \
+  --editor-case native-go-to-cell-selects-exact-CSV-source \
+  --editor-case native-JSON-pointer-jump-and-copy-preserve-the-draft
+```
+
+Use `verify-ui --offscreen` for supported commands and layouts in unshown windows.
+The ordinary unshown suite runs the full Properties journey. The substantial
+suite checks browser routing and does not run that Properties journey.
+The `native-check --offscreen` option selects functional coverage. Journeys such as
+Editor Preferences and TAR Editor can still bring up generated windows. Give the
+runner an unlocked, available desktop for those journeys and for native focus,
+materials, motion and physical input checks.
 An Accessibility press or value setter alone does not establish actual keyboard
 input, submitted binding or successful connection. Do not inspect password values.
 

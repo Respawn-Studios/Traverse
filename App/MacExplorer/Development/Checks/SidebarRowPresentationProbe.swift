@@ -30,7 +30,8 @@ import AppKit
         }
     }
     private static let titles: Set<String> = [
-        "This Mac", "Places", "Locations", "Home", "Desktop", "Documents", "Downloads"
+        "This Mac", "Places", "Locations", "Home", "Desktop", "Documents", "Downloads", "Trash",
+        "Cloud Folder…", "Connect Cloud Storage…", "Google Drive"
     ]
     private static func texts(in view: NSView) -> [String] {
         guard !view.isHidden, view.alphaValue > 0.001 else { return [] }

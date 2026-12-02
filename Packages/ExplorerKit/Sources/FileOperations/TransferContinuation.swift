@@ -17,6 +17,7 @@ public struct TransferContinuation: Sendable {
     internal let roots: [UUID: ContinuationRoot]
     internal let use: ContinuationUse
     internal var groupedRecords: [GroupedCopyContinuationRecord] = []
+    internal var cloudAccess = OrdinaryCloudAccess(chosenCloudRoots: [])
 }
 
 internal struct ContinuationRoot: Sendable {
@@ -33,14 +34,19 @@ internal struct ContinuationUnit: Sendable {
 internal struct ContinuationGuard: Sendable {
     let tree: VerifiedTree
     let identities: [String: EntrySnapshot]
-    static func observe(_ url: URL, cancellation: OperationCancellation, budget: TraversalBudget) throws -> Self {
+    static func observe(_ url: URL, cancellation: OperationCancellation, budget: TraversalBudget,
+                        cloudAccess: OrdinaryCloudAccess? = nil) throws -> Self {
         let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
-        return try observe(parent: parent.fd, name: url.lastPathComponent, cancellation: cancellation, budget: budget)
+        try cloudAccess?.requireDirectory(parent)
+        return try observe(parent: parent.fd, name: url.lastPathComponent, cancellation: cancellation, budget: budget,
+                           ordinarySource: cloudAccess.map { .init(root: url, access: $0) })
     }
     static func observe(parent: Int32, name: String, cancellation: OperationCancellation,
-                        budget: TraversalBudget = TraversalBudget(), nativeRename: NativeRenameSecurityProjection? = nil) throws -> Self {
+                        budget: TraversalBudget = TraversalBudget(), nativeRename: NativeRenameSecurityProjection? = nil,
+                        ordinarySource: OrdinaryCloudSource? = nil) throws -> Self {
         let comparison = CopyComparison()
-        let tree = try verifiedTree(parent: parent, name: name, cancellation: cancellation, budget: budget, copyComparison: comparison, nativeRename: nativeRename)
+        let tree = try verifiedTree(parent: parent, name: name, cancellation: cancellation, budget: budget,
+            copyComparison: comparison, nativeRename: nativeRename, ordinarySource: ordinarySource)
         return Self(tree: tree, identities: comparison.nodes.mapValues(\.identity))
     }
     func matches(_ other: Self) -> Bool {
@@ -97,12 +103,14 @@ internal final class ContinuationUse: @unchecked Sendable {
 
 extension RecoverableFileOperations {
     public func prepareContinuation(_ token: TransferContinuation,
+        chosenCloudRoots: [URL] = [],
         progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> TransferPlan {
         let reporter = OperationProgressReporter(callback: progress)
+        let cloud = token.cloudAccess.including(chosenCloudRoots)
         do {
-            let plan = try await worker(progress: reporter) { cancellation in
+            let plan = try await worker(progress: reporter, preventingMaterialization: true) { cancellation in
                 let journal = try token.records.isEmpty && token.groupedRecords.isEmpty ? nil : OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
-                try self.validateContinuation(token, journal: journal, cancellation: cancellation)
+                try self.validateContinuation(token, journal: journal, cancellation: cancellation, cloudAccess: cloud)
                 var conflicts: [TransferConflict] = []
                 func visit(_ entry: TransferEntry) throws {
                     if let destination = entry.destinationIdentity {
@@ -120,14 +128,15 @@ extension RecoverableFileOperations {
                     destinationDirectory: token.destinationDirectory, isMove: token.isMove,
                     metadataPolicy: token.metadataPolicy, executionDecision: .standard(.continuation),
                     entries: token.units.map(\.entry), continuation: token,
-                    moveReservation: token.isMove ? MoveRecordReservation(owner: self.continuationSession) : nil)
+                    moveReservation: token.isMove ? MoveRecordReservation(owner: self.continuationSession) : nil,
+                    cloudAccess: cloud)
             }
             reporter.flush(); return plan
         } catch { reporter.finish(success: false); throw error }
     }
 
     internal func validateContinuation(_ token: TransferContinuation, journal: OperationJournal?,
-                                      cancellation: OperationCancellation) throws {
+                                      cancellation: OperationCancellation, cloudAccess: OrdinaryCloudAccess? = nil) throws {
         guard token.session == continuationSession else { throw FileOperationFailure.invalidRequest }
         guard token.records.count <= OperationJournal.maximumInputs else { throw FileOperationFailure.unsupported }
         try token.use.validate()
@@ -136,7 +145,8 @@ extension RecoverableFileOperations {
             guard let record = try journal?.inspectRecord(dependency.id), record.state == "committed",
                   record.revision == dependency.revision else { throw FileOperationFailure.recoveryUncertain }
         }
-        try validateGroupedContinuationDependencies(token, journal: journal, cancellation: cancellation)
+        let cloud = cloudAccess ?? token.cloudAccess
+        try validateGroupedContinuationDependencies(token, journal: journal, cloud: cloud, cancellation: cancellation)
         let budget = TraversalBudget()
         for unit in token.units {
             try cancellation.check()
@@ -145,11 +155,12 @@ extension RecoverableFileOperations {
             let destinationParent = try DirectoryAnchor(entry.destination.deletingLastPathComponent(), resolve: false)
             guard sourceParent.identity.sameObject(as: entry.sourceParent) else { throw FileOperationFailure.sourceChanged }
             guard destinationParent.identity.sameObject(as: entry.destinationParent) else { throw FileOperationFailure.destinationChanged }
-            guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: budget)) else {
+            try cloud.requireDirectory(destinationParent)
+            guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: budget, cloudAccess: cloud)) else {
                 throw FileOperationFailure.sourceChanged
             }
             if let destination = unit.destination {
-                guard destination.matches(try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: budget)) else {
+                guard destination.matches(try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: budget, cloudAccess: cloud)) else {
                     throw FileOperationFailure.destinationChanged
                 }
             } else {

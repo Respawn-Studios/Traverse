@@ -19,7 +19,7 @@ public enum AuthoredZIPMetadataPolicy: Sendable, Equatable {
 
 /// An authored archive's format is bound to its one-use production plan.
 /// Received files have no authored format.
-@_spi(ArchiveProduction) public enum AuthoredArchiveFormat: Sendable, Equatable {
+@_spi(ArchiveProduction) public enum AuthoredArchiveFormat: Sendable, Equatable, CaseIterable {
     case zip
     /// Local regular files and directories. The encoder may use standard local
     /// PAX path/mtime records; this tag grants no ZIP native-mark treatment.
@@ -28,6 +28,7 @@ public enum AuthoredZIPMetadataPolicy: Sendable, Equatable {
     case strictPortableTARGzip
     /// A bzip2-encoded portable TAR, independently admitted from gzip.
     case strictPortableTARBzip2
+    case strictPortableTARXZ
 
     public func acceptsFilename(_ name: String) -> Bool {
         let kind = ArchiveFilename(name)?.kind
@@ -36,7 +37,29 @@ public enum AuthoredZIPMetadataPolicy: Sendable, Equatable {
         case .strictPortableTAR: kind == .tar
         case .strictPortableTARGzip: kind == .tarGzip
         case .strictPortableTARBzip2: kind == .tarBzip2
+        case .strictPortableTARXZ: kind == .tarXZ
         }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .zip: "ZIP"
+        case .strictPortableTAR: "TAR"
+        case .strictPortableTARGzip: "TAR.gz"
+        case .strictPortableTARBzip2: "TAR.bz2"
+        case .strictPortableTARXZ: "TAR.xz"
+        }
+    }
+
+    var creationLabel: (title: String, diagnosticPrefix: String) {
+        let diagnosticPrefix = switch self {
+        case .zip: "archive"
+        case .strictPortableTAR: "tar"
+        case .strictPortableTARGzip: "tar-gzip"
+        case .strictPortableTARBzip2: "tar-bzip2"
+        case .strictPortableTARXZ: "tar-xz"
+        }
+        return ("Create " + displayName, diagnosticPrefix)
     }
 }
 
@@ -56,6 +79,20 @@ public enum TARGzipCreationPolicy: Sendable, Equatable { case held, developmentN
 /// the native compressed-original replacement protocol.
 public enum AuthoredTARGzipOriginalUpdatePolicy: Sendable, Equatable { case held, developmentNativeStage }
 public enum TARBzip2CreationPolicy: Sendable, Equatable { case held, developmentNativeCreate }
+public enum TARXZCreationPolicy: Sendable, Equatable {
+    case held, developmentNativeCreate, nativeNewArchive, nativeNewArchiveAndRenameCopy
+    case nativeNewArchiveAndFileCopies(allowsRemoval: Bool, allowsAddition: Bool = false)
+}
+
+@_spi(ArchiveProduction) public enum TARXZCreationSource: Sendable {
+    case selectedItems
+    case singleFileRename(archive: URL)
+    case singleFileTextReplacement(archive: URL)
+    case singleFileRemoval(archive: URL)
+    case singleFileAddition(archive: URL, source: URL)
+    case other
+}
+public enum TARXZExtractionPolicy: Sendable, Equatable { case held, development, nativePublicStage }
 /// v20 carries its own inverse authority; gzip and plain TAR cannot borrow it.
 public enum AuthoredTARBzip2OriginalUpdatePolicy: Sendable, Equatable { case held, developmentNativeStage }
 
@@ -68,7 +105,19 @@ public enum NativeAuthoredCreatePublicMarkPolicy: Sendable, Equatable {
 
 /// Independent qualification for an authored Update's empty private payload.
 /// Create admission cannot authorize this route, and received data never uses it.
-public enum NativeAuthoredUpdatePublicMarkPolicy: Sendable, Equatable { case held, sourceQualification }
+public enum NativeAuthoredUpdatePublicMarkPolicy: Sendable, Equatable {
+    case held, sourceQualification, tarSourceQualification
+
+    internal func allows(_ format: AuthoredArchiveFormat) -> Bool {
+        switch (self, format) {
+        case (.sourceQualification, _),
+             (.tarSourceQualification, .strictPortableTAR),
+             (.tarSourceQualification, .strictPortableTARGzip),
+             (.tarSourceQualification, .strictPortableTARBzip2): true
+        default: false
+        }
+    }
+}
 
 /// Independent from Create/Copy so one engine can retain its accepted native
 /// authoring contract while a new Original Update record remains off by default.
@@ -207,9 +256,45 @@ public enum AuthoredTAROriginalUpdatePolicy: Sendable, Equatable {
 @_spi(ArchiveProduction) public protocol TARCreationSourceWitness: StrictPortableTARFileProducer {
     var hasMarkedSource: Bool { get }
     var authoredArchiveFormat: AuthoredArchiveFormat { get }
+    var xzCreationSource: TARXZCreationSource { get }
 }
 @_spi(ArchiveProduction) public extension TARCreationSourceWitness {
     var authoredArchiveFormat: AuthoredArchiveFormat { .strictPortableTAR }
+    var xzCreationSource: TARXZCreationSource { .other }
+}
+
+/// Identity and packed bytes of a committed authored archive. This transient
+/// receipt admits no writes and cannot be constructed from a path lookup.
+@_spi(ArchiveProduction) public struct ArchiveFilePublication: Sendable {
+    private let materialization: OneFileMaterializationReceipt
+    private let security: AuthoredZIPSecurityWitness
+    public var destination: URL { materialization.destination }
+    package let source: URL
+    package var contentSHA256: Data { materialization.contentSHA256 }
+
+    internal init?(_ materialization: OneFileMaterializationReceipt, source: URL) {
+        guard let security = materialization.archiveSecurity else { return nil }
+        self.security = security
+        self.materialization = materialization
+        self.source = source
+    }
+
+    package func requireIdentity(of descriptor: Int32, at url: URL) throws {
+        guard destination.path.utf8.elementsEqual(url.path.utf8) else { throw FileOperationFailure.sourceChanged }
+        let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
+        let expected = materialization.after
+        guard parent.identity.sameObject(as: materialization.parent),
+              try EntrySnapshot(fd: materialization.fd) == expected,
+              try EntrySnapshot(fd: descriptor) == expected,
+              try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == expected else {
+            throw FileOperationFailure.sourceChanged
+        }
+        try security.requireMatch(descriptor)
+        try parent.validate()
+        guard try EntrySnapshot(parent: parent.fd, name: url.lastPathComponent) == expected else {
+            throw FileOperationFailure.sourceChanged
+        }
+    }
 }
 
 /// Native callers receive a one-use plan, never a staging descriptor.
@@ -235,6 +320,13 @@ public final class ArchiveCreationPlan: @unchecked Sendable {
     internal let publicTARExtractionFile: Bool
     internal let archiveSourceURL: URL?
     internal let receivedOrigin: ReceivedItemOrigin
+    internal let localDownload: LocalFilePublicationDirectory?
+    internal let ordinaryArchiveAccess: OrdinaryCloudAccess?
+    internal var addsSingleXZFile: Bool {
+        guard let producer = producer as? any TARCreationSourceWitness,
+              case .singleFileAddition = producer.xzCreationSource else { return false }
+        return true
+    }
     private let lock = NSLock()
     private var consumed = false
     internal init(sources: [URL], destination: URL, sourcesIdentity: [EntrySnapshot], sourceParents: [URL: EntrySnapshot],
@@ -242,7 +334,8 @@ public final class ArchiveCreationPlan: @unchecked Sendable {
                   authoredFormat: AuthoredArchiveFormat?, receivedFile: Bool = false,
                   receivedOrigin: ReceivedItemOrigin = .download, publicQuarantineReceivedFile: Bool = false,
                   publicZIPExtractionFile: Bool = false, publicTARExtractionFile: Bool = false,
-                  archiveSourceURL: URL? = nil) {
+                  archiveSourceURL: URL? = nil, localDownload: LocalFilePublicationDirectory? = nil,
+                  ordinaryArchiveAccess: OrdinaryCloudAccess? = nil) {
         self.sources = sources; self.destination = destination; self.sourcesIdentity = sourcesIdentity
         directorySources = zip(sources, sourcesIdentity).compactMap { $0.1.isDirectory ? $0.0 : nil }
         parent = destination.deletingLastPathComponent()
@@ -254,6 +347,8 @@ public final class ArchiveCreationPlan: @unchecked Sendable {
         self.publicZIPExtractionFile = publicZIPExtractionFile
         self.publicTARExtractionFile = publicTARExtractionFile
         self.archiveSourceURL = archiveSourceURL
+        self.localDownload = localDownload
+        self.ordinaryArchiveAccess = ordinaryArchiveAccess
         files = producer.preview.files; folders = producer.preview.folders; logicalBytes = producer.preview.logicalBytes
     }
     internal func consume(by engine: UUID) -> Bool {
@@ -440,9 +535,10 @@ extension RecoverableFileOperations {
 
     @_spi(ArchiveProduction) public func prepareArchiveCreation(sources: [URL], parent: URL, name: String,
         observing selection: FileOperationSelection, authoredFormat: AuthoredArchiveFormat = .zip,
+        preventingMaterialization: Bool = false,
         makeProducer: @escaping @Sendable (@Sendable () throws -> Void) throws -> any ArchiveFileProducer) async throws -> ArchiveCreationPlan {
-        try await worker(archiveAction: .forward) { cancellation in
-            try self.requireArchiveFixturePaths(sources + [parent.appendingPathComponent(name)])
+        let ordinary = OrdinaryCloudAccess(chosenCloudRoots: selection.archiveWriteCloudRoots)
+        return try await worker(archiveAction: .forward, preventingMaterialization: true) { cancellation in
             if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
             if authoredFormat == .strictPortableTAR {
                 switch self.strictPortableTARCreationPolicy {
@@ -458,10 +554,17 @@ extension RecoverableFileOperations {
             if authoredFormat == .strictPortableTARBzip2, self.tarBzip2CreationPolicy != .developmentNativeCreate {
                 throw FileOperationFailure.unsupported
             }
+            if authoredFormat == .strictPortableTARXZ, self.tarXZCreationPolicy == .held {
+                throw FileOperationFailure.unsupported
+            }
             guard !sources.isEmpty, sources.count <= 512, sources.count == selection.urls.count,
                   sources.count == selection.identities.count else { throw FileOperationFailure.invalidRequest }
             try validateName(name)
+            try ordinary.requirePath(parent)
+            for source in sources { try ordinary.requirePath(source) }
+            try self.requireArchiveFixturePaths(sources + [parent.appendingPathComponent(name)])
             let target = try DirectoryAnchor(parent)
+            try ordinary.requireDirectory(target)
             guard try NativeRenameVolume.qualified(in: target) != nil,
                   target.url.path.utf8.count + max(name.utf8.count + 2, 74) < PATH_MAX else { throw FileOperationFailure.unsupported }
             let observed = try sources.map { try cancellation.check(); return try observeObject($0) }
@@ -471,11 +574,12 @@ extension RecoverableFileOperations {
             var sourceParents: [URL: EntrySnapshot] = [:]
             for source in observed {
                 let parentURL = source.url.deletingLastPathComponent()
-                if sourceParents[parentURL] == nil {
-                    let anchor = try DirectoryAnchor(parentURL, resolve: false)
-                    sourceParents[parentURL] = anchor.identity
-                    try anchor.validate()
+                let anchor = try DirectoryAnchor(parentURL, resolve: false)
+                if let previous = sourceParents[parentURL], !anchor.identity.sameObject(as: previous) {
+                    throw FileOperationFailure.sourceChanged
                 }
+                try ordinary.requireItem(in: anchor, name: source.url.lastPathComponent, matching: source.snapshot)
+                sourceParents[parentURL] = anchor.identity
             }
             let protection = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
             for source in observed {
@@ -490,30 +594,67 @@ extension RecoverableFileOperations {
                   preview.files + preview.folders < 20_000, preview.logicalBytes <= 1_024 * 1_024 * 1_024 else { throw FileOperationFailure.unsupported }
             let plan = ArchiveCreationPlan(sources: observed.map(\.url), destination: target.url.appendingPathComponent(name),
                 sourcesIdentity: observed.map(\.snapshot), sourceParents: sourceParents, parentIdentity: target.identity,
-                producer: producer, engine: self.continuationSession, authoredFormat: authoredFormat)
+                producer: producer, engine: self.continuationSession, authoredFormat: authoredFormat, ordinaryArchiveAccess: ordinary)
+            guard !plan.addsSingleXZFile || preventingMaterialization else { throw FileOperationFailure.unsupported }
             try self.validateArchiveCreation(plan, cancellation: cancellation)
             return plan
         }
     }
     public func performArchiveCreation(_ plan: ArchiveCreationPlan,
         progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> RecoverableOperationResult {
+        await performArchiveCreationWithPublication(plan, progress: progress).result
+    }
+
+    @_spi(ArchiveProduction) public func performArchiveCreationWithPublication(_ plan: ArchiveCreationPlan,
+        progress: (@Sendable (OperationProgress) -> Void)? = nil) async
+        -> (result: RecoverableOperationResult, publication: ArchiveFilePublication?) {
         let reporter = OperationProgressReporter(callback: progress)
-        let result: RecoverableOperationResult
+        let completion: (RecoverableOperationResult, ArchiveFilePublication?)
         do {
-            result = try await worker(progress: reporter,
-                archiveAction: plan.publicTARExtractionFile ? .tarForward : .forward) { cancellation in
+            completion = try await worker(progress: reporter,
+                archiveAction: plan.publicTARExtractionFile ? .tarForward : .forward,
+                preventingMaterialization: plan.addsSingleXZFile || plan.localDownload != nil
+                    || plan.ordinaryArchiveAccess != nil || plan.receivedOrigin.publishesBoundedLocalFile) { cancellation in
                 if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
                 guard plan.consume(by: self.continuationSession) else { throw FileOperationFailure.invalidRequest }
                 defer { plan.producer.finished() }
                 try self.validateCopyExecutionSession(locations: plan.sources + [plan.destination], directories: [plan.parent] + Array(plan.sourceParents.keys))
                 try self.validateArchiveCreation(plan, cancellation: cancellation)
                 if plan.publicTARExtractionFile { try self.reserveTARFixturePreview(plan.producer.preview) }
-                return self.createArchive(plan, cancellation: cancellation).result
+                let execution = self.createArchive(plan, cancellation: cancellation)
+                var publication: ArchiveFilePublication?
+                if let producer = plan.producer as? any TARCreationSourceWitness,
+                   case .singleFileTextReplacement(let source) = producer.xzCreationSource,
+                   let materialization = execution.materialization {
+                    publication = ArchiveFilePublication(materialization, source: source)
+                }
+                return (execution.result, publication)
             }
-        } catch { result = archiveCreationFailure(error, plan: plan, record: nil) }
+        } catch { completion = (archiveCreationFailure(error, plan: plan, record: nil), nil) }
+        let result = completion.0
         reporter.finish(success: result.result.disposition == .succeeded && result.recordID != nil)
-        return result
+        return completion
     }
+    package func requireTARXZCreation(_ source: TARXZCreationSource, sources: [URL]) throws {
+        switch (tarXZCreationPolicy, source) {
+        case (.developmentNativeCreate, .singleFileAddition(let archive, let source)),
+             (.nativeNewArchiveAndFileCopies(_, true), .singleFileAddition(let archive, let source)):
+            guard source != archive, sources == [archive, source] else { throw FileOperationFailure.invalidRequest }
+            guard source.isFileURL, !KnownCloudLocation.contains(source) else { throw FileOperationFailure.unsupported }
+        case (.developmentNativeCreate, _),
+             (.nativeNewArchive, .selectedItems), (.nativeNewArchiveAndRenameCopy, .selectedItems),
+             (.nativeNewArchiveAndFileCopies, .selectedItems):
+            return
+        case (.nativeNewArchiveAndRenameCopy, .singleFileRename(let archive)),
+             (.nativeNewArchiveAndFileCopies, .singleFileRename(let archive)),
+             (.nativeNewArchiveAndFileCopies, .singleFileTextReplacement(let archive)),
+             (.nativeNewArchiveAndFileCopies(true, _), .singleFileRemoval(let archive)):
+            guard sources.count == 1, sources.first == archive else { throw FileOperationFailure.invalidRequest }
+        default:
+            throw FileOperationFailure.unsupported
+        }
+    }
+
     internal func validateArchiveCreation(_ plan: ArchiveCreationPlan, cancellation: OperationCancellation) throws {
         try cancellation.check()
         try requireArchiveFixturePaths(plan.sources + [plan.destination]
@@ -523,13 +664,17 @@ extension RecoverableFileOperations {
             guard !plan.receivedFile, !(plan.producer is any StrictPortableTARFileProducer) else {
                 throw FileOperationFailure.unsupported
             }
-        case .strictPortableTAR, .strictPortableTARGzip, .strictPortableTARBzip2:
+        case .strictPortableTAR, .strictPortableTARGzip, .strictPortableTARBzip2, .strictPortableTARXZ:
             let tarSource = plan.producer as? any TARCreationSourceWitness
             let admitted: Bool
             if plan.authoredFormat == .strictPortableTARGzip {
                 admitted = tarGzipCreationPolicy == .developmentNativeCreate && tarSource != nil
             } else if plan.authoredFormat == .strictPortableTARBzip2 {
                 admitted = tarBzip2CreationPolicy == .developmentNativeCreate && tarSource != nil
+            } else if plan.authoredFormat == .strictPortableTARXZ {
+                guard let tarSource else { throw FileOperationFailure.unsupported }
+                try requireTARXZCreation(tarSource.xzCreationSource, sources: plan.sources)
+                admitted = !tarSource.hasMarkedSource || nativeTARCreationAcceptsMarkedSources(.strictPortableTARXZ)
             } else { switch strictPortableTARCreationPolicy {
             case .held: admitted = false
             case .developmentExactSource:
@@ -577,22 +722,37 @@ extension RecoverableFileOperations {
         } else if plan.archiveSourceURL != nil {
             throw FileOperationFailure.invalidRequest
         }
-        let target = try DirectoryAnchor(plan.parent, resolve: false)
-        guard target.identity.sameObject(as: plan.parentIdentity), try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.destinationChanged }
+        if plan.producer is ICloudResidentCopyProducer {
+            guard plan.receivedFile, plan.receivedOrigin == .download, plan.localDownload != nil,
+                  receivedDownloadPublicQuarantinePolicy == .sourceQualification,
+                  !plan.publicQuarantineReceivedFile, !plan.publicZIPExtractionFile, !plan.publicTARExtractionFile else {
+                throw FileOperationFailure.unsupported
+            }
+        }
+        let ordinary = plan.ordinaryArchiveAccess
+        try ordinary?.requirePath(plan.parent)
+        let target = try plan.localDownload?.validate() ?? DirectoryAnchor(plan.parent, resolve: false)
+        guard target.url == plan.parent, target.identity.sameObject(as: plan.parentIdentity),
+              try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.destinationChanged }
+        try ordinary?.requireDirectory(target)
         let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
         if !plan.sourceParents.isEmpty {
-            guard !plan.receivedFile, !plan.sources.isEmpty, plan.sources.count == plan.sourcesIdentity.count,
+            let containsImageFiles = plan.receivedOrigin == .diskImageCreation
+                && (plan.producer as? any DiskImageFileProducer)?.containedSourceURLs == plan.sources
+            guard (!plan.receivedFile || containsImageFiles), !plan.sources.isEmpty, plan.sources.count == plan.sourcesIdentity.count,
                   Set(plan.sourceParents.keys) == Set(plan.sources.map { $0.deletingLastPathComponent() }) else { throw FileOperationFailure.invalidRequest }
             var anchors: [URL: DirectoryAnchor] = [:]
             for (url, identity) in plan.sourceParents {
                 let source = try DirectoryAnchor(url, resolve: false)
                 guard source.identity.sameObject(as: identity) else { throw FileOperationFailure.sourceChanged }
+                try ordinary?.requireDirectory(source)
                 anchors[url] = source
             }
             for (url, snapshot) in zip(plan.sources, plan.sourcesIdentity) {
                 try cancellation.check(); try protection.requireEntry(url)
                 guard let source = anchors[url.deletingLastPathComponent()] else { throw FileOperationFailure.invalidRequest }
                 guard try EntrySnapshot(parent: source.fd, name: url.lastPathComponent) == snapshot else { throw FileOperationFailure.sourceChanged }
+                try ordinary?.requireEntry(parent: source.fd, name: url.lastPathComponent, url: url, matching: snapshot)
             }
             for source in anchors.values { try source.validate() }
         } else {
@@ -605,16 +765,19 @@ extension RecoverableFileOperations {
     }
     internal func createArchive(_ plan: ArchiveCreationPlan, cancellation: OperationCancellation) -> OneFileProductionExecution {
         var store: OperationJournal?, active: JournalEditSession?
-        var publicationAttempted = false
-        let label = plan.receivedFile ? plan.receivedOrigin.diagnosticPrefix
-            : plan.authoredFormat == .strictPortableTAR ? "tar"
-            : plan.authoredFormat == .strictPortableTARGzip ? "tar-gzip"
-            : plan.authoredFormat == .strictPortableTARBzip2 ? "tar-bzip2" : "archive"
+        var publicationMayHaveOccurred = false
+        var verifiedPrivateStage: (DirectoryAnchor, VerifiedTree)?
+        var emptyPrivateStage: (area: DirectoryAnchor, identity: EntrySnapshot)?
+        var publicStageRequiresMark = false
+        let authoredLabel = (plan.authoredFormat ?? .zip).creationLabel
+        let label = plan.receivedFile ? plan.receivedOrigin.diagnosticPrefix : authoredLabel.diagnosticPrefix
         var failureStage = label + "-admission"
         do {
             try hooks.archiveProduction.stage?(.admitted, plan.parent)
-            let target = try DirectoryAnchor(plan.parent, resolve: false)
-            guard target.identity.sameObject(as: plan.parentIdentity), try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.destinationChanged }
+            let target = try plan.localDownload?.validate() ?? DirectoryAnchor(plan.parent, resolve: false)
+            guard target.url == plan.parent, target.identity.sameObject(as: plan.parentIdentity),
+                  try NativeRenameVolume.qualified(in: target) != nil else { throw FileOperationFailure.destinationChanged }
+            try plan.ordinaryArchiveAccess?.requireDirectory(target)
             try requireAbsent(plan.destination.lastPathComponent, in: target.fd)
             let protection = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
             for source in plan.sources { try cancellation.check(); try protection.requireEntry(source) }
@@ -623,19 +786,58 @@ extension RecoverableFileOperations {
             try protection.historyOpened(journal.anchor); try journal.validateWritableCatalog()
             try journal.reserveCapacity(steps: 1, areas: 1, locations: plan.sources.count + 3, trashIntents: 0,
                 estimatedBytes: 24_576 + plan.sources.reduce(0, { $0 + $1.path.utf8.count * 4 }) + plan.parent.path.utf8.count * 16)
+            let localProducer = plan.receivedFile && plan.receivedOrigin.publishesBoundedLocalFile ? plan.producer as? BoundedLocalFileProducer : nil
+            let localCopyAccess = localProducer.map {
+                OrdinaryCloudAccess(chosenCloudRoots: $0.destination.chosenCloudRoots, refusal: .cloudTextDestinationUnsupported)
+            }
+            let syncedFileStage: (rename: PrivateTransferStorage.Rename, access: OrdinaryCloudAccess)?
+            if plan.receivedOrigin.isSyncedFileCopy {
+                guard prefersPrivateTransferStorage, localProducer?.ownerOnlyMode == true, let access = localCopyAccess,
+                      let storage = PrivateTransferStorage.prepare(for: target, journal: journal, cloud: access)
+                else { throw FileOperationFailure.unsupported }
+                syncedFileStage = (.init(storage: storage, entry: .localFile), access)
+            } else { syncedFileStage = nil }
             try cancellation.check()
             let record: JournalEditSession
             if plan.publicQuarantineReceivedFile { record = try journal.beginReceivedPublicDownloadEdit() }
             else if plan.publicZIPExtractionFile { record = try journal.beginPublicZIPExtractionEdit() }
             else if plan.publicTARExtractionFile { record = try journal.beginPublicTARExtractionEdit() }
-            else { record = try journal.beginEdit(operation: plan.receivedFile ? plan.receivedOrigin.fileHistoryTitle
-                : plan.authoredFormat == .strictPortableTAR ? "Create TAR"
-                : plan.authoredFormat == .strictPortableTARGzip ? "Create TAR.gz"
-                : plan.authoredFormat == .strictPortableTARBzip2 ? "Create TAR.bz2" : "Create ZIP") }
+            else { record = try journal.beginEdit(operation: plan.receivedFile
+                ? plan.receivedOrigin.fileHistoryTitle : authoredLabel.title) }
             active = record
             for source in plan.sources { try record.appendLocation(source) }; try journal.save(record)
             failureStage = label + "-staging"
-            let area = try recoveryArea(in: target, record: record, journal: journal)
+            let diskImage = plan.receivedFile && plan.receivedOrigin == .diskImageCreation && plan.producer is any DiskImageFileProducer
+            let privateStage: (rename: PrivateTransferStorage.Rename, access: OrdinaryCloudAccess)?
+            let publicProduction = JournalRecord.isPublicProduction(record.snapshot.version)
+            if let syncedFileStage {
+                privateStage = syncedFileStage
+            } else if prefersPrivateTransferStorage, record.snapshot.version == 3 {
+                let entry: PrivateTransferStorage.Entry?
+                let access: OrdinaryCloudAccess?
+                if let localCopyAccess {
+                    entry = .localFile
+                    access = localCopyAccess
+                } else {
+                    entry = diskImage ? .diskImage : plan.authoredFormat.map { _ in .authoredArchive }
+                    access = plan.ordinaryArchiveAccess
+                }
+                if let entry, let access, let storage = PrivateTransferStorage.prepare(for: target, journal: journal, cloud: access) {
+                    privateStage = (.init(storage: storage, entry: entry), access)
+                } else { privateStage = nil }
+            } else if prefersPrivateTransferStorage, publicProduction,
+                      let access = plan.ordinaryArchiveAccess ?? plan.localDownload.map({
+                          OrdinaryCloudAccess(chosenCloudRoots: $0.chosenCloudRoots, refusal: .cloudTextDestinationUnsupported)
+                      }), let storage = PrivateTransferStorage.prepare(for: target, journal: journal, cloud: access),
+                      storage.root.url.path.utf8.count + 74 < PATH_MAX {
+                privateStage = (.init(storage: storage, entry: .publicProduction), access)
+            } else { privateStage = nil }
+            let area = try recoveryArea(in: privateStage?.rename.storage.root ?? target, record: record, journal: journal,
+                                       ordinaryCloudAccess: privateStage?.access, privateProduction: publicProduction && privateStage != nil)
+            let iCloudCopy = plan.producer as? ICloudResidentCopyProducer
+            let privateLocalCopy = localProducer?.ownerOnlyMode == true
+            let privateMode = iCloudCopy != nil || diskImage || privateLocalCopy
+            if privateMode { try textRequirePrivateDirectory(area) }
             let exactClone: (descriptor: Int32, metadata: ArchiveOriginalRootMetadata,
                              identity: EntrySnapshot)?
             if plan.authoredFormat == .zip,
@@ -653,7 +855,12 @@ extension RecoverableFileOperations {
                 O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard descriptor >= 0 else { throw posixFailure() }; defer { close(descriptor) }
             let payload = area.url.appendingPathComponent("payload")
+            if privateStage != nil, !publicProduction, exactClone == nil,
+               let empty = try? EntrySnapshot(fd: descriptor), empty.type == S_IFREG, empty.size == 0 {
+                emptyPrivateStage = (area, empty)
+            }
             try hooks.archiveProduction.stage?(.payloadCreated, payload)
+            try cancellation.check()
             try exactClone?.metadata.requireMatch(descriptor)
             if let exactClone {
                 guard try EntrySnapshot(fd: descriptor).sameObject(as: exactClone.identity),
@@ -670,6 +877,7 @@ extension RecoverableFileOperations {
                 && strictPortableTARCreationPolicy == .nativeCreateQualification
                 || plan.authoredFormat == .strictPortableTARGzip && tarGzipCreationPolicy == .developmentNativeCreate
                 || plan.authoredFormat == .strictPortableTARBzip2 && tarBzip2CreationPolicy == .developmentNativeCreate
+                || plan.authoredFormat == .strictPortableTARXZ && tarXZCreationPolicy != .held
             let nativeArchiveCreate = nativeCreate || nativeTARCreate
             if plan.authoredFormat == .zip && (authoredZIPMetadataPolicy == .nativeStageQualification || nativeCreate) {
                 authoredZIP = plan.producer as? any AuthoredZIPFileProducer
@@ -697,7 +905,7 @@ extension RecoverableFileOperations {
             }
             let stageIdentity: EntrySnapshot?
             if let exactClone { stageIdentity = exactClone.identity }
-            else if authoredZIP != nil || nativeArchiveCreate || plan.publicQuarantineReceivedFile
+            else if authoredZIP != nil || nativeArchiveCreate || iCloudCopy != nil || diskImage || plan.publicQuarantineReceivedFile
                 || plan.publicZIPExtractionFile || plan.publicTARExtractionFile {
                 stageIdentity = try EntrySnapshot(fd: descriptor)
             }
@@ -733,6 +941,11 @@ extension RecoverableFileOperations {
                     progress: { bytes, items in cancellation.progress?.advance(bytes: Int64(bytes), items: items) })
                 receipt = produced.node; producedSecurity = produced.security
                 try produced.security.requireMatch(descriptor)
+            } else if let iCloudCopy {
+                let produced = try iCloudCopy.produceMarkedSnapshot(into: descriptor, at: payload,
+                    check: { try cancellation.check() },
+                    progress: { bytes, items in cancellation.progress?.advance(bytes: Int64(bytes), items: items) })
+                receipt = produced.node; producedSecurity = produced.security
             } else if plan.publicQuarantineReceivedFile,
                       let producer = plan.producer as? any PublicQuarantineReceivedFileProducer {
                 receipt = try producer.producePublicQuarantined(into: descriptor, at: payload,
@@ -743,6 +956,10 @@ extension RecoverableFileOperations {
                       let producer = plan.producer as? any PublicQuarantineArchiveExtractionFileProducer {
                 receipt = try producer.producePublicExtracted(into: descriptor, at: payload,
                     check: { try cancellation.check() },
+                    progress: { bytes, items in cancellation.progress?.advance(bytes: Int64(bytes), items: items) })
+                producedSecurity = nil
+            } else if diskImage, let producer = plan.producer as? any DiskImageFileProducer {
+                receipt = try producer.produceImage(into: descriptor, in: journal.anchor, check: { try cancellation.check() },
                     progress: { bytes, items in cancellation.progress?.advance(bytes: Int64(bytes), items: items) })
                 producedSecurity = nil
             } else {
@@ -757,10 +974,12 @@ extension RecoverableFileOperations {
             cancellation.progress?.begin(.verifying, destination: plan.destination)
             let actual = try EntrySnapshot(parent: area.fd, name: "payload"), pinned = try EntrySnapshot(fd: descriptor)
             var facts = stat()
+            if privateLocalCopy { try requireNoExtendedACL(descriptor, failure: .copyMetadataMismatch) }
             guard actual == pinned, stageIdentity.map({ $0.sameObject(as: actual) }) ?? true,
                   receipt.relative.isEmpty, actual.type == S_IFREG, receipt.kind == S_IFREG,
                   fstat(descriptor, &facts) == 0, facts.st_nlink == 1, facts.st_uid == geteuid(),
-                  actual.mode & 0o7777 == 0o644, actual.size >= 0, actual.size <= 1_024 * 1_024 * 1_024,
+                  actual.mode & 0o7777 == (privateMode ? 0o600 : 0o644),
+                  actual.size >= 0, actual.size <= 1_024 * 1_024 * 1_024,
                   receipt.device == actual.device, receipt.inode == actual.inode, receipt.size == actual.size,
                   receipt.birthSeconds == actual.birthSeconds, receipt.birthNanoseconds == actual.birthNanos,
                   receipt.changedSeconds == actual.changedSeconds, receipt.changedNanoseconds == actual.changedNanos,
@@ -796,7 +1015,7 @@ extension RecoverableFileOperations {
                 try requireAuthoredZIPPublicQuarantine(producedSecurity, producer: authoredZIP,
                     descriptor: descriptor, parent: area, name: "payload", identity: pinned)
             }
-            if nativeArchiveCreate, authoredZIP == nil, let producedSecurity {
+            if nativeArchiveCreate || iCloudCopy != nil, authoredZIP == nil, let producedSecurity {
                 try requireNativeCreatePublicQuarantine(producedSecurity, descriptor: descriptor,
                     parent: area, name: "payload", identity: pinned)
             }
@@ -806,17 +1025,58 @@ extension RecoverableFileOperations {
                 try requireAuthoredZIPPublicQuarantine(security, producer: producer,
                     descriptor: descriptor, parent: area, name: "payload", identity: pinned)
             }
+            if privateStage != nil {
+                verifiedPrivateStage = (area, tree)
+                publicStageRequiresMark = markRequired
+            }
+            if let image = plan.producer as? any DiskImageFileProducer {
+                try image.verifyStagedImage(in: area, expecting: pinned, check: { try cancellation.check() })
+            }
             try self.validateArchiveCreation(plan, cancellation: cancellation)
             failureStage = label + "-publication"
             cancellation.progress?.begin(.publishing, destination: plan.destination)
-            publicationAttempted = true
+            let revalidatePublication: (() throws -> Void)?
+            if iCloudCopy != nil, let producedSecurity {
+                revalidatePublication = {
+                    try self.validateArchiveCreation(plan, cancellation: cancellation)
+                    try textRequirePrivateDirectory(area)
+                    guard try EntrySnapshot(fd: descriptor) == pinned else { throw FileOperationFailure.copyMetadataMismatch }
+                    try requireNoExtendedACL(descriptor, failure: .copyMetadataMismatch)
+                    try self.requireNativeCreatePublicQuarantine(producedSecurity, descriptor: descriptor,
+                        parent: area, name: "payload", identity: pinned)
+                    guard try EntrySnapshot(fd: descriptor) == pinned else { throw FileOperationFailure.copyMetadataMismatch }
+                }
+            } else if privateLocalCopy {
+                revalidatePublication = {
+                    try self.validateArchiveCreation(plan, cancellation: cancellation)
+                    try textRequirePrivateDirectory(area)
+                    try requireNoExtendedACL(descriptor, failure: .copyMetadataMismatch)
+                    guard try EntrySnapshot(fd: descriptor) == pinned else { throw FileOperationFailure.sourceChanged }
+                }
+            } else if let image = plan.producer as? any DiskImageFileProducer, !image.containedSourceURLs.isEmpty {
+                revalidatePublication = {
+                    try self.validateArchiveCreation(plan, cancellation: cancellation)
+                    try textRequirePrivateDirectory(area)
+                    try image.requirePrivateOutputProtection(descriptor)
+                    guard try EntrySnapshot(fd: descriptor) == pinned else { throw FileOperationFailure.sourceChanged }
+                }
+            } else if privateStage != nil {
+                revalidatePublication = { try self.validateArchiveCreation(plan, cancellation: cancellation) }
+            } else if let ordinary = plan.ordinaryArchiveAccess {
+                revalidatePublication = { try ordinary.requireDirectory(target) }
+            } else { revalidatePublication = nil }
             try renameStep(payload, plan.destination, expectedTree: tree, expectedQuarantines: expectedQuarantines,
+                expectedSourceParent: area.identity, expectedDestinationParent: target.identity,
                 record: record, journal: journal,
                 cancellation: cancellation, protection: protection,
+                ordinaryCloudAccess: privateStage?.access,
+                privateTransferRename: privateStage?.rename,
                 osManagedSecurityV1: plan.publicQuarantineReceivedFile || plan.publicZIPExtractionFile
                     || plan.publicTARExtractionFile,
                 publicZIPExtractionMarkRequired: receipt.publicZIPExtractionMarkRequired,
-                publicTARExtractionMarkRequired: receipt.publicTARExtractionMarkRequired)
+                publicTARExtractionMarkRequired: receipt.publicTARExtractionMarkRequired,
+                revalidatePublication: revalidatePublication,
+                observeRenameSubmission: { publicationMayHaveOccurred = $0 })
             if markRequired {
                 do {
                     try requireReceivedPublicQuarantine(parent: target, name: plan.destination.lastPathComponent,
@@ -832,7 +1092,7 @@ extension RecoverableFileOperations {
                             descriptor: descriptor, parent: target,
                             name: plan.destination.lastPathComponent, identity: pinned)
                     }
-                    if nativeArchiveCreate, authoredZIP == nil {
+                    if nativeArchiveCreate || iCloudCopy != nil, authoredZIP == nil {
                         try requireNativeCreatePublicQuarantine(producedSecurity, descriptor: descriptor,
                             parent: target, name: plan.destination.lastPathComponent, identity: pinned)
                     }
@@ -854,18 +1114,108 @@ extension RecoverableFileOperations {
             }
             failureStage = label + "-completion"
             record.setState("committed"); try journal.save(record)
-            let materialization = try? OneFileMaterializationReceipt(descriptor: descriptor, record: record.snapshot)
+            let materialization = try? OneFileMaterializationReceipt(descriptor: descriptor, record: record.snapshot,
+                contentSHA256: digest, archiveSecurity: producedSecurity)
             try hooks.archiveProduction.stage?(.committed, plan.destination)
             return OneFileProductionExecution(result: .init(result: .init(items: [.init(source: plan.sources.count == 1 ? plan.sources[0] : nil,
                 destination: plan.destination, status: .succeeded, recoveryURLs: [])], cancellationRequested: cancellation.isCancelled), recordID: record.id),
-                materialization: materialization, publicationAttempted: publicationAttempted)
+                materialization: materialization, publicationMayHaveOccurred: publicationMayHaveOccurred)
         } catch {
-            if let store, let active { active.setState("needsReview"); active.setFailureStage(failureStage); try? store.save(active) }
-            return OneFileProductionExecution(result: archiveCreationFailure(error, plan: plan, record: active?.snapshot, cancelled: cancellation.isCancelled), materialization: nil, publicationAttempted: publicationAttempted)
+            var settled = false
+            let status = operationStatus(error)
+            if let store, let active {
+                let readback = cancellation.draining()
+                if !publicationMayHaveOccurred, verifiedPrivateStage == nil, status == .cancelled,
+                   let emptyPrivateStage, let tree = try? confirmEmptyPrivateCreationStage(emptyPrivateStage.area,
+                       identity: emptyPrivateStage.identity, cancellation: readback) {
+                    verifiedPrivateStage = (emptyPrivateStage.area, tree)
+                }
+                if !publicationMayHaveOccurred, let (area, tree) = verifiedPrivateStage {
+                    if JournalRecord.isPublicProduction(active.snapshot.version) {
+                        settled = settlePrivatePublicProductionWithoutPublication(status, area: area, tree: tree, in: active,
+                            journal: store, fileRequiresMark: publicStageRequiresMark, cancellation: readback)
+                    } else {
+                        settled = settlePrivateCreationWithoutPublication(status, at: plan.destination, area: area, tree: tree,
+                            record: active, journal: store, cancellation: readback)
+                    }
+                }
+                if !settled {
+                    active.setState("needsReview"); active.setFailureStage(failureStage); try? store.save(active)
+                }
+            }
+            let failure = status == .cancelled && publicationMayHaveOccurred ? FileOperationFailure.recoveryUncertain : error
+            return OneFileProductionExecution(result: archiveCreationFailure(failure, plan: plan, record: active?.snapshot,
+                cancelled: cancellation.isCancelled, settled: settled),
+                materialization: nil, publicationMayHaveOccurred: publicationMayHaveOccurred)
         }
     }
-    private func archiveCreationFailure(_ error: Error, plan: ArchiveCreationPlan, record: JournalRecord?, cancelled: Bool? = nil) -> RecoverableOperationResult {
+
+    private func confirmEmptyPrivateCreationStage(_ area: DirectoryAnchor, identity: EntrySnapshot,
+                                                  cancellation: OperationCancellation) throws -> VerifiedTree {
+        try area.validate()
+        let descriptor = openat(area.fd, "payload", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { throw posixFailure() }
+        defer { close(descriptor) }
+        guard try EntrySnapshot(fd: descriptor) == identity else { throw FileOperationFailure.sourceChanged }
+        let tree = try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation,
+            budget: .init(maximumObservedNodes: 1, maximumObservedLogicalBytes: 0), expectedIdentities: ["": identity])
+        guard fsync(descriptor) == 0 else { throw posixFailure() }
+        try syncDirectory(area)
+        guard try EntrySnapshot(fd: descriptor) == identity,
+              try EntrySnapshot(parent: area.fd, name: "payload") == identity else { throw FileOperationFailure.sourceChanged }
+        try area.validate()
+        return tree
+    }
+
+    internal func settlePrivateCreationWithoutPublication(_ status: FileOperationStatus, at destination: URL,
+        area: DirectoryAnchor, tree: VerifiedTree,
+        record: JournalEditSession, journal: OperationJournal, cancellation: OperationCancellation) -> Bool {
+        let stage: String
+        switch status {
+        case .failed(.conflict): stage = JournalRecord.creationRefusedStage
+        case .cancelled: stage = JournalRecord.creationStoppedStage
+        case .failed(.sourceChanged), .failed(.destinationChanged): stage = JournalRecord.creationInputsChangedStage
+        default: return false
+        }
+        let checkpoint = record.checkpoint()
+        do {
+            let stageURL = area.url.appendingPathComponent("payload", isDirectory: tree.identity.isDirectory)
+            let marker = recoveryMarker(for: record.id)
+            let budget = TraversalBudget(maximumObservedNodes: 1,
+                                         maximumObservedLogicalBytes: tree.identity.isDirectory ? 0 : tree.identity.size)
+            guard record.snapshot.version == 3, record.areas.count == 1, record.steps.count <= 1,
+                  let entry = record.areas.first, entry.url == area.url, entry.identity.sameObject(as: area.identity),
+                  try OperationJournal.readPrivateRecord(name: recoveryMarkerName, anchor: area, maximumBytes: marker.count) == marker,
+                  try Set(OperationJournal.privateDirectoryEntries(in: area, limit: 2)) == [recoveryMarkerName, "payload"],
+                  tree.matches(try verifiedTree(parent: area.fd, name: "payload", cancellation: cancellation, budget: budget))
+            else { return false }
+            if let step = record.steps.first {
+                guard OperationJournal.sameURLRepresentation(step.source, stageURL),
+                      OperationJournal.sameURLRepresentation(step.destination, destination), step.after == nil,
+                      step.sourceParent.sameObject(as: area.identity), step.before.matches(tree) else { return false }
+            }
+            try area.validate()
+            let receipts = StagingCopyReceipts()
+            try receipts.completed("", tree.identity)
+            guard let volume = try PersistentVolumeBinding.qualified(in: area),
+                  record.snapshot.persistentVolumes?.binding(for: volume.device) == volume else { return false }
+            try record.setStagingProof(receipts.proof(parent: area.fd, payload: tree, stepCount: record.steps.count,
+                persistentVolume: volume, cancellation: cancellation), at: 0)
+            if !record.steps.isEmpty { try record.markStepUndone(at: 0) }
+            record.setFailureStage(stage)
+            record.setState("committed")
+            try journal.save(record)
+            return true
+        } catch {
+            try? record.restore(checkpoint)
+            return false
+        }
+    }
+
+    private func archiveCreationFailure(_ error: Error, plan: ArchiveCreationPlan, record: JournalRecord?,
+                                        cancelled: Bool? = nil, settled: Bool = false) -> RecoverableOperationResult {
         .init(result: .init(items: [.init(source: plan.sources.count == 1 ? plan.sources[0] : nil, destination: plan.destination,
-            status: operationStatus(error), recoveryURLs: record?.locations ?? [])], cancellationRequested: cancelled ?? (error is CancellationError)), recordID: record?.id)
+            status: operationStatus(error), recoveryURLs: settled ? [] : record?.locations ?? [])],
+            cancellationRequested: cancelled ?? (error is CancellationError)), recordID: record?.id, transferIsSettled: settled)
     }
 }

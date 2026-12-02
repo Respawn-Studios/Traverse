@@ -34,7 +34,7 @@ enum SFTPFolderPreviewChoice { case cancel, download(String), reviewAgain }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
-                Image(systemName: "folder.fill").interfaceFont(.largeTitle).foregroundStyle(Color(red: 0.70, green: 0.65, blue: 0.84))
+                Image(systemName: "folder.fill").interfaceFont(.largeTitle).foregroundStyle(.tint)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Download a folder").interfaceFont(.title2.weight(.semibold))
@@ -89,7 +89,8 @@ enum SFTPFolderPreviewChoice { case cancel, download(String), reviewAgain }
                     .keyboardShortcut(.defaultAction).disabled(!model.expired && !model.valid).accessibilityIdentifier("sftp-folder-confirm")
             }
         }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .animation(!reduceMotion && settings.motion.allows(.pages) ? .easeInOut(duration: 0.24 * settings.motion.mode.durationScale) : nil, value: model.details)
+            .animation(ToolPageMotionPolicy.detailAnimation(.disclosure, motion: settings.motion, reduceMotion: reduceMotion),
+                       value: model.details)
             .task {
                 do { try await Task.sleep(for: .seconds(295)); try Task.checkCancellation(); model.expired = true } catch {}
             }

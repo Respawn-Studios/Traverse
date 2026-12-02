@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import LocalStorage
 @_spi(Qualification) import LocalStorage
 
 /// The native source and sequence authorize a sealed selection. The marker is
@@ -11,16 +12,20 @@ import AppKit
         case smbFile(SMBDownloadSelection)
         case smbFiles(SMBDownloadBatchPlan)
         case smbFolder(SMBFolderDownloadSelection)
+        case googleDrive(GoogleDriveBrowserTabController.DownloadDragSelection)
+        case cloudFile(CloudLocalFileDrag.Selection)
     }
     let token: UUID, rows: IndexSet, selection: Selection
     weak var browser: BrowserViewController?, owner: SFTPTabController?, table: RemoteFileTableView?
     private weak var smbOwner: SMBTabController?
+    private weak var driveOwner: GoogleDriveBrowserTabController?
+    private weak var cloudOwner: CloudLocalFileDrag?
     private(set) var admitted = false
     private var writtenRows = Set<Int>()
     var wroteEveryRow: Bool {
         switch selection {
         case .single(let job): rows.count == 1 && job.hasPreparedWriter
-        case .batch, .folder, .smbFile, .smbFiles, .smbFolder: writtenRows == Set(rows)
+        case .batch, .folder, .smbFile, .smbFiles, .smbFolder, .googleDrive, .cloudFile: writtenRows == Set(rows)
         }
     }
 
@@ -33,6 +38,20 @@ import AppKit
         self.browser = browser; smbOwner = owner; table = owner.rows.table
         self.rows = rows; self.selection = selection; token = UUID()
     }
+    init(browser: BrowserViewController, owner: GoogleDriveBrowserTabController, rows: IndexSet,
+         selection: GoogleDriveBrowserTabController.DownloadDragSelection) {
+        self.browser = browser; driveOwner = owner; table = owner.table
+        self.rows = rows; self.selection = .googleDrive(selection); token = UUID()
+    }
+
+    init(browser: BrowserViewController, owner: CloudLocalFileDrag, row: Int, selection: CloudLocalFileDrag.Selection) {
+        self.browser = browser
+        cloudOwner = owner
+        table = owner.table
+        rows = .init(integer: row)
+        self.selection = .cloudFile(selection)
+        token = UUID()
+    }
     func markerWriter(for row: Int) -> NSPasteboardItem {
         writtenRows.insert(row)
         let item = NSPasteboardItem()
@@ -43,6 +62,12 @@ import AppKit
         guard !admitted, let browser, let table, table.window != nil,
               table.selectedRowIndexes == rows, !browser.isBrowserSuspended,
               !ApplicationFileActivity.gate.isClosed else { return false }
+        if case .googleDrive(let selected) = selection {
+            return driveOwner?.isCurrentDownloadDrag(selected) == true
+        }
+        if case .cloudFile(let selected) = selection {
+            return cloudOwner?.isCurrent(selected) == true
+        }
         if let owner {
             guard SFTPFilePromiseFeature.internalAvailable, owner.rows.table === table,
                   browser.sftpTabs[browser.activeID] === owner, !owner.isClosing,
@@ -59,7 +84,7 @@ import AppKit
             return rows.count == 1
                 && Self.matchesFolder(selected, owner.rows.selectedFolderDownload)
                 && browser.sftpFolderDownload.canRequest(from: owner)
-        case .smbFile, .smbFiles, .smbFolder: return false
+        case .smbFile, .smbFiles, .smbFolder, .googleDrive, .cloudFile: return false
         }
         }
         guard RemoteDownloadDrag.smbAvailable, let owner = smbOwner, owner.rows.table === table,
@@ -75,7 +100,7 @@ import AppKit
         case .smbFolder(let selected):
             return rows.count == 1 && Self.matchesFolder(selected, owner.selectedFolderDownload)
                 && browser.smbFolderDownload.canRequest(from: owner)
-        case .single, .batch, .folder: return false
+        case .single, .batch, .folder, .googleDrive, .cloudFile: return false
         }
     }
     static func matchesFolder(_ selected: SFTPFolderDownloadSelection,
@@ -93,7 +118,59 @@ import AppKit
     }
     /// Reserve before entering the operation owner; native callbacks can
     /// reenter synchronously. A rejected admission leaves the offer retryable.
-    func admit(to destination: ArchiveExtractionDestination,
+    func allowsDestination(_ directory: URL, in receiver: BrowserViewController, onFileCanvas: Bool) -> Bool {
+        switch selection {
+        case .googleDrive: onFileCanvas && driveOwner?.downloadDragDestination(directory, in: receiver) != nil
+        case .cloudFile: onFileCanvas && cloudOwner?.destination(directory, in: receiver) != nil
+        default: true
+        }
+    }
+
+    var isOneDriveFile: Bool {
+        if case .cloudFile = selection { return oneDriveOwner != nil }
+        return false
+    }
+
+    func allowsDriveCopy(to receiver: GoogleDriveBrowserTabController, into child: GoogleDriveSelectedItem? = nil) -> Bool {
+        guard isCurrent() else { return false }
+        switch selection {
+        case .googleDrive(let source): return child == nil && driveOwner?.allowsDraggedCopy(source, to: receiver) == true
+        case .cloudFile(let source): return oneDriveOwner?.allowsDraggedCopy(source, to: receiver, into: child) == true
+        default: return false
+        }
+    }
+
+    func admitDriveCopy(to receiver: GoogleDriveBrowserTabController, into child: GoogleDriveSelectedItem? = nil) -> Bool {
+        guard allowsDriveCopy(to: receiver, into: child) else { return false }
+        admitted = true
+        let accepted = switch selection {
+        case .googleDrive(let source): driveOwner?.copyDraggedItem(source, to: receiver) == true
+        case .cloudFile(let source): oneDriveOwner?.copyDraggedItem(source, to: receiver, into: child) == true
+        default: false
+        }
+        if !accepted { admitted = false }
+        return accepted
+    }
+
+    private var oneDriveOwner: OneDriveTabController? {
+        guard let owner = browser?.currentOneDriveTab, owner.localFileDrag === cloudOwner else { return nil }
+        return owner
+    }
+
+    func allowsOneDriveCopy(to receiver: OneDriveTabController, into child: OneDriveItem? = nil) -> Bool {
+        guard isCurrent(), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        return driveOwner.allowsDraggedCopy(source, to: receiver, into: child)
+    }
+
+    func admitOneDriveCopy(to receiver: OneDriveTabController, into child: OneDriveItem? = nil) -> Bool {
+        guard allowsOneDriveCopy(to: receiver, into: child), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        admitted = true
+        let accepted = driveOwner.copyDraggedItem(source, to: receiver, into: child)
+        if !accepted { admitted = false }
+        return accepted
+    }
+
+    func admit(to destination: ArchiveExtractionDestination, in receiver: BrowserViewController,
         current: @escaping @MainActor () -> Bool) -> Bool {
         guard isCurrent(), let browser, current() else { return false }
         admitted = true
@@ -120,6 +197,10 @@ import AppKit
             guard let owner = smbOwner else { admitted = false; return false }
             accepted = browser.smbFolderDownload.requestDropped(from: owner, expected: selected,
                 destination: destination, current: current)
+        case .googleDrive(let selected):
+            accepted = driveOwner?.downloadDroppedItems(selected, to: destination, in: receiver) == true
+        case .cloudFile(let selected):
+            accepted = cloudOwner?.copy(selected, to: destination, in: receiver) == true
         }
         if !accepted { admitted = false }
         return accepted
@@ -149,15 +230,23 @@ import AppKit
     }
     private static var active: [ObjectIdentifier: Active] = [:]
     static func begin(_ offer: RemoteDownloadDragOffer, session: NSDraggingSession) -> Bool {
+        begin(offer, board: session.draggingPasteboard, sequence: session.draggingSequenceNumber)
+    }
+    private static func begin(_ offer: RemoteDownloadDragOffer, board: NSPasteboard, sequence: Int) -> Bool {
         guard offer.isCurrent(), offer.wroteEveryRow, let table = offer.table else { return false }
-        let board = session.draggingPasteboard
         guard let items = board.pasteboardItems, items.count == offer.rows.count,
               items.allSatisfy({ $0.types.contains(pasteboardType) }) else { return false }
         active[ObjectIdentifier(table)] = Active(table: table, offer: offer,
-            sequence: session.draggingSequenceNumber, board: board.name,
+            sequence: sequence, board: board.name,
             revision: board.changeCount, types: items.map(\.types))
         return true
     }
+    #if DEBUG
+    static func beginForVerification(_ offer: RemoteDownloadDragOffer, board: NSPasteboard, sequence: Int) -> Bool {
+        guard offer.browser?.isControlledVerification == true else { return false }
+        return begin(offer, board: board, sequence: sequence)
+    }
+    #endif
     static func end(table: RemoteFileTableView, sequence: Int) {
         let key = ObjectIdentifier(table)
         if active[key]?.sequence == sequence { active[key] = nil }

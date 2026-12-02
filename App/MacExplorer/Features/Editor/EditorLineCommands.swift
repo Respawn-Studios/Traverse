@@ -1,39 +1,199 @@
 import Foundation
+import FileOperations
 
 enum EditorLineCommand: Equatable, Sendable {
     case duplicateSelectedLines, moveLinesUp, moveLinesDown
     case toggleLineComment(EditorLineCommentStyle)
     case formatJSON(EditorJSONFormat, allowsComments: Bool = false)
-    case repairJSONDelimiter(allowsComments: Bool)
+    case compactJSONRecords
+    case repairJSONPunctuation(LocalJSONCheck.PunctuationRepair, allowsComments: Bool)
+    case insertXMLClosingTag(EditorMarkupSyntax.MissingClosingTag)
+    case moveJSONItem(LocalJSONCheck.SiblingDirection, allowsComments: Bool)
+    case sortJSONObjectProperties(allowsComments: Bool)
     case sortSelectedLines(descending: Bool)
+    case removeDuplicateLines
     case trimTrailingWhitespace
+    case convertIndentation(EditorIndentationConversion, width: Int, language: TextSyntaxLanguage = .plain)
     case surroundSelection(EditorSurroundingPair)
+    case insertHTMLElement(EditorHTMLElement)
+    case htmlLink(String)
+    case markdownFormat(EditorMarkdownFormat)
+    case markdownLink(String)
+    case followMarkdownHeading
+    case markdownBlockStyle(EditorMarkdownBlockStyle)
+    case toggleMarkdownTask
+    case markdownTable(EditorMarkdownTableAction)
+    case insertSnippet(EditorCodeSnippet, EditorIndentationPreferences)
+    case insertPythonDocstring(EditorDocumentOutline.Scope)
     case navigateBrackets(EditorBracketNavigation, TextSyntaxLanguage)
-    case expandSelection
+    case expandSelection, selectCodeNamesInScope
     case resolveConflict(EditorConflictMarkers.Resolution)
     case applyComparedChange(EditorComparisonApplication)
 
     var changesText: Bool {
         switch self {
-        case .navigateBrackets, .expandSelection: false
+        case .navigateBrackets, .expandSelection, .selectCodeNamesInScope, .followMarkdownHeading: false
         default: true
         }
     }
 }
 
+extension EditorDiagnostic {
+    func repair(in language: TextSyntaxLanguage) -> (title: String, command: EditorLineCommand)? {
+        switch language {
+        case .json, .jsonc:
+            guard let jsonRepair else { return nil }
+            let title: String
+            switch jsonRepair.kind {
+            case .insert(.colon): title = "Insert Missing Colon"
+            case .insert(.comma): title = "Insert Missing Comma"
+            case .insert(.closingBrace): title = "Insert Closing Brace"
+            case .insert(.closingBracket): title = "Insert Closing Bracket"
+            case .removeTrailingComma: title = "Remove Trailing Comma"
+            }
+            return (title, .repairJSONPunctuation(jsonRepair, allowsComments: language == .jsonc))
+        case .xml:
+            return xmlClosingTag.map { ("Insert Missing XML End Tag", .insertXMLClosingTag($0)) }
+        default: return nil
+        }
+    }
+}
+
 enum EditorLineCommentStyle: String, Sendable {
-    case slash = "//", hash = "#", dash = "--", semicolon = ";"
+    case slash = "//", hash = "#", dash = "--", semicolon = ";", doubleSemicolon = ";;", bang = "!"
+    case haskell
+
+    var prefix: String { self == .haskell ? Self.dash.rawValue : rawValue }
+}
+
+struct EditorCodeSnippet: Equatable, Sendable {
+    private struct Line: Equatable, Sendable {
+        let depth: Int
+        let text: String
+
+        init(_ depth: Int, _ text: String) { self.depth = depth; self.text = text }
+    }
+
+    let title: String
+    let header: String
+    private let body: [Line]
+    private let firstField: String
+
+    private init(_ title: String, header: String, body: String, firstField: String, closing: String? = nil) {
+        self.init(title, header: header, body: [.init(1, body)], firstField: firstField, closing: closing)
+    }
+
+    private init(_ title: String, header: String, body: [Line], firstField: String, closing: String? = nil) {
+        self.title = title; self.header = header; self.firstField = firstField
+        if let end = closing ?? (header.hasSuffix("{") ? "}" : nil) {
+            self.body = body + [.init(0, end)]
+        } else { self.body = body }
+    }
+
+    static func available(for language: TextSyntaxLanguage) -> [Self] {
+        if language == .python {
+            return [
+                .init("If Statement", header: "if condition:", body: "pass", firstField: "condition"),
+                .init("For Loop", header: "for item in items:", body: "pass", firstField: "items"),
+                .init("Function", header: "def name():", body: "pass", firstField: "name"),
+                .init("Async Function", header: "async def name():", body: "pass", firstField: "name"),
+                .init("Class", header: "class ClassName:", body: "pass", firstField: "ClassName"),
+                .init("With Statement", header: "with resource as handle:", body: "pass", firstField: "resource"),
+                .init("Try / Except", header: "try:", body: [.init(1, "pass"), .init(0, "except ValueError:"), .init(1, "pass")],
+                    firstField: "pass"),
+                .init("Match Statement (Python 3.10+)", header: "match value:", body: [.init(1, "case _:"), .init(2, "pass")],
+                    firstField: "value")
+            ]
+        }
+        if language == .gdScript {
+            return [
+                .init("If Statement", header: "if condition:", body: "pass", firstField: "condition"),
+                .init("For Loop", header: "for item in items:", body: "pass", firstField: "items"),
+                .init("Function", header: "func name() -> void:", body: "pass", firstField: "name"),
+                .init("Static Function", header: "static func name() -> void:", body: "pass", firstField: "name"),
+                .init("Class", header: "class ClassName:", body: "pass", firstField: "ClassName")
+            ]
+        }
+        if language == .lua {
+            return [
+                .init("If Statement", header: "if condition then", body: "", firstField: "condition", closing: "end"),
+                .init("For Loop", header: "for index, item in ipairs(items) do", body: "", firstField: "items", closing: "end"),
+                .init("Local Function", header: "local function name()", body: "", firstField: "name", closing: "end")
+            ]
+        }
+        let condition: String, loop: String, function: String
+        switch language {
+        case .swift: (condition, loop, function) = ("condition", "item in items", "func name()")
+        case .rust: (condition, loop, function) = ("condition", "item in items", "fn name()")
+        case .go: (condition, loop, function) = ("condition", "_, item := range items", "func name()")
+        case .javascript, .typescript:
+            (condition, loop, function) = ("(condition)", "(const item of items)", "function name()")
+        default: return []
+        }
+        var snippets: [Self] = [
+            .init("If Statement", header: "if \(condition) {", body: "", firstField: "condition"),
+            .init("For Loop", header: "for \(loop) {", body: "", firstField: "items"),
+            .init("Function", header: function + " {", body: "", firstField: "name")
+        ]
+        if language == .swift {
+            snippets.append(.init("Do / Catch", header: "do {", body: [.init(1, "try operation()"), .init(0, "} catch {"), .init(1, "")],
+                firstField: "operation"))
+        }
+        if language == .rust {
+            snippets.append(.init("Match Expression", header: "match value {", body: "_ => (),", firstField: "value"))
+        }
+        return snippets
+    }
+
+    static func blankIndent(in source: NSString, line range: NSRange) -> String? {
+        guard range.length <= 512 else { return nil }
+        let prefix = source.substring(with: range)
+        return prefix.utf8.allSatisfy { $0 == 32 || $0 == 9 } ? prefix : nil
+    }
+
+    func insertion(at range: NSRange, indent: String, preferences: EditorIndentationPreferences) -> EditorIndentationReplacement? {
+        guard preferences.isValid else { return nil }
+        var selection: NSRange?
+        var replacement = ""
+        for (index, line) in ([Line(0, header)] + body).enumerated() {
+            if index > 0 { replacement += "\n" }
+            replacement += preferences.extendingIndentation(indent, by: line.depth)
+            if selection == nil {
+                let field = (line.text as NSString).range(of: firstField)
+                if field.location != NSNotFound {
+                    selection = .init(location: range.location + replacement.utf16.count + field.location, length: field.length)
+                }
+            }
+            replacement += line.text
+        }
+        guard let selection else { return nil }
+        return .init(range: range, text: replacement, selection: selection)
+    }
 }
 
 /// Uses the existing Foundation-only range/text/selection proposal. The caller
 /// retains the exact original snapshot, generation, native admission and Undo.
 enum EditorLineCommandPlan: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     enum Refusal: Equatable, Sendable {
-        case invalidSelection, nonCanonicalText, tooLarge, cannotFormatJSON, noJSONDelimiterRepair
-        case noMatchingBracket, noEnclosingBrackets, noCompleteConflict
+        case invalidSelection, nonCanonicalText, tooLarge, cannotFormatJSON, noJSONBlock
+        case indentationLiteralContext
+        case noJSONPunctuationRepair(LocalJSONCheck.PunctuationRepair.Kind)
+        case noJSONItemMove(LocalJSONCheck.SiblingMoveUnavailability)
+        case noJSONObjectSort(LocalJSONCheck.ObjectSortUnavailability)
+        case jsonSyntaxIssue(EditorDiagnostic)
+        case noMatchingBracket, noEnclosingBrackets, noCompleteConflict, noXMLClosingTag, noOtherCodeNames, tooManyCodeNames
+        case noMarkdownFormat(EditorMarkdownFormat)
+        case noMarkdownLink
+        case markdownHeadingLink(EditorMarkdownPreview.HeadingLink.Unavailability)
+        case invalidHTMLLink
+        case noMarkdownBlockStyle
+        case noMarkdownCodeBlock
+        case noMarkdownTask
+        case noMarkdownTable(EditorMarkdownTableAction)
     }
     case unchanged
     case select(NSRange)
+    case selectCodeNames([NSRange], origin: NSRange, scopeName: String)
     case refused(Refusal)
     case replace(EditorIndentationReplacement)
     var description: String { "<editor line command plan>" }
@@ -43,8 +203,62 @@ enum EditorLineCommandPlan: Equatable, Sendable, CustomStringConvertible, Custom
 /// Pure LF-buffer operations. No AppKit, FileOperations, file URL, I/O, attributes,
 /// document format mutation or secondary Undo implementation.
 enum EditorLineCommands {
+    private static func convertIndentation(_ conversion: EditorIndentationConversion, width: Int, input: NSString,
+        lines: ArraySlice<Int>, range: NSRange, selection: NSRange, literals: [NSRange], growthBudget: Int) -> EditorLineCommandPlan {
+        let limit = NSMaxRange(range)
+        let selectionEnd = NSMaxRange(selection)
+        var rendered = ""
+        var lastEditEnd = range.location
+        var convertedStart = selection.location, convertedEnd = selectionEnd
+        var growth = 0
+        var literal = 0
+        for line in lines {
+            if Task.isCancelled { return .unchanged }
+            while literal < literals.count, NSMaxRange(literals[literal]) <= line { literal += 1 }
+            // A multiline string's closing line can also determine how the
+            // language interprets its indentation. Keep that line intact.
+            if literal < literals.count, literals[literal].location < line { continue }
+            var position = line, columns = 0
+            var startColumn = 0, endColumn = 0
+            while position < limit {
+                if position == selection.location { startColumn = columns }
+                if position == selectionEnd { endColumn = columns }
+                let character = input.character(at: position)
+                if character == 32 { columns += 1 }
+                else if character == 9 { columns += width - columns % width }
+                else { break }
+                position += 1
+            }
+            guard position > line else { continue }
+            let convertedLength = conversion.offset(for: columns, indentation: columns, width: width, roundUp: false)
+            let delta = convertedLength - (position - line)
+            growth += delta
+            guard growth <= growthBudget else { return .refused(.tooLarge) }
+            let oldIndentation = input.substring(with: .init(location: line, length: position - line))
+            let replacement = conversion.render(columns: columns, width: width)
+            guard oldIndentation != replacement else { continue }
+            // Preserve the selected content. An endpoint inside spaces that
+            // become one tab rounds outward to the nearest available boundary.
+            func shift(offset: Int, column: Int, end: Bool) -> Int {
+                if offset <= line { return 0 }
+                if offset >= position { return delta }
+                return conversion.offset(for: column, indentation: columns, width: width, roundUp: end) - (offset - line)
+            }
+            convertedStart += shift(offset: selection.location, column: startColumn, end: false)
+            convertedEnd += shift(offset: selectionEnd, column: endColumn, end: selection.length > 0)
+            rendered += input.substring(with: .init(location: lastEditEnd, length: line - lastEditEnd))
+            rendered += replacement
+            lastEditEnd = position
+        }
+        guard lastEditEnd != range.location else { return .unchanged }
+        rendered += input.substring(with: .init(location: lastEditEnd, length: limit - lastEditEnd))
+        return .replace(.init(range: range, text: rendered,
+            selection: .init(location: convertedStart, length: convertedEnd - convertedStart)))
+    }
+
     static func plan(_ command: EditorLineCommand, text: String, selection: NSRange,
-                     maximumBytes: Int, structure: EditorSelectionStructure? = nil) -> EditorLineCommandPlan {
+                     maximumBytes: Int, structure: EditorSelectionStructure? = nil,
+                     codeNames: EditorCodeNameSearch.ScopeSelection? = nil) -> EditorLineCommandPlan {
         let currentBytes = text.utf8.count
         guard maximumBytes >= 0, currentBytes <= maximumBytes else { return .refused(.tooLarge) }
         let input = text as NSString
@@ -72,8 +286,26 @@ enum EditorLineCommands {
         if case .navigateBrackets(let operation, let language) = command {
             return operation.plan(text: text, selection: selection, language: language)
         }
-        if case .repairJSONDelimiter(let allowsComments) = command {
-            return EditorJSONFormatting.repairDelimiter(in: text, maximumBytes: maximumBytes, allowsComments: allowsComments)
+        if case .repairJSONPunctuation(let repair, let allowsComments) = command {
+            return EditorJSONFormatting.repair(repair, in: text, maximumBytes: maximumBytes, allowsComments: allowsComments)
+        }
+        if case .moveJSONItem(let direction, let allowsComments) = command {
+            guard let move = try? LocalJSONCheck.prepareSiblingMove(in: text, selection: selection,
+                direction: direction, allowsComments: allowsComments) else { return .unchanged }
+            switch move {
+            case .unavailable(let reason): return .refused(.noJSONItemMove(reason))
+            case .move(let edit):
+                if input.substring(with: edit.range).utf16.elementsEqual(edit.text.utf16) { return .select(edit.selection) }
+                return .replace(.init(range: edit.range, text: edit.text, selection: edit.selection))
+            }
+        }
+        if case .sortJSONObjectProperties(let allowsComments) = command {
+            guard let sorted = try? LocalJSONCheck.prepareObjectPropertySort(in: text, selection: selection,
+                allowsComments: allowsComments) else { return .unchanged }
+            switch sorted {
+            case .unavailable(let reason): return .refused(.noJSONObjectSort(reason))
+            case .sorted(let edit): return .replace(.init(range: edit.range, text: edit.text, selection: edit.selection))
+            }
         }
 
         let index = EditorLineIndex(text)
@@ -129,12 +361,67 @@ enum EditorLineCommands {
             if identical { return resultSelection == selection ? .unchanged : .select(resultSelection) }
             return .replace(.init(range: range, text: replacement, selection: resultSelection))
         }
+        func surround(opening: String, closing: String) -> EditorLineCommandPlan {
+            let selected = input.substring(with: selection)
+            return propose(range: selection, replacement: opening + selected + closing,
+                resultSelection: .init(location: selection.location + opening.utf16.count, length: selection.length))
+        }
+        func lineContent(_ line: Int) -> String {
+            let start = index.starts[line]
+            return input.substring(with: .init(location: start, length: contentEnd(line) - start))
+        }
+        func replaceLineBlock(with lines: [String]) -> EditorLineCommandPlan {
+            let replacement = lines.joined(separator: "\n") + (hasFollowingLine(last) ? "\n" : "")
+            return propose(range: .init(location: blockStart, length: blockEnd - blockStart),
+                replacement: replacement, resultSelection: .init(location: blockStart, length: replacement.utf16.count))
+        }
 
         switch command {
-        case .navigateBrackets, .repairJSONDelimiter: return .unchanged
+        case .navigateBrackets, .repairJSONPunctuation, .moveJSONItem, .sortJSONObjectProperties: return .unchanged
+        case .convertIndentation(let style, let width, let language):
+            guard EditorIndentationPreferences.supportedColumns.contains(width) else { return .unchanged }
+            let lines = selection.length == 0 ? 0...(index.starts.count - 1) : first...last
+            let lower = index.starts[lines.lowerBound]
+            let range = NSRange(location: lower, length: fullEnd(lines.upperBound) - lower)
+            let literals: [NSRange]
+            switch language {
+            case .swift, .python, .go, .rust, .toml:
+                guard case .tokens(let tokens) = TextSyntax.contextTokens(text, language: language, cancelled: { Task.isCancelled })
+                else { return .refused(.indentationLiteralContext) }
+                literals = tokens.compactMap { $0.kind == .string ? $0.range : nil }
+            default: literals = []
+            }
+            return convertIndentation(style, width: width, input: input, lines: index.starts[lines], range: range,
+                selection: selection, literals: literals, growthBudget: maximumBytes - currentBytes)
+        case .insertXMLClosingTag(let offered):
+            guard case .tokens(let tokens) = TextSyntax.color(text, language: .xml, cancelled: { Task.isCancelled }),
+                  EditorMarkupSyntax.xmlOutline(input, lines: index, tokens: tokens, cancelled: { Task.isCancelled })
+                    .diagnostic?.xmlClosingTag == offered,
+                  let opening = index.location(at: offered.opening), let final = index.location(at: offered.insertion) else {
+                return .refused(.noXMLClosingTag)
+            }
+            let start = index.starts[final.line - 1]
+            let tail = input.substring(from: start)
+            let ownLine = tail.utf16.allSatisfy { $0 == 32 || $0 == 9 }
+            let openingStart = index.starts[opening.line - 1]
+            let indent = input.substring(with: .init(location: openingStart, length: offered.opening - openingStart))
+                .prefix { $0 == " " || $0 == "\t" }
+            let insertion = ownLine ? start : offered.insertion
+            let replacement = (ownLine ? String(indent) : "") + offered.text
+            return propose(range: .init(location: insertion, length: offered.insertion - insertion), replacement: replacement,
+                resultSelection: .init(location: insertion + replacement.utf16.count, length: 0))
         case .expandSelection:
             let fullLines = NSRange(location: blockStart, length: blockEnd - blockStart)
             return structure?.expanded(in: input, from: selection, lines: [bodyRange, fullLines]).map(EditorLineCommandPlan.select) ?? .unchanged
+        case .selectCodeNamesInScope:
+            guard let codeNames, let result = codeNames.query.find(in: text, within: codeNames.range, excluding: codeNames.descendants,
+                limit: EditorCodeNameSearch.maximumSelectedMatches, cancelled: { Task.isCancelled }), result.matches.count > 1 else {
+                return .refused(.noOtherCodeNames)
+            }
+            guard !result.isPartial else { return .refused(.tooManyCodeNames) }
+            let length = result.name.utf16.count
+            return .selectCodeNames(result.matches.map { NSRange(location: $0.offset, length: length) },
+                origin: codeNames.query.origin, scopeName: codeNames.name)
         case .applyComparedChange(let edit):
             guard text.utf16.elementsEqual(edit.expectedTarget.utf16),
                   Range(edit.targetRange, in: text) != nil, let donor = Range(edit.sourceRange, in: edit.source) else {
@@ -149,29 +436,83 @@ enum EditorLineCommands {
                 resultSelection: .init(location: conflict.range.location, length: 0))
         case .surroundSelection(let pair):
             guard selection.length > 0 else { return .unchanged }
-            let selected = input.substring(with: selection)
-            return propose(range: selection, replacement: pair.open + selected + pair.close,
-                resultSelection: .init(location: selection.location + pair.open.utf16.count, length: selection.length))
+            return surround(opening: pair.open, closing: pair.close)
+        case .insertHTMLElement(let tag):
+            return surround(opening: tag.opening, closing: tag.closing)
+        case .htmlLink(let destination):
+            guard let opening = EditorLinkMarkup.openingAnchor(destination) else { return .refused(.invalidHTMLLink) }
+            return surround(opening: opening, closing: "</a>")
+        case .markdownFormat(let format):
+            guard let edit = EditorMarkdownPreview.formattingEdit(format, in: text, selection: selection) else {
+                return .refused(.noMarkdownFormat(format))
+            }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+        case .markdownLink(let destination):
+            guard let edit = EditorMarkdownPreview.linkEdit(destination: destination, in: text, selection: selection) else {
+                return .refused(.noMarkdownLink)
+            }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+        case .followMarkdownHeading:
+            guard selection.length == 0 else { return .refused(.markdownHeadingLink(.noLink)) }
+            switch EditorMarkdownPreview.headingLink(in: text, at: selection.location, lines: index) {
+            case .heading(let offset): return .select(.init(location: offset, length: 0))
+            case .unavailable(let reason): return .refused(.markdownHeadingLink(reason))
+            }
+        case .markdownBlockStyle(let style):
+            if style == .codeBlock {
+                guard let edit = EditorMarkdownPreview.codeBlockEdit(in: text, lines: (first + 1)...(last + 1),
+                    range: bodyRange, selection: selection) else { return .refused(.noMarkdownCodeBlock) }
+                return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+            }
+            guard first == last, let edit = EditorMarkdownPreview.blockStyleEdit(style, in: text, line: first + 1,
+                range: bodyRange, selection: selection) else { return .refused(.noMarkdownBlockStyle) }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+        case .toggleMarkdownTask:
+            guard first == last, let edit = EditorMarkdownPreview.taskEdit(in: text, line: bodyRange, selection: selection) else {
+                return .refused(.noMarkdownTask)
+            }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+        case .markdownTable(let action):
+            guard let edit = EditorMarkdownPreview.tableEdit(action, in: text, lines: index, first: first,
+                last: last, replacing: bodyRange, selection: selection) else { return .refused(.noMarkdownTable(action)) }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+        case .insertSnippet(let snippet, let preferences):
+            guard selection.length == 0, let indent = EditorCodeSnippet.blankIndent(in: input, line: bodyRange),
+                  let edit = snippet.insertion(at: bodyRange, indent: indent, preferences: preferences) else { return .unchanged }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
+        case .insertPythonDocstring(let scope):
+            guard selection.length == 0, let edit = scope.pythonDocstring(at: selection.location, in: input, lines: index)
+            else { return .unchanged }
+            return propose(range: edit.range, replacement: edit.text, resultSelection: edit.selection)
         case .formatJSON(let style, let allowsComments):
             return EditorJSONFormatting.plan(style, text: text, selection: selection, maximumBytes: maximumBytes,
                                              allowsComments: allowsComments)
+        case .compactJSONRecords:
+            return EditorJSONFormatting.compactRecords(in: input, selectedLines: first...last, selection: selection,
+                                                       index: index, maximumBytes: maximumBytes)
         case .sortSelectedLines(let descending):
             guard first < last else { return .unchanged }
             // Natural ordering keeps item2 before item10. Equal sort keys retain
             // their original order and exact spelling; nothing is deduplicated.
-            let lines = (first...last).map { line in
-                (line, input.substring(with: .init(location: index.starts[line],
-                    length: contentEnd(line) - index.starts[line])))
-            }
+            let lines = (first...last).map { ($0, lineContent($0)) }
             let locale = Locale.current
             let ordered = lines.sorted { lhs, rhs in
                 let order = lhs.1.compare(rhs.1, options: [.numeric, .caseInsensitive], locale: locale)
                 if order == .orderedSame { return lhs.0 < rhs.0 }
                 return descending ? order == .orderedDescending : order == .orderedAscending
             }
-            let replacement = ordered.map(\.1).joined(separator: "\n") + (hasFollowingLine(last) ? "\n" : "")
-            return propose(range: .init(location: blockStart, length: blockEnd - blockStart),
-                replacement: replacement, resultSelection: .init(location: blockStart, length: replacement.utf16.count))
+            return replaceLineBlock(with: ordered.map(\.1))
+        case .removeDuplicateLines:
+            guard first < last else { return .unchanged }
+            var seen = Set<Data>(), retained: [String] = []
+            for line in first...last {
+                guard !Task.isCancelled else { return .unchanged }
+                let content = lineContent(line)
+                // Data equality preserves distinct Unicode spellings and spaces.
+                if seen.insert(Data(content.utf8)).inserted { retained.append(content) }
+            }
+            guard retained.count < last - first + 1 else { return .unchanged }
+            return replaceLineBlock(with: retained)
         case .trimTrailingWhitespace:
             // This is an explicit document command, never a Save side effect.
             // Preserve newlines and nonbreaking/other Unicode whitespace.
@@ -198,7 +539,7 @@ enum EditorLineCommands {
             return propose(range: .init(location: 0, length: input.length), replacement: replacement,
                 resultSelection: .init(location: lower, length: upper - lower))
         case .toggleLineComment(let style):
-            let prefix = style.rawValue, prefixLength = prefix.utf16.count
+            let prefix = style.prefix, prefixLength = prefix.utf16.count
             struct Line {
                 let start: Int, end: Int, insertion: Int, isBlank: Bool, isCommented: Bool
             }
@@ -206,8 +547,11 @@ enum EditorLineCommands {
                 let start = index.starts[line], end = contentEnd(line)
                 var insertion = start
                 while insertion < end && [9, 32].contains(input.character(at: insertion)) { insertion += 1 }
-                let commented = end - insertion >= prefixLength
-                    && input.substring(with: .init(location: insertion, length: prefixLength)) == prefix
+                let commented = if style == .haskell {
+                    EditorHaskellSyntax.beginsLineComment(at: insertion, end: end, unit: input.character(at:))
+                } else {
+                    end - insertion >= prefixLength && input.substring(with: .init(location: insertion, length: prefixLength)) == prefix
+                }
                 return .init(start: start, end: fullEnd(line), insertion: insertion,
                     isBlank: insertion == end, isCommented: commented)
             }
@@ -289,6 +633,7 @@ struct EditorSelectionStructure: Sendable {
     let word: NSRange?
     let tokens: [TextSyntaxToken]
     let scopes: [EditorDocumentOutline.Scope]
+    let language: TextSyntaxLanguage?
 
     func expanded(in source: NSString, from current: NSRange, lines: [NSRange]) -> NSRange? {
         let end = NSMaxRange(current)
@@ -306,7 +651,7 @@ struct EditorSelectionStructure: Sendable {
             if token.kind == .string || token.kind == .comment { consider(token.range) }
         }
         let beforePairs = closest
-        let completion = EditorDelimiterWalk.pairs(in: source, tokens: tokens, cancelled: { Task.isCancelled }) { pair in
+        let completion = EditorDelimiterWalk.pairs(in: source, tokens: tokens, language: language, cancelled: { Task.isCancelled }) { pair in
             consider(.init(location: pair.opening + 1, length: pair.closing - pair.opening - 1))
             consider(.init(location: pair.opening, length: pair.closing - pair.opening + 1))
             return true
@@ -329,7 +674,7 @@ enum EditorBracketNavigation: Equatable, Sendable {
 
     static func supports(_ language: TextSyntaxLanguage) -> Bool {
         switch language {
-        case .swift, .python, .rust, .json, .jsonc, .c, .cpp, .objectiveC, .objectiveCPP, .go: true
+        case .swift, .python, .gdScript, .starlark, .rust, .json, .jsonc, .c, .cpp, .objectiveC, .objectiveCPP, .go, .kotlin, .java, .graphql, .protobuf, .hcl, .dart, .lua, .elixir, .csharp, .powershell, .fsharp, .haskell, .ocaml, .latex, .bibtex, .php, .perl, .r, .julia, .meson, .kdl, .nushell, .groovy, .scala, .clojure, .edn: true
         default: false
         }
     }
@@ -341,7 +686,7 @@ enum EditorBracketNavigation: Equatable, Sendable {
         var enclosing: NSRange?
         var exact: Int?
         var preceding: Int?
-        let completion = EditorDelimiterWalk.pairs(in: text as NSString, tokens: tokens, cancelled: { Task.isCancelled }) { pair in
+        let completion = EditorDelimiterWalk.pairs(in: text as NSString, tokens: tokens, language: language, cancelled: { Task.isCancelled }) { pair in
             if self == .matching {
                 if selection.location == pair.opening { exact = pair.closing; return false }
                 if selection.location == pair.closing { exact = pair.opening; return false }

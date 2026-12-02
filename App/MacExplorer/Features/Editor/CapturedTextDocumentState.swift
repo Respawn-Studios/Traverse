@@ -55,8 +55,9 @@ final class TextDocumentState {
     private var savedValue: TextDocumentValue
     private var savedGeneration = UUID()
     private(set) var value: TextDocumentValue
+    private(set) var draftFormat: TextDocumentFormat
     private(set) var binding: TextDocumentBinding?
-    private var pendingEdit: TextEditTicket?
+    private(set) var pendingEdit: TextEditTicket?
     private(set) var validationFailure: TextDocumentFailure?
     private(set) var activeSave: TextSaveSnapshot?
     private(set) var activeCapture: TextSaveCapture?
@@ -66,17 +67,18 @@ final class TextDocumentState {
     private var closed = false
 
     init(value: TextDocumentValue, binding: TextDocumentBinding?) {
-        self.value = value; savedValue = value; self.binding = binding
+        self.value = value; savedValue = value; draftFormat = value.format; self.binding = binding
         dirty = binding == nil && !value.text.isEmpty
     }
     var isDirty: Bool { dirty || pendingEdit != nil || validationFailure != nil }
     var canSaveValidatedText: Bool { !closed && pendingEdit == nil && validationFailure == nil && activeSave == nil && activeCapture == nil && unresolvedSave == nil }
     var currentValidatedValue: TextDocumentValue? { !closed && pendingEdit == nil && validationFailure == nil ? value : nil }
-    var currentGeneration: UUID { generation }
     /// Display-only baseline: the last successful Open/Reload or confirmed Save,
     /// never an assertion about a possibly changed current file or server.
-    var comparisonBaseline: String? { closed ? nil : savedValue.text }
-    var savedTextBaseline: EditorSavedTextBaseline? { comparisonBaseline.map { .init(id: savedGeneration, text: $0) } }
+    var comparisonBaseline: TextDocumentValue? { closed ? nil : savedValue }
+    var savedTextBaseline: EditorSavedTextBaseline? {
+        comparisonBaseline.map { .init(id: savedGeneration, text: $0.text) }
+    }
     var closeDisposition: CloseDisposition {
         if closed { return .closed }
         if activeSave != nil || activeCapture != nil { return .waitingForSave }
@@ -84,8 +86,12 @@ final class TextDocumentState {
         return isDirty ? .needsSaveDecision : .ready
     }
 
-    func beginEdit() throws -> TextEditTicket {
+    @discardableResult func beginEdit(format: TextDocumentFormat? = nil) throws -> TextEditTicket {
         guard !closed else { throw TextDocumentFailure.closed }
+        if let format {
+            guard format.bom == draftFormat.bom else { throw TextDocumentFailure.invalidReceipt }
+            draftFormat = format
+        }
         generation = UUID(); let ticket = TextEditTicket(owner: owner, generation: generation)
         pendingEdit = ticket; validationFailure = nil; dirty = true
         return ticket
@@ -93,9 +99,7 @@ final class TextDocumentState {
     func acceptEdit(_ ticket: TextEditTicket, value: TextDocumentValue) throws {
         guard !closed else { throw TextDocumentFailure.closed }
         guard ticket.owner == owner, ticket == pendingEdit, ticket.generation == generation else { throw TextDocumentFailure.staleEdit }
-        // Format belongs to the opened document until an explicit future
-        // encoding choice is qualified. Validation cannot silently convert it.
-        guard value.format == self.value.format else { throw TextDocumentFailure.invalidReceipt }
+        guard value.format == draftFormat else { throw TextDocumentFailure.invalidReceipt }
         self.value = value; pendingEdit = nil; validationFailure = nil
         dirty = activeSave != nil || activeCapture != nil || unresolvedSave != nil || differsFromSaved
     }
@@ -128,7 +132,7 @@ final class TextDocumentState {
         if intent == .original, binding == nil { throw TextDocumentFailure.needsDestination }
         if case .freshCopy(let target) = intent, target == binding { throw TextDocumentFailure.invalidReceipt }
         guard !checkpointUnchangedOriginal || intent == .original else { throw TextDocumentFailure.invalidReceipt }
-        let capture = TextSaveCapture(id: UUID(), format: value.format, sourceBinding: binding,
+        let capture = TextSaveCapture(id: UUID(), format: draftFormat, sourceBinding: binding,
             intent: intent, checkpointsUnchangedOriginal: checkpointUnchangedOriginal,
             owner: owner, generation: generation)
         activeCapture = capture; stopRequested = false
@@ -204,7 +208,8 @@ final class TextDocumentState {
     func discardAndClose() throws {
         guard !closed else { throw TextDocumentFailure.closed }
         guard activeSave == nil, activeCapture == nil else { throw TextDocumentFailure.saveInProgress }
-        value = savedValue; pendingEdit = nil; validationFailure = nil; dirty = false; closed = true
+        value = savedValue; draftFormat = savedValue.format
+        pendingEdit = nil; validationFailure = nil; dirty = false; closed = true
         // Keep unresolvedSave as an outcome correlation. No recovery cleanup,
         // file change or authority follows from discarding this memory buffer.
     }

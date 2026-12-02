@@ -93,6 +93,13 @@ def main():
                                or not args.forensic and row.get('captureGeometryVerified') is not True for row in rows):
                 raise RuntimeError('Complete-frame decode or capture geometry failed')
             report['clips'].append(dict(case=token, observations=rows, log=str(log.relative_to(REPO))))
+            for row in rows:
+                if row.get('broadColorGateApplicable') and row.get('broadColorFrames'):
+                    raise RuntimeError(f"Broad color fill in {row['clip']} at delivered frames {row['broadColorFrames']}")
+                if row.get('clip') == 'pane-swap-adjacent' and not 0 <= row.get('maximumUnaffectedPaneLuminanceDelta', 1) <= 0.015:
+                    raise RuntimeError('An adjacent pane swap visibly changed the unaffected pane')
+                if row.get('paneSwapFlashedDestination') is True:
+                    raise RuntimeError('An adjacent pane swap briefly showed its final layout before moving')
         if digest(source) != frozen:
             raise RuntimeError('Frame decoder source changed during review')
         report['passed'] = not forensic_only

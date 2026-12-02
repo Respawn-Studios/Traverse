@@ -150,13 +150,14 @@ struct SavedServerClickTarget: Sendable {
         Self.profiles.add(self)
     }
     func present(in browser: BrowserViewController, offscreen: Bool = false,
-                 reconnect: WorkspaceReconnectTarget? = nil, savedServer: WorkspaceConnectionBookmark? = nil) {
+                 reconnect: WorkspaceReconnectTarget? = nil, savedServer: WorkspaceConnectionBookmark? = nil,
+                 initialProtocol: ExplorerConnectionProtocol? = nil, setup: NetworkConnectionSetup? = nil) {
         ApplicationDiagnostics.shared.event(.connect, .requested, context: .init(.connectionPresentation))
         guard !savedPreparing else {
             browser.status.stringValue = "A saved connection is still preparing."
             return
         }
-        guard !shuttingDown, !browser.operationCoordinator.drives.isBusy else {
+        guard !shuttingDown, !browser.operationCoordinator.drives.isBusy, setup?.isCurrent(in: browser) != false else {
             browser.status.stringValue = "Connection setup is waiting for the current work to finish."
             ApplicationDiagnostics.shared.event(.connect, .blocked, context: .init(.connectionPresentation))
             return
@@ -169,9 +170,12 @@ struct SavedServerClickTarget: Sendable {
             if (reconnect != nil || savedServer != nil), preparing == nil, !window.model.unavailable {
                 window.window?.close(); self.window = nil
             } else {
-                if preparing == nil, !window.model.unavailable, layoutTarget == nil { target = browser }
+                if setup?.serverAddress != nil {
+                    browser.status.stringValue = "Finish or close the open connection window before adding another address."
+                }
+                if preparing == nil, !window.model.unavailable, layoutTarget == nil, setup == nil, window.setup == nil { target = browser }
                 window.present(relativeTo: browser.view.window, offscreen: offscreen)
-                if window.model.storageNeedsReview && preparing == nil {
+                if window.model.storageNeedsReview && preparing == nil && target === browser {
                     startPreparing(window, in: browser, reconnect: reconnect, savedServer: savedServer)
                 }
                 return
@@ -179,7 +183,11 @@ struct SavedServerClickTarget: Sendable {
         }
         guard reconnect == nil || reconnect?.isCurrent == true else { browser.status.stringValue = WorkspaceReconnectFailure.stale.message; return }
         layoutTarget = reconnect; target = browser
-        let controller = makeConnectWindow(in: browser, reconnect: reconnect)
+        let controller = makeConnectWindow(in: browser, reconnect: reconnect, savedClick: setup?.serverOrigin, setup: setup)
+        if let initialProtocol, initialProtocol != .sftp || sftpEnabled {
+            controller.model.connectionProtocol = initialProtocol
+        }
+        setup?.serverAddress?.apply(to: controller.model)
         window = controller
         controller.didClose = { [weak self, weak controller] in
             guard let self, self.window === controller else { return }; self.preparing?.cancel()
@@ -359,7 +367,7 @@ struct SavedServerClickTarget: Sendable {
                 try await prepareConnectionServices(in: browser)
                 try Task.checkCancellation()
                 guard !shuttingDown, generation == token, controller.window?.isVisible == true else { return }
-                installSFTP(on: controller, reconnect: reconnect)
+                installSFTP(on: controller, reconnect: reconnect, savedClick: controller.setup?.serverOrigin)
                 controller.model.showConnectionStorageIssue("")
             } catch {
                 guard !Task.isCancelled, !shuttingDown, generation == token, controller.window?.isVisible == true else { return }
@@ -554,10 +562,12 @@ struct SavedServerClickTarget: Sendable {
     }
     private func makeConnectWindow(in browser: BrowserViewController, reconnect: WorkspaceReconnectTarget?,
                                    savedBookmark: WorkspaceConnectionBookmark? = nil,
-                                   savedClick: SavedServerClickTarget? = nil) -> SMBConnectWindowController {
-        let controller = SMBConnectWindowController(settings: browser.settings) { [weak self] submission, phase in
+                                   savedClick: SavedServerClickTarget? = nil,
+                                   setup: NetworkConnectionSetup? = nil) -> SMBConnectWindowController {
+        let controller = SMBConnectWindowController(settings: browser.settings, setup: setup) { [weak self] submission, phase in
             guard let self, let coordinator = self.coordinator, let browser = target, !shuttingDown, !browser.isBrowserSuspended,
-                  browser.view.window != nil, !browser.operationCoordinator.drives.isBusy else { throw SMBBrowserFailure.stopped }
+                  browser.view.window != nil, !browser.operationCoordinator.drives.isBusy,
+                  setup?.isCurrent(in: browser) != false else { throw SMBBrowserFailure.stopped }
             #if DEBUG
             gateAObservation?(.submitted)
             #endif

@@ -14,7 +14,7 @@ exercises the behavior being changed.
 | `build_storage_worker.py`, `build_network_helpers.py` | Bundled Rust worker builds |
 | [distribution/](distribution/README.md) | Release configuration, source delivery, notices, signing, updates and DMG preparation |
 | `distribution/source_release.py --commit HEAD [--selection contributor-v1]` | Prepare project/dependency archives and a retained/omitted Git-object inventory; no publication or privacy approval |
-| `preview.py --native-configuration Debug --version … --build-number … --profile-case …` | Package the ordinary app for the existing Preview identity |
+| `preview.py --native-configuration Release --version … --build-number … --profile-case …` | Package the optimized ordinary app for the existing Preview identity |
 | `upgrade_preview.py --native-artifact … --expected-current-build …` | Refresh only a quit Preview, preserving its exact previous app and profile |
 | `folder_services.py` | Shared exact folder-only Services declaration; no preference or registration change |
 | [ui_motion/](ui_motion/README.md) | Record owned native windows and review existing captures with the shared decoder/cache |

@@ -25,6 +25,10 @@ import AppKit
     /// Both Find hits and change spans arrive sorted and disjoint. Search for
     /// the first visible range without visiting offscreen marks or laying them out.
     func visibleRanges(in ranges: [NSRange]) -> ArraySlice<NSRange> {
+        Self.ranges(ranges, overlapping: characters)
+    }
+
+    static func ranges(_ ranges: [NSRange], overlapping characters: NSRange) -> ArraySlice<NSRange> {
         var lower = 0, upper = ranges.count
         while lower < upper {
             let middle = lower + (upper - lower) / 2
@@ -48,6 +52,80 @@ import AppKit
             paint(rect.offsetBy(dx: origin.x, dy: origin.y))
         }
     }
+
+    static func origin(in scroll: NSScrollView, for text: NSTextView, character offset: Int,
+                       fragmentProgress: CGFloat = 0, horizontalOffset: CGFloat? = nil) -> NSPoint? {
+        guard let layout = text.layoutManager, let container = text.textContainer,
+              let length = text.textStorage?.length, (0...length).contains(offset) else { return nil }
+        let clip = scroll.contentView
+        func target(for fragment: NSRect) -> NSRect {
+            let y = fragment.minY + fragment.height * fragmentProgress + text.textContainerOrigin.y
+            let point = NSPoint(x: horizontalOffset ?? clip.bounds.minX, y: clip.convert(.init(x: 0, y: y), from: text).y)
+            return .init(origin: point, size: clip.bounds.size)
+        }
+        if offset == length {
+            if length > 0, layout.extraLineFragmentTextContainer !== container {
+                layout.ensureLayout(forCharacterRange: .init(location: length - 1, length: 1))
+            }
+            return target(for: layout.extraLineFragmentTextContainer === container ? layout.extraLineFragmentRect : .zero).origin
+        }
+        let glyphs = layout.glyphRange(forCharacterRange: .init(location: offset, length: 1), actualCharacterRange: nil)
+        guard glyphs.length > 0 else { return nil }
+        let fragment = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let bounds = target(for: fragment)
+        // A distant fragment can be the last one laid out. Let TextKit lay
+        // out the viewport below it before the clip clamps to a partial height.
+        guard !bounds.isEmpty, clip.constrainBoundsRect(bounds).minY < bounds.minY - 0.25 else { return bounds.origin }
+        layout.ensureLayout(forBoundingRect: .init(x: 0, y: fragment.minY, width: bounds.width,
+            height: bounds.height + fragment.height), in: container)
+        return target(for: layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)).origin
+    }
+
+    static func scroll(_ view: NSScrollView, to origin: NSPoint) {
+        let clip = view.contentView
+        let target = clip.constrainBoundsRect(.init(origin: origin, size: clip.bounds.size)).origin
+        guard abs(clip.bounds.minX - target.x) >= 0.25 || abs(clip.bounds.minY - target.y) >= 0.25 else { return }
+        clip.scroll(to: target)
+        view.reflectScrolledClipView(clip)
+    }
+}
+
+/// The native caret's visual row, including wrapped lines and a trailing blank line.
+@MainActor enum EditorCurrentLine {
+    static func opacity(increasedContrast: Bool) -> CGFloat { increasedContrast ? 0.15 : 0.07 }
+
+    static func rectangle(in text: EditorCodeTextView, dirtyRect: NSRect) -> NSRect? {
+        guard text.highlightsCurrentLine, text.isEditable, !text.hasMarkedText(),
+              let window = text.window, window.isKeyWindow, window.attachedSheet == nil,
+              window.firstResponder === text, text.selectedRanges.count == 1,
+              let length = text.textStorage?.length else { return nil }
+        let insertion = text.selectedRange()
+        let visible = text.visibleRect
+        let clip = visible.intersection(dirtyRect)
+        guard insertion.length == 0, insertion.location <= length, !clip.isEmpty else { return nil }
+
+        // Scrolling away from the insertion point should not request distant layout.
+        if let viewport = EditorTextViewport(text, drawing: visible) {
+            guard insertion.location >= viewport.characters.location,
+                  insertion.location <= NSMaxRange(viewport.characters) else { return nil }
+        } else if insertion.location != length {
+            return nil
+        }
+        var actual = NSRange(location: NSNotFound, length: 0)
+        let screen = text.firstRect(forCharacterRange: insertion, actualRange: &actual)
+        guard actual == insertion, screen.height.isFinite, screen.height > 0 else { return nil }
+        let caret = text.convert(window.convertFromScreen(screen), from: nil)
+        let band = NSRect(x: visible.minX, y: caret.minY, width: visible.width, height: caret.height)
+            .intersection(clip)
+        return band.isEmpty ? nil : band
+    }
+
+    static func draw(in text: EditorCodeTextView, dirtyRect: NSRect) {
+        guard let band = rectangle(in: text, dirtyRect: dirtyRect) else { return }
+        let emphasis = opacity(increasedContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        NSColor.labelColor.withAlphaComponent(emphasis).setFill()
+        band.fill()
+    }
 }
 
 /// Guides use the same visible TextKit fragments as Find and diff highlights.
@@ -61,7 +139,10 @@ import AppKit
               let source = text.textStorage?.mutableString,
               let interval = text.defaultParagraphStyle?.defaultTabInterval, interval.isFinite, interval > 0 else { return [] }
         let columns = text.indentationPreferences.columns
-        let inset = min(2, interval / CGFloat(columns) / 3)
+        let tabColumns = text.indentationPreferences.tabStopColumns
+        let space = interval / CGFloat(tabColumns)
+        let step = space * CGFloat(columns)
+        let inset = min(2, space / 3)
         let scale = max(1, text.window?.backingScaleFactor ?? 1)
         let clip = text.visibleRect.intersection(dirtyRect)
         var result: [NSRect] = []
@@ -75,7 +156,7 @@ import AppKit
             while cursor < end && depth < maximumIndentColumns {
                 let unit = source.character(at: cursor)
                 if unit == 32 { depth += 1 }
-                else if unit == 9 { depth += columns - depth % columns }
+                else if unit == 9 { depth += tabColumns - depth % tabColumns }
                 else { break }
                 cursor += 1
             }
@@ -85,7 +166,7 @@ import AppKit
                                                        actualCharacterRange: nil)
             let span = viewport.layout.boundingRect(forGlyphRange: whitespace, in: viewport.container)
             for level in 1...levels {
-                let x = span.minX + CGFloat(level) * interval - inset
+                let x = span.minX + CGFloat(level) * step - inset
                 guard x < span.maxX else { break }
                 let aligned = floor((viewport.origin.x + x) * scale) / scale
                 let rect = NSRect(x: aligned, y: viewport.origin.y + fragment.minY, width: 1 / scale, height: fragment.height)
@@ -212,47 +293,16 @@ extension NativeTextEditorSurface {
     }
 
     func scroll(to anchor: EditorScrollAnchor, horizontalOffset: CGFloat? = nil) {
-        guard let lines = lineIndex, lines.starts.indices.contains(anchor.line),
-              let layout = textView.layoutManager, let container = textView.textContainer else { return }
+        guard let lines = lineIndex, lines.starts.indices.contains(anchor.line) else { return }
         let start = lines.starts[anchor.line]
         let end = lines.start(ofLine: anchor.line + 2) ?? lines.length
         let offset = start + min(max(0, anchor.column), max(0, end - start - 1))
-        let clip = scrollView.contentView
-        func origin(at fragment: NSRect) -> NSPoint {
-            let y = fragment.minY + fragment.height * anchor.fragmentProgress + textView.textContainerOrigin.y
-            return .init(x: horizontalOffset ?? clip.bounds.minX,
-                         y: clip.convert(.init(x: 0, y: y), from: textView).y)
-        }
-        let fragment: NSRect
-        if offset == lines.length {
-            if lines.length > 0, layout.extraLineFragmentTextContainer !== container {
-                layout.ensureLayout(forCharacterRange: .init(location: lines.length - 1, length: 1))
-            }
-            fragment = layout.extraLineFragmentTextContainer === container ? layout.extraLineFragmentRect : .zero
-        } else {
-            let glyphs = layout.glyphRange(forCharacterRange: .init(location: offset, length: 1), actualCharacterRange: nil)
-            guard glyphs.length > 0 else { return }
-            let first = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-            let target = NSRect(origin: origin(at: first), size: clip.bounds.size)
-            // A distant fragment can be the last one laid out. Give TextKit a
-            // viewport below it before the clip view clamps to that partial height.
-            if !target.isEmpty, clip.constrainBoundsRect(target).minY < target.minY - 0.25 {
-                layout.ensureLayout(forBoundingRect: .init(x: 0, y: first.minY,
-                    width: target.width, height: target.height + first.height), in: container)
-                fragment = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-            } else {
-                fragment = first
-            }
-        }
-        restoreViewportOrigin(origin(at: fragment))
+        guard let origin = EditorTextViewport.origin(in: scrollView, for: textView, character: offset,
+            fragmentProgress: anchor.fragmentProgress, horizontalOffset: horizontalOffset) else { return }
+        restoreViewportOrigin(origin)
     }
 
     func restoreViewportOrigin(_ origin: NSPoint) {
-        let clip = scrollView.contentView
-        let bounds = NSRect(origin: origin, size: clip.bounds.size)
-        let target = clip.constrainBoundsRect(bounds).origin
-        guard abs(clip.bounds.minX - target.x) >= 0.25 || abs(clip.bounds.minY - target.y) >= 0.25 else { return }
-        clip.scroll(to: target)
-        scrollView.reflectScrolledClipView(clip)
+        EditorTextViewport.scroll(scrollView, to: origin)
     }
 }

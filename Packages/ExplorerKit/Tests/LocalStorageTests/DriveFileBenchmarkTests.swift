@@ -112,6 +112,31 @@ struct DriveFileBenchmarkTests {
         }
     }
 
+    @Test func allWorkloadsReportChecksEveryStageAndPreservesPartialResults() throws {
+        let preset = DriveBenchmarkSuitePreset.allWorkloads
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let reports = try preset.steps.map { step in
+            try DriveBenchmarkReport(result: .init(outcome: .completed, bytesWritten: step.size.bytes, bytesRead: step.size.bytes,
+                writeSeconds: 1, readSeconds: 1, flushSeconds: 0.5, workload: step.workload,
+                blockBytes: step.workload.blockBytes, cacheMode: .normal), recordedAt: date)
+        }
+        let suite = try DriveBenchmarkSuiteReport(preset: preset, reports: reports)
+        let json = try #require(JSONSerialization.jsonObject(with: Data(suite.json().utf8)) as? [String: Any])
+        #expect(suite.outcome == .completed && suite.metricsTable.split(separator: "\n").count == 7)
+        #expect(json["schemaVersion"] as? Int == 2 && json["preset"] as? String == "all-workloads-v1")
+        #expect(json["random16KRequestedBytes"] as? Int64 == 16 << 20)
+        #expect((json["random16K"] as? [String: Any])?["workload"] as? String == "random16K")
+        let cancelled = try DriveBenchmarkSuiteReport(preset: preset, reports: Array(reports.prefix(2)))
+        #expect(cancelled.outcome == .partial && cancelled.random16K == nil)
+        #expect(cancelled.summary.contains("Random 16 KiB run:\nNot started"))
+        #expect(throws: DriveBenchmarkSuiteReport.Failure.self) {
+            _ = try DriveBenchmarkSuiteReport(preset: preset, reports: [reports[0], reports[2]])
+        }
+        #expect(throws: DriveBenchmarkSuiteReport.Failure.self) {
+            _ = try DriveBenchmarkSuiteReport(preset: .quickMix, reports: reports)
+        }
+    }
+
     @Test func sequentialThenRandomReuseOneGuardedEngineAndCleanEachStage() async throws {
         let root = try LocalStorageTestFixtures.directory()
         defer { try? FileManager().removeItem(at: root) }
@@ -119,6 +144,10 @@ struct DriveFileBenchmarkTests {
         try Data([7]).write(to: sentinel)
         let reader = DriveFileBenchmark()
         let selected = try await DriveFileBenchmark.prepareDirectory(root)
+        #expect(selected.availableBytesAtSelection != nil)
+        #expect(DriveBenchmarkSize.quick.minimumAvailableBytes == 80 << 20)
+        #expect(DriveBenchmarkSize.extended.minimumAvailableBytes == 1040 << 20)
+        #expect(try FileManager().contentsOfDirectory(atPath: root.path) == ["sentinel"])
         let sequentialProgress = BenchmarkProgressCapture()
         let sequential = await reader.runForTesting(in: selected, bytes: 8 << 20, cacheMode: .normal,
             progress: sequentialProgress.append)
@@ -206,17 +235,20 @@ struct DriveFileBenchmarkTests {
         }
     }
 
-    @Test func randomAccessMeasuresEveryInitializedBlockAndCleansUp() async throws {
+    @Test(arguments: DriveBenchmarkWorkload.allCases.filter(\.isRandom))
+    func randomAccessMeasuresEveryInitializedBlockAndCleansUp(workload: DriveBenchmarkWorkload) async throws {
         let root = try LocalStorageTestFixtures.directory()
         defer { try? FileManager().removeItem(at: root) }
-        let result = await DriveFileBenchmark().runForTesting(in: root, bytes: 1 << 20, workload: .random4K)
+        let result = await DriveFileBenchmark().runForTesting(in: root, bytes: 1 << 20, workload: workload)
+        let block = workload == .random4K ? 4 << 10 : 16 << 10
+        let operations = (1 << 20) / block
         #expect(result.outcome == .completed && result.failure == nil)
-        #expect(result.blockBytes == 4096 && result.workload == .random4K)
+        #expect(result.blockBytes == block && result.workload == workload)
         #expect(result.preparationBytesWritten == 1 << 20 && result.preparationSeconds > 0)
         #expect(result.bytesWritten == 1 << 20 && result.bytesRead == 1 << 20)
-        #expect(result.writeLatency.operations == 256 && result.readLatency.operations == 256)
-        #expect(result.writeLatency.distribution?.buckets.reduce(0) { $0 + $1.count } == 256)
-        #expect(result.readLatency.distribution?.buckets.reduce(0) { $0 + $1.count } == 256)
+        #expect(result.writeLatency.operations == operations && result.readLatency.operations == operations)
+        #expect(result.writeLatency.distribution?.buckets.reduce(0) { $0 + $1.count } == operations)
+        #expect(result.readLatency.distribution?.buckets.reduce(0) { $0 + $1.count } == operations)
         #expect(result.writeLatency.medianMilliseconds <= result.writeLatency.p95Milliseconds)
         #expect(result.readLatency.p95Milliseconds <= result.readLatency.p99Milliseconds)
         #expect(!result.samples.isEmpty && result.samples.count <= 600)
@@ -244,22 +276,27 @@ struct DriveFileBenchmarkTests {
         #expect(report.summary.contains("normal policy; bypass not requested"))
     }
 
-    @Test func randomFourKiBDoesNotInheritSequentialBlockChoice() async throws {
+    @Test(arguments: DriveBenchmarkWorkload.allCases.filter(\.isRandom))
+    func randomWorkloadDoesNotInheritSequentialBlockChoice(workload: DriveBenchmarkWorkload) async throws {
         let root = try LocalStorageTestFixtures.directory()
         defer { try? FileManager().removeItem(at: root) }
-        let result = await DriveFileBenchmark().runForTesting(in: root, bytes: 1 << 20, workload: .random4K,
+        let result = await DriveFileBenchmark().runForTesting(in: root, bytes: 1 << 20, workload: workload,
             sequentialBlockSize: .mib4, cacheMode: .normal)
-        #expect(result.outcome == .completed && result.blockBytes == 4096)
-        #expect(result.writeLatency.operations == 256 && result.readLatency.operations == 256)
+        let block = workload == .random4K ? 4 << 10 : 16 << 10
+        let operations = (1 << 20) / block
+        #expect(result.outcome == .completed && result.blockBytes == block)
+        #expect(result.writeLatency.operations == operations && result.readLatency.operations == operations)
         #expect(result.preparationBytesWritten == 1 << 20)
         #expect(result.cacheBypass == .notAttempted && result.scratchURL == nil)
         let metric = result.workload.primaryMetric
         let report = try DriveBenchmarkReport(result: result, recordedAt: Date(timeIntervalSince1970: 1_700_000_000))
         #expect(metric == .operationsPerSecond)
-        #expect(metric.completedRate(result, writing: true) == 256 / (result.writeSeconds + result.flushSeconds))
+        #expect(metric.completedRate(result, writing: true) == Double(operations) / (result.writeSeconds + result.flushSeconds))
         #expect(metric.completedRate(result, writing: false) == report.readAndVerify.operationsPerSecond)
+        #expect(report.summary.contains(workload == .random4K ? "Random 4 KiB" : "Random 16 KiB"))
         let sample = DriveBenchmarkSample(phase: .writing, elapsedSeconds: 0.5, megabytesPerSecond: 4.096)
         #expect(sample.rate(for: .random4K) == 1_000)
+        #expect(sample.rate(for: .random16K) == 250)
         #expect(sample.rate(for: .sequential) == 4.096)
         #expect(metric.rate(bytes: 1 << 20, operations: 256, seconds: .infinity) == nil)
         #expect(try FileManager().contentsOfDirectory(atPath: root.path).isEmpty)

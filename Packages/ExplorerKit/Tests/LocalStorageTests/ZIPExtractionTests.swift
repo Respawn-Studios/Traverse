@@ -43,6 +43,26 @@ private final class ExtractionBarrier: @unchecked Sendable {
 
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["MAC_EXPLORER_ZIP_EXTRACTION_TEST_ROOT"] != nil))
 struct ZIPExtractionTests {
+    @Test(arguments: [false, true]) func preferredRootRequiresOneExactlyNamedFolder(_ hasSibling: Bool) async throws {
+        let body = Data("Generated folder contents\n".utf8)
+        var members: [GeneratedZIP.Member] = [.init("Generated/", mode: 0x4000, bytes: Data()),
+            .init("Generated/Report.txt", bytes: body), .init("Generated/Empty/", mode: 0x4000, bytes: Data())]
+        if hasSibling { members.append(.init("Read me.txt", bytes: Data([42]))) }
+        let fixture = try ExtractionFixture(members), engine = fixture.service()
+        let observation = try await engine.observeSelection([fixture.source])
+        let plan = try await engine.prepareZIPExtraction(source: fixture.source, parent: fixture.destination, name: "Generated 2",
+            observing: observation, preferRootNamed: "Generated")
+        let outcome = await engine.performArchiveExtraction(plan)
+        #expect(outcome.result.disposition == .succeeded)
+        let output = hasSibling ? plan.destination.appendingPathComponent("Generated") : plan.destination
+        #expect(try Data(contentsOf: output.appendingPathComponent("Report.txt")) == body)
+        #expect(try FileManager().contentsOfDirectory(atPath: output.appendingPathComponent("Empty").path).isEmpty)
+        if hasSibling { #expect(try Data(contentsOf: plan.destination.appendingPathComponent("Read me.txt")) == Data([42])) }
+        let cold = fixture.service()
+        #expect(await cold.undo(recordID: try #require(outcome.recordID)).result.disposition == .succeeded)
+        #expect(!FileManager().fileExists(atPath: plan.destination.path))
+    }
+
     @Test func ordinaryCopyAndCreateKeepTheirExistingVerificationGuards() async throws {
         let f = try ExtractionFixture(), service = f.service(), source = try Data(contentsOf: f.source)
         let copied = await service.perform(.copy(sources: [f.source], destinationDirectory: f.destination))

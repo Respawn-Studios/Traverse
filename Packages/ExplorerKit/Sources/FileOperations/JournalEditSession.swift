@@ -127,6 +127,29 @@ internal final class JournalEditSession {
 
     func setState(_ state: String) { value.state = state }
     func setFailureStage(_ stage: String?) { value.failureStage = stage }
+
+    func beginSelectedTrashRestore(at index: Int, alternateName: String? = nil) throws {
+        try OwnedTrashPolicy.requireSelectedRestore(value, at: index, alternateName: alternateName)
+        if let alternateName {
+            value.steps[index].alternateTrashRestoreName = alternateName
+            changed[0].insert(index)
+        }
+        value.selectedTrashRestore = index
+        value.state = JournalRecord.trashRestoreReviewState
+    }
+
+    func finishSelectedTrashRestore() throws {
+        guard value.state == JournalRecord.trashRestoreReviewState,
+              let index = value.selectedTrashRestore, value.steps.indices.contains(index) else {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        if !value.steps[index].undone && value.steps[index].alternateTrashRestoreName != nil {
+            value.steps[index].alternateTrashRestoreName = nil
+            changed[0].insert(index)
+        }
+        value.selectedTrashRestore = nil
+        value.state = value.steps.allSatisfy(\.undone) ? "undone" : "committed"
+    }
     func setNameRenamePhase(_ phase: JournalNameRename.Phase) throws {
         guard [2, 4].contains(value.version), value.nameRename != nil else { throw FileOperationFailure.recoveryUncertain }
         value.nameRename!.phase = phase

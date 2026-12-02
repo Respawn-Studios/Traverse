@@ -19,11 +19,17 @@ final class EditorCodeTextView: NSTextView {
     var bracketHighlights: [NSRange] = [] { didSet { if oldValue != bracketHighlights { needsDisplay = true } } }
     var diagnosticRanges: [NSRange] = [] { didSet { if oldValue != diagnosticRanges { needsDisplay = true } } }
     var foldedOpenings: [NSRange] = [] { didSet { if oldValue != foldedOpenings { needsDisplay = true } } }
+    var highlightsCurrentLine = false {
+        didSet { if oldValue != highlightsCurrentLine { setNeedsDisplay(visibleRect) } }
+    }
     var showsInlineNames = false
     var inlineName: InlineName? { didSet { if oldValue != inlineName { needsDisplay = true } } }
     var onTypedNameKey: (() -> Void)?
     var onAcceptInlineName: (() -> Bool)?
     var onDismissInlineName: (() -> Bool)?
+    var onEndOccurrenceSelection: (() -> Bool)?
+    var onStepArgument: ((Bool) -> Bool)?
+    var onDismissArguments: (() -> Bool)?
     #if DEBUG
     private(set) var findBackgroundDrawsForVerification = 0
     #endif
@@ -36,6 +42,7 @@ final class EditorCodeTextView: NSTextView {
     }
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        EditorCurrentLine.draw(in: self, dirtyRect: rect)
         EditorComparisonBackground.draw(comparisonHighlights, details: comparisonDetails, accent: comparisonAccent,
             text: self, dirtyRect: rect)
         EditorIndentGuides.draw(in: self, dirtyRect: rect)
@@ -74,7 +81,8 @@ final class EditorCodeTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53, onDismissInlineName?() == true { return }
+        if event.keyCode == 53, onDismissArguments?() == true
+            || onDismissInlineName?() == true || onEndOccurrenceSelection?() == true { return }
         guard showsInlineNames, isEditable, !hasMarkedText(), selectedRanges.count == 1,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
               let typed = event.characters, typed.utf16.count == 1, let scalar = typed.unicodeScalars.first,
@@ -102,7 +110,7 @@ final class EditorCodeTextView: NSTextView {
                 line.line(to: .init(x: max(bounds.maxX, bounds.minX + 5), y: y))
             }
         }
-        NSColor.systemRed.setStroke()
+        InterfaceStatusTone.error.nativeColor.setStroke()
         line.stroke()
     }
 
@@ -133,11 +141,17 @@ final class EditorCodeTextView: NSTextView {
     var completesJSONBrackets = true {
         didSet { if oldValue != completesJSONBrackets { clearBracketPairs() } }
     }
+    var completesJSONQuotes = false {
+        didSet { if oldValue != completesJSONQuotes { clearBracketPairs() } }
+    }
     var completesCodeBrackets = false {
         didSet { if oldValue != completesCodeBrackets { clearBracketPairs() } }
     }
     private var bracketPairingEnabled: Bool {
         EditorBracketPairing.isEnabled(in: indentationLanguage, json: completesJSONBrackets, code: completesCodeBrackets)
+    }
+    private var quotePairingEnabled: Bool {
+        EditorBracketPairing.isEnabled(in: indentationLanguage, json: completesJSONQuotes, code: false)
     }
     var indentsJSONBlocks = true {
         didSet { if oldValue != indentsJSONBlocks { clearBracketPairs() } }
@@ -155,7 +169,7 @@ final class EditorCodeTextView: NSTextView {
     var onInputFocusLost: (() -> Void)?
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted && !bracketHighlights.isEmpty { needsDisplay = true }
+        if accepted { refreshFocusPresentation() }
         return accepted
     }
     override func resignFirstResponder() -> Bool {
@@ -163,7 +177,7 @@ final class EditorCodeTextView: NSTextView {
         if resigned {
             clearBracketPairs()
             onInputFocusLost?()
-            if !bracketHighlights.isEmpty { needsDisplay = true }
+            refreshFocusPresentation()
         }
         return resigned
     }
@@ -182,6 +196,7 @@ final class EditorCodeTextView: NSTextView {
             if !hasMarkedText() { onInputSettled?() }
             return
         }
+        if replacementRange.location == NSNotFound { _ = onEndOccurrenceSelection?() }
         guard !trackedInput, isEditable, !hasMarkedText(), selectedRanges.count == 1,
               let storage = textStorage else {
             clearBracketPairs()
@@ -205,7 +220,7 @@ final class EditorCodeTextView: NSTextView {
         }
         var plan = EditorBracketPairing.Plan.native
         var closingOffset = range.location
-        if bracketPairingEnabled, normalized.utf16.count == 1, let unit = normalized.utf16.first,
+        if bracketPairingEnabled || quotePairingEnabled, normalized.utf16.count == 1, let unit = normalized.utf16.first,
            range == selected, range.length == 0, scalarBoundary(range.location) {
             // Smart Return leaves an empty inner line before the owned close.
             // A closing key may cross only a small whitespace-only gap, never
@@ -220,9 +235,11 @@ final class EditorCodeTextView: NSTextView {
             let next = closingOffset < length ? source.character(at: closingOffset) : nil
             let owned = next != nil && bracketCloses[closingOffset] == next
             if range.location < EditorIndentation.lexicalInputLimit,
-               EditorBracketPairing.needsContext(unit, next: next, ownsNextClose: owned, language: indentationLanguage) {
+               EditorBracketPairing.needsContext(unit, next: next, ownsNextClose: owned,
+                    language: indentationLanguage, jsonQuotes: quotePairingEnabled) {
                 plan = EditorBracketPairing.plan(normalized, prefix: source.substring(to: range.location),
-                    next: next, ownsNextClose: owned, language: indentationLanguage, enabled: true)
+                    next: next, ownsNextClose: owned, language: indentationLanguage,
+                    enabled: bracketPairingEnabled, jsonQuotes: quotePairingEnabled)
             }
             if case .insert = plan, bracketCloses.count >= 64 { clearBracketPairs(); plan = .native }
         }
@@ -268,11 +285,20 @@ final class EditorCodeTextView: NSTextView {
     }
     func nativeTextDidChange() {
         textMutationCount &+= 1
+        refreshCurrentLine()
         if !trackedInput { clearBracketPairs() }
     }
     func nativeSelectionDidChange() {
+        refreshCurrentLine()
         guard !trackedInput else { return }
         if bracketSelection != selectedRange() { clearBracketPairs() }
+    }
+    func refreshFocusPresentation() {
+        if !bracketHighlights.isEmpty { needsDisplay = true }
+        else { refreshCurrentLine() }
+    }
+    private func refreshCurrentLine() {
+        if highlightsCurrentLine && isEditable { setNeedsDisplay(visibleRect) }
     }
     private func setTrackedSelection(_ range: NSRange) {
         bracketSelection = range
@@ -293,22 +319,39 @@ final class EditorCodeTextView: NSTextView {
     }
     override func unmarkText() {
         super.unmarkText()
+        refreshCurrentLine()
         if !hasMarkedText() { onInputSettled?() }
     }
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        _ = onEndOccurrenceSelection?()
         clearBracketPairs()
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+        refreshCurrentLine()
         if hasMarkedText() { onMarkedText?() } else { onInputSettled?() }
     }
     override func insertTab(_ sender: Any?) {
+        if onStepArgument?(true) == true { return }
         guard onAcceptInlineName?() != true else { return }
+        _ = onEndOccurrenceSelection?()
         if !performIndentation(.indent) { super.insertTab(sender) }
     }
-    override func insertBacktab(_ sender: Any?) { if !performIndentation(.outdent) { super.insertBacktab(sender) } }
-    override func insertNewline(_ sender: Any?) { if !performIndentation(.newline) { super.insertNewline(sender) } }
+    override func insertBacktab(_ sender: Any?) {
+        if onStepArgument?(false) == true { return }
+        _ = onEndOccurrenceSelection?()
+        if !performIndentation(.outdent) { super.insertBacktab(sender) }
+    }
+    override func insertNewline(_ sender: Any?) {
+        _ = onEndOccurrenceSelection?()
+        if !performIndentation(.newline) { super.insertNewline(sender) }
+    }
+    override func deleteForward(_ sender: Any?) {
+        _ = onEndOccurrenceSelection?()
+        super.deleteForward(sender)
+    }
     override func deleteBackward(_ sender: Any?) {
+        _ = onEndOccurrenceSelection?()
         let caret = selectedRange()
-        guard bracketPairingEnabled, isEditable, !hasMarkedText(), selectedRanges.count == 1, caret.length == 0,
+        guard bracketPairingEnabled || quotePairingEnabled, isEditable, !hasMarkedText(), selectedRanges.count == 1, caret.length == 0,
               let storage = textStorage, caret.location > 0, caret.location < storage.length,
               let close = bracketCloses[caret.location],
               storage.mutableString.character(at: caret.location) == close,
@@ -332,6 +375,7 @@ final class EditorCodeTextView: NSTextView {
         insertText("", replacementRange: .init(location: caret.location - 1, length: 2))
         breakUndoCoalescing()
     }
+
     private func performIndentation(_ command: EditorIndentationCommand) -> Bool {
         guard isEditable, !hasMarkedText(), selectedRanges.count == 1 else { return false }
         let original = string
@@ -375,16 +419,27 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let value: EditorDocumentOutline
         let generation: UUID
         let language: TextSyntaxLanguage
+        let opaqueScriptTokens: [TextSyntaxToken]?
     }
     struct ScrollContext: Equatable {
+        struct Fold: Equatable {
+            let line: Int
+            let collapsed: Bool
+        }
         let generation: UUID
         let scopes: [EditorDocumentOutline.Entry]
+        let fold: Fold?
     }
-    struct NameCompletion {
+    struct NameCompletionInput {
         let prefix: String
         let range: NSRange
-        let entries: [EditorDocumentOutline.Entry]
         let generation: UUID
+        let language: TextSyntaxLanguage
+        let scopedMembers: [EditorDocumentOutline.Entry]?
+    }
+    struct NameCompletion {
+        let input: NameCompletionInput
+        let entries: [EditorDocumentOutline.Entry]
     }
 
     let scrollView = NSScrollView()
@@ -402,15 +457,17 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     var onEdit: ((String, UUID) -> Void)?
     var onRejectedEdit: ((TextDocumentFailure) -> Void)?
     var onCaret: (((line: Int, column: Int)?) -> Void)?
+    var onIndentationChanged: (() -> Void)?
     var onOutlineChanged: (() -> Void)?
     var onNavigationJump: ((EditorNavigationPosition) -> Void)?
     var onScrollContextChanged: ((ScrollContext?) -> Void)?
-    struct JSONIssues: Equatable {
-        let issues: [LocalJSONCheck.Issue]
-        var hasMore = false
+    var onViewportChanged: (() -> Void)?
+    var onDiagnosticsChanged: ((EditorDiagnostics) -> Void)?
+    var onPresentationOptionsChanged: (() -> Void)?
+    var documentPreview: (format: EditorDocumentPreview.Format, update: (EditorDocumentPreview?, UUID) -> Void)?
+    var usesNotebookOutline = false {
+        didSet { if usesNotebookOutline != oldValue { onPresentationOptionsChanged?() } }
     }
-
-    var onJSONIssuesChanged: ((JSONIssues) -> Void)?
     var onReviewUnsavedLine: ((Int) -> Bool)?
     var onUnsavedLineBaselineChanged: (() -> Void)?
     var onWindowAttachment: (() -> Void)?
@@ -424,24 +481,50 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     private var lineBookmarks = EditorLineBookmarks()
     private var gutter: EditorLineRuler!
     private var syntaxTokens: [TextSyntaxToken] = []
+    private var taskComments: EditorTaskComments?
     private var styledRange = NSRange(location: 0, length: 0)
     private var refreshingViewport = false
     private var tabPresentationPending = true
+    var observesFileIndentation = false
+    private(set) var detectedFileIndentation: EditorIndentationStyle?
+    private(set) var indentationChoice = EditorIndentationChoice.settings
+    private var projectIndentation: (insertion: EditorIndentationPreferences.Insertion, columns: Int, tabColumns: Int)?
+    private var indentationDefaults = EditorIndentationPreferences.fresh
+    private var matchesFileIndentationByDefault = EditorPreferences().matchesFileIndentation
     private var pointSizePending: CGFloat?
     private var defaultWhitespaceMarks = false
     private var whitespaceMarksOverride: Bool?
     private var requestedPointSize: CGFloat = 13
+    private var basePointSize = 13
+    private(set) var fontFamily = EditorFontFamily.system
     private var applyingPendingPresentation = false
     private(set) var wrapsLines = true
     private(set) var syntaxPalette = EditorSyntaxPalette.adaptive
     private(set) var showsLineNumbers = true
     private var showsUnsavedLineChanges = true
     private var showsMatchingBrackets = true
-    private var showsLiveJSONIssues = true
-    private var liveJSONIssue: LocalJSONCheck.Issue?
-    private var checkedJSONIssues: JSONIssues?
-    private(set) var visibleJSONIssues = JSONIssues(issues: [])
-    var jsonIssues: [LocalJSONCheck.Issue] { visibleJSONIssues.issues }
+    private var showsLiveSyntaxIssues = true
+    private(set) var selectedJSONSchema: EditorJSONSchemaSnapshot?
+    private var jsonSchemaForPresentation: EditorJSONSchemaSnapshot? {
+        let language = textView.indentationLanguage
+        return showsLiveSyntaxIssues && (language == .json || language == .jsonc) ? selectedJSONSchema : nil
+    }
+    var preparationOptions: EditorPresentationOptions {
+        .init(jsonSchema: jsonSchemaForPresentation, documentPreview: documentPreview?.format,
+              showsLiveSyntaxIssues: showsLiveSyntaxIssues, usesNotebookOutline: usesNotebookOutline)
+    }
+    private var liveDiagnostics: EditorDiagnostics?
+    private var checkedDiagnostics: EditorDiagnostics?
+    private var lastReportedIssues: EditorDiagnostics?
+    struct OccurrenceSelection: Equatable, Sendable {
+        let generation: UUID
+        let ranges: [NSRange]
+        let allowsMore: Bool
+    }
+    private var repeatedOccurrences: OccurrenceSelection?
+    private var argumentFields: EditorArgumentFields?
+    private(set) var visibleDiagnostics = EditorDiagnostics()
+    var issues: [EditorDiagnostic] { visibleDiagnostics.issues }
     private var bracketMatches: EditorDelimiterWalk.MatchIndex?
     private lazy var codeFolding = EditorCodeFolding(layout: textView.layoutManager)
     private var foldIndex: EditorFoldIndex?
@@ -527,20 +610,27 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         textView.onInputSettled = { [weak self] in
             self?.applyPendingPresentation(); self?.find.inputSettled()
             self?.updateBracketHighlights()
+            self?.publishDiagnosticsIfChanged()
         }
         textView.onFindAction = { [weak self] action in self?.find.perform(action) }
         textView.onMarkedText = { [weak self] in
             self?.lineCommands.inputDidChange(); self?.find.documentDidChange()
             self?.dismissInlineName()
+            self?.dismissArguments()
             self?.updateBracketHighlights()
+            self?.publishDiagnosticsIfChanged()
         }
         textView.onInputFocusLost = { [weak self] in
             self?.lineCommands.inputDidChange(preservingExpansion: true)
             self?.dismissInlineName()
+            self?.dismissArguments()
         }
+        textView.onEndOccurrenceSelection = { [weak self] in self?.endOccurrenceSelection() ?? false }
         textView.onTypedNameKey = { [weak self] in self?.requestInlineName() }
         textView.onAcceptInlineName = { [weak self] in self?.acceptInlineName() == true }
         textView.onDismissInlineName = { [weak self] in self?.dismissInlineName() == true }
+        textView.onStepArgument = { [weak self] forward in self?.stepArgument(forward: forward) == true }
+        textView.onDismissArguments = { [weak self] in self?.dismissArguments() == true }
         applyPendingPresentation()
     }
     required init?(coder: NSCoder) { nil }
@@ -550,10 +640,13 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     func install(_ value: TextDocumentValue) {
         textView.clearBracketPairs()
         dismissInlineName()
+        dismissArguments()
         lineCommands.inputDidChange()
         installing = true
         defer { installing = false; tabPresentationPending = true; applyPendingPresentation() }
         generation = UUID()
+        repeatedOccurrences = nil
+        documentPreview?.update(nil, generation)
         jumps = .init()
         lastEditOffset = nil
         lineBookmarks = .init()
@@ -565,6 +658,9 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         onOutlineChanged?()
         documentFormat = value.format
         textView.string = value.text
+        detectedFileIndentation = observesFileIndentation ? EditorIndentation.detectStyle(in: value.text) : nil
+        projectIndentation = nil
+        applyIndentation()
         textView.undoManager?.removeAllActions()
         lineIndex = EditorLineIndex(value.text)
         presentedGeneration = nil
@@ -578,11 +674,14 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
 
     func textDidChange(_ notification: Notification) {
         guard !installing else { return }
+        repeatedOccurrences = nil
         textView.nativeTextDidChange()
         dismissInlineName()
         lineCommands.inputDidChange()
         let historyChange = textView.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
+        if historyChange { dismissArguments() }
         generation = UUID(); presentedGeneration = nil; lineIndex = nil
+        documentPreview?.update(nil, generation)
         jumps = .init()
         unsavedLineChanges = nil
         conflictMarkers = nil
@@ -601,15 +700,56 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         publishCaret()
     }
 
+    var canChooseLineEnding: Bool {
+        textView.isEditable && !textView.hasMarkedText() && onEdit != nil
+            && textView.undoManager?.isUndoRegistrationEnabled == true
+    }
+
+    func chooseLineEnding(_ value: TextDocumentFormat.LineEnding) {
+        guard canChooseLineEnding, value != documentFormat.lineEnding, let undo = textView.undoManager else { return }
+        textView.breakUndoCoalescing()
+        undo.beginUndoGrouping()
+        applyLineEnding(value, undo: undo)
+        undo.endUndoGrouping()
+    }
+
+    private func applyLineEnding(_ value: TextDocumentFormat.LineEnding, undo: UndoManager) {
+        let previous = documentFormat.lineEnding
+        guard value != previous, let onEdit else { return }
+        undo.registerUndo(withTarget: self) { surface in
+            guard let undo = surface.textView.undoManager else { return }
+            surface.applyLineEnding(previous, undo: undo)
+        }
+        undo.setActionName("Change Line Endings")
+        documentFormat = .init(bom: documentFormat.bom, lineEnding: value, encoding: documentFormat.encoding)
+        // Line endings are an edit to the encoded draft. The canonical text,
+        // layout, selected ranges and scroll position do not change.
+        dismissInlineName()
+        dismissArguments()
+        lineCommands.inputDidChange()
+        let previousGeneration = generation
+        generation = UUID(); presentedGeneration = nil
+        find.formatDidChange(from: previousGeneration)
+        onEdit(textView.string, generation)
+    }
+
     func textStorage(_ textStorage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                      range editedRange: NSRange, changeInLength delta: Int) {
         guard !installing, textView.isEditable, editedMask.contains(.editedCharacters),
               editedRange.location != NSNotFound else { return }
         lastEditOffset = min(editedRange.location, textStorage.length)
         lineBookmarks.followEdit(in: editedRange, delta: delta, length: textStorage.length)
+        if argumentFields?.followEdit(editedRange, delta: delta, length: textStorage.length) == false {
+            dismissArguments()
+        }
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
+        if let argumentFields, textView.selectedRanges.count != 1
+            || !argumentFields.contains(textView.selectedRange()) { dismissArguments() }
+        if let repeatedOccurrences, textView.selectedRanges.map(\.rangeValue) != repeatedOccurrences.ranges {
+            self.repeatedOccurrences = nil
+        }
         if let expected = pendingInlineName?.caret ?? textView.inlineName.map({ NSRange(location: $0.offset, length: 0) }),
            textView.selectedRanges.count != 1 || textView.selectedRange() != expected { dismissInlineName() }
         if textView.selectedRanges.count == 1 { revealFoldedText(textView.selectedRange(), explicitly: false) }
@@ -633,17 +773,52 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         return true
     }
 
+    func textView(_ textView: NSTextView, shouldChangeTextInRanges affectedRanges: [NSValue],
+                  replacementStrings: [String]?) -> Bool {
+        guard let replacementStrings else { return true }
+        guard !affectedRanges.isEmpty, affectedRanges.count == replacementStrings.count else {
+            onRejectedEdit?(.invalidReceipt); return false
+        }
+        if affectedRanges.count == 1 {
+            return self.textView(textView, shouldChangeTextIn: affectedRanges[0].rangeValue, replacementString: replacementStrings[0])
+        }
+        let current = textView.string, limit = TextDocumentValue.maximumBytes
+        let ranges = affectedRanges.map(\.rangeValue)
+        var end = 0, budget = limit - current.utf8.count, added = 0
+        for (range, replacement) in zip(ranges, replacementStrings) {
+            guard range.location >= end, let valid = Range(range, in: current) else {
+                onRejectedEdit?(.invalidReceipt); return false
+            }
+            end = NSMaxRange(range)
+            budget += current[valid].utf8.count
+            let bytes = replacement.utf8.count
+            guard bytes <= limit - added else { onRejectedEdit?(.tooLarge); return false }
+            added += bytes
+        }
+        guard added <= budget else { onRejectedEdit?(.tooLarge); return false }
+        for range in ranges { revealFoldedText(range) }
+        return true
+    }
+
     @discardableResult func present(_ prepared: EditorPreparedPresentation, for expected: UUID) -> Bool {
         guard present(prepared.value, syntax: prepared.syntax, lines: prepared.lines, for: expected) else { return false }
         conflictMarkers = prepared.conflicts.blocks.isEmpty ? nil : prepared.conflicts
         if let marks = prepared.unsavedLines, marks.baselineID == lineChangeBaselineID, showsUnsavedLineChanges {
             unsavedLineChanges = marks
         }
-        outlinePresentation = .init(value: prepared.outline, generation: expected, language: prepared.syntaxLanguage)
+        outlinePresentation = .init(value: prepared.outline, generation: expected, language: prepared.syntaxLanguage,
+            opaqueScriptTokens: prepared.opaqueScriptTokens)
+        taskComments = prepared.taskComments
         bracketMatches = prepared.bracketMatches
         foldIndex = prepared.folds
-        liveJSONIssue = prepared.syntaxLanguage == textView.indentationLanguage ? prepared.syntaxIssue : nil
-        updateJSONIssues()
+        if prepared.syntaxLanguage == textView.indentationLanguage, prepared.schemaID == jsonSchemaForPresentation?.id {
+            liveDiagnostics = prepared.diagnostics
+        }
+        if prepared.syntaxLanguage == textView.indentationLanguage, let preview = prepared.documentPreview,
+           let documentPreview, documentPreview.format == preview.format {
+            documentPreview.update(preview.value, expected)
+        }
+        updateDiagnostics()
         updateGutterWidth()
         gutter.needsDisplay = true
         updateBracketHighlights()
@@ -654,33 +829,43 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         return true
     }
 
-    func presentDiagnostics(_ issues: [LocalJSONCheck.Issue], hasMore: Bool = false, for expected: UUID) {
+    func presentDiagnostics(_ issues: [EditorDiagnostic], hasMore: Bool = false, for expected: UUID) {
         guard generation == expected, !textView.hasMarkedText() else { return }
-        checkedJSONIssues = JSONIssues(issues: issues.prefix(24).sorted { $0.offset < $1.offset },
-                                       hasMore: hasMore || issues.count > 24)
-        updateJSONIssues()
+        checkedDiagnostics = .init(issues: issues.prefix(24).sorted { $0.offset < $1.offset },
+                                   hasMore: hasMore || issues.count > 24)
+        updateDiagnostics()
     }
 
-    func clearCheckedJSONIssues() {
-        checkedJSONIssues = nil
-        updateJSONIssues()
+    func selectJSONSchema(_ schema: EditorJSONSchemaSnapshot?) {
+        if selectedJSONSchema === schema { return }
+        if let schema, let previous = selectedJSONSchema, previous.fileName == schema.fileName,
+           previous.text.utf8.elementsEqual(schema.text.utf8) { return }
+        selectedJSONSchema = schema
+        checkedDiagnostics = nil
+        liveDiagnostics = nil
+        updateDiagnostics()
+        onPresentationOptionsChanged?()
     }
 
-    private func updateJSONIssues() {
-        let automatic = showsLiveJSONIssues ? liveJSONIssue.map { [$0] } ?? [] : []
-        let presentation = checkedJSONIssues ?? JSONIssues(issues: automatic)
-        if presentation != visibleJSONIssues {
-            visibleJSONIssues = presentation
-            onJSONIssuesChanged?(presentation)
-        }
-        let visible = presentation.issues
+    private func publishDiagnosticsIfChanged() {
+        let current = currentReportedIssues
+        let presentation = checkedDiagnostics ?? (showsLiveSyntaxIssues ? liveDiagnostics : nil) ?? .init()
+        guard current != lastReportedIssues || presentation != visibleDiagnostics else { return }
+        lastReportedIssues = current
+        visibleDiagnostics = presentation
+        onDiagnosticsChanged?(presentation)
+    }
+
+    private func updateDiagnostics() {
+        publishDiagnosticsIfChanged()
+        let visible = visibleDiagnostics.issues
         let source = textView.string as NSString
         guard !visible.isEmpty, source.length > 0 else { textView.diagnosticRanges = []; return }
         textView.diagnosticRanges = visible.compactMap { issue in
             guard (0...source.length).contains(issue.offset) else { return nil }
-            var index = min(issue.offset, source.length - 1)
-            // At a missing token, mark the nearest preceding character a few
-            // spaces away. Navigation retains the exact reported caret.
+            // An insertion point has no glyph. Mark the character just before it.
+            let anchor = issue.marksPreviousCharacter ? max(0, issue.offset - 1) : issue.offset
+            var index = min(anchor, source.length - 1)
             let limit = max(0, index - 12)
             while index > limit, [9, 10, 13, 32].contains(source.character(at: index)) { index -= 1 }
             return source.rangeOfComposedCharacterSequence(at: index)
@@ -752,6 +937,11 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         applyPendingPresentation()
     }
 
+    func applyInterfaceSize(_ size: InterfaceSize) {
+        setPointSize(CGFloat(basePointSize) * size.scale)
+        find.applyInterfaceScale(size.scale)
+    }
+
     var showsWhitespaceMarks: Bool { whitespaceMarksOverride ?? defaultWhitespaceMarks }
 
     func setWhitespaceMarks(_ visible: Bool) {
@@ -769,12 +959,15 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         }
         if applyWrapping { setWrapping(value.wrapsLines) }
         setLineNumbers(value.showsLineNumbers)
+        textView.highlightsCurrentLine = value.highlightsCurrentLine
         textView.showsIndentGuides = value.showsIndentGuides
         showsMatchingBrackets = value.showsMatchingBrackets
         updateBracketHighlights()
-        if showsLiveJSONIssues != value.showsLiveJSONIssues {
-            showsLiveJSONIssues = value.showsLiveJSONIssues
-            updateJSONIssues()
+        if showsLiveSyntaxIssues != value.showsLiveSyntaxIssues {
+            showsLiveSyntaxIssues = value.showsLiveSyntaxIssues
+            liveDiagnostics = nil
+            onPresentationOptionsChanged?()
+            updateDiagnostics()
         }
         defaultWhitespaceMarks = value.showsWhitespaceMarks
         textView.showsWhitespaceMarks = showsWhitespaceMarks
@@ -782,32 +975,67 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
             showsUnsavedLineChanges = value.showsUnsavedLineChanges
             if !showsUnsavedLineChanges { _ = prepareLineChangeBaseline(nil) }
         }
+        basePointSize = value.basePointSize
+        fontFamily = value.fontFamily
         setPointSize(pointSize)
         find.applyInterfaceScale(pointSize / CGFloat(value.basePointSize))
-        setIndentation(value.indentation)
+        indentationDefaults = value.indentation
+        matchesFileIndentationByDefault = value.matchesFileIndentation
+        applyIndentation()
         textView.indentsJSONBlocks = value.indentsJSONBlocks
         textView.indentsCodeBlocks = value.indentsCodeBlocks
         textView.completesJSONBrackets = value.completesJSONBrackets
+        textView.completesJSONQuotes = value.completesJSONQuotes
         textView.completesCodeBrackets = value.completesCodeBrackets
         textView.showsInlineNames = value.showsInlineNames
         if !value.showsInlineNames { dismissInlineName() }
         textView.backspaceUnindents = value.backspaceUnindents
         setSyntaxPalette(value.palette)
         textView.findHighlightColor = value.findHighlightColor.nativeColor
-        switch value.theme {
-        case .followApp: appearance = nil
-        case .light: appearance = NSAppearance(named: .aqua)
-        case .dark: appearance = NSAppearance(named: .darkAqua)
-        }
+        appearance = value.theme.appearance.nativeOverride
         textView.drawsBackground = value.theme != .followApp
         textView.backgroundColor = .textBackgroundColor
     }
     var indentationPreferences: EditorIndentationPreferences { textView.indentationPreferences }
-    @discardableResult
-    func setIndentation(_ value: EditorIndentationPreferences) -> Bool {
-        guard value.isValid else { return false }
-        textView.indentationPreferences = value; tabPresentationPending = true
-        applyPendingPresentation(); return true
+    var usesProjectIndentation: Bool { projectIndentation != nil }
+    var usesDetectedIndentation: Bool {
+        projectIndentation == nil && detectedFileIndentation != nil && (indentationChoice == .matchFile
+            || indentationChoice == .settings && matchesFileIndentationByDefault)
+    }
+    func chooseIndentation(_ choice: EditorIndentationChoice) {
+        guard choice != .matchFile || detectedFileIndentation != nil else { return }
+        projectIndentation = nil
+        indentationChoice = choice
+        applyIndentation()
+    }
+    func useProjectIndentation(_ insertion: EditorIndentationPreferences.Insertion?, size: Int?, tabWidth: Int?) -> Bool {
+        let insertion = insertion ?? indentationDefaults.insertion
+        let columns = size ?? (insertion == .tabs ? tabWidth : nil) ?? indentationDefaults.columns
+        let tabColumns = tabWidth ?? columns
+        guard EditorIndentationPreferences.supportedColumns.contains(columns),
+              EditorIndentationPreferences.supportedColumns.contains(tabColumns) else {
+            return false
+        }
+        projectIndentation = (insertion, columns, tabColumns)
+        indentationChoice = .settings
+        applyIndentation()
+        return true
+    }
+    private func applyIndentation() {
+        let style = usesDetectedIndentation ? detectedFileIndentation : indentationChoice.style
+        var value = style?.apply(to: indentationDefaults) ?? indentationDefaults
+        if let projectIndentation {
+            value.insertion = projectIndentation.insertion
+            value.columns = projectIndentation.columns
+            value.tabColumns = projectIndentation.tabColumns == value.columns ? nil : projectIndentation.tabColumns
+        }
+        guard value.isValid else { return }
+        if textView.indentationPreferences != value {
+            textView.indentationPreferences = value
+            tabPresentationPending = true
+            applyPendingPresentation()
+        }
+        onIndentationChanged?()
     }
     private func applyPendingPresentation() {
         guard !installing, !applyingPendingPresentation, !textView.hasMarkedText(),
@@ -818,16 +1046,23 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let registrationWasEnabled = manager?.isUndoRegistrationEnabled == true
         if registrationWasEnabled { manager?.disableUndoRegistration() }
         defer { if registrationWasEnabled { manager?.enableUndoRegistration() } }
+        var viewport: EditorScrollAnchor?
+        let horizontalOffset = scrollView.contentView.bounds.minX
         if let size = pointSizePending {
             pointSizePending = nil
-            textView.font = .monospacedSystemFont(ofSize: size, weight: .regular)
-            updateGutterWidth(); gutter?.needsDisplay = true; refreshVisibleStyling()
+            let font = fontFamily.nativeFont(ofSize: size)
+            if textView.font != font {
+                viewport = scrollAnchor()
+                textView.font = font
+                updateGutterWidth(); gutter?.needsDisplay = true; refreshVisibleStyling()
+            }
         }
         if tabPresentationPending,
-           EditorTabPresentation.apply(columns: CGFloat(textView.indentationPreferences.columns), to: self) == .applied {
+           EditorTabPresentation.apply(columns: CGFloat(textView.indentationPreferences.tabStopColumns), to: self) == .applied {
             tabPresentationPending = false
             refreshVisibleStyling()
         }
+        if let viewport { scroll(to: viewport, horizontalOffset: horizontalOffset) }
     }
     func setLineNumbers(_ enabled: Bool) {
         guard enabled != showsLineNumbers else { return }
@@ -905,7 +1140,8 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let word = selection.length == 0 ? rangeOfWord(at: selection) : nil
         let current = outlinePresentation?.generation == generation
             && outlinePresentation?.language == textView.indentationLanguage && presentedGeneration == generation
-        return .init(word: word, tokens: current ? syntaxTokens : [], scopes: current ? outlinePresentation?.value.scopes ?? [] : [])
+        return .init(word: word, tokens: current ? syntaxTokens : [], scopes: current ? outlinePresentation?.value.scopes ?? [] : [],
+            language: textView.indentationLanguage)
     }
 
     private func rangeOfWord(at selection: NSRange) -> NSRange {
@@ -931,6 +1167,56 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
               outlinePresentation.language == textView.indentationLanguage, outlinePresentation.value.availability == .ready,
               presentedGeneration == generation, !textView.hasMarkedText() else { return nil }
         return outlinePresentation
+    }
+
+    var currentOutlineItem: EditorDocumentOutline.Entry? {
+        guard let outline = currentOutlineForSymbols?.value, textView.selectedRanges.count == 1 else { return nil }
+        let caret = textView.selectedRange().location
+        guard let line = lineIndex?.location(at: caret)?.line else { return nil }
+        return outline.entries.last { $0.line == line && $0.offset <= caret }
+            ?? outline.scope(containing: .init(location: caret, length: 0))?.entry
+    }
+
+    func pythonDocstringScope() -> EditorDocumentOutline.Scope? {
+        guard lineCommands.canPerform, let outline = currentOutlineForSymbols, outline.language == .python,
+              let lines = lineIndex, textView.selectedRange().length == 0, let source = textView.textStorage?.mutableString
+        else { return nil }
+        let caret = textView.selectedRange().location
+        return outline.value.scopes.last { $0.pythonDocstring(at: caret, in: source, lines: lines) != nil }
+    }
+
+    var currentTaskComments: EditorTaskComments? {
+        guard presentedGeneration == generation, outlinePresentation?.language == textView.indentationLanguage,
+              !textView.hasMarkedText() else { return nil }
+        return taskComments
+    }
+
+    var currentReportedIssues: EditorDiagnostics? {
+        guard !textView.hasMarkedText() else { return nil }
+        if let checkedDiagnostics { return checkedDiagnostics }
+        guard showsLiveSyntaxIssues, presentedGeneration == generation,
+              outlinePresentation?.language == textView.indentationLanguage else { return nil }
+        return liveDiagnostics
+    }
+
+    private var selectedXMLTag: (scope: EditorDocumentOutline.Scope, selection: NSRange)? {
+        guard let outlinePresentation, outlinePresentation.generation == generation,
+              outlinePresentation.language == .xml, textView.indentationLanguage == .xml,
+              presentedGeneration == generation, !textView.hasMarkedText(), textView.selectedRanges.count == 1 else { return nil }
+        let selection = textView.selectedRange()
+        guard let scope = outlinePresentation.value.scopes.first(where: { $0.tags?.counterpart(at: selection.location) != nil })
+        else { return nil }
+        return (scope, selection)
+    }
+
+    var matchingTagOffset: Int? {
+        guard let tag = selectedXMLTag, tag.selection.length <= 1 else { return nil }
+        return tag.scope.tags?.counterpart(at: tag.selection.location)
+    }
+
+    var selectedXMLTagRename: EditorMarkupSyntax.TagRename? {
+        guard textView.isEditable, let tag = selectedXMLTag else { return nil }
+        return .init(scope: tag.scope, selection: tag.selection)
     }
 
     private var outlineSelection: (outline: EditorDocumentOutline, range: NSRange)? {
@@ -972,15 +1258,171 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         return outlinePresentation.value.entries.contains { $0.kind.isDeclaration }
     }
 
+    var canFollowYAMLAlias: Bool {
+        selectedYAMLReferenceIndex.map { syntaxTokens[$0].kind == .yamlAlias } == true
+    }
+    var canFindYAMLAliases: Bool { selectedYAMLReferenceIndex != nil }
+
+    var hasLocalBazelLabelAtCaret: Bool {
+        guard textView.indentationLanguage == .starlark, presentedGeneration == generation, canGoToLine,
+              textView.selectedRanges.count == 1, textView.selectedRange().length == 0,
+              let source = textView.textStorage?.mutableString else { return false }
+        let caret = textView.selectedRange().location
+        let index = firstSyntaxToken(endingAfter: caret)
+        guard syntaxTokens.indices.contains(index), NSLocationInRange(caret, syntaxTokens[index].range) else { return false }
+        return EditorStarlarkOutline.localLabel(in: source, token: syntaxTokens[index]) != nil
+    }
+
+    private var selectedYAMLReferenceIndex: Int? {
+        guard textView.indentationLanguage == .yaml, presentedGeneration == generation,
+              canGoToLine, textView.selectedRanges.count == 1 else { return nil }
+        let selection = textView.selectedRange()
+        let next = firstSyntaxToken(endingAfter: selection.location)
+        return [next, next - 1].first { index in
+            guard syntaxTokens.indices.contains(index),
+                  syntaxTokens[index].kind == .yamlAlias || syntaxTokens[index].kind == .yamlAnchor else { return false }
+            let token = syntaxTokens[index].range
+            return token.location <= selection.location && NSMaxRange(selection) <= NSMaxRange(token)
+        }
+    }
+
+    func selectedYAMLAnchor() -> NSRange? {
+        guard let index = selectedYAMLReferenceIndex, let source = textView.textStorage?.mutableString else { return nil }
+        return EditorYAMLSyntax.anchor(forAlias: index, in: source, tokens: syntaxTokens)
+    }
+
+    func yamlAliasQuery() -> EditorYAMLSyntax.AliasQuery? {
+        guard let reference = selectedYAMLReferenceIndex else { return nil }
+        return .init(text: textView.string, tokens: syntaxTokens, reference: reference)
+    }
+
+    var canShowCallParameters: Bool {
+        let language = textView.indentationLanguage
+        guard EditorCallParameterQuery.supports(language), presentedGeneration == generation, canGoToLine,
+              textView.selectedRanges.count == 1, textView.selectedRange().length == 0,
+              !textView.hasMarkedText(), let outline = currentOutlineForSymbols?.value, outline.availability == .ready else { return false }
+        return outline.entries.contains { entry in
+            entry.kind == .function && (entry.parametersOffset != nil || language == .powershell && entry.bodyOpening != nil)
+        }
+    }
+
+    func callParameterQuery() -> EditorCallParameterQuery? {
+        guard canShowCallParameters, let outline = currentOutlineForSymbols?.value else { return nil }
+        return .init(text: textView.string, tokens: syntaxTokens, outline: outline,
+            language: textView.indentationLanguage, caret: textView.selectedRange().location)
+    }
+
+    var canFillArguments: Bool {
+        guard EditorCallParameterQuery.supportsArgumentTemplates(textView.indentationLanguage),
+              lineCommands.canPerform, canShowCallParameters else { return false }
+        return currentEmptyArguments() != nil
+    }
+
+    private func currentEmptyArguments() -> NSRange? {
+        guard let source = textView.textStorage?.mutableString else { return nil }
+        let caret = textView.selectedRange().location
+        if textView.indentationLanguage == .powershell {
+            guard let lineIndex, let target = EditorPowerShellSyntax.emptyCommand(in: source, at: caret, lines: lineIndex),
+                  isCode(target.command) else { return nil }
+            return target.arguments
+        }
+        guard let range = EditorArgumentTemplate.emptyInterior(at: caret, in: source),
+              isCode(.init(location: range.location - 1, length: range.length + 2)) else { return nil }
+        return range
+    }
+
+    @discardableResult func dismissArguments() -> Bool {
+        let active = argumentFields != nil
+        argumentFields = nil
+        return active
+    }
+
+    private func stepArgument(forward: Bool) -> Bool {
+        guard lineCommands.canPerform, var fields = argumentFields, fields.contains(textView.selectedRange()) else {
+            dismissArguments()
+            return false
+        }
+        let next = fields.step(forward: forward)
+        argumentFields = next.finished ? nil : fields
+        textView.setSelectedRange(next.selection)
+        textView.scrollRangeToVisible(next.selection)
+        return true
+    }
+
+    func applyArguments(_ template: EditorArgumentTemplate, to range: NSRange, generation expected: UUID) -> Bool {
+        guard generation == expected, textView.indentationLanguage == template.language, canFillArguments,
+              let storage = textView.textStorage, currentEmptyArguments() == range
+        else { return false }
+        let count = template.text.utf16.count
+        let length = storage.length - range.length + count
+        dismissArguments()
+        textView.breakUndoCoalescing()
+        textView.insertText(template.text, replacementRange: range)
+        textView.breakUndoCoalescing()
+        let inserted = NSRange(location: range.location, length: count)
+        guard generation != expected, storage.length == length,
+              storage.mutableString.substring(with: inserted).utf16.elementsEqual(template.text.utf16) else { return false }
+        textView.undoManager?.setActionName("Fill \(template.language.title) Call Arguments")
+        let fields = template.positions(startingAt: range.location)
+        argumentFields = fields
+        textView.setSelectedRange(fields.current)
+        textView.scrollRangeToVisible(fields.current)
+        return true
+    }
+
+    func codeNameIndex() -> EditorCodeNameSearch.Index? {
+        guard canGoToLine, let outline = currentOutlineForSymbols, EditorCodeNameSearch.supports(outline.language),
+              let lines = lineIndex else { return nil }
+        return .init(language: outline.language, tokens: syntaxTokens, lines: lines)
+    }
+
+    func codeNameSearch() -> EditorCodeNameSearch? {
+        guard textView.selectedRanges.count == 1, let index = codeNameIndex(), let source = textView.textStorage?.mutableString,
+              let range = EditorCodeNameSearch.identifier(in: source, at: textView.selectedRange(), language: index.language, tokens: index.tokens),
+              isCode(range) else { return nil }
+        return .init(language: index.language, origin: range, tokens: index.tokens, lines: index.lines)
+    }
+
+    func codeNamesInScope() -> EditorCodeNameSearch.ScopeSelection? {
+        guard let prepared = currentOutlineForSymbols, let selected = codeNameSearch(), let source = textView.textStorage?.mutableString,
+              !syntaxTokens.contains(where: { $0.kind == .keyword && NSIntersectionRange(selected.origin, $0.range).length > 0 }),
+              let scope = prepared.value.scope(containing: selected.origin), scope.entry.kind == .function else { return nil }
+        let query: EditorCodeNameSearch
+        switch prepared.language {
+        case .swift, .python, .go, .kotlin: query = selected
+        case .lua:
+            guard prepared.value.availability == .ready, scope.entry.parametersOffset != nil,
+                  !syntaxTokens.contains(where: { $0.kind == .literal && NSIntersectionRange(selected.origin, $0.range).length > 0 }) else { return nil }
+            query = selected
+        case .c, .cpp:
+            guard EditorCFamilySyntax.admitsNameSelection(start: scope.entry.offset, end: scope.end,
+                in: source, tokens: syntaxTokens, checksLambdas: prepared.language == .cpp) else { return nil }
+            query = selected
+        case .javascript, .typescript:
+            // Use the same structural tokens as the outline. The color
+            // lexer alone cannot distinguish every regex literal from division.
+            guard let opaque = prepared.opaqueScriptTokens,
+                  !opaque.contains(where: { NSIntersectionRange(selected.origin, $0.range).length > 0 }) else { return nil }
+            query = .init(language: selected.language, origin: selected.origin, tokens: opaque, lines: selected.lines)
+        default: return nil
+        }
+        if prepared.language == .python, scope.pythonDefinition?.firstStatement == nil { return nil }
+        return query.scoped(to: scope, in: prepared.value, source: source)
+    }
+
     func matchingDeclarations() -> [EditorDocumentOutline.Match] {
-        guard canFindDeclaration, let outline = outlinePresentation?.value, let lines = lineIndex else { return [] }
+        guard canFindDeclaration, let prepared = currentOutlineForSymbols, let lines = lineIndex else { return [] }
         let selection = textView.selectedRange(), source = textView.string as NSString
-        let range = selection.length == 0 ? rangeOfWord(at: selection) : selection
+        let usesReceiver = prepared.language == .python || prepared.language == .swift
+        let range: NSRange? = if usesReceiver { EditorCodeNameSearch.identifier(in: source, at: selection, language: prepared.language) }
+            else { selection.length == 0 ? rangeOfWord(at: selection) : selection }
+        guard let range else { return [] }
         guard (1...180).contains(range.length), range.location >= 0, range.location <= source.length - range.length,
               isCode(range) else { return [] }
         let name = source.substring(with: range)
-        return outline.entries.compactMap { entry in
-            guard entry.kind.isDeclaration, entry.title.utf16.elementsEqual(name.utf16) else { return nil }
+        let scoped = prepared.value.receiverDeclarations(for: range, in: source, lines: lines, language: prepared.language, tokens: syntaxTokens)
+        let declarations = scoped ?? prepared.value.entries.filter { $0.kind.isDeclaration && $0.title.utf16.elementsEqual(name.utf16) }
+        return declarations.map { entry in
             let end = lines.start(ofLine: entry.line + 1) ?? lines.length
             let preview = source.substring(with: .init(location: entry.offset, length: min(180, end - entry.offset)))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -992,32 +1434,64 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         canFindDeclaration && textView.isEditable && textView.selectedRange().length == 0
     }
 
-    func nameCompletion() -> NameCompletion? {
-        guard canCompleteLocalName, let outline = outlinePresentation else { return nil }
-        let range = textView.rangeForUserCompletion, source = textView.string as NSString
+    var snippetInsertionIsAvailable: Bool {
+        guard lineCommands.canPerform, presentedGeneration == generation, let lineIndex,
+              let storage = textView.textStorage else { return false }
+        let selection = textView.selectedRange()
+        guard selection.length == 0, let line = lineIndex.location(at: selection.location)?.line,
+              let start = lineIndex.start(ofLine: line) else { return false }
+        let end = lineIndex.start(ofLine: line + 1).map { $0 - 1 } ?? lineIndex.length
+        let tokenIndex = firstSyntaxToken(endingAfter: selection.location)
+        if syntaxTokens.indices.contains(tokenIndex), NSLocationInRange(selection.location, syntaxTokens[tokenIndex].range),
+           [.comment, .string].contains(syntaxTokens[tokenIndex].kind) { return false }
+        return EditorCodeSnippet.blankIndent(in: storage.mutableString, line: .init(location: start, length: end - start)) != nil
+    }
+
+    func nameCompletionInput() -> NameCompletionInput? {
+        guard textView.isEditable, canGoToLine, textView.selectedRanges.count == 1, textView.selectedRange().length == 0,
+              let outline = currentOutlineForSymbols, let lines = lineIndex else { return nil }
+        let caret = textView.selectedRange(), source = textView.string as NSString
+        let member = (outline.language == .python || outline.language == .swift)
+            ? EditorCodeNameSearch.identifier(in: source, at: caret, language: outline.language) : nil
+        let scopedMembers = member.flatMap {
+            outline.value.receiverDeclarations(for: $0, in: source, lines: lines, language: outline.language,
+                tokens: syntaxTokens, matchingPrefix: true)
+        }
+        let range = (scopedMembers == nil ? nil : member) ?? textView.rangeForUserCompletion
         guard (1...180).contains(range.length), range.location >= 0, range.location <= source.length - range.length,
-              NSMaxRange(range) == textView.selectedRange().location, isCode(range) else { return nil }
+              NSMaxRange(range) == caret.location, isCode(range) else { return nil }
         let end = NSMaxRange(range)
         if end < source.length, let following = source.substring(with: source.rangeOfComposedCharacterSequence(at: end)).unicodeScalars.first,
            EditorDocumentOutline.isIdentifierContinuation(following, language: outline.language) { return nil }
-        let prefix = source.substring(with: range)
-        let entries = outline.value.completions(startingWith: prefix, language: outline.language)
-        return entries.isEmpty ? nil : .init(prefix: prefix, range: range, entries: entries, generation: generation)
+        return .init(prefix: source.substring(with: range), range: range, generation: generation, language: outline.language,
+                     scopedMembers: scopedMembers)
+    }
+
+    func nameCompletion(allowsAbbreviations: Bool = true) -> NameCompletion? {
+        guard let input = nameCompletionInput(), let outline = currentOutlineForSymbols else { return nil }
+        let entries = outline.value.completions(for: input.prefix, language: input.language, near: NSMaxRange(input.range),
+            allowsAbbreviations: allowsAbbreviations, among: input.scopedMembers)
+        return entries.isEmpty ? nil : .init(input: input, entries: entries)
     }
 
     func completeLocalName(_ entry: EditorDocumentOutline.Entry, with request: NameCompletion) -> Bool {
-        guard generation == request.generation, canCompleteLocalName, textView.rangeForUserCompletion == request.range,
-              textView.selectedRange().location == NSMaxRange(request.range), request.entries.contains(entry),
-              (textView.string as NSString).substring(with: request.range).utf16.elementsEqual(request.prefix.utf16) else { return false }
+        request.entries.contains(entry) && applyNameCompletion(entry.title, using: request.input)
+    }
+
+    func applyNameCompletion(_ name: String, using input: NameCompletionInput) -> Bool {
+        guard let current = nameCompletionInput(), current.generation == input.generation, current.language == input.language,
+              current.range == input.range, current.prefix.utf16.elementsEqual(input.prefix.utf16),
+              current.scopedMembers == input.scopedMembers else { return false }
         textView.breakUndoCoalescing()
-        textView.insertText(entry.title, replacementRange: request.range)
+        textView.insertText(name, replacementRange: input.range)
         textView.breakUndoCoalescing()
-        guard generation != request.generation else { return false }
-        textView.undoManager?.setActionName("Complete Local Name")
+        guard generation != input.generation else { return false }
+        textView.undoManager?.setActionName("Complete Name")
         return true
     }
 
     private func requestInlineName() {
+        guard argumentFields == nil else { return }
         pendingInlineName = (generation, textView.selectedRange())
         if presentedGeneration == generation { prepareInlineName() }
     }
@@ -1027,13 +1501,14 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         pendingInlineName = nil
         guard textView.showsInlineNames, pending.generation == generation, pending.caret == textView.selectedRange(),
               window?.isKeyWindow == true, window?.attachedSheet == nil, window?.firstResponder === textView,
-              let request = nameCompletion(), request.prefix.utf16.count >= 3, request.entries.count == 1,
+              let request = nameCompletion(allowsAbbreviations: false),
+              request.input.prefix.utf16.count >= 3, request.entries.count == 1,
               let entry = request.entries.first, entry.title.utf8.allSatisfy({ $0 < 128 }),
               let storage = textView.textStorage, (0...storage.length).contains(pending.caret.location),
               pending.caret.location == storage.length
                 || storage.mutableString.character(at: pending.caret.location) == 10 else { return }
         offeredInlineName = (entry, request)
-        textView.inlineName = .init(suffix: String(entry.title.dropFirst(request.prefix.count)), offset: pending.caret.location)
+        textView.inlineName = .init(suffix: String(entry.title.dropFirst(request.input.prefix.count)), offset: pending.caret.location)
     }
 
     @discardableResult func dismissInlineName() -> Bool {
@@ -1046,7 +1521,7 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let visible = textView.hasVisibleInlineName
         let suggestion = offeredInlineName
         dismissInlineName()
-        guard visible, let suggestion, generation == suggestion.request.generation else { return false }
+        guard visible, let suggestion, generation == suggestion.request.input.generation else { return false }
         _ = completeLocalName(suggestion.entry, with: suggestion.request)
         return true
     }
@@ -1097,10 +1572,35 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     }
 
     @discardableResult func goToTextOffset(_ offset: Int, generation expected: UUID, remembersLocation: Bool = true) -> Bool {
+        goToTextRange(.init(location: offset, length: 0), generation: expected, remembersLocation: remembersLocation)
+    }
+
+    @discardableResult func goToTextRange(_ range: NSRange, generation expected: UUID, remembersLocation: Bool = true) -> Bool {
         guard generation == expected, !textView.hasMarkedText(), let lineIndex,
-              lineIndex.matches(textView.string), (0...lineIndex.length).contains(offset) else { return false }
-        revealNavigationSelection(.init(location: offset, length: 0), remembersLocation: remembersLocation)
+              lineIndex.matches(textView.string), (0...lineIndex.length).contains(range.location),
+              (0...(lineIndex.length - range.location)).contains(range.length) else { return false }
+        revealNavigationSelection(range, remembersLocation: remembersLocation)
         return true
+    }
+
+    func goToDiagnostic(_ issue: EditorDiagnostic, generation expected: UUID, firstProperty: Bool = false) -> Bool {
+        // An explicitly checked diagnostic already owns an offset in this draft.
+        // It can arrive before the independent outline and line preparation.
+        guard generation == expected, !textView.hasMarkedText(), issues.contains(issue),
+              let offset = firstProperty ? issue.firstProperty?.offset : issue.offset,
+              let storage = textView.textStorage, (0...storage.length).contains(offset) else { return false }
+        revealNavigationSelection(.init(location: offset, length: 0))
+        return true
+    }
+
+    func repairDiagnostic(_ issue: EditorDiagnostic, generation expected: UUID, reveal: Bool) {
+        guard let window, window.isKeyWindow, window.isVisible, window.attachedSheet == nil,
+              textView.isEditable, generation == expected, currentReportedIssues?.issues.contains(issue) == true,
+              let repair = issue.repair(in: textView.indentationLanguage) else { return }
+        if reveal {
+            guard goToDiagnostic(issue, generation: expected) else { return }
+        } else if !window.makeFirstResponder(textView) { return }
+        lineCommands.performCurrent(repair.command, generation: expected)
     }
 
     @discardableResult func goToVisibleScope() -> Bool {
@@ -1112,11 +1612,12 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     func setEditingLanguage(_ language: TextSyntaxLanguage) {
         guard textView.indentationLanguage != language else { return }
         dismissInlineName()
+        dismissArguments()
         lineCommands.inputDidChange()
         textView.indentationLanguage = language
-        checkedJSONIssues = nil
-        liveJSONIssue = nil
-        updateJSONIssues()
+        checkedDiagnostics = nil
+        liveDiagnostics = nil
+        updateDiagnostics()
         foldIndex = nil
         revealAllCodeBlocks()
         updateGutterWidth()
@@ -1178,6 +1679,80 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     }
 
     func hideFind() { find.perform(.hideFindInterface) }
+
+    var canSelectNextOccurrence: Bool {
+        guard let window, window.isKeyWindow, window.attachedSheet == nil, window.firstResponder === textView,
+              textView.isEditable, !textView.hasMarkedText(), canGoToLine else { return false }
+        return textView.selectedRanges.count == 1 || occurrenceSelection?.allowsMore == true
+    }
+
+    var occurrenceSelection: OccurrenceSelection? {
+        guard let repeatedOccurrences, repeatedOccurrences.generation == generation,
+              repeatedOccurrences.ranges == textView.selectedRanges.map(\.rangeValue) else { return nil }
+        return repeatedOccurrences
+    }
+
+    func selectNextOccurrence() -> Int? {
+        guard canSelectNextOccurrence, let source = textView.textStorage?.mutableString else { return nil }
+        let selection = occurrenceSelection?.ranges ?? [textView.selectedRange()]
+        guard selection.count < EditorCodeNameSearch.maximumSelectedMatches, let first = selection.first else { return nil }
+        let word = first.length == 0 ? textView.selectionRange(forProposedRange: first, granularity: .selectByWord) : first
+        guard word.location >= 0, word.length > 0, word.location <= source.length,
+              word.length <= source.length - word.location, word.length <= EditorFindPlan.maximumQueryBytes else { return nil }
+        let query = source.substring(with: word)
+        guard query.utf8.count <= EditorFindPlan.maximumQueryBytes,
+              query.contains(where: { !$0.isWhitespace }), query.rangeOfCharacter(from: .newlines) == nil,
+              source.rangeOfComposedCharacterSequences(for: word) == word else { return nil }
+        if first.length == 0 {
+            textView.setSelectedRange(word)
+            return 1
+        }
+        guard let next = EditorFindPlan.nextLiteralOccurrence(in: source, of: query, after: selection) else { return nil }
+        let ranges = (selection + [next]).sorted { $0.location < $1.location }
+        return setOccurrenceSelection(ranges, showing: next, allowsMore: true)
+    }
+
+    func setOccurrenceSelection(_ ranges: [NSRange], showing visible: NSRange, allowsMore: Bool) -> Int? {
+        guard textView.isEditable, !textView.hasMarkedText(), let source = textView.textStorage?.mutableString,
+              (2...EditorCodeNameSearch.maximumSelectedMatches).contains(ranges.count), ranges.contains(visible) else { return nil }
+        var previousEnd = 0
+        for range in ranges {
+            guard range.location >= previousEnd, range.location < source.length, range.length > 0,
+                  range.length <= source.length - range.location,
+                  source.rangeOfComposedCharacterSequences(for: range) == range else { return nil }
+            previousEnd = NSMaxRange(range)
+        }
+        let previous = textView.selectedRanges, previousGroup = occurrenceSelection
+        repeatedOccurrences = .init(generation: generation, ranges: ranges, allowsMore: allowsMore)
+        textView.setSelectedRanges(ranges.map(NSValue.init(range:)), affinity: .downstream, stillSelecting: false)
+        guard occurrenceSelection != nil else {
+            repeatedOccurrences = previousGroup
+            textView.setSelectedRanges(previous, affinity: .downstream, stillSelecting: false)
+            return nil
+        }
+        if codeFolding.reveal(in: ranges, explicitly: true) { updateCodeFoldPresentation() }
+        textView.scrollRangeToVisible(visible)
+        return ranges.count
+    }
+
+    private func endOccurrenceSelection() -> Bool {
+        guard let first = occurrenceSelection?.ranges.first else { return false }
+        repeatedOccurrences = nil
+        textView.setSelectedRange(first)
+        return true
+    }
+
+    func applyOccurrenceReplacement(_ plan: EditorFindReplacement, matching selection: OccurrenceSelection) -> Bool {
+        guard occurrenceSelection == selection, textView.isEditable, !textView.hasMarkedText(),
+              textView.string.utf16.elementsEqual(plan.original.utf16), endOccurrenceSelection() else { return false }
+        if applyTextReplacement(plan.edit, expecting: plan.value, action: "Replace Selected Occurrences") { return true }
+        if generation == selection.generation, textView.string.utf16.elementsEqual(plan.original.utf16) {
+            repeatedOccurrences = selection
+            textView.setSelectedRanges(selection.ranges.map(NSValue.init(range:)), affinity: .downstream, stillSelecting: false)
+        }
+        return false
+    }
+
     @discardableResult
     func applyFindReplacement(_ plan: EditorFindReplacement, generation expected: UUID) -> Bool {
         guard generation == expected, textView.isEditable, !textView.hasMarkedText(),
@@ -1199,14 +1774,19 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     }
     func clearPrivatePresentation() {
         dismissInlineName()
+        dismissArguments(); textView.onStepArgument = nil; textView.onDismissArguments = nil
         lineCommands.close()
         find.clear(); textView.comparisonHighlights = []; textView.comparisonDetails = []
         textView.onFindAction = nil; textView.onMarkedText = nil; textView.onInputFocusLost = nil; textView.onCompleteLocalName = nil
+        repeatedOccurrences = nil; textView.onEndOccurrenceSelection = nil
         onEdit = nil; onCaret = nil; onRejectedEdit = nil; onNavigationJump = nil
         outlinePresentation = nil; onOutlineChanged?(); onOutlineChanged = nil
+        taskComments = nil
         invalidateScrollContext(); onScrollContextChanged = nil
-        checkedJSONIssues = nil; liveJSONIssue = nil
-        updateJSONIssues(); onJSONIssuesChanged = nil
+        onViewportChanged = nil
+        selectedJSONSchema = nil; onPresentationOptionsChanged = nil; documentPreview = nil
+        checkedDiagnostics = nil; liveDiagnostics = nil
+        updateDiagnostics(); onDiagnosticsChanged = nil
         clearStyling()
         installing = true
         textView.string = ""; textView.undoManager?.removeAllActions()
@@ -1228,9 +1808,9 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
             foldIndex = nil
             codeFolding.unfoldAll()
             textView.foldedOpenings = []
-            checkedJSONIssues = nil
-            liveJSONIssue = nil
-            updateJSONIssues()
+            checkedDiagnostics = nil
+            liveDiagnostics = nil
+            updateDiagnostics()
         }
         textView.bracketHighlights = []
     }
@@ -1261,6 +1841,11 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         guard canFoldLine(line), let block = foldIndex?.byLine[line] else { return false }
         changeCodeFolds(collapsing: codeFolding.isFolded(on: line) ? [] : [block]) { codeFolding.toggle(block) }
         return true
+    }
+
+    func toggleVisibleScopeFold() -> Bool {
+        guard let scope = scrollContext, scope.generation == generation, let fold = scope.fold else { return false }
+        return toggleCodeFold(on: fold.line)
     }
 
     var canFoldTopLevelBlocks: Bool {
@@ -1326,6 +1911,7 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     @objc private func viewportChanged() {
         refreshVisibleStyling()
         refreshScrollContext()
+        onViewportChanged?()
         if unsavedLineChanges?.marks.isEmpty == false { updateChangeMarkerCursor() }
     }
 
@@ -1343,14 +1929,21 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         guard showsScrollContext, onScrollContextChanged != nil, let prepared = outlinePresentation,
               prepared.generation == generation, prepared.language == textView.indentationLanguage,
               !prepared.value.scopes.isEmpty, !textView.hasMarkedText(),
-              let anchor = scrollAnchor(), let start = lineIndex?.start(ofLine: anchor.line + 1) else {
+              let lineIndex, let anchor = scrollAnchor(), let start = lineIndex.start(ofLine: anchor.line + 1) else {
             invalidateScrollContext(); return
         }
         let line = anchor.line + 1
         guard contextLine != line else { return }
         contextLine = line
-        let entries = prepared.value.scrolledScopes(at: start, onLine: line, limit: 8)
-        installScrollContext(entries.isEmpty ? nil : .init(generation: generation, scopes: entries))
+        let foldedHeader = codeFolding.isFolded(on: line) ? foldIndex?.byLine[line].map {
+            $0.opening.location..<NSMaxRange($0.hidden)
+        } : nil
+        let scopes = prepared.value.visibleScrollScopes(at: start, onLine: line, limit: 8, foldedHeader: foldedHeader)
+        guard let visible = scopes.last else { installScrollContext(nil); return }
+        let fold: ScrollContext.Fold? = if let block = foldIndex?.block(for: visible, lines: lineIndex), canFoldLine(block.line) {
+            .init(line: block.line, collapsed: codeFolding.isFolded(on: block.line))
+        } else { nil }
+        installScrollContext(.init(generation: generation, scopes: scopes.map(\.entry), fold: fold))
     }
 
     private func installScrollContext(_ value: ScrollContext?) {
@@ -1358,7 +1951,18 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         scrollContext = value
         onScrollContextChanged?(value)
     }
-    private func refreshVisibleStyling() {
+    func setComparisonHighlights(_ ranges: [NSRange]) {
+        guard textView.comparisonHighlights != ranges else { return }
+        textView.comparisonHighlights = ranges
+        refreshVisibleStyling(force: true)
+    }
+    func setComparisonDetails(_ ranges: [NSRange]) {
+        guard textView.comparisonDetails != ranges else { return }
+        textView.comparisonDetails = ranges
+        refreshVisibleStyling(force: true)
+    }
+
+    private func refreshVisibleStyling(force: Bool = false) {
         guard !refreshingViewport, presentedGeneration == generation,
               !textView.hasMarkedText(), let lineIndex,
               let layout = textView.layoutManager, let container = textView.textContainer else { return }
@@ -1369,12 +1973,16 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let glyphs = layout.glyphRange(forBoundingRect: viewport, in: container)
         let range = NSIntersectionRange(layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil),
             NSRange(location: 0, length: lineIndex.length))
-        guard range != styledRange || visibleStyleRangeCount == 0 else { return }
+        guard force || range != styledRange || visibleStyleRangeCount == 0 else { return }
         if styledRange.length > 0 {
             layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: styledRange)
         }
         styledRange = range; visibleStyleRangeCount = 0
         guard range.length > 0 else { return }
+        let changedLines = textView.comparisonHighlights
+        let tint = changedLines.isEmpty ? nil
+            : textView.comparisonAccent.map { EditorComparisonBackground.Tint($0, appearance: effectiveAppearance) }
+        var changedColors: [TextSyntaxToken.Kind: NSColor] = [:]
         var lower = firstSyntaxToken(endingAfter: range.location)
         while lower < syntaxTokens.count && syntaxTokens[lower].range.location < NSMaxRange(range)
                 && visibleStyleRangeCount < 2_048 {
@@ -1383,9 +1991,26 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
             let clipped = NSIntersectionRange(token.range, range)
             if clipped.length > 0 {
                 layout.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: clipped)
+                if let tint {
+                    let changes = EditorTextViewport.ranges(changedLines, overlapping: clipped)
+                    if !changes.isEmpty {
+                        let readable = changedColors[token.kind] ?? tint.readableForeground(color)
+                        changedColors[token.kind] = readable
+                        for change in changes {
+                            let overlap = NSIntersectionRange(clipped, change)
+                            if overlap.length > 0 {
+                                layout.addTemporaryAttribute(.foregroundColor, value: readable, forCharacterRange: overlap)
+                            }
+                        }
+                    }
+                }
                 visibleStyleRangeCount += 1
             }
             lower += 1
+        }
+        for change in EditorTextViewport.ranges(textView.comparisonDetails, overlapping: range).prefix(2_048) {
+            let clipped = NSIntersectionRange(change, range)
+            if clipped.length > 0 { layout.addTemporaryAttribute(.foregroundColor, value: NSColor.labelColor, forCharacterRange: clipped) }
         }
     }
 
@@ -1407,7 +2032,7 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
 private final class EditorLineRuler: NSRulerView {
     private weak var surface: NativeTextEditorSurface?
     private let bookmarkSymbol = NSImage(systemSymbolName: "bookmark.fill", accessibilityDescription: nil)?
-        .withSymbolConfiguration(.init(paletteColors: [.controlAccentColor]))
+        .withSymbolConfiguration(.init(paletteColors: [InterfaceAccent.nativeColor]))
     private let foldSymbol = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
         .withSymbolConfiguration(.init(paletteColors: [.labelColor]))
     private let unfoldSymbol = NSImage(systemSymbolName: "chevron.forward", accessibilityDescription: nil)?
@@ -1446,7 +2071,7 @@ private final class EditorLineRuler: NSRulerView {
                     operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
             guard let mark = surface.unsavedLineChanges?.kind(at: number - 1) else { return }
-            let color: NSColor = switch mark { case .added: .systemGreen; case .changed: .controlAccentColor; case .removed: .systemOrange }
+            let color = mark.interfaceTone.nativeColor
             let height: CGFloat = mark == .removed ? 3 : min(14, line.height - 2)
             let width: CGFloat = mark == .removed ? 5 : 2
             let stroke = NSRect(x: ruleThickness - width - 1, y: line.minY + (line.height - height) / 2, width: width, height: height)

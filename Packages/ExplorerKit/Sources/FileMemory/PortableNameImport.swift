@@ -29,11 +29,21 @@ internal enum PortableNameInput {
                      current: @escaping () throws -> Void, probe: NameImportProbe?) throws -> NameImportPayload {
         try current(); try check(cancellation)
         guard url.isFileURL, url.path == url.standardizedFileURL.path, !url.path.utf8.contains(0),
-              url.pathExtension.lowercased() == "json", !AutomaticMetadataPolicy.excludes(url),
-              !url.pathComponents.contains(where: { ["CloudStorage", "Mobile Documents", "FileProvider", ".Trash", ".Trashes"].contains($0)
+              url.pathExtension.lowercased() == "json", !AutomaticMetadataPolicy.excludes(url), !KnownCloudLocation.contains(url),
+              !url.pathComponents.contains(where: { [".Trash", ".Trashes"].contains($0)
                   || $0.hasSuffix(".icloud") || $0.lowercased().hasPrefix(".mac-explorer-recovery-") }) else { throw NameImportFailure.unsupportedFile }
-        let metadata = try url.resourceValues(forKeys: [.isUbiquitousItemKey])
-        guard metadata.isUbiquitousItem != true else { throw NameImportFailure.unsupportedFile }
+        return try DatalessFilePolicy.withoutMaterialization(unavailable: NameImportFailure.unsupportedFile) {
+            try readResident(url, cancellation: cancellation, current: current, probe: probe)
+        }
+    }
+
+    private static func readResident(_ url: URL, cancellation: RememberedNameCancellation,
+                                     current: @escaping () throws -> Void, probe: NameImportProbe?) throws -> NameImportPayload {
+        var named = stat()
+        guard lstat(url.path, &named) == 0 else { throw NameImportFailure.inaccessibleFile }
+        guard named.st_mode & S_IFMT == S_IFREG, named.st_flags & UInt32(SF_DATALESS) == 0 else {
+            throw NameImportFailure.unsupportedFile
+        }
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
         guard fd >= 0 else { throw NameImportFailure.inaccessibleFile }; defer { close(fd) }
         var before = stat(), fs = statfs()
@@ -41,6 +51,10 @@ internal enum PortableNameInput {
               fstatfs(fd, &fs) == 0, fs.f_flags & UInt32(MNT_LOCAL) != 0 else { throw NameImportFailure.unsupportedFile }
         let kind = withUnsafeBytes(of: fs.f_fstypename) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
         guard kind == "apfs" else { throw NameImportFailure.unsupportedFile }
+        guard stamp(before) == stamp(named) else { throw NameImportFailure.changedFile }
+        let metadata = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isUbiquitousItemKey])
+        guard metadata.isUbiquitousItem != true else { throw NameImportFailure.unsupportedFile }
+        guard lstat(url.path, &named) == 0, stamp(before) == stamp(named) else { throw NameImportFailure.changedFile }
         guard (2...maximumBytes).contains(Int(before.st_size)) else { throw NameImportFailure.tooLarge }
         try probe?(.readOpened)
         var data = Data(); data.reserveCapacity(Int(before.st_size))
@@ -55,7 +69,7 @@ internal enum PortableNameInput {
             data.append(contentsOf: buffer.prefix(count))
         }
         try probe?(.readComplete)
-        var after = stat(), named = stat()
+        var after = stat()
         guard fstat(fd, &after) == 0, lstat(url.path, &named) == 0,
               stamp(before) == stamp(after), stamp(named) == stamp(after), data.count == before.st_size else { throw NameImportFailure.changedFile }
         let fresh = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY)
@@ -67,7 +81,7 @@ internal enum PortableNameInput {
     }
     private static func stamp(_ s: stat) -> [Int64] {
         [Int64(s.st_dev), Int64(bitPattern: s.st_ino), Int64(s.st_gen), s.st_size,
-         Int64(s.st_mode), Int64(s.st_nlink), Int64(s.st_mtimespec.tv_sec), Int64(s.st_mtimespec.tv_nsec),
+         Int64(s.st_mode), Int64(s.st_nlink), Int64(s.st_flags), Int64(s.st_mtimespec.tv_sec), Int64(s.st_mtimespec.tv_nsec),
          Int64(s.st_ctimespec.tv_sec), Int64(s.st_ctimespec.tv_nsec), Int64(s.st_birthtimespec.tv_sec), Int64(s.st_birthtimespec.tv_nsec)]
     }
     static func check(_ cancellation: RememberedNameCancellation) throws {

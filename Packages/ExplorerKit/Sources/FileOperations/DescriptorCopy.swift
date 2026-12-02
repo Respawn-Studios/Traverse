@@ -17,12 +17,14 @@ internal struct CopyFaultHooks: Sendable {
 
 internal func copyNode(sourceParent: Int32, sourceName: String, destinationParent: Int32,
                        destinationName: String, relative: String, originalDevice: dev_t,
-                       cancellation: OperationCancellation, observations: inout [String: TreeNode], depth: Int = 0) throws {
+                       cancellation: OperationCancellation, observations: inout [String: TreeNode], depth: Int = 0,
+                       ordinarySource: OrdinaryCloudSource? = nil) throws {
     var optional: [String: TreeNode]? = observations
     defer { observations = optional ?? [:] }
     try copyNodeImpl(sourceParent: sourceParent, sourceName: sourceName, destinationParent: destinationParent,
         destinationName: destinationName, relative: relative, originalDevice: originalDevice,
-        cancellation: cancellation, observations: &optional, depth: depth, budget: TraversalBudget(), onDataProgress: nil, faults: CopyFaultHooks(), nativeProfile: .ordinary, completed: nil, securityReceipt: nil)
+        cancellation: cancellation, observations: &optional, depth: depth, budget: TraversalBudget(), onDataProgress: nil,
+        faults: CopyFaultHooks(), nativeProfile: .ordinary, completed: nil, securityReceipt: nil, ordinarySource: ordinarySource)
 }
 
 internal func copyVerifiedNode(sourceParent: Int32, sourceName: String, destinationParent: Int32,
@@ -31,11 +33,13 @@ internal func copyVerifiedNode(sourceParent: Int32, sourceName: String, destinat
                               nativeProfile: NativeCopyProfile = .ordinary,
                               faults: CopyFaultHooks = CopyFaultHooks(),
                               completed: (@Sendable (String, EntrySnapshot) throws -> Void)? = nil,
-                              securityReceipt: (@Sendable (NativeCopyReceipt) throws -> Void)? = nil) throws {
+                              securityReceipt: (@Sendable (NativeCopyReceipt) throws -> Void)? = nil,
+                              ordinarySource: OrdinaryCloudSource? = nil) throws {
     var observations: [String: TreeNode]? = nil
     try copyNodeImpl(sourceParent: sourceParent, sourceName: sourceName, destinationParent: destinationParent,
         destinationName: destinationName, relative: "", originalDevice: originalDevice,
-        cancellation: cancellation, observations: &observations, depth: 0, budget: TraversalBudget(), onDataProgress: onDataProgress, faults: faults, nativeProfile: nativeProfile, completed: completed, securityReceipt: securityReceipt)
+        cancellation: cancellation, observations: &observations, depth: 0, budget: TraversalBudget(), onDataProgress: onDataProgress,
+        faults: faults, nativeProfile: nativeProfile, completed: completed, securityReceipt: securityReceipt, ordinarySource: ordinarySource)
 }
 
 private func copyNodeImpl(sourceParent: Int32, sourceName: String, destinationParent: Int32,
@@ -43,7 +47,8 @@ private func copyNodeImpl(sourceParent: Int32, sourceName: String, destinationPa
                          cancellation: OperationCancellation, observations: inout [String: TreeNode]?,
                          depth: Int, budget: TraversalBudget, onDataProgress: (@Sendable (Int64) -> Void)?,
                          faults: CopyFaultHooks, nativeProfile: NativeCopyProfile, completed: (@Sendable (String, EntrySnapshot) throws -> Void)?,
-                         securityReceipt: (@Sendable (NativeCopyReceipt) throws -> Void)?) throws {
+                         securityReceipt: (@Sendable (NativeCopyReceipt) throws -> Void)?,
+                         ordinarySource: OrdinaryCloudSource?) throws {
     try cancellation.check()
     let before = try EntrySnapshot(parent: sourceParent, name: sourceName)
     try budget.consume(before, depth: depth)
@@ -51,6 +56,7 @@ private func copyNodeImpl(sourceParent: Int32, sourceName: String, destinationPa
     guard before.device == originalDevice else { throw FileOperationFailure.unsupported }
     let type = before.type
     guard type == S_IFREG || type == S_IFDIR || type == S_IFLNK else { throw FileOperationFailure.unsupported }
+    try ordinarySource?.requireEntry(parent: sourceParent, name: sourceName, relative: relative, matching: before)
     // O_SYMLINK opens the link itself; O_NOFOLLOW combined with it rejects links.
     if nativeProfile == .privateTextRevisionV1 { try preflightPrivateTextCopyEntry(parent: sourceParent, name: sourceName) }
     let flags = type == S_IFDIR ? O_RDONLY | O_DIRECTORY | O_NOFOLLOW
@@ -88,11 +94,14 @@ private func copyNodeImpl(sourceParent: Int32, sourceName: String, destinationPa
             let childRelative = relative.isEmpty ? child : relative + "/" + child
             try copyNodeImpl(sourceParent: source, sourceName: child, destinationParent: destination,
                          destinationName: child, relative: childRelative, originalDevice: originalDevice,
-                         cancellation: cancellation, observations: &observations, depth: depth + 1, budget: budget, onDataProgress: onDataProgress, faults: faults, nativeProfile: nativeProfile, completed: completed, securityReceipt: securityReceipt)
+                         cancellation: cancellation, observations: &observations, depth: depth + 1, budget: budget,
+                         onDataProgress: onDataProgress, faults: faults, nativeProfile: nativeProfile, completed: completed,
+                         securityReceipt: securityReceipt, ordinarySource: ordinarySource)
         }
     }
     try cancellation.check()
     try faults.beforeNativeCopy?(source, destination)
+    try ordinarySource?.requireEntry(parent: sourceParent, name: sourceName, relative: relative, matching: before)
     let sourceSecurity = try securityReceipt.map { _ in try CopySecurity.read(source) }
     let destinationSecurity = try securityReceipt.map { _ in try CopySecurity.read(destination) }
     try nativeCopy(from: source, to: destination, flags: UInt32(type == S_IFREG ? COPYFILE_ALL : COPYFILE_METADATA), cancellation: cancellation, logicalSize: type == S_IFREG ? before.size : 0, onDataProgress: onDataProgress)
@@ -161,6 +170,26 @@ internal func equivalentCopies(_ source: [String: TreeNode], _ destination: [Str
 }
 
 internal func childNames(in fd: Int32, cancellation: OperationCancellation, limit: Int? = nil) throws -> [String] {
+    try childNames(in: fd, limit: limit, checking: cancellation.check)
+}
+
+/// DirectoryAnchor grants search-only access. Enumeration uses a separate
+/// readable descriptor for that same directory and checks it after listing.
+package func checkedDirectoryNames(in anchor: DirectoryAnchor, limit: Int, checking: () throws -> Void) throws -> [String] {
+    try checking()
+    try anchor.validate()
+    let descriptor = openat(anchor.fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard descriptor >= 0 else { throw posixFailure() }
+    defer { close(descriptor) }
+    let before = try EntrySnapshot(fd: descriptor)
+    guard before.sameObject(as: anchor.identity) else { throw FileOperationFailure.destinationChanged }
+    let names = try childNames(in: descriptor, limit: limit, checking: checking)
+    guard try EntrySnapshot(fd: descriptor) == before else { throw FileOperationFailure.destinationChanged }
+    try anchor.validate()
+    return names
+}
+
+private func childNames(in fd: Int32, limit: Int?, checking: () throws -> Void) throws -> [String] {
     let duplicated = dup(fd)
     guard duplicated >= 0 else { throw copyPOSIXFailure() }
     guard let directory = fdopendir(duplicated) else { close(duplicated); throw copyPOSIXFailure() }
@@ -169,7 +198,7 @@ internal func childNames(in fd: Int32, cancellation: OperationCancellation, limi
     rewinddir(directory)
     var names: [String] = []
     while true {
-        try cancellation.check()
+        try checking()
         errno = 0
         guard let entry = readdir(directory) else {
             guard errno == 0 else { throw copyPOSIXFailure() }

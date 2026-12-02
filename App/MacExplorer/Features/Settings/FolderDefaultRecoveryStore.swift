@@ -10,13 +10,11 @@ enum FolderDefaultStoreStage: String, CaseIterable, Sendable {
     case afterDirectorySync, beforeReadback, afterReadback
 }
 
-    // BEGIN quota3 admission
 enum FolderDefaultWriteAdmissionFailure: Error, Sendable {
     case retainedTemporaryCapacity, inventoryCapacity
     case unsafeTemporaryMetadata, temporaryInventoryUnavailable
 }
 
-    // END quota3 admission
 struct FolderDefaultRecoveryRecord: Codable, Equatable, Sendable {
     enum Direction: String, Codable, Equatable, Sendable { case makeTraverse, restorePrevious }
     enum Stage: String, Codable, Equatable, Sendable {
@@ -98,12 +96,10 @@ final class NativeFolderDefaultRecoveryStore: FolderDefaultRecoveryStore, @unche
             guard try Self.readRecord(in: fd) == expected else { throw FolderDefaultFailure.changed }
             let bytes = try JSONEncoder().encode(Envelope(version: 1, record: next))
             guard bytes.count <= Self.maximumBytes else { throw FolderDefaultFailure.corruptStorage }
-    // BEGIN quota3 admission
             try Self.admitTemporaryCapacity(in: fd, canonicalAlreadyPresent: expected != nil)
             // Inventory adds work between observation and allocation. Preserve
             // the exact canonical comparison immediately before the write too.
             guard try Self.readRecord(in: fd) == expected else { throw FolderDefaultFailure.changed }
-    // END quota3 admission
             let name = ".folder-opening-\(UUID().uuidString).pending"
             let output = openat(fd, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard output >= 0 else { throw FolderDefaultFailure.unavailable }
@@ -139,7 +135,6 @@ final class NativeFolderDefaultRecoveryStore: FolderDefaultRecoveryStore, @unche
             close(fresh)
         }
     }
-    // BEGIN quota3 admission
     // These are write admission ceilings, not a passive-load health gate.
     private static let maximumTemporaryEntries = 3
     private static let maximumTemporaryBytes: Int64 = 65_536
@@ -199,7 +194,6 @@ final class NativeFolderDefaultRecoveryStore: FolderDefaultRecoveryStore, @unche
             throw FolderDefaultWriteAdmissionFailure.retainedTemporaryCapacity
         }
     }
-    // END quota3 admission
     private func perform<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in

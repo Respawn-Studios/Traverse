@@ -38,7 +38,7 @@ struct DriveBenchmarkLatencyHistogram: View {
                 HStack(spacing: 18 * scale) {
                     if write != nil {
                         HStack(spacing: 5 * scale) {
-                            Circle().fill(Color.accentColor).frame(width: 8 * scale, height: 8 * scale)
+                            Circle().fill(InterfaceAccent.color).frame(width: 8 * scale, height: 8 * scale)
                             Text("W · Write")
                         }
                     }
@@ -61,7 +61,7 @@ struct DriveBenchmarkLatencyHistogram: View {
                                     BucketBar(phase: "Write", abbreviation: "W", range: range,
                                         count: write.buckets[index].count, largestCount: largestCount,
                                         markers: Self.markers(index: index, in: writeBands),
-                                        color: .accentColor, scale: scale)
+                                        color: InterfaceAccent.color, scale: scale)
                                 }
                                 if let read {
                                     BucketBar(phase: "Read & verify", abbreviation: "R", range: range,

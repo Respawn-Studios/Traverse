@@ -24,7 +24,7 @@ def admit(config,item,entry):
         raise ValueError('Only a new updater-enabled shipping case can supply a feed')
     requested=checked['versionOverride'];receipt=item.get('admission',{})
     if item.get('version')!=requested['version']or item.get('build')!=requested['build'] \
-        or entry['version']!=item['version']or str(entry['build'])!=item['build']or entry['state']=='unreleased':
+        or entry['version']!=item['version']or str(entry['build'])!=item['build']or not release_notes.eligible_for_update(entry):
         raise ValueError('Frozen release notes, case and artifact must agree')
     if item.get('filename')!='Traverse-'+item['version']+'-'+item['build']+'-arm64.dmg' \
         or item.get('architecture')!='arm64'or item.get('minimumOS')!='15.0' \
@@ -39,10 +39,13 @@ def admit(config,item,entry):
     return checked
 
 def notes(entry):
+    sections = ''.join('<section><h2>' + html.escape(section['title']) + '</h2><ul>'
+        + ''.join('<li>' + html.escape(change) + '</li>' for change in section['changes']) + '</ul></section>'
+        for section in release_notes.sections(entry))
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><title>Traverse '+html.escape(entry['version'])+'</title>'
         '<body><h1>'+html.escape(entry['title'])+'</h1><p>Traverse '+html.escape(entry['version'])+' · '
-        +html.escape(entry['date'])+'</p><p>'+html.escape(entry['summary'])+'</p><ul>'
-        +''.join('<li>'+html.escape(change)+'</li>'for change in entry['changes'])+'</ul></body></html>').encode()
+        +html.escape(entry['date'])+'</p><p>'+html.escape(entry['summary'])+'</p>'
+        +sections+'</body></html>').encode()
 
 def appcast(item,entry,archive_signature,note_signature,note_bytes):
     for sig in [archive_signature,note_signature]:

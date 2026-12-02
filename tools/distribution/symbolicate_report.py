@@ -167,8 +167,9 @@ def symbolicate(report,binary,dsym,address_policy='reported'):
     if len(matches)!=1:raise Refusal('missing-or-ambiguous-image-binding')
     target=matches[0];image=images[target];selected=[f for f in frames if f.image==target]
     if not 1<=len(selected)<=512:raise Refusal('matching-frame-bound')
-    dwarf=symbols.symbol_file(dsym)
-    binding=(digest_regular(binary,192<<20),digest_regular(dwarf,symbols.MAX_SYMBOL_BYTES))
+    symbol_limit=symbols.symbol_size_limit(binary,dsym)
+    dwarf=symbols.symbol_file(dsym,maximum_bytes=symbol_limit)
+    binding=(digest_regular(binary,192<<20),digest_regular(dwarf,symbol_limit))
     command=['/usr/bin/xcrun','atos','-arch',image['arch'],'-o',str(dwarf),'-l',hex(image['base'])]
     adjustments=[1 if address_policy=='lldb-return-addresses'and f.index>0 else 0 for f in selected]
     if any(frame.offset<adjustment for frame,adjustment in zip(selected,adjustments)):raise Refusal('return-address-at-image-base')
@@ -181,7 +182,7 @@ def symbolicate(report,binary,dsym,address_policy='reported'):
     rows=[]
     for frame,text,adjustment in zip(selected,lines,adjustments):
         row=render_symbol(text);row.update(thread=frame.thread,frame=frame.index,imageOffset=frame.offset,symbolicationAdjustmentBytes=adjustment);rows.append(row)
-    if report_digest!=digest_regular(report,MAX_REPORT)or binding!=(digest_regular(binary,192<<20),digest_regular(dwarf,symbols.MAX_SYMBOL_BYTES)):
+    if report_digest!=digest_regular(report,MAX_REPORT)or binding!=(digest_regular(binary,192<<20),digest_regular(dwarf,symbol_limit)):
         raise Refusal('symbolication-input-changed')
     source_complete=all(row['line']is not None for row in rows)
     return dict(format='traverse-symbolicated-frames-v1',uuid=image['uuid'],architecture=image['arch'],addressPolicy=address_policy,

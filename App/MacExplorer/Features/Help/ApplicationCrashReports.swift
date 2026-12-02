@@ -232,7 +232,7 @@ private final class CrashReportWorker: @unchecked Sendable {
                 recoveredReportWaiting = true
                 presentation?.consider()
             }
-            ApplicationCommunitySupport.shared.reconsider()
+            ApplicationUpdateNotice.shared.reconsider()
         }
     }
 
@@ -272,7 +272,6 @@ private final class CrashReportWorker: @unchecked Sendable {
         else {
             ToolWindowChrome.position(window, relativeTo: owner)
             window.makeKeyAndOrderFront(nil)
-            ToolContentMotion.reveal(host.view, effect: .windows)
         }
     }
 

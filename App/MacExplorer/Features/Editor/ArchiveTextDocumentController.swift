@@ -1,5 +1,6 @@
 import AppKit
-import FileOperations
+import ExplorerCore
+@_spi(ArchiveProduction) import FileOperations
 import LocalStorage
 
 /// One captured archive member, using the ordinary native editor and the existing
@@ -7,13 +8,12 @@ import LocalStorage
 @MainActor final class ArchiveTextDocumentController {
     let id = UUID()
     let window: NativeTextEditorWindow
-    private(set) var opened: ArchiveEditableTextDocument
-    private var formatName: String { opened.formatName }
+    private(set) var opened: ArchiveEditableTextDocument?
+    private let formatName: String
     private let engine: RecoverableFileOperations
-    private let access: FileAccessLifetimes
+    private var access: FileAccessLifetimes
     private let interactions: ArchiveEditorInteractions
     private var state: TextDocumentState
-    private var pendingEdit: TextEditTicket?
     private var work: Task<Void, Never>?
     private var closeWork: Task<Bool, Never>?
     private var closeWaiters: [CheckedContinuation<Bool, Never>] = []
@@ -22,7 +22,6 @@ import LocalStorage
     private var preferences = EditorPreferences()
     private var language = TextSyntaxLanguage.plain
     private var languageOverride = false, wrappingOverride = false
-    private var captureGeneration: UUID?
     private var copyName: String?
     private var messageText = "Ready"
     private var explanation: String?
@@ -34,7 +33,7 @@ import LocalStorage
     init(opened: ArchiveEditableTextDocument, engine: RecoverableFileOperations,
          access: FileAccessLifetimes, interactions: ArchiveEditorInteractions,
          installChrome: (NSWindow) -> Void) {
-        self.opened = opened; self.engine = engine
+        self.opened = opened; formatName = opened.formatName; self.engine = engine
         self.access = access; self.interactions = interactions
         state = .init(value: opened.contents, binding: TextDocumentBinding())
         window = .init(displayName: opened.displayName + " · " + opened.formatName, installChrome: installChrome)
@@ -44,13 +43,20 @@ import LocalStorage
         window.saveAsMenuTitle = window.saveAsButton.title
         window.recoveryButton.title = "View " + opened.formatName + " Result…"
         window.recoveryMenuTitle = window.recoveryButton.title
-        window.saveButton.toolTip = "Update this text file inside its " + opened.formatName + ". The earlier archive is kept for Undo."
+        if opened.allowsOriginalUpdate {
+            window.saveButton.toolTip = "Update this text file inside its " + opened.formatName + ". The earlier archive is kept for Undo."
+        } else {
+            window.saveButton.title = window.saveAsButton.title
+            window.saveButton.toolTip = "Save the change in a new archive beside the original."
+            window.saveAsButton.isHidden = true
+            messageText = "Ready · Save changes in a new " + formatName
+        }
         window.onSave = { [weak self] in self?.save() }
         window.captureComparison = { [weak self] in
             guard let self, !closed, !closing, !isBusy,
                   let baseline = state.comparisonBaseline else { return nil }
             return .init(baseline: baseline, current: window.surface.textView.string,
-                format: state.value.format, language: language, currentEditor: window.editableBufferIdentity)
+                format: state.draftFormat, language: language, currentEditor: window.editableBufferIdentity)
         }
         window.onSaveAs = { [weak self] in self?.saveArchiveCopy() }
         window.onTextCopy = { [weak self] in self?.saveTextCopy() }
@@ -63,11 +69,15 @@ import LocalStorage
         }
         window.onStop = { [weak self] in self?.stop() }
         window.onLanguage = { [weak self] value in self?.languageOverride = true; self?.language = value; self?.present() }
+        window.surface.onPresentationOptionsChanged = { [weak self] in
+            guard let self, !closing else { return }
+            present()
+        }
         window.onWrapping = { [weak self] in self?.wrappingOverride = true }
         window.surface.onEdit = { [weak self] _, _ in
             guard let self, !closed else { return }
             do {
-                pendingEdit = try state.beginEdit()
+                try state.beginEdit(format: window.surface.documentFormat)
                 if !isBusy && !needsReview { messageText = "Edited · " + formatName }
                 present()
             }
@@ -85,8 +95,12 @@ import LocalStorage
     var isDirty: Bool { state.isDirty }
     var isBusy: Bool { work != nil || choosing || closing || state.activeCapture != nil || state.activeSave != nil }
     var needsReview: Bool { state.unresolvedSave != nil }
-    func show() { window.presentEditor(in: .local, arrangement: preferences.windowArrangement) }
+    func show() {
+        guard !closed else { return }
+        window.presentEditor(in: .local, arrangement: preferences.windowArrangement)
+    }
     func applyPreferences(_ value: EditorPreferences, pointSize: CGFloat) {
+        guard let opened else { return }
         preferences = value
         window.applyEditorPreferences(value, pointSize: pointSize, applyWrapping: !wrappingOverride)
         if !languageOverride { language = value.language(forFilename: opened.displayName) }
@@ -94,13 +108,15 @@ import LocalStorage
     }
     private func present() {
         guard !closed else { return }
-        do { try preparation.submit(.presentation(ticket: pendingEdit, surfaceGeneration: window.surface.generation,
-            text: window.surface.textView.string, format: state.value.format, language: language,
-            detectsLanguage: shouldDetectLanguage, baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline))) }
+        do { try preparation.submit(.presentation(ticket: state.pendingEdit, surfaceGeneration: window.surface.generation,
+            text: window.surface.textView.string, format: state.draftFormat, language: language,
+            detectsLanguage: shouldDetectLanguage, baseline: window.surface.prepareLineChangeBaseline(state.savedTextBaseline),
+            options: window.surface.preparationOptions)) }
         catch { messageText = "This text could not be prepared. Your visible text is kept." }
     }
     private var shouldDetectLanguage: Bool {
-        !languageOverride && language == .plain && preferences.canDetectLanguage(forFilename: opened.displayName)
+        guard let opened else { return false }
+        return !languageOverride && language == .plain && preferences.canDetectLanguage(forFilename: opened.displayName)
     }
     private func prepared(_ input: EditorPreparationInput, _ result: EditorPreparationResult) {
         guard !closed else { return }
@@ -110,13 +126,18 @@ import LocalStorage
             guard generation == window.surface.generation else { return }
             switch result {
             case .presentation(let prepared):
-                if let ticket { do { try state.acceptEdit(ticket, value: prepared.value); pendingEdit = nil } catch { return } }
+                if let ticket, ticket == state.pendingEdit {
+                    do {
+                        try state.acceptEdit(ticket, value: prepared.value)
+                        if !state.isDirty && messageText == "Edited · " + formatName { messageText = "Ready · " + formatName }
+                    } catch { return }
+                }
                 if window.surface.present(prepared, for: generation),
                    let detected = prepared.detectedLanguage, shouldDetectLanguage {
                     language = detected; window.selectLanguage(detected)
                 }
             case .invalid(let failure):
-                if let ticket { try? state.rejectEdit(ticket, failure: failure); pendingEdit = nil }
+                if let ticket, ticket == state.pendingEdit { try? state.rejectEdit(ticket, failure: failure) }
                 messageText = "This text could not be validated. Your visible text is kept."
             default: break
             }
@@ -133,9 +154,7 @@ import LocalStorage
                 }
                 do {
                     let stopped = state.stopRequested
-                    let sameGeneration = captureGeneration == state.currentGeneration
                     let snapshot = try state.finishCapture(capture, prepared: validation)
-                    if sameGeneration { pendingEdit = nil }
                     if let snapshot { performSave(snapshot, copyName: copyName) }
                     else if stopped { messageText = "Save stopped · text kept" }
                     else if case .failure(let failure) = validation {
@@ -146,21 +165,26 @@ import LocalStorage
                 } catch { messageText = Self.message(error) }
                 copyName = nil
             }
-            captureGeneration = nil
+            present()
         case .copy: break
         }
         refresh()
         finishChosenSave()
     }
-    func save() { captureSave(copyName: nil) }
+    func save() {
+        guard let opened else { return }
+        if opened.allowsOriginalUpdate { captureSave(copyName: nil) }
+        else { saveArchiveCopy() }
+    }
     func saveArchiveCopy() {
-        guard !isBusy, !closed, !needsReview, let native = window.window else { return }
+        guard let opened, !isBusy, !closed, !needsReview, let native = window.window else { return }
         choosing = true; refresh()
         work = Task { [self] in
             let name = await interactions.chooseArchiveCopyName(native, opened.archiveURL)
             work = nil; choosing = false
             if let name, !Task.isCancelled { captureSave(copyName: name) }
             refresh()
+            finishChosenSave()
         }
     }
     private func captureSave(copyName: String?) {
@@ -168,7 +192,7 @@ import LocalStorage
         guard !window.surface.textView.hasMarkedText() else { messageText = "Finish entering this text before Save."; refresh(); return }
         do {
             let capture = try state.captureSave(as: copyName == nil ? .original : .freshCopy(TextDocumentBinding()))
-            captureGeneration = state.currentGeneration; self.copyName = copyName
+            self.copyName = copyName
             explanation = nil; messageText = "Preparing captured text…"
             do { try preparation.submit(.save(capture: capture, text: window.surface.textView.string)) }
             catch { try? state.finishCancelledCapture(capture); self.copyName = nil; throw error }
@@ -176,7 +200,7 @@ import LocalStorage
         refresh()
     }
     private func performSave(_ snapshot: TextSaveSnapshot, copyName: String?) {
-        let original = opened
+        guard let original = opened else { return }
         messageText = "Waiting to save " + formatName + "…"
         work = Task { [self] in
             var permit: UUID?
@@ -193,21 +217,36 @@ import LocalStorage
             ApplicationDiagnostics.shared.event(.archiveCreate, .waiting, trace: snapshot.id, relatedTrace: id)
             do {
                 permit = try await interactions.acquireMutation(); try Task.checkCancellation()
-                let source = try await engine.observeSelection([original.archiveURL])
+                let roots = interactions.archiveWriteCloudRoots()
+                guard !KnownCloudLocation.contains(original.archiveURL, including: roots) else {
+                    throw FileOperationFailure.cloudOperationUnsupported
+                }
+                let source = try await engine.observeSelection([original.archiveURL], preventingMaterialization: true)
+                    .excludingCloudRootsFromArchiveWrites(roots)
                 if copyName == nil { try await interactions.requireUnreferenced(original.archiveURL) }
                 let plan = try await original.prepareSave(contents: snapshot.value, copyName: copyName,
                     observing: source, using: engine)
                 if copyName == nil { try await interactions.requireUnreferenced(original.archiveURL) }
                 try Task.checkCancellation()
+                guard !KnownCloudLocation.contains(original.archiveURL, including: interactions.archiveWriteCloudRoots()) else {
+                    throw FileOperationFailure.cloudOperationUnsupported
+                }
                 destination = plan.destination
                 messageText = "Saving and verifying " + formatName + "…"; refresh()
-                let result = await plan.perform(using: engine, progress: nil)
+                let result: RecoverableOperationResult
+                let publication: ArchiveFilePublication?
+                if !original.allowsOriginalUpdate, case .create(let creation) = plan {
+                    (result, publication) = await engine.performArchiveCreationWithPublication(creation)
+                } else {
+                    result = await plan.perform(using: engine, progress: nil)
+                    publication = nil
+                }
                 received = result
                 if let id = result.recordID { latestRecordID = id }
                 // Rebind the editor before asking its browser to refresh the
                 // same reader. Gzip preparation is a full, cancellable read;
                 // a competing refresh must not make a confirmed Save look busy.
-                defer { interactions.publish(result, copyName == nil ? original.archiveURL : nil, destination) }
+                defer { interactions.publish(result, copyName == nil ? original.archiveURL : nil) }
                 guard result.result.disposition == .succeeded, result.recordID != nil,
                       result.result.items.count == 1, result.result.items[0].status == .succeeded,
                       result.result.items[0].recoveryURLs.isEmpty else {
@@ -225,7 +264,7 @@ import LocalStorage
                 // Success acknowledges only the captured generation and a fresh
                 // exact member in the engine-confirmed output, never newer typing.
                 let rebound = try await original.reopen(at: destination,
-                    expecting: snapshot.value, retaining: access)
+                    expecting: snapshot.value, verifying: publication, retaining: access)
                 opened = rebound
                 try state.finishSave(snapshot, result: .confirmed(TextDocumentBinding()))
                 messageText = state.isDirty ? "Captured text saved · newer edits remain" : "Saved · " + formatName
@@ -238,7 +277,16 @@ import LocalStorage
                     try? state.finishSave(snapshot, result: published ? .uncertain : error is CancellationError ? .cancelledBeforeMutation : .failed)
                 }
                 messageText = published ? formatName + " Save needs review" : error is CancellationError ? "Save stopped · text kept" : formatName + " was not saved"
-                explanation = published ? "The archive operation has a recorded result, but this editor could not confirm its new text. Keep this draft and review its result before another Save." : Self.message(error)
+                if received?.result.disposition == .succeeded && !original.allowsOriginalUpdate {
+                    explanation = "The archive was saved, but the editor could not reopen the saved copy. Your draft is kept. Review the archive result before saving again."
+                } else if published {
+                    explanation = "The archive operation has a recorded result. Keep this draft and review the result before another Save."
+                } else if !original.allowsOriginalUpdate && ((error as? FileOperationFailure) == .sourceChanged
+                    || (error as? TARMemberEditFailure) == .sourceChanged) {
+                    explanation = "The source archive changed. Your draft is still open. Review the source before reloading."
+                } else {
+                    explanation = Self.message(error)
+                }
                 ApplicationDiagnostics.shared.event(.archiveCreate, published ? .interrupted : error is CancellationError ? .cancelled : .failed,
                     trace: snapshot.id, error: DiagnosticErrors.project(error), relatedTrace: id)
                 if !published, !(error is TextDocumentFailure) {
@@ -249,7 +297,7 @@ import LocalStorage
         refresh()
     }
     func reload() {
-        guard !closed, !isBusy, !needsReview, let native = window.window else { return }
+        guard let opened, !closed, !isBusy, !needsReview, let native = window.window else { return }
         choosing = true; refresh()
         work = Task { [self] in
             defer { work = nil; choosing = false; refresh() }
@@ -258,8 +306,8 @@ import LocalStorage
                 let fresh = try await opened.reopen(retaining: access)
                 try Task.checkCancellation()
                 // Reload is an explicit whole-buffer decision, not syntax delivery.
-                opened = fresh; state = .init(value: fresh.contents, binding: TextDocumentBinding())
-                pendingEdit = nil; window.surface.install(fresh.contents)
+                self.opened = fresh; state = .init(value: fresh.contents, binding: TextDocumentBinding())
+                window.surface.install(fresh.contents)
                 messageText = "Reloaded · " + formatName; explanation = nil; present()
             } catch { messageText = "Reload failed · text kept"; explanation = Self.message(error) }
         }
@@ -270,8 +318,10 @@ import LocalStorage
         work?.cancel(); messageText = "Stopping · waiting for the actual work…"; refresh()
     }
     func saveTextCopy() {
-        guard !closed, !isBusy, let native = window.window, !window.surface.textView.hasMarkedText() else { return }
-        let text = window.surface.textView.string, format = state.value.format, generation = UUID()
+        guard let opened, opened.allowsOriginalUpdate, !closed, !isBusy,
+              let native = window.window, !window.surface.textView.hasMarkedText() else { return }
+        let name = opened.displayName
+        let text = window.surface.textView.string, format = state.draftFormat, generation = UUID()
         choosing = true; refresh()
         work = Task { [self] in
             var permit: UUID?
@@ -279,7 +329,7 @@ import LocalStorage
             do {
                 let value = try await Task.detached(priority: .userInitiated) { try TextDocumentValue.edited(text, format: format) }.value
                 try Task.checkCancellation()
-                guard let destination = await interactions.chooseTextCopy(native, opened.displayName) else { return }
+                guard let destination = await interactions.chooseTextCopy(native, name) else { return }
                 permit = try await interactions.acquireMutation(); try Task.checkCancellation()
                 switch try await interactions.publishTextCopy(value, generation, destination, native) {
                 case .saved(let receipt) where receipt.generation == generation && receipt.document.contents == value:
@@ -329,10 +379,13 @@ import LocalStorage
         closing = true; choosing = true; window.surface.textView.isEditable = false
         defer { closing = false; refresh() }
         let choice = state.closeDisposition == .ready ? EditorCloseChoice.discard
-            : await interactions.chooseClose(native, state.closeDisposition)
+            : await interactions.chooseClose(native, state.closeDisposition, opened?.allowsOriginalUpdate == true)
         choosing = false; window.surface.textView.isEditable = true
         switch choice {
-        case .cancel, .review: refresh(); return false
+        case .cancel: refresh(); return false
+        case .review:
+            if let latestRecordID { interactions.showResult(latestRecordID) }
+            return false
         case .save:
             closing = false; closeAfterSave = true; save()
             if isBusy { return nil }
@@ -361,7 +414,9 @@ import LocalStorage
                 preparation = EditorPreparationOwner { [weak self] input, result in self?.prepared(input, result) }
                 window.reopenAfterFailedClose(); messageText = "Closure needs review. Your draft stays visible."; refresh(); return false
             }
-            closed = true; window.surface.clearPrivatePresentation(); window.retainPresentationDuringClose = false
+            closed = true
+            opened = nil; access = .init(leases: [])
+            window.surface.clearPrivatePresentation(); window.retainPresentationDuringClose = false
             didClose?(id); return true
         }
     }
@@ -372,14 +427,15 @@ import LocalStorage
         else { resolveClose(false) }
     }
     private func refresh() {
-        guard !closed else { return }
+        guard let opened, !closed else { return }
         if !closing, window.surface.needsLineChangePreparation(for: state.savedTextBaseline) { present() }
         window.surface.textView.isEditable = !choosing && !closing
         window.update(displayName: opened.displayName + " · " + opened.archiveURL.lastPathComponent,
-            dirty: state.isDirty, status: messageText, documentFormat: state.value.format,
+            dirty: state.isDirty, status: messageText, documentFormat: state.draftFormat,
             canSave: !isBusy && !needsReview, working: isBusy, canReload: !isBusy && !needsReview,
             needsRecovery: needsReview, explanation: explanation, canReviewVersions: latestRecordID != nil,
-            canSaveTextCopy: !isBusy, hasTextCopyRecovery: needsReview,
+            canSaveTextCopy: opened.allowsOriginalUpdate && !isBusy,
+            hasTextCopyRecovery: opened.allowsOriginalUpdate && needsReview,
             canViewTextCopyResults: !isBusy && !textCopyRecords.isEmpty,
             textCopyResults: textCopyRecords.map { .init(id: $0, title: "Local Text Copy") },
             location: .archive(opened.archiveURL, member: opened.archivePath))

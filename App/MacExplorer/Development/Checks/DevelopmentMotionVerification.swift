@@ -2,10 +2,16 @@
 import AppKit
 import ExplorerCore
 import FileMemory
+import FileOperations
+import LocalStorage
+import QuartzCore
 import StorageAnalysis
+import SwiftUI
 
 /// Generated-only actual native pages; no credential request or private input.
 @MainActor enum DevelopmentMotionVerification {
+    private(set) static var isRunning = false
+
     static func run() async {
         var settingsWindow: NSWindow?
         var browser: BrowserWindowController?
@@ -34,9 +40,10 @@ import StorageAnalysis
                   marker["packet"] as? String == "traverse-development-v1",
                   marker["action"] as? String == "motion-audit" else { throw Failure.scope }
             root = candidate
+            isRunning = true
             let surface = selectedSurface ?? "settings"
             let modeText = arguments.firstIndex(of: "--motion-mode").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? "full"
-            guard ["settings","editor-settings","help","analysis","properties","connection","ssh","ssh-prompts","ssh-jump","workspace","tools","window-lifecycle","pane-motion","chart","filters","controls","integration","deep","deep-navigation","progress","stop","failures","workload"].contains(surface), let mode = BrowserMotionMode(rawValue: modeText) else { throw Failure.scope }
+            guard ["settings","editor-settings","appearance","sidebar-drag","help","analysis","properties","connection","ssh","ssh-prompts","ssh-jump","workspace","tools","window-lifecycle","pane-motion","chart","filters","controls","integration","deep","deep-navigation","progress","stop","failures","workload"].contains(surface), let mode = BrowserMotionMode(rawValue: modeText) else { throw Failure.scope }
             let settings = BrowserSettings(persist: false)
             settings.appearance = .dark; settings.navigationStyle = .glass; settings.glassFileContent = true
             if arguments.contains("--motion-light") { settings.appearance = .light }
@@ -134,6 +141,27 @@ import StorageAnalysis
                 try await Task.sleep(for: .milliseconds(40))
                 guard let chrome = window.contentViewController as? ToolWindowChrome,
                       !ToolContentMotion.hasCrossfade(in: chrome.contentHost, kind: .page) else { throw Failure.presentation }
+            } else if surface == "appearance" {
+                checkpoint = "settings-theme-change-in-browser"
+                settings.glassFileContent = false
+                settings.showsDockProgress = false
+                let owner = BrowserWindowController(settings: settings)
+                browser = owner
+                let namesOwner = ApplicationPrivateNames(directory: candidate.appendingPathComponent("state/names"), settings: settings)
+                names = namesOwner
+                let content = BrowserSettingsView(settings: settings, initialPage: .appearance, namesOwner: namesOwner)
+                let window = BrowserSettingsWindow.make(content)
+                settingsWindow = window
+                clips = try await recordBrowserAppearance(root: candidate, owner: owner, settingsWindow: window, content: content)
+            } else if surface == "sidebar-drag" {
+                checkpoint = "native-sidebar-drag"
+                settings.glassFileContent = false
+                settings.showsDockProgress = false
+                let owner = BrowserWindowController(settings: settings)
+                browser = owner
+                clips = try await recordSidebarDrag(root: candidate, owner: owner)
+                checkpoint = "native-editor-sidebar-drag"
+                clips.append(try await recordEditorSidebarDrag(root: candidate, owner: owner))
             } else if surface == "help" {
                 let controller = BrowserWindowController(settings: settings); browser = controller
                 controller.window?.orderOut(nil)
@@ -352,7 +380,208 @@ import StorageAnalysis
         if let root { try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys,.prettyPrinted])
             .write(to: root.appendingPathComponent("evidence/native.json"), options: .withoutOverwriting) }
         print("MAC_EXPLORER_DEVELOPMENT_MOTION_COMPLETE \(result["passed"] as? Bool == true)")
+        isRunning = false
         NSApplication.shared.terminate(nil)
+    }
+
+    private static func recordBrowserAppearance(root: URL, owner: BrowserWindowController, settingsWindow: NSWindow,
+                                                content: BrowserSettingsView) async throws -> [[String: Any]] {
+        let folder = root.appendingPathComponent("source/Appearance", isDirectory: true)
+        let settings = content.settings
+        let browser = owner.browser
+        let window = try await showGeneratedBrowser(owner, folder: folder)
+        settingsWindow.title = "Appearance Settings · generated review"
+        settingsWindow.center()
+        settingsWindow.makeKeyAndOrderFront(nil)
+        try await wait("Generated Settings did not become key") { settingsWindow.isKeyWindow && window.isVisible }
+
+        let theme = content.$settings.appearance
+        let starting = settings.appearance
+        let alternate: BrowserAppearance = starting == .dark ? .light : .dark
+        let frame = window.frame
+        var clips: [[String: Any]] = []
+        for style in NavigationStyle.allCases {
+            settings.navigationStyle = style
+            try await wait("The browser surface did not adopt \(style.rawValue)") {
+                browser.navigationSurface?.isGlassEnabled == (style == .glass && settings.glassNavigation)
+            }
+            try await Task.sleep(for: .milliseconds(650))
+            for destination in [alternate, starting] {
+                let label = "theme-\(style.rawValue.lowercased())-\(destination.rawValue)"
+                window.title = "Browser appearance · generated review · motion audit"
+                print("DEVELOPMENT_MOTION_RECORD \(label)")
+                let movie = try await NativeMotionRecorder.record(window: window, root: root, label: label,
+                    sampling: .diagnostic(for: window), includingChildWindows: false, fixedWindow: true) {
+                    theme.wrappedValue = destination
+                }
+                let expected: NSAppearance.Name = destination == .light ? .aqua : .darkAqua
+                guard window.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected,
+                      settingsWindow.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == expected,
+                      window.frame == frame, browser.location.directoryURL?.path == folder.path,
+                      browser.displayedEntries.count == 2 else { throw UIVerification.Failure(message: "Theme or final browser geometry changed unexpectedly") }
+                try encode(movie, at: root.appendingPathComponent("evidence/\(label).json"))
+                guard browser.outline.selectedRow >= 0,
+                      let selected = browser.outline.rowView(atRow: browser.outline.selectedRow, makeIfNecessary: false),
+                      let sidebar = visibleRegion(of: selected, in: window, report: movie),
+                      let files = visibleRegion(of: browser.paneContentView, in: window, report: movie),
+                      let addressHost = browser.pathField.superview,
+                      let address = visibleRegion(of: addressHost, in: window, report: movie) else {
+                    throw UIVerification.Failure(message: "Missing a visible theme sample region")
+                }
+                var entry = clip(label, report: movie, field: nil, window: window)
+                // Sample the fill before the disclosure and the empty file body.
+                entry["appearanceSamples"] = [
+                    [sidebar.minX + 11, sidebar.midY - 4, 8, 8],
+                    [files.midX - 8, files.midY - 8, 16, 16],
+                    [address.midX - 6, address.minY + 3, 12, 5]
+                ]
+                clips.append(entry)
+            }
+        }
+        return clips
+    }
+
+    private static func recordSidebarDrag(root: URL, owner: BrowserWindowController) async throws -> [[String: Any]] {
+        let folder = root.appendingPathComponent("source/Appearance", isDirectory: true)
+        let window = try await showGeneratedBrowser(owner, folder: folder)
+        let workspace = owner.workspace
+        workspace.setSidebarCollapsed(false, animated: false)
+        guard let split = workspace.sidebarHost.superview as? NativeSidebarSplitView else { throw Failure.presentation }
+        let width = split.sidebarPosition
+        let intoCollapse: [CGFloat] = [188, 180, 167, 145, 122, 100, 78, 52, 28, 0]
+        let reversible = intoCollapse + [28, 52, 78, 110, 145, 176, 188, width]
+        let release: [CGFloat] = [188, 180, 166, 145, 118, 96, 74, 58]
+        var clips: [[String: Any]] = []
+        for (label, path, collapsed) in [("sidebar-drag-reverse", reversible, false), ("sidebar-drag-release", release, true)] {
+            window.title = "Sidebar drag · generated review · motion audit"
+            clips.append(try await recordSidebarDrag(root: root, window: window, split: split, label: label,
+                                                     path: path, collapsed: collapsed))
+        }
+        return clips
+    }
+
+    private static func recordEditorSidebarDrag(root: URL, owner: BrowserWindowController) async throws -> [String: Any] {
+        let source = root.appendingPathComponent("source/Appearance/Sample file.txt")
+        let history = root.appendingPathComponent("state/history")
+        owner.browser.recoverableFileOperations = RecoverableFileOperations(journalDirectory: history,
+            protecting: [root.appendingPathComponent("state")])
+        let editors = ApplicationLocalTextEditors.shared
+        editors.open(source, from: owner.browser)
+        try await wait("Generated editor did not open the fixture") {
+            guard let document = editors.documentForVerification(at: source) else { return false }
+            return !document.hasPendingFileWork && document.window.window?.isKeyWindow == true
+        }
+        guard let document = editors.documentForVerification(at: source), let native = document.window.window,
+              let sidebar = document.window.fileSidebar, let files = sidebar.files else { throw Failure.presentation }
+        native.setContentSize(.init(width: 900, height: 620))
+        native.center()
+        if !sidebar.isShown { sidebar.toggle() }
+        try await wait("Generated editor sidebar did not show its file list") {
+            sidebar.isShown && !sidebar.split.isAnimating && files.row(for: source) != nil
+        }
+        let text = document.window.surface.textView
+        guard native.makeFirstResponder(text), text.string == "Traverse appearance review\n" else { throw Failure.presentation }
+        let caret = NSRange(location: 7, length: 0)
+        text.setSelectedRange(caret)
+        let width = sidebar.split.sidebarPosition
+        let leading = stride(from: width - 24, to: 180, by: -24).map { $0 }
+        let path = leading + [180, 158, 132, 105, 78, 52, 20, 0, 20, 52, 78, 105, 132, 158, 180, width]
+        native.title = "Editor sidebar drag · generated review · motion audit"
+        let evidence = try await recordSidebarDrag(root: root, window: native, split: sidebar.split,
+            label: "editor-sidebar-drag-reverse", path: path, collapsed: false)
+        guard files.row(for: source) != nil, document.window.fileSidebar?.files === files, !document.isDirty,
+              native.firstResponder === text, text.selectedRange() == caret else {
+            throw UIVerification.Failure(message: "Editor sidebar drag interrupted the live file tree or caret")
+        }
+        document.requestClose()
+        try await wait("Generated sidebar editor did not close") { document.isClosed }
+        return evidence
+    }
+
+    private static func recordSidebarDrag(root: URL, window: NSWindow, split: NativeSidebarSplitView,
+                                          label: String, path: [CGFloat], collapsed: Bool) async throws -> [String: Any] {
+        guard let sidebar = split.arrangedSubviews.first else { throw Failure.presentation }
+        let saved = split.snapshot, width = split.sidebarPosition
+        let start = sidebar.convert(.init(x: width + 0.5, y: sidebar.bounds.midY), to: nil)
+        let updates = path.map { NSPoint(x: start.x + $0 - width, y: start.y) }
+        let original = split.onPresentationChanged
+        let material = sidebar.subviews.first
+        let foreground = (material as? NavigationGlassSurface)?.contentView ?? material
+        var startTime: CFTimeInterval = 0
+        var samples: [(width: CGFloat, opacity: CGFloat, radius: Double, collapsed: Bool, time: CFTimeInterval)] = []
+        split.onPresentationChanged = {
+            original?()
+            guard startTime > 0, samples.last?.width != split.sidebarPosition else { return }
+            let radius = if foreground?.contentFilters.contains(where: { $0.name == "sidebarCollapse" }) == true {
+                (foreground?.layer?.value(forKeyPath: "filters.sidebarCollapse.inputRadius") as? NSNumber)?.doubleValue ?? 0
+            } else { 0.0 }
+            samples.append((split.sidebarPosition, sidebar.alphaValue, radius, split.isSidebarCollapsed, CACurrentMediaTime() - startTime))
+        }
+        defer { split.onPresentationChanged = original }
+        let movie = try await NativeMotionRecorder.record(window: window, root: root, label: label,
+            sampling: .diagnostic(for: window), includingChildWindows: false, fixedWindow: true) {
+            startTime = CACurrentMediaTime()
+            try UIVerification.chromeDrag(split, window: window, from: start, through: updates, interval: 0.024)
+        }
+        var remaining = samples[...]
+        for width in path {
+            guard let observed = remaining.firstIndex(where: { abs($0.width - width) < 1 && !$0.collapsed }) else {
+                throw UIVerification.Failure(message: "The sidebar missed an intermediate drag width")
+            }
+            remaining = remaining[remaining.index(after: observed)...]
+        }
+        guard split.isSidebarCollapsed == collapsed, !split.isAnimating,
+              split.snapshot.expandedWidth == saved.expandedWidth else {
+            throw UIVerification.Failure(message: "The sidebar drag did not settle with its saved width")
+        }
+        if split.motion.allows(.panes), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let dragging = samples.filter { !$0.collapsed }
+            let nearMinimum = dragging.filter { (145...180).contains($0.width) }
+            let middle = dragging.filter { (95...124).contains($0.width) }
+            let nearEdge = dragging.filter { (15...60).contains($0.width) }
+            guard !nearMinimum.isEmpty, nearMinimum.allSatisfy({ $0.radius == 0 && $0.opacity == 1 }),
+                  let middleOpacity = middle.first?.opacity, let edgeOpacity = nearEdge.first?.opacity,
+                  edgeOpacity < middleOpacity else {
+                throw UIVerification.Failure(message: "The dragged sidebar lost its clear range near minimum width")
+            }
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+                guard let middleRadius = middle.first?.radius, let edgeRadius = nearEdge.first?.radius,
+                      0 < middleRadius, middleRadius < edgeRadius else {
+                    throw UIVerification.Failure(message: "The live sidebar blur did not increase toward the edge")
+                }
+            }
+            if !collapsed {
+                let samplesByWidth = Dictionary(grouping: dragging) { $0.width }
+                guard samplesByWidth.values.contains(where: { $0.count > 1 && $0[0].opacity < 1 }),
+                      samplesByWidth.values.allSatisfy({ values in
+                          values.dropFirst().allSatisfy { abs($0.radius - values[0].radius) < 0.01 && $0.opacity == values[0].opacity }
+                      }) else {
+                    throw UIVerification.Failure(message: "The sidebar blur depended on drag direction")
+                }
+            }
+        }
+        try encode(movie, at: root.appendingPathComponent("evidence/\(label).json"))
+        var evidence = clip(label, report: movie, field: nil, window: window)
+        evidence["sidebarSamples"] = samples.map { ["width": Double($0.width), "opacity": Double($0.opacity),
+            "blurRadius": $0.radius, "collapsed": $0.collapsed, "elapsed": $0.time] }
+        return evidence
+    }
+
+    private static func showGeneratedBrowser(_ owner: BrowserWindowController, folder: URL) async throws -> NSWindow {
+        guard let window = owner.window else { throw Failure.presentation }
+        let browser = owner.browser
+        browser.permitsBackgroundVerification = true
+        let volume = VolumeInfo(url: folder, name: "Sample Storage", kind: .internalDisk,
+                                totalBytes: 1_000_000_000, availableBytes: 500_000_000)
+        browser.readVolumesForVerification = { [volume] }
+        await browser.refreshVolumes()
+        window.setContentSize(.init(width: 900, height: 620))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        browser.navigate(to: .directory(folder))
+        try await wait("Generated browser files did not settle") { !browser.isLoading && browser.displayedEntries.count == 2 }
+        return window
     }
 
     private static func controllers(_ controller: NSViewController?) -> [NSViewController] {
@@ -416,10 +645,10 @@ import StorageAnalysis
     private static func encode(_ report: NativeMotionRecorder.Report, at path: URL) throws {
         try JSONEncoder().encode(report).write(to: path, options: .withoutOverwriting)
     }
-    private static func wait(_ condition: () -> Bool) async throws {
+    private static func wait(_ reason: String = "Generated native presentation did not settle", _ condition: () -> Bool) async throws {
         let deadline = CACurrentMediaTime() + 5
         while !condition() {
-            guard CACurrentMediaTime() < deadline else { throw Failure.presentation }
+            guard CACurrentMediaTime() < deadline else { throw UIVerification.Failure(message: reason) }
             try await Task.sleep(for: .milliseconds(10))
         }
     }

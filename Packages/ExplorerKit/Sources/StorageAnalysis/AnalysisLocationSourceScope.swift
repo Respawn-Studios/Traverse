@@ -1,4 +1,5 @@
 import Darwin
+import ExplorerCore
 import Foundation
 
 /// Immutable root facts only; no retained source FD, permission or catalog.
@@ -93,13 +94,13 @@ struct AnalysisLocationSourceScope: Sendable {
 
     func resolve(_ reference: StoredAnalysisLocationReference, cancelled: () -> Bool,
                  betweenChecks: (() throws -> Void)? = nil) throws -> ResolvedAnalysisLocation {
-        let previousPolicy = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
-        guard previousPolicy >= 0 else { throw StorageScanFailure.unsupportedLocation }
-        defer { _ = setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previousPolicy) }
-        guard setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0,
-              getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) == IOPOL_MATERIALIZE_DATALESS_FILES_OFF else {
-            throw StorageScanFailure.unsupportedLocation
+        try DatalessFilePolicy.withoutMaterialization(unavailable: StorageScanFailure.unsupportedLocation) {
+            try resolveMetadata(reference, cancelled: cancelled, betweenChecks: betweenChecks)
         }
+    }
+
+    private func resolveMetadata(_ reference: StoredAnalysisLocationReference, cancelled: () -> Bool,
+                                 betweenChecks: (() throws -> Void)?) throws -> ResolvedAnalysisLocation {
         guard [64,128].contains(reference.maximumPathComponents), reference.chain.count <= reference.maximumPathComponents,
               let source = roots[reference.source] else { throw StorageScanFailure.invalidOutput }
         guard source.isAPFS else { throw StorageScanFailure.unsupportedLocation }

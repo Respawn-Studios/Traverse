@@ -357,7 +357,7 @@ final class BrowserOpenAndShareController: NSObject, NSMenuDelegate {
     fileprivate func cancelPreparation() { invalidatePreparation(); discoveryMenu = nil }
 
     private var eligibleURLs: [URL]? {
-        guard let browser, let urls = eligibleSelection, let window = browser.view.window,
+        guard let browser, !browser.metadataSearch.showsChosenCloudResults, let urls = eligibleSelection, let window = browser.view.window,
               browser.hasFileCommandFocus || ownsMenuContext(window: window, urls: urls) else { return nil }
         return urls
     }

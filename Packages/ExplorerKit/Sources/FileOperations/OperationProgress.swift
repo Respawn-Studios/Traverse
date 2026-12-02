@@ -212,33 +212,23 @@ internal enum OperationLimits {
 internal final class TraversalBudget {
     private(set) var nodes = 0
     private(set) var bytes: Int64 = 0
-    #if DEBUG
     private let maximumObservedNodes: Int
     private let maximumObservedLogicalBytes: Int64
     init(maximumObservedNodes: Int = OperationLimits.maximumNodes, maximumObservedLogicalBytes: Int64 = Int64.max) {
-        self.maximumObservedNodes = maximumObservedNodes
+        self.maximumObservedNodes = max(0, min(OperationLimits.maximumNodes, maximumObservedNodes))
         self.maximumObservedLogicalBytes = maximumObservedLogicalBytes
     }
-    #endif
-    #if DEBUG
-    var remaining: Int { max(0, min(OperationLimits.maximumNodes, maximumObservedNodes) - nodes) }
-    #else
-    var remaining: Int { OperationLimits.maximumNodes - nodes }
-    #endif
+    var remaining: Int { max(0, maximumObservedNodes - nodes) }
+
     func consume(_ snapshot: EntrySnapshot, depth: Int) throws {
-        guard depth < OperationLimits.maximumDepth, nodes < OperationLimits.maximumNodes else { throw FileOperationFailure.unsupported }
-        #if DEBUG
-        guard nodes < maximumObservedNodes else { throw FileOperationFailure.unsupported }
-        #endif
+        guard depth < OperationLimits.maximumDepth, nodes < maximumObservedNodes else { throw FileOperationFailure.unsupported }
         nodes += 1
         if snapshot.type == 0o100000 {
             let (sum, overflow) = bytes.addingReportingOverflow(max(0, snapshot.size))
             guard !overflow else { throw FileOperationFailure.unsupported }
-            #if DEBUG
             // Observed logical sizes are admitted before VerifiedTree opens or
             // reads this node. Existing metadata limits remain independent.
             guard sum <= maximumObservedLogicalBytes else { throw FileOperationFailure.unsupported }
-            #endif
             bytes = sum
         }
     }

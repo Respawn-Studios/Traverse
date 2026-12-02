@@ -1,5 +1,7 @@
 import CoreGraphics
+import Darwin
 import ExplorerCore
+import FileOperations
 import Foundation
 
 /// Render a small image from a guarded local snapshot. The original path never
@@ -10,31 +12,27 @@ public enum LocalFileThumbnail {
 
     struct PackageLayout {
         let parts: Set<String>
-        let thumbnails: Set<String>
         let mediaType: String?
+
+        var isOffice: Bool { mediaType == nil }
     }
 
     public static func supports(_ entry: FileEntry) -> Bool {
-        guard entry.kind == .file, !entry.isDataless, entry.url.isFileURL, let size = entry.byteCount,
-              size > 0, entry.modifiedAt != nil else { return false }
+        guard entry.kind == .file, !entry.isDataless, entry.url.isFileURL, entry.listedIdentity != nil,
+              !AutomaticMetadataPolicy.excludes(entry.url), !KnownCloudLocation.contains(entry.url),
+              let size = entry.byteCount, size > 0, entry.modifiedAt != nil else { return false }
         if packageLayout(for: entry.name) != nil { return true }
         guard size <= Int64(maximumBytes) else { return false }
-        return entry.filenameExtension?.lowercased() == "pdf" || ArchiveImagePreview.supportsFilename(entry.name)
+        return ArchiveImagePreview.supportsFilename(entry.name)
     }
 
     static func packageLayout(for filename: String) -> PackageLayout? {
-        func office(_ mainPart: String) -> PackageLayout {
-            .init(parts: ["[Content_Types].xml", "_rels/.rels", mainPart],
-                  thumbnails: ["docProps/thumbnail.png", "docProps/thumbnail.jpeg", "docProps/thumbnail.jpg"], mediaType: nil)
-        }
         func openDocument(_ subtype: String) -> PackageLayout {
-            .init(parts: ["content.xml", "META-INF/manifest.xml"], thumbnails: ["Thumbnails/thumbnail.png"],
-                  mediaType: "application/vnd.oasis.opendocument.\(subtype)")
+            .init(parts: ["content.xml", "META-INF/manifest.xml"], mediaType: "application/vnd.oasis.opendocument.\(subtype)")
         }
-        switch (filename as NSString).pathExtension.lowercased() {
-        case "docx": return office("word/document.xml")
-        case "xlsx": return office("xl/workbook.xml")
-        case "pptx": return office("ppt/presentation.xml")
+        let suffix = (filename as NSString).pathExtension.lowercased()
+        if let parts = OfficeDocumentPackage.requiredParts(for: suffix) { return .init(parts: parts, mediaType: nil) }
+        switch suffix {
         case "odt": return openDocument("text")
         case "ods": return openDocument("spreadsheet")
         case "odp": return openDocument("presentation")
@@ -42,12 +40,41 @@ public enum LocalFileThumbnail {
         }
     }
 
-    /// Only the package directory and one common embedded raster thumbnail
-    /// are read. Document parts, relationships and external targets are never opened.
-    static func packageImage(_ source: PinnedLocalFileSource, layout: PackageLayout, check: () throws -> Void) throws -> CGImage? {
+    static func readPackageImage(_ entry: FileEntry, layout: PackageLayout,
+                                 expecting selection: (parent: DirectoryAnchor, identity: EntrySnapshot)? = nil,
+                                 maximumSide: Int = LocalFileThumbnail.maximumSide, check: () throws -> Void) throws -> CGImage? {
+        try check()
+        let root = try selection?.parent ?? DirectoryAnchor(entry.url.deletingLastPathComponent(), resolve: false)
+        let source: PinnedLocalFileSource
+        if let selection {
+            source = try PinnedLocalFileSource(pinnedAt: entry.url, in: root, expecting: selection.identity)
+        } else {
+            source = try PinnedLocalFileSource(entry.url)
+        }
+        let stamp = source.observed
+        guard stamp.device == root.device, stamp.flags & UInt32(SF_FIRMLINK) == 0 else { throw TextComparisonReadFailure.changed }
+        if selection == nil {
+            var info = stat()
+            guard fstat(source.descriptor, &info) == 0, entry.matchesListedFile(info) else {
+                throw TextComparisonReadFailure.changed
+            }
+        }
+        try root.validate()
+        let image = try packageImage(source, layout: layout, maximumSide: maximumSide, check: check)
+        try source.validate()
+        try root.validate()
+        try check()
+        return image
+    }
+
+    /// Read the package directory, a small type or relationship part, and the
+    /// embedded raster thumbnail when declared by this package format.
+    private static func packageImage(_ source: PinnedLocalFileSource, layout: PackageLayout, maximumSide: Int,
+                                     check: () throws -> Void) throws -> CGImage? {
         var present = Set<String>()
-        var selected: ZIPPayloadRecord?, typeRecord: ZIPPayloadRecord?
+        var records: [String: ZIPPayloadRecord] = [:]
         let archiveLimit = 1 << 20, imageLimit: UInt64 = 512 << 10
+        let authorityName = layout.isOffice ? OfficeThumbnailRelationship.part : "mimetype"
         func reader(_ offset: UInt64, _ count: Int) throws -> Data {
             try source.read(offset, count, maximum: archiveLimit, check: check)
         }
@@ -55,29 +82,16 @@ public enum LocalFileThumbnail {
             nameBytes: archiveLimit, searchBytes: archiveLimit)
         _ = try ZIPMetadataParser.parse(length: UInt64(source.observed.size), limits: limits, capture: { member in
             if layout.parts.contains(member.name), member.kind == .file { present.insert(member.name) }
-            if layout.mediaType != nil, member.name == "mimetype" {
-                guard typeRecord == nil else { throw ZIPArchiveFailure.malformed }
-                typeRecord = member
-            }
-            guard layout.thumbnails.contains(member.name) else { return }
-            guard selected == nil else { throw ZIPArchiveFailure.malformed }
-            selected = member
+            let previewCandidate = layout.isOffice ? OfficeThumbnailRelationship.supportsImage(named: member.name)
+                : member.name == "Thumbnails/thumbnail.png"
+            guard previewCandidate || member.name == authorityName else { return }
+            guard records.updateValue(member, forKey: member.name) == nil else { throw ZIPArchiveFailure.malformed }
         }, cancelled: {
             do { try check(); return false } catch { return true }
         }, read: reader)
-        guard layout.parts == present, let selected, selected.kind == .file,
-              selected.logical > 0, selected.logical <= imageLimit else { return nil }
+        guard layout.parts == present, records.count > 1, let authority = records[authorityName],
+              authority.kind == .file else { return nil }
         let expected = layout.mediaType.map { Data($0.utf8) }
-        var requested = [selected]
-        if let expected {
-            guard let typeRecord, typeRecord.kind == .file, typeRecord.method == 0,
-                  typeRecord.logical == UInt64(expected.count), typeRecord.packed == typeRecord.logical else { return nil }
-            requested.append(typeRecord)
-        }
-        let totalLimit = imageLimit + UInt64(expected?.count ?? 0)
-        let bounds = ZIPContentLimits(files: requested.count, nodes: requested.count, memberBytes: imageLimit,
-            jobBytes: totalLimit, packedBytes: totalLimit, expansionRatio: 512)
-        let verified = try ZIPContentVerifier.prepare(requested, limits: bounds, check: check, read: reader)
         func contents(_ extent: ZIPPayloadExtent) throws -> Data {
             let record = extent.record
             var bytes = Data()
@@ -87,46 +101,110 @@ public enum LocalFileThumbnail {
                 consume: { bytes.append(contentsOf: $0) })
             return bytes
         }
+        let previewName: String
         if let expected {
-            guard let type = verified.extents.first(where: { $0.record.name == "mimetype" }),
+            guard authority.method == 0, authority.logical == UInt64(expected.count), authority.packed == authority.logical else { return nil }
+            previewName = "Thumbnails/thumbnail.png"
+        } else {
+            let relationshipLimit: UInt64 = 64 << 10
+            guard authority.logical > 0, authority.logical <= relationshipLimit, authority.packed <= relationshipLimit else { return nil }
+            let bounded = ZIPContentLimits(files: 1, nodes: 1, memberBytes: relationshipLimit,
+                jobBytes: relationshipLimit, packedBytes: relationshipLimit, expansionRatio: 512)
+            let manifest = try ZIPContentVerifier.prepare([authority], limits: bounded, check: check, read: reader)
+            guard let extent = manifest.extents.first,
+                  let target = try OfficeThumbnailRelationship.target(in: contents(extent)) else { return nil }
+            previewName = target
+        }
+        guard let selected = records[previewName], selected.kind == .file, selected.logical > 0,
+              selected.logical <= imageLimit, selected.packed <= imageLimit else { return nil }
+        let bounds = ZIPContentLimits(files: 2, nodes: 2, memberBytes: imageLimit,
+            jobBytes: imageLimit + authority.logical, packedBytes: imageLimit + authority.packed, expansionRatio: 512)
+        let verified = try ZIPContentVerifier.prepare([authority, selected], limits: bounds, check: check, read: reader)
+        if let expected {
+            guard let type = verified.extents.first(where: { $0.record.name == authorityName }),
                   try contents(type) == expected else { return nil }
         }
-        guard let preview = verified.extents.first(where: { $0.record.name == selected.name }) else { return nil }
-        return try ArchiveImagePreview.decode(contents(preview), filename: selected.name, maximumSide: maximumSide, check: check).image
+        guard let preview = verified.extents.first(where: { $0.record.name == previewName }) else { return nil }
+        return try ArchiveImagePreview.decode(contents(preview), filename: previewName, maximumSide: maximumSide, check: check).image
     }
 
     static func render(_ bytes: Data, filename: String, check: () throws -> Void) throws -> CGImage? {
         try check()
         guard bytes.count <= maximumBytes else { return nil }
-        let image: CGImage?
-        if (filename as NSString).pathExtension.lowercased() == "pdf" {
-            image = pdfPage(bytes)
-        } else {
-            image = try ArchiveImagePreview.decode(bytes, filename: filename, maximumSide: maximumSide, check: check).image
+        return try ArchiveImagePreview.decode(bytes, filename: filename, maximumSide: maximumSide, check: check).image
+    }
+}
+
+enum OfficeDocumentPackage {
+    static let relationshipsPart = "_rels/.rels"
+
+    static func requiredParts(for suffix: String) -> Set<String>? {
+        let main: String
+        switch suffix {
+        case "docx": main = "word/document.xml"
+        case "xlsx": main = "xl/workbook.xml"
+        case "pptx": main = "ppt/presentation.xml"
+        default: return nil
         }
-        try check()
-        return image
+        return ["[Content_Types].xml", relationshipsPart, main]
+    }
+}
+
+private final class OfficeThumbnailRelationship: NSObject, XMLParserDelegate {
+    static let part = OfficeDocumentPackage.relationshipsPart
+    private static let namespace = "http://schemas.openxmlformats.org/package/2006/relationships"
+    private static let role = namespace + "/metadata/thumbnail"
+
+    private var depth = 0
+    private var validRoot = false
+    private var target: String?
+
+    static func supportsImage(named name: String) -> Bool {
+        ["png", "jpg", "jpeg"].contains((name as NSString).pathExtension.lowercased())
     }
 
-    private static func pdfPage(_ bytes: Data) -> CGImage? {
-        guard let provider = CGDataProvider(data: bytes as CFData), let document = CGPDFDocument(provider),
-              !document.isEncrypted || document.isUnlocked, let page = document.page(at: 1) else { return nil }
-        let bounds = page.getBoxRect(.cropBox)
-        let rotates = page.rotationAngle % 180 != 0
-        let dimensions = rotates ? CGSize(width: bounds.height, height: bounds.width) : bounds.size
-        guard dimensions.width.isFinite, dimensions.height.isFinite, dimensions.width > 0, dimensions.height > 0 else { return nil }
-        let factor = CGFloat(maximumSide) / max(dimensions.width, dimensions.height)
-        guard factor.isFinite else { return nil }
-        let width = Int(max(1, min(CGFloat(maximumSide), (dimensions.width * factor).rounded())))
-        let height = Int(max(1, min(CGFloat(maximumSide), (dimensions.height * factor).rounded())))
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        let target = CGRect(x: 0, y: 0, width: width, height: height)
-        context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(target)
-        context.concatenate(page.getDrawingTransform(.cropBox, rect: target, rotate: 0, preserveAspectRatio: true))
-        context.drawPDFPage(page)
-        return context.makeImage()
+    static func target(in bytes: Data) throws -> String? {
+        guard let text = String(data: bytes, encoding: .utf8), !text.contains("<!DOCTYPE"),
+              let parser = LocalXMLParser.makeUTF8Parser(for: text) else { return nil }
+        let delegate = Self()
+        parser.shouldProcessNamespaces = true
+        parser.delegate = delegate
+        try Task.checkCancellation()
+        let valid = parser.parse()
+        try Task.checkCancellation()
+        return valid && delegate.validRoot && delegate.depth == 0 ? delegate.target : nil
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName: String?, attributes attributeDict: [String: String]) {
+        depth += 1
+        if depth == 1 {
+            validRoot = elementName == "Relationships" && namespaceURI == Self.namespace
+            if !validRoot { parser.abortParsing() }
+            return
+        }
+        guard depth == 2, elementName == "Relationship", namespaceURI == Self.namespace,
+              attributeDict["Type"] == Self.role else { return }
+        guard target == nil, attributeDict["TargetMode", default: "Internal"] == "Internal",
+              let raw = attributeDict["Target"], let name = Self.archivePath(raw), Self.supportsImage(named: name) else {
+            validRoot = false; parser.abortParsing(); return
+        }
+        target = name
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) {
+        depth -= 1
+    }
+
+    private static func archivePath(_ raw: String) -> String? {
+        guard raw.utf8.count <= 256 else { return nil }
+        let path = raw.first == "/" ? raw.dropFirst() : raw[...]
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !path.isEmpty, components.allSatisfy({ component in
+            !component.isEmpty && component != "." && component != ".." && component.utf8.allSatisfy {
+                switch $0 { case 45, 46, 48...57, 65...90, 95, 97...122: true; default: false }
+            }
+        }) else { return nil }
+        return String(path)
     }
 }

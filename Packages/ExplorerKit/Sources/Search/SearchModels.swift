@@ -12,7 +12,7 @@ public struct SearchRequest: Sendable, Equatable {
         private let extensions: Set<String>
 
         public init(names: [String], extensions: [String]) throws {
-            guard names.count <= 128, extensions.count <= 128, !names.isEmpty || !extensions.isEmpty,
+            guard names.count <= 128, extensions.count <= 256, !names.isEmpty || !extensions.isEmpty,
                   names.allSatisfy(Self.isLiteral),
                   extensions.allSatisfy({ Self.isLiteral($0) && !$0.contains(".") }) else {
                 throw SearchValidationError.invalidRequest
@@ -124,12 +124,14 @@ public struct SearchScope: Sendable, Equatable {
     public let showHidden: Bool
     public let excludedSubroots: [URL]
     public let excludesGitMetadata: Bool
+    public let includesKnownCloudMetadata: Bool
     private let excludesSensitiveText: Bool
     private let excludedDescendantNames: Set<String>
     private let rootComponentCount: Int
 
     public init(root: URL, showHidden: Bool = false, excludedSubroots: [URL] = [], excludesGitMetadata: Bool = false,
-                excludesSensitiveText: Bool = false, excludedDescendantNames: Set<String> = []) throws {
+                excludesSensitiveText: Bool = false, excludedDescendantNames: Set<String> = [],
+                includesKnownCloudMetadata: Bool = false) throws {
         guard Self.localURL(root), root.standardizedFileURL.path != "/",
               root.standardizedFileURL.path != "/Volumes", excludedSubroots.count <= 128,
               !excludesGitMetadata || !Self.containsGitMetadata(root),
@@ -148,6 +150,10 @@ public struct SearchScope: Sendable, Equatable {
         self.showHidden = showHidden
         self.excludedSubroots = excludedSubroots.map(\.standardizedFileURL)
         self.excludesGitMetadata = excludesGitMetadata
+        // Only a folder inside a recognized cloud location can opt in. Opening
+        // a parent such as Home or CloudStorage does not enable a wider search.
+        self.includesKnownCloudMetadata = includesKnownCloudMetadata
+            && KnownCloudLocation.contains(normalized.deletingLastPathComponent())
         self.excludesSensitiveText = excludesSensitiveText
         self.excludedDescendantNames = Set(excludedDescendantNames.map(Self.foldExclusion))
         self.rootComponentCount = normalized.pathComponents.count
@@ -197,7 +203,7 @@ public struct SearchScope: Sendable, Equatable {
         return try .init(root: folder, showHidden: showHidden,
             excludedSubroots: retainedExclusions,
             excludesGitMetadata: excludesGitMetadata, excludesSensitiveText: excludesSensitiveText,
-            excludedDescendantNames: excludedDescendantNames)
+            excludedDescendantNames: excludedDescendantNames, includesKnownCloudMetadata: includesKnownCloudMetadata)
     }
 
     private static func foldExclusion(_ value: String) -> String {

@@ -45,7 +45,13 @@ import FileOperations
         if count == items.count {
             return "\(count) files downloaded." + (retainedStaging ? " Temporary downloads need review." : "")
         }
-        let prefix = count == 0 ? "No files were added locally." : "\(count) of \(items.count) files downloaded."
+        let uncertain = items.contains { entry in
+            entry.outcome.map { $0.recordID != nil && $0.result.disposition != .succeeded } == true
+        }
+        let prefix = if count > 0 { "\(count) of \(items.count) files downloaded." }
+            else if uncertain { "No completed downloads were confirmed." }
+            else { "No files were added locally." }
+        if uncertain { return prefix + " Open Results to review the unconfirmed download." }
         let reason = notice.isEmpty ? "The remaining files were not published. View Results; existing items were kept." : notice
         return prefix + " " + reason
     }
@@ -70,6 +76,19 @@ import FileOperations
 }
 
 @MainActor extension BrowserViewController {
+    func recordRemoteDownloadBatch(_ batch: RemoteDownloadBatchPresentation, reloadingParent: Bool = true) {
+        lastOperationResult = batch.result
+        operationHistory.downloadBatch = batch
+        lastRecoveryRecordID = nil
+        lastRecoveryAction = nil
+        lastTransferContinuation = nil
+        continuationMoveClipboard = nil
+        operationResultsButton.isHidden = false
+        status.stringValue = batch.summary
+        if reloadingParent { operationCoordinator.reloadLocalDirectory(batch.parent) }
+        inspectOperationRecovery()
+    }
+
     func showRemoteDownloadBatchResults(_ batch: RemoteDownloadBatchPresentation) {
         guard canInspectLastOperationResult, let host = view.window, host.attachedSheet == nil,
               operationHistory.downloadBatch?.id == batch.id, recoverableFileOperations === batch.engine else { return }
