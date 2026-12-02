@@ -59,7 +59,7 @@ jobs:
             build-arch: x86_64
             developer-dir: /Applications/Xcode_27.2.app/Contents/Developer
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.build-arch != '' && 90 || 55 }}
+    timeout-minutes: ${{ matrix.test-packages && (matrix.build-arch != '' && 240 || 165) || 90 }}
     env:
       DEVELOPER_DIR: ${{ matrix.developer-dir }}
       TRAVERSE_CI_HOST: ${{ matrix.host-arch }}
@@ -110,9 +110,50 @@ jobs:
         id: packages
         env:
           TRAVERSE_TEST_HOSTED_INTEL_SEQUOIA: ${{ matrix.os-major == '15' && matrix.host-arch == 'x86_64' && runner.environment == 'github-hosted' }}
-        run: python3 -B tools/dev.py test --serial
+        run: |
+          df -h .
+          python3 -B tools/dev.py test --serial
       - name: Show package test diagnostics
         if: ${{ failure() && steps.packages.conclusion == 'failure' }}
         run: |
-          /usr/bin/grep -m 24 -B 3 -A 3 -E '(^|[[:space:]])error:|recorded an issue| : XCTFail| : XCTAssert' .build/logs/test-*.log |
-            cut -c1-1000 || true
+          df -h .
+          shopt -s nullglob
+          logs=(.build/logs/{build-tests,test}-*.log)
+          if ((${#logs[@]})); then
+            /usr/bin/grep -m 24 -B 3 -A 3 -E 'error:|recorded an issue| : XCTFail| : XCTAssert|no space left' "${logs[@]}" |
+              cut -c1-1000 || true
+          fi
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import json, time
+
+          # Report only recent test crash signals and symbol names, omitting raw reports.
+          logs = Path('.build/logs').glob('test-*.log')
+          if not any('Exited with unexpected signal code' in log.read_text(errors='replace') for log in logs):
+              raise SystemExit
+          reports = Path.home() / 'Library/Logs/DiagnosticReports'
+          for _ in range(4):
+              recent = sorted((report for report in reports.glob('ExplorerKitPackageTests*.ips')
+                               if time.time() - report.stat().st_mtime < 180),
+                              key=lambda report: report.stat().st_mtime, reverse=True)
+              if recent:
+                  break
+              time.sleep(1)
+          for report in recent[:2]:
+              try:
+                  if report.stat().st_size > 8 << 20:
+                      continue
+                  _, _, payload = report.read_text().partition('\n')
+                  crash = json.loads(payload)
+                  index = crash.get('faultingThread')
+                  threads = crash.get('threads', [])
+                  print('Package test crash:', crash.get('exception', {}).get('signal', 'unknown'))
+                  if isinstance(index, int) and 0 <= index < len(threads):
+                      for frame in threads[index].get('frames', [])[:16]:
+                          if symbol := frame.get('symbol'):
+                              print('  ', symbol[:250])
+              except (ValueError, OSError):
+                  continue
+          if not recent:
+              print('No recent package test crash report was available.')
+          PY

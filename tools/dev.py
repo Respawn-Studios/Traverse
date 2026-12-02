@@ -289,7 +289,9 @@ def execute(arguments: list[str], label: str, timeout: int | None = None,
         # Logs contain build diagnostics and fixture-only verification output. Keep
         # console output compact; the full ignored file remains inspectable.
         lines = log.read_text(errors="replace").splitlines()
-        errors = list(dict.fromkeys(line for line in lines if re.search(r"\b(?:fatal )?error:", line)))
+        errors = list(dict.fromkeys(line for line in lines
+                                    if re.search(r"\b(?:fatal )?error:", line)
+                                    or "Exited with unexpected signal code" in line))
         if label == "test":
             issues = list(dict.fromkeys(line for line in lines
                                     if "recorded an issue" in line or " : XCTAssert" in line or " : XCTFail" in line))
@@ -460,8 +462,8 @@ def test(filter_expression: str | None, configuration: str = "debug", *, serial:
         raise ValueError("Unknown SwiftPM build configuration")
     scratch = "swift-tests" if configuration == "debug" else "swift-tests-release"
     results = local_directory("results") / f"tests-{configuration}-{stamp()}.xml"
-    command = [
-        "xcrun", "swift", "test", "--package-path", str(ROOT / "Packages/ExplorerKit"),
+    options = [
+        "--package-path", str(ROOT / "Packages/ExplorerKit"),
         "--configuration", configuration,
         "--scratch-path", str(local_directory(scratch)),
         "--cache-path", str(local_directory("swift-cache")),
@@ -476,8 +478,8 @@ def test(filter_expression: str | None, configuration: str = "debug", *, serial:
         "-Xlinker", "-adhoc_codesign",
         "-Xswiftc", "-warnings-as-errors",
         "-Xswiftc", "-module-cache-path", "-Xswiftc", str(local_directory("compiler-cache/swift")),
-        "--xunit-output", str(results),
     ]
+    command = ["xcrun", "swift", "test", *options, "--xunit-output", str(results)]
     if filter_expression:
         command.extend(["--filter", filter_expression])
     # The whole baseline includes process-global diagnostics and fixture
@@ -499,9 +501,14 @@ def test(filter_expression: str | None, configuration: str = "debug", *, serial:
             print("Waiting for the current package-test run to drain…", flush=True)
             fcntl.flock(lock, fcntl.LOCK_EX)
         prior_fixtures = generated_test_fixture_roots()
-        # Hosted jobs compile SwiftPM from a cold cache before running the full suite.
-        full_timeout = 2700 if os.environ.get("GITHUB_ACTIONS") == "true" else 1800
-        log = execute(command, "test", timeout=300 if filter_expression else full_timeout, fixture_root=fixture_root)
+        hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+        if hosted:
+            # A cold compiler and a slow test each have their own deadline.
+            execute(["xcrun", "swift", "build", *options, "--build-tests"], "build-tests",
+                    timeout=3600, fixture_root=fixture_root)
+            command.append("--skip-build")
+        timeout = 5400 if hosted else (300 if filter_expression else 1800)
+        log = execute(command, "test", timeout=timeout, fixture_root=fixture_root)
         transcript = log.read_text()
         if "error: unable to attach DB:" in transcript:
             raise RuntimeError(f"Shared build-database collision; test result is not accepted: {log}")
