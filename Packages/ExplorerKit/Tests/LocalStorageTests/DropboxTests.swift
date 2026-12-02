@@ -1983,10 +1983,19 @@ private extension DropboxConsent {
         let earlier = catalog([savedFile, priorName])
         let readingSaved = Script.Step(.download, saved, argument: ["path": "rev:" + Self.updatedRevision],
             downloadMetadata: Self.withoutTag(savedFile))
-        let script = Script(Self.connecting + [.init(.list, Self.list([currentFile]))] + earlier
-            + earlier + [readingSaved] + Self.readText(currentFile, bytes: current) + earlier
-            + earlier + [readingSaved] + catalog([priorName])
-            + [.init(.list, Self.list([currentFile]))])
+        let listing = Script.Step(.list, Self.list([currentFile]))
+        var steps = Self.connecting
+        steps.append(listing)
+        steps.append(contentsOf: earlier)
+        steps.append(contentsOf: earlier)
+        steps.append(readingSaved)
+        steps.append(contentsOf: Self.readText(currentFile, bytes: current))
+        steps.append(contentsOf: earlier)
+        steps.append(contentsOf: earlier)
+        steps.append(readingSaved)
+        steps.append(contentsOf: catalog([priorName]))
+        steps.append(listing)
+        let script = Script(steps)
         let session = Self.session(script), auth = try DropboxConsent.generated()
         let page = try await session.connect(auth.consent, callback: auth.callback)
         let file = try #require(page.items.first)

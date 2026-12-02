@@ -7197,9 +7197,11 @@ struct RawDiskImageLayoutTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let journal = scope.appendingPathComponent("History", isDirectory: true)
         let engine = RecoverableFileOperations(journalDirectory: journal)
-        let expected = (0..<8).map { index in
-            ("\(index)-" + String(repeating: "Mixed case ", count: 21) + (index == 0 ? "東京🧭" : "Résumé") + ".txt",
-             Data(repeating: UInt8(index), count: index * 1_103))
+        let nameStem = String(repeating: "Mixed case ", count: 21)
+        let expected: [(String, Data)] = (0..<8).map { index in
+            let suffix = index == 0 ? "東京🧭" : "Résumé"
+            let bytes = Data(repeating: UInt8(index), count: index * 1_103)
+            return ("\(index)-\(nameStem)\(suffix).txt", bytes)
         }
         for (name, data) in expected { try data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting) }
         let listing = try await LocalFileSystem().boundedEntries(in: directory, within: directory).entries
@@ -7213,8 +7215,14 @@ struct RawDiskImageLayoutTests {
         }
         let efi = layout.hasEFISystemPartition, paired = layout.hasSecondVolume
         let fourKiB = variant == .standaloneFourKiB || variant == .guidFourKiB
-        let options = BlankDiskImageOptions(layout: layout,
-            size: try #require(.init(rawValue: efi ? 327 : paired ? 132 : variant == .guidFourKiB ? 66 : 64)),
+        let sizeMiB: Int = switch variant {
+        case .efi: 327
+        case .paired: 132
+        case .guidFourKiB: 66
+        case .standalone, .standaloneFourKiB: 64
+        }
+        let size = try #require(BlankDiskImageOptions.Size(rawValue: sizeMiB))
+        let options = BlankDiskImageOptions(layout: layout, size: size,
             volumeLabel: efi ? "SYSTEM" : "旅行", secondVolumeLabel: efi ? "旅行" : "COMPAT",
             firstVolumeSizeMiB: paired && !efi ? 65 : nil, includedFilesVolume: paired ? .exFAT : nil,
             trailingUnallocatedMiB: efi ? 2 : 0, logicalSectorSize: fourKiB ? .fourKiB : .bytes512)
@@ -7653,12 +7661,14 @@ struct RawDiskImageLayoutTests {
         let bytes = Self.apfsVolumeImage()
         let standalone = try Self.read(bytes)
         func uuid(_ byte: UInt8) -> UUID { .init(uuid: (byte, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) }
+        let allocationUnit: UInt64 = 4_096
         let expected: [RawDiskImageLayout.Container.Volume] = [
             .init(id: 0, name: "Checked Volume", uuid: uuid(2), role: .system, volumeGroup: uuid(8), caseSensitive: false,
                 encryptionFlags: nil, reportedFiles: 11, reportedSnapshots: 2,
-                space: .init(allocatedBytes: 7 * 4_096, reserveBytes: 3 * 4_096, quotaBytes: 12 * 4_096)),
+                space: .init(allocatedBytes: 7 * allocationUnit, reserveBytes: 3 * allocationUnit, quotaBytes: 12 * allocationUnit)),
             .init(id: 2, name: "Other Volume", uuid: uuid(3), role: .data, volumeGroup: uuid(8), caseSensitive: true,
-                  encryptionFlags: nil, reportedFiles: 3, reportedSnapshots: 0, space: .init(allocatedBytes: 5 * 4_096, reserveBytes: 0, quotaBytes: 0))
+                  encryptionFlags: nil, reportedFiles: 3, reportedSnapshots: 0,
+                  space: .init(allocatedBytes: 5 * allocationUnit, reserveBytes: 0, quotaBytes: 0))
         ]
         #expect(standalone.scheme == .volumeOnly && standalone.logicalSectorBytes == nil)
         let header = try #require(standalone.partitions.first?.apfsHeader)
