@@ -154,6 +154,12 @@ public struct DropboxPage: Identifiable, Sendable, CustomReflectable {
     }
     public var customMirror: Mirror { Mirror(self, children: [:], displayStyle: .struct) }
 
+    static func nameSearchResult(path: [DropboxFolderLocation], items: [DropboxItem], isIncomplete: Bool,
+        reconnectIdentity: DropboxReconnectIdentity, accountDisplayName: String?) -> Self {
+        .init(id: UUID(), path: path, items: items, isIncomplete: isIncomplete, reconnectIdentity: reconnectIdentity,
+            accountDisplayName: accountDisplayName, allowsNewItems: false, nestedUploadFolder: nil)
+    }
+
     public func canDownloadFolder(_ item: DropboxItem) -> Bool { folderDownloadSource(item) != nil }
 
     public func canCompareChecksum(_ item: DropboxItem) -> Bool {

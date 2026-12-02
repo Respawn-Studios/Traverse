@@ -2960,11 +2960,11 @@ public actor GoogleDriveSession {
                 requiringVacantName: requiringVacantName, activeCloudRoots: activeCloudRoots)
         }
         return await finishFolderUpload(folder, intent: intent, files: selection.files, filesVerified: filesVerified,
-            publishChild: { file, intent in
+            publishChild: { _, file, intent in
                 let child = try await childDestination([intent])
                 return try await publishNewItem(.folderChild(file, selection, fileSystem, lifetime), named: file.name,
                     in: child, history: history, shown: shown, localUploadRoots: activeCloudRoots, requiringVacantName: requiringVacantName)
-            }, checkCreatedFolder: { intent in _ = try await childDestination([intent]) })
+            }, checkCreatedFolder: { _, intent in _ = try await childDestination([intent]) })
     }
 
     public func copyFolderFromNextcloud(_ source: NextcloudFolderCopySource, named name: String, in page: GoogleDriveFolderPage,
@@ -3089,11 +3089,11 @@ public actor GoogleDriveSession {
                     below parents: [GoogleDriveCopyIntent], reporting offset: Int) async -> GoogleDriveFolderUploadOutcome {
             await finishFolderUpload(group, intent: intent, files: members,
                 filesVerified: { count, _ in await filesVerified?(offset + count, files.count) },
-                publishChild: { index, intent in
+                publishChild: { _, index, intent in
                     let child = try await destination(parents + [intent])
                     return try await publishNewItem(.checkedFileCopy(copy, index), named: files[index],
                         in: child, history: history, shown: shown)
-                }, checkCreatedFolder: { intent in
+                }, checkCreatedFolder: { _, intent in
                     _ = try await destination(parents + [intent])
                     try await copy.validate()
                 })
@@ -3154,22 +3154,23 @@ public actor GoogleDriveSession {
                 expectedFolderVersions = verified.parentVersions + [verified.itemVersion]
             })
         return await finishFolderUpload(folder, intent: intent, files: selection.files, filesVerified: filesVerified,
-            publishChild: { file, intent in
-                try await createSharedDriveItem(.folderChild(file, selection, fileSystem, lifetime), named: file.name,
+            publishChild: { session, file, intent in
+                try await session.createSharedDriveItem(.folderChild(file, selection, fileSystem, lifetime), named: file.name,
                     in: .init(read: read, created: intent), live: live, history: history,
                     expectingFolderVersions: expectedFolderVersions, recordVerified: { _, verified in
                         expectedFolderVersions = verified.parentVersions
                     })
-            }, checkCreatedFolder: { intent in
-                let current = try await inspectSharedPublicationFolder(.init(read: read, created: intent), grant: live.grant)
+            }, checkCreatedFolder: { session, intent in
+                let current = try await session.inspectSharedPublicationFolder(.init(read: read, created: intent), grant: live.grant)
                 guard current.folderVersions == expectedFolderVersions else { throw GoogleDriveFailure.changed }
             })
     }
 
     private func finishFolderUpload<File: Sendable>(_ folder: GoogleDriveCopyOutcome, intent: GoogleDriveCopyIntent?, files: [File],
                                     filesVerified: (@Sendable (Int, Int) async -> Void)?,
-                                    publishChild: (File, GoogleDriveCopyIntent) async throws -> GoogleDriveCopyOutcome,
-                                    checkCreatedFolder: (GoogleDriveCopyIntent) async throws -> Void) async -> GoogleDriveFolderUploadOutcome {
+                                    publishChild: (isolated GoogleDriveSession, File, GoogleDriveCopyIntent) async throws -> GoogleDriveCopyOutcome,
+                                    checkCreatedFolder: (isolated GoogleDriveSession, GoogleDriveCopyIntent) async throws -> Void)
+        async -> GoogleDriveFolderUploadOutcome {
         let total = files.count
         var completed = 0
         func result(_ interruption: GoogleDriveFolderUploadOutcome.Interruption? = nil) -> GoogleDriveFolderUploadOutcome {
@@ -3181,7 +3182,7 @@ public actor GoogleDriveSession {
         if total > 0 { await filesVerified?(0, total) }
         for file in files {
             do {
-                let outcome = try await publishChild(file, intent)
+                let outcome = try await publishChild(self, file, intent)
                 switch outcome {
                 case .created(_, _, let privatePending):
                     completed += 1
@@ -3195,7 +3196,7 @@ public actor GoogleDriveSession {
         }
         if total > 0 {
             do {
-                try await checkCreatedFolder(intent)
+                try await checkCreatedFolder(self, intent)
             } catch {
                 return result(Task.isCancelled || error is CancellationError ? .stopped : .sourceOrFolderChanged)
             }

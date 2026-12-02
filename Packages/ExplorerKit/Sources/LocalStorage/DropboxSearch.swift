@@ -69,8 +69,8 @@ extension DropboxClient {
             DropboxFolderLocation(connectionID: folder.connectionID, segments: Array(folder.segments.prefix($0)))
         }
         let collection = DropboxFolderLocation(connectionID: folder.connectionID, segments: folder.segments, nameSearch: query)
-        return .init(id: UUID(), path: trail + [collection], items: items, isIncomplete: partial, reconnectIdentity: reconnectIdentity,
-            accountDisplayName: accountDisplayName, allowsNewItems: false, nestedUploadFolder: nil)
+        return .nameSearchResult(path: trail + [collection], items: items, isIncomplete: partial,
+            reconnectIdentity: reconnectIdentity, accountDisplayName: accountDisplayName)
     }
 
     func openContainingFolder(for item: DropboxEntry, beneath folder: DropboxFolderLocation)

@@ -1104,13 +1104,10 @@ public actor S3BucketSession {
             guard await current() else { throw FileOperationFailure.sourceChanged }
             return (target, try await read())
         }
-        func validate() async throws {
-            guard await current() else { throw FileOperationFailure.sourceChanged }
-            try checkingPage()
-        }
         let plan: ReceivedFilePlan
         do {
-            try await validate()
+            guard await current() else { throw FileOperationFailure.sourceChanged }
+            try checkingPage()
             plan = try await operations.prepareLocalDownload(directory, name: name) { check in
                 try check()
                 return producer
@@ -1120,7 +1117,8 @@ public actor S3BucketSession {
             throw error
         }
         do {
-            try await validate()
+            guard await current() else { throw FileOperationFailure.sourceChanged }
+            try checkingPage()
             return plan
         } catch {
             await operations.discardUnusedReceivedFile(plan)
