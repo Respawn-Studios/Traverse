@@ -1,9 +1,11 @@
 #if DEBUG
 import AppKit
+import ArchiveStorage
 import CoreServices
 import Darwin
 @_spi(Qualification) import FileOperations
 import LocalStorage
+import NetworkStorage
 
 /// The ordinary archive table/provider/owner with an independent receiver.
 /// This development app is not a sandbox-distribution qualification.

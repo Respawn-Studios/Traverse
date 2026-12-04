@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -127,7 +128,8 @@ import FileOperations
         }
         guard let name = reviewedName else { return nil }
         try target.requireCurrent()
-        return try await target.session.publishNewTextCopy(contents, named: name, in: target.page, history: history)
+        return try await target.session.publishNewTextCopy(contents, named: name, in: target.page, history: history,
+            confirming: { (try? target.requireCurrent()) != nil })
     }
 
     static func chooseDraftName(_ suggested: String, in owner: NSWindow, folderName: String, sharedDrive: Bool = false) async -> String? {
@@ -186,12 +188,14 @@ import FileOperations
         return try await target.session.duplicateFile(id: item.id, named: chosen, in: target.page, history: target.receiptStore())
     }
 
-    static func copyFolder(_ item: GoogleDriveSelectedItem, in target: Target, to otherPage: GoogleDriveFolderPage? = nil)
-        async throws -> GoogleDriveFolderUploadOutcome? {
+    static func copyFolder(_ item: GoogleDriveSelectedItem, in target: Target,
+        to destination: (page: GoogleDriveFolderPage, otherAccount: GoogleDriveSession?)? = nil) async throws -> GoogleDriveFolderUploadOutcome? {
         try target.requireCurrent()
         let history = try target.receiptStore()
-        let reviewed = if let otherPage {
-            try await target.session.inspectFolderCopyToOtherBrowser(id: item.id, from: target.page, to: otherPage)
+        let reviewed = if let destination, let receiver = destination.otherAccount {
+            try await target.session.inspectFolderCopyToOtherAccount(id: item.id, from: target.page, to: destination.page, using: receiver)
+        } else if let destination {
+            try await target.session.inspectFolderCopyToOtherBrowser(id: item.id, from: target.page, to: destination.page)
         } else { try await target.session.inspectFolderDuplicate(id: item.id, in: target.page) }
         try target.requireCurrent()
         let suggested = reviewed.requiresDifferentName ? reviewed.name + " copy" : reviewed.name
@@ -199,9 +203,17 @@ import FileOperations
         let count = reviewed.fileCount
         let contents = count == 0 ? "This folder is empty."
             : "Create a separate folder with \(count.formatted()) \(count == 1 ? "file" : "files") (\(FileSizeText.string(reviewed.logicalBytes)))."
-        let folder = (otherPage ?? target.page).path.map(GoogleDriveFolderLocation.visibleName).joined(separator: " › ")
-        let detail = contents + " New items inherit sharing from \(folder)."
-        let title = otherPage == nil ? "Duplicate Google Drive Folder" : "Copy Folder to Other Google Drive Pane"
+        let receivingPage = destination?.page ?? target.page
+        let folder = receivingPage.path.map(GoogleDriveFolderLocation.visibleName).joined(separator: " › ")
+        let detail: String
+        if destination?.otherAccount != nil {
+            let from = target.page.accountNickname ?? target.page.accountDisplayName ?? "the source Google Drive account"
+            let to = receivingPage.accountNickname ?? receivingPage.accountDisplayName ?? "the receiving Google Drive account"
+            detail = "\(contents) Copy from \(from) to \(to) in \(folder). New items inherit the receiving folder’s sharing settings."
+        } else {
+            detail = contents + " New items inherit sharing from \(folder)."
+        }
+        let title = destination == nil ? "Duplicate Google Drive Folder" : "Copy Folder to Other Google Drive Pane"
         var name: String?
         #if DEBUG
         name = target.nameReviewForVerification?.name
@@ -227,8 +239,12 @@ import FileOperations
                 target.report("Copying the checked Google Drive folder…", .init(completed: completed, total: total))
             }
         }
-        if let otherPage {
-            return try await target.session.copyFolderToOtherBrowser(reviewed, named: name, from: target.page, to: otherPage,
+        if let destination, let receiver = destination.otherAccount {
+            return try await target.session.copyFolderToOtherAccount(reviewed, named: name, from: target.page, to: destination.page,
+                using: receiver, history: history, confirming: current, filesVerified: report)
+        }
+        if let destination {
+            return try await target.session.copyFolderToOtherBrowser(reviewed, named: name, from: target.page, to: destination.page,
                 history: history, confirming: current, filesVerified: report)
         }
         return try await target.session.duplicateFolder(reviewed, named: name, in: target.page, history: history,

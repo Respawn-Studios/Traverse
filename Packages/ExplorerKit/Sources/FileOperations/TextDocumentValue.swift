@@ -3,6 +3,7 @@ import Foundation
 // Shared bounded text value. No file URL, I/O, persistence or index authority.
 public enum TextDocumentFailure: Error, Equatable, Sendable {
     case invalidUTF8, invalidUTF16, invalidUTF32, embeddedNUL, mixedLineEndings, unsupportedLineEnding
+    case ambiguousLeadingByteOrderMark
     case tooLarge, tooManyLines, lineTooLong, staleEdit, validationPending
     case saveInProgress, reviewRequired, invalidReceipt, needsDestination, closed
 }
@@ -102,6 +103,15 @@ public struct TextDocumentValue: Equatable, Sendable, CustomStringConvertible, C
     public static func edited(_ text: String, format: TextDocumentFormat) throws -> Self {
         let canonical = try canonicalize(text, requireUniform: false)
         return try make(canonical.text, format: format)
+    }
+
+    /// Rejects an unmarked leading U+FEFF that would be read as a byte-order mark on reopen.
+    public static func editedForSave(_ text: String, format: TextDocumentFormat) throws -> Self {
+        let value = try edited(text, format: format)
+        guard format.bom || value.text.unicodeScalars.first?.value != 0xfeff else {
+            throw TextDocumentFailure.ambiguousLeadingByteOrderMark
+        }
+        return value
     }
 
     private static func canonicalize(_ text: String, requireUniform: Bool) throws -> (text: String, crlf: Bool) {

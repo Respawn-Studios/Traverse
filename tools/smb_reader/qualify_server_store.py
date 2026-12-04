@@ -21,7 +21,7 @@ def main():
     root=directory(case/'source')
     sources=sorted((REPO/'Packages/ExplorerKit/Sources/LocalStorage').glob('SMB*Server*.swift'))
     sources += [REPO/'Packages/ExplorerKit/Sources/LocalStorage'/name for name in ['RemoteSettingsFile.swift','SMBPasswordVault.swift','SMBWorkerProtocol.swift','RemoteNetworkAuthority.swift','SMBConnectionAddress.swift']]
-    sources += [REPO/'Packages/ExplorerKit/Tests/LocalStorageTests/SMBSavedServerStoreTests.swift']
+    sources += [REPO/'Packages/ExplorerKit/Tests/NetworkStorageTests/SMBSavedServerStoreTests.swift']
     put(case/'inputs.json',dict(configuration=args.configuration,
         sourceSHA256={str(p.relative_to(REPO)):digest(p) for p in sources},
         networkConnections=0,keychainAccesses=0,personalCatalogs=0))

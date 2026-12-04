@@ -1,3 +1,4 @@
+import ExplorerCore
 import Foundation
 
 public enum FileOperationRequest: Sendable {
@@ -14,6 +15,12 @@ public enum FileOperationRequest: Sendable {
     }
 }
 
+/// An in-session directory observation for queue bookkeeping.
+@_spi(ApplicationOwnership)
+public struct TransferDirectoryIdentity: Equatable, Sendable {
+    fileprivate let value: ListedEntryIdentity
+}
+
 /// Opaque local object observations, including directory/root guards. Not a permission grant.
 public struct FileOperationSelection: Sendable {
     public let urls: [URL]
@@ -28,6 +35,13 @@ public struct FileOperationSelection: Sendable {
     /// Observed filesystem membership for lifecycle coordination only. These
     /// numbers confer no mutation authority and must not be persisted as identity.
     public var observedFileSystemIDs: Set<Int64> { Set(identities.map { Int64($0.device) }) }
+
+    @_spi(ApplicationOwnership)
+    public func directoryIdentity(at url: URL) -> TransferDirectoryIdentity? {
+        guard let index = urls.firstIndex(where: { $0.path.utf8.elementsEqual(url.path.utf8) }),
+              identities.indices.contains(index), identities[index].isDirectory else { return nil }
+        return TransferDirectoryIdentity(value: identities[index].listedIdentity)
+    }
 
     /// Compare a recorded location with a fresh engine observation without
     /// exposing a constructor for operation identities or granting authority.

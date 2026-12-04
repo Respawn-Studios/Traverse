@@ -10,6 +10,15 @@ import ExplorerCore
     typealias PrepareFolder = (URL, RecoverableFileOperations, [URL], FolderAccessLease, FileOperationSelection?,
                                 @escaping @MainActor @Sendable () -> Bool) async throws -> ReceivedDirectoryPlan
 
+    static func earlierVersionName(for name: String) -> String {
+        let file = name as NSString
+        let suffix = file.pathExtension.isEmpty ? "" : "." + file.pathExtension
+        let proposed = file.deletingPathExtension + " (earlier version)" + suffix
+        if validPaneFilename(proposed) { return proposed }
+        let fallback = "Earlier Version" + suffix
+        return validPaneFilename(fallback) ? fallback : "Earlier Version"
+    }
+
     static func status(for outcome: RecoverableOperationResult, completed: String) -> String {
         let result = outcome.result
         if result.disposition == .succeeded { return completed }
@@ -92,21 +101,35 @@ import ExplorerCore
     }
 
     static func copyToPane(named name: String, from browser: BrowserViewController, in window: NSWindow,
-                           destinations: [LocalPaneDestination], initialCloudRoots: [URL], current: () -> Bool,
+                           destinations: [LocalPaneDestination], initialCloudRoots: [URL],
+                           current: @escaping CloudLocalFileDrag.Current,
                            dropping drop: ArchiveExtractionDestination? = nil,
                            preparing plan: Prepare) async throws -> RecoverableOperationResult? {
+        try await copyToPane(named: name, from: browser, in: window, destinations: destinations,
+            initialCloudRoots: initialCloudRoots, current: current, dropping: drop,
+            preparingForVisit: { url, operations, roots, access, _ in try await plan(url, operations, roots, access) })
+    }
+
+    static func copyToPane(named name: String, from browser: BrowserViewController, in window: NSWindow,
+                           destinations: [LocalPaneDestination], initialCloudRoots: [URL],
+                           current: @escaping CloudLocalFileDrag.Current,
+                           dropping drop: ArchiveExtractionDestination? = nil,
+                           preparingForVisit plan: CloudLocalFileDrag.Prepare) async throws -> RecoverableOperationResult? {
         guard current() else { throw FileOperationFailure.destinationChanged }
         guard let target = try chooseCopyPane(named: name, from: browser, in: window, destinations: destinations, dropping: drop)
         else { return nil }
-        func sameVisit() -> Bool {
-            current() && target.isCurrent(from: browser, in: window, allowingPeerFocus: drop != nil)
+        let allowingPeerFocus = drop != nil
+        let sameVisit: CloudLocalFileDrag.Current = {
+            current() && target.isCurrent(from: browser, in: window, allowingPeerFocus: allowingPeerFocus)
         }
         guard sameVisit() else { throw FileOperationFailure.destinationChanged }
         let peerAccess = await target.peer.accessLifetime(for: [target.visit.directory])
         defer { withExtendedLifetime((peerAccess, drop?.access)) {} }
         guard sameVisit() else { throw FileOperationFailure.destinationChanged }
         return try await publish(target.visit.directory.appendingPathComponent(name), from: browser, using: target.operations,
-            initialCloudRoots: initialCloudRoots, current: sameVisit, preparing: plan)
+            initialCloudRoots: initialCloudRoots, current: sameVisit, preparing: { url, operations, roots, access in
+                try await plan(url, operations, roots, access, sameVisit)
+            })
     }
 
     private static func copyFolderToPane(named name: String, files: Int, folders: Int, bytes: Int64, from browser: BrowserViewController,

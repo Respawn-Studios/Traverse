@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -69,10 +70,12 @@ import FileOperations
     }
 
     enum VersionChoice: Sendable, Equatable {
-        case open(String), compare(String), download(String), keepForever(String)
+        case open(String), compare(String), download(String), keepForever(String), editLocalCopy(String)
 
         var revisionID: String {
-            switch self { case .open(let id), .compare(let id), .download(let id), .keepForever(let id): id }
+            switch self {
+            case .open(let id), .compare(let id), .download(let id), .keepForever(let id), .editLocalCopy(let id): id
+            }
         }
     }
 
@@ -487,6 +490,33 @@ import FileOperations
         selected?.isFolder == true ? "Copy Folder to OneDrive Pane…" : "Copy to OneDrive Pane…"
     }
 
+    var canCopyToDropboxPane: Bool {
+        guard hasCurrentPage, let selected, page?.allowsCopyToDropbox(selected) == true,
+              let browser, browser.isActiveCommandPane, !browser.isReadOnlyFileSession,
+              let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return false }
+        return !DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true).isEmpty
+    }
+
+    var canCopyToNextcloudPane: Bool {
+        guard hasCurrentPage, let selected, page?.allowsCopyToNextcloud(selected) == true,
+              let browser, browser.isActiveCommandPane, !browser.isReadOnlyFileSession,
+              let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return false }
+        return !WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window).isEmpty
+    }
+
+    private enum OfficePane { case oneDrive, dropbox, nextcloud }
+
+    private func canExportOfficeCopy(to pane: OfficePane) -> Bool {
+        guard hasCurrentPage, let selected, page?.allowsWorkspaceOfficePaneCopy(selected) == true,
+              let browser, browser.isActiveCommandPane, !browser.isReadOnlyFileSession,
+              let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return false }
+        return switch pane {
+        case .oneDrive: !OneDriveTabController.copyDestinations(from: browser, in: window).isEmpty
+        case .nextcloud: !WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window).isEmpty
+        case .dropbox: !DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true).isEmpty
+        }
+    }
+
     typealias ConnectedCopyDestination = CloudPaneCopyDestination<GoogleDriveFolderPage>
 
     private var canReceiveConnectedCopy: Bool {
@@ -636,6 +666,15 @@ import FileOperations
             add("Export PDF Copy…", #selector(exportWorkspacePDF), enabled: canExportWorkspaceCopy)
             if let office = item.officeExport {
                 add("Export \(office.displayName) Copy…", #selector(exportWorkspaceOfficeCopy), enabled: canExportWorkspaceCopy)
+                if canExportOfficeCopy(to: .oneDrive) {
+                    add("Export \(office.displayName) Copy to OneDrive Pane…", #selector(exportOfficeCopyToOneDrivePane), enabled: true)
+                }
+                if canExportOfficeCopy(to: .nextcloud) {
+                    add("Export \(office.displayName) Copy to Nextcloud Pane…", #selector(exportOfficeCopyToNextcloudPane), enabled: true)
+                }
+                if canExportOfficeCopy(to: .dropbox) {
+                    add("Export \(office.displayName) Copy to Dropbox Pane…", #selector(exportOfficeCopyToDropboxPane), enabled: true)
+                }
             }
         }
         if isSharedDriveBrowser {
@@ -739,6 +778,8 @@ import FileOperations
             if canCopyToOneDrivePane {
                 add(copyToOneDrivePaneTitle, #selector(copyToOneDrivePane), enabled: true)
             }
+            if canCopyToNextcloudPane { add("Copy to Nextcloud Pane…", #selector(copyToNextcloudPane), enabled: true) }
+            if canCopyToDropboxPane { add("Copy to Dropbox Pane…", #selector(copyToDropboxPane), enabled: true) }
             add("Open in Browser", #selector(openSelectedInBrowser), enabled: canCopyDriveLink)
             add("Copy Drive Link", #selector(copyDriveLink), enabled: canCopyDriveLink)
             if canReadSharing { add("Sharing Details…", #selector(showSharingDetails), enabled: true) }
@@ -969,8 +1010,12 @@ import FileOperations
 
     private func copyReceiver(for item: GoogleDriveSelectedItem, in visit: PaneVisit,
                               from origin: BrowserViewController) -> GoogleDriveBrowserTabController? {
-        guard reviewHistory != nil, let receiver = receivingDrive(in: visit, from: origin, allowsOtherAccount: !item.isFolder) else { return nil }
-        if receiver.session !== session { return item.canDuplicateFile ? receiver : nil }
+        guard reviewHistory != nil, let receiver = receivingDrive(in: visit, from: origin, allowsOtherAccount: true) else { return nil }
+        if receiver.session !== session {
+            if !item.isFolder { return item.canDuplicateFile ? receiver : nil }
+            guard let page, receiver.page?.allowsReceivingFolderCopyAcrossAccounts(item, from: page) == true else { return nil }
+            return receiver
+        }
         if item.isFolder {
             guard let page, receiver.browser?.isReadOnlyFileSession == false,
                   receiver.page?.allowsReceivingMyDriveFolderCopy(item, from: page) == true else { return nil }
@@ -1018,7 +1063,9 @@ import FileOperations
                 return copyReceiver(for: source, in: visit, from: context.browser) === receiver && receiver.page?.id == page.id
             }
             let target = publicationTarget(context, verifyingPublication: true, confirmingPeer: peerIsCurrent)
-            guard let copied = try await GoogleDriveNewItems.copyFolder(source, in: target, to: page) else { return nil }
+            let otherAccount = receiver.session === session ? nil : receiver.session
+            guard let copied = try await GoogleDriveNewItems.copyFolder(source, in: target, to: (page, otherAccount))
+            else { return nil }
             let message = Self.folderTransferMessage(copied, copying: true)
             if peerIsCurrent() {
                 if copied.interruption == .checkChildActivity { receiver.updatePublicationReview(true, on: page) }
@@ -1700,8 +1747,17 @@ import FileOperations
                 try context.requirePresentation()
                 return presentVersionComparison(pair, in: context)
             }
+            if case .editLocalCopy = choice, !canEditHistoricalDraft(from: report, id: choice.revisionID, in: context) {
+                throw GoogleDriveFailure.unsupportedItem
+            }
             let saved = try await session.readTextVersion(id: choice.revisionID, from: report, in: context.page)
             try context.requirePresentation()
+            if case .editLocalCopy = choice {
+                let origin = await draftOrigin(on: context.page, original: item)
+                try context.requirePresentation()
+                return try await ApplicationGoogleDrive.editHistoricalLocalCopy(saved, of: item,
+                    from: context.browser, in: context.parent, origin: origin, whileCurrent: context.isCurrent)
+            }
             await historicalDocument?.closeAndDrain()
             try context.requirePresentation()
             let name = GoogleDriveFolderLocation.visibleName(saved.fileName)
@@ -1819,6 +1875,12 @@ import FileOperations
         }
     }
 
+    private func canEditHistoricalDraft(from report: GoogleDriveVersionHistory, id: String, in context: ActionContext) -> Bool {
+        AppFeatureAvailability.policy.edition == .development && !context.browser.isReadOnlyFileSession
+            && context.browser.recoverableFileOperations != nil && context.browser.canRunExclusiveFileCommand
+            && report.versions.contains { $0.id == id && $0.canViewText && !$0.isCurrent && $0.isRetained }
+    }
+
     private func chooseVersion(from report: GoogleDriveVersionHistory, in context: ActionContext) async -> VersionChoice? {
         let allowsDownload = !context.browser.isReadOnlyFileSession && context.browser.recoverableFileOperations != nil
             && context.browser.canRunExclusiveFileCommand
@@ -1863,16 +1925,23 @@ import FileOperations
         let versionAction: Button? = hasDownload || hasKeeping
             ? .init(title: hasDownload ? "Download Version…" : "Keep Forever…", identifier: "drive-version-action",
                 admits: { downloadOrKeep($0) != nil }) { choice, _ in downloadOrKeep(choice) ?? choice } : nil
+        let editableCopy: Button? = report.versions.contains(where: { canEditHistoricalDraft(from: report, id: $0.id, in: context) })
+            ? .init(title: "Edit a Local Copy…", identifier: "drive-edit-earlier-version-copy",
+                admits: { [weak self] in self?.canEditHistoricalDraft(from: report, id: $0.revisionID, in: context) == true }) { choice, _ in
+                .editLocalCopy(choice.revisionID)
+            } : nil
         let sheet = NativeChoiceSheet(title: "Google Drive Version History",
             heading: GoogleDriveFolderLocation.visibleName(report.fileName), rows: rows,
             primary: hasText ? open : versionAction ?? open, alternate: compare, additional: hasText ? versionAction : nil, note: note,
-            size: .init(width: hasText && versionAction != nil ? 660 : 568, height: 365))
+            selectionAction: editableCopy, size: .init(width: hasText && versionAction != nil ? 660 : 568,
+                height: editableCopy == nil ? 365 : 401))
         #if DEBUG
         if context.browser.isControlledVerification {
             guard let view = sheet.contentForVerification, let choice = chooseVersionForVerification?(report, view) else { return nil }
             switch choice {
             case .open: return open.canChoose(choice) ? choice : nil
             case .compare: return compare?.canChoose(choice) == true ? choice : nil
+            case .editLocalCopy: return editableCopy?.canChoose(choice) == true ? choice : nil
             case .download, .keepForever:
                 guard versionAction?.canChoose(choice) == true, downloadOrKeep(choice) == choice else { return nil }
                 return choice
@@ -2379,10 +2448,12 @@ import FileOperations
                 return "This Google Doc doesn’t support adding text in Traverse. Use Edit a Local Copy or Open in Browser."
             }
             try context.requirePresentation()
+            guard capture.canInsertText else { return "Use Edit Google Doc Text to select a paragraph." }
             let title = GoogleDriveFolderLocation.visibleName(String(capture.title.prefix(120)))
             let ending = GoogleDriveFolderLocation.visibleName(String(capture.text.suffix(72)))
+            let message = capture.text.isEmpty ? "Add text to “\(title)”." : "Add text at the end of “\(title)”.\n\nCurrent ending “\(ending)”"
             let sheet = NativeTextInputSheet(title: "Add Text to Google Doc", confirmTitle: "Add Text",
-                message: "Add text at the end of “\(title)”.\n\nCurrent ending: \(ending)", initial: "",
+                message: message, initial: "",
                 fieldLabel: "Text to add", hint: "Basic Latin text, up to 128 characters.", validate: { input in
                     GoogleDriveSession.validGoogleDocInsertionText(input) ? nil : "Enter 1–128 basic Latin characters on one line."
                 })
@@ -2407,20 +2478,40 @@ import FileOperations
                 return "Use Edit a Local Copy or Open in Browser for this Google Doc."
             }
             try context.requirePresentation()
-            guard capture.canReplaceParagraph else {
-                return "This action supports one short, simply formatted paragraph. Use Edit a Local Copy or Open in Browser for this document."
-            }
             let title = GoogleDriveFolderLocation.visibleName(String(capture.title.prefix(120)))
-            let current = capture.text
+            let paragraphs = capture.paragraphTexts
+            let choices = paragraphs.indices.filter { capture.canReplaceParagraph(at: $0) }
+            guard let first = choices.first else {
+                return "This document has no short paragraph Traverse can edit. Use Edit a Local Copy or Open in Browser."
+            }
+            let index: Int
+            if paragraphs.count == 1 { index = first }
+            else {
+                let rows = choices.map { index in
+                    let text = paragraphs[index]
+                    let summary = text.isEmpty ? "Empty paragraph" : GoogleDriveFolderLocation.visibleName(String(text.prefix(80)))
+                    return NativeChoiceSheet<Int>.Row(title: "Paragraph \(index + 1)", detail: summary, value: index)
+                }
+                let chooser = NativeChoiceSheet(title: "Edit Google Doc Text", heading: "Choose a paragraph in “\(title)”",
+                    confirm: "Edit Paragraph", rows: rows)
+                guard let selected = await chooser.choose(in: context.parent) else { return nil }
+                if chooser.isReturningKeyFocus { context.parent.makeKeyAndOrderFront(nil) }
+                try context.requirePresentation()
+                index = selected
+            }
+            let current = paragraphs[index]
+            let canClear = capture.canClearParagraph(at: index)
+            let hint = canClear ? "Enter one short line, or leave it empty to clear the text." : "Enter one short line."
             let sheet = NativeTextInputSheet(title: "Edit Google Doc Text", confirmTitle: "Save to Google Docs",
                 message: "Edit the paragraph in “\(title)”. Google Docs checks the opened revision before saving.",
-                initial: current, fieldLabel: "Paragraph text", hint: "Enter one short line. Letters from different scripts and emoji are supported.") { input in
+                initial: current, fieldLabel: "Paragraph text", hint: hint) { input in
                     if input.utf8.elementsEqual(current.utf8) { return "Change the paragraph to continue." }
-                    return GoogleDriveSession.validGoogleDocReplacementText(input) ? nil : "Use one short line with at least two characters."
+                    if input.isEmpty && !canClear { return "This paragraph’s formatting needs at least one character." }
+                    return GoogleDriveSession.validGoogleDocReplacementText(input) ? nil : "Use a single short line of text."
                 }
             guard let replacement = await sheet.choose(in: context.parent) else { return nil }
             try context.requirePresentation()
-            let plan = try await session.prepareGoogleDocReplacement(in: capture, text: replacement)
+            let plan = try await session.prepareGoogleDocReplacement(in: capture, text: replacement, paragraph: index)
             try context.requirePresentation()
             actionStatus = "Saving text to Google Docs…"
             syncControls()
@@ -2444,14 +2535,29 @@ import FileOperations
               let item = selected, item.workspaceKind == .document,
               let state = AppStorageLocations.stateDirectory else { return }
         beginAction(for: item, message: "Reviewing the recorded Google Docs edit…") { [self] context in
-            let result = try await session.reviewGoogleDocInsertion(id: item.id, in: context.page, history: .init(stateDirectory: state))
-            return switch result {
-            case .noRecordedEdit: "There’s no pending edit for this Google Doc."
-            case .verified(false): "Verified the edit against Google Docs."
-            case .verified(true): "Verified the edit against Google Docs. A local review record remains."
-            case .expectedEditPresentUnconfirmed: "The expected text is present. Google’s response is still unconfirmed."
-            case .priorRevisionStillVisible: "Google Docs still shows the previous revision. The edit remains unresolved."
-            case .needsReview: "The checked document doesn’t match the recorded edit. Open it in Google Docs to review."
+            let history = GoogleDocsEditHistory(stateDirectory: state)
+            let result = try await session.reviewGoogleDocInsertion(id: item.id, in: context.page, history: history)
+            switch result {
+            case .noRecordedEdit: return "There’s no pending edit for this Google Doc."
+            case .editInProgress: return "The previous edit is still finishing. Check again when it completes."
+            case .verified(false): return "Verified the edit against Google Docs."
+            case .verified(true): return "Verified the edit against Google Docs. A local review record remains."
+            case .expectedEditPresentUnconfirmed: return "The expected text is present. Google’s response is still unconfirmed."
+            case .priorRevisionStillVisible: return "Google Docs still shows the previous revision. The edit remains unresolved."
+            case .needsReview: return "The checked document doesn’t match the recorded edit. Open it in Google Docs to review."
+            case .dismissalAvailable(let offer):
+                try context.requirePresentation()
+                let alert = NSAlert()
+                alert.messageText = "Dismiss the pending Google Docs edit?"
+                alert.informativeText = "Google Docs shows a different revision. Dismissing clears this Mac’s pending edit record. Review the document before editing again."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Dismiss Local Record")
+                guard await ApplicationGoogleDrive.presentSheet(alert, in: context.parent) == .alertSecondButtonReturn else { return nil }
+                try context.requirePresentation()
+                actionStatus = "Rechecking the current Google Docs revision…"
+                syncControls()
+                try await session.dismissGoogleDocEdit(offer, in: context.page, history: history)
+                return "Dismissed the local edit record."
             }
         }
     }
@@ -2547,11 +2653,17 @@ import FileOperations
         beginCopyToOneDrivePane(selected)
     }
 
+    @objc private func exportOfficeCopyToOneDrivePane() {
+        guard canExportOfficeCopy(to: .oneDrive), let selected, let format = selected.officeExport else { return }
+        beginCopyToOneDrivePane(selected, exporting: format)
+    }
+
     @discardableResult
     private func beginCopyToOneDrivePane(_ selected: GoogleDriveSelectedItem,
                                     dropping into: OneDriveTabController.CopyDestination? = nil,
-                                    child: OneDriveItem? = nil) -> Bool {
-        let title = selected.isFolder ? "Copy Folder to OneDrive Pane" : "Copy to OneDrive Pane"
+                                    child: OneDriveItem? = nil, exporting office: GoogleDriveWorkspaceExport? = nil) -> Bool {
+        let title = office.map { "Export \($0.displayName) Copy to OneDrive Pane" }
+            ?? (selected.isFolder ? "Copy Folder to OneDrive Pane" : "Copy to OneDrive Pane")
         return beginAction(for: selected, message: "Checking the Google Drive selection…") { [self] context in
             let browser = context.browser, window = context.parent
             let targets = into.map { [$0] }
@@ -2580,24 +2692,30 @@ import FileOperations
                         whileSourceIsCurrent: current)
                     return OneDriveTabController.folderCopyFeedback(report).message
                 }
-                let source = try await session.oneDriveFileCopySource(id: selected.id, in: context.page, to: destination.page,
-                    into: child, confirming: current)
+                let source = if office != nil {
+                    try await session.oneDriveWorkspaceOfficeCopySource(id: selected.id, in: context.page, to: destination.page,
+                        confirming: current)
+                } else {
+                    try await session.oneDriveFileCopySource(id: selected.id, in: context.page, to: destination.page,
+                        into: child, confirming: current)
+                }
                 try context.requirePresentation()
-                let initial = Self.oneDriveCopyName(source.name, fallback: "Drive Copy")
+                let initial = Self.oneDriveCopyName(source.name, fallback: Self.paneCopyFallback(exporting: office))
                 let location = child.map { destination.title + " › " + $0.name } ?? destination.title
                 let name: String?
                 if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
                 else {
-                    name = await NativeTextInputSheet(title: title, confirmTitle: "Create Copy",
-                        message: "Create a copy in \(location). The copy uses the destination folder’s sharing settings.",
+                    name = await NativeTextInputSheet(title: title, confirmTitle: office == nil ? "Create Copy" : "Export Copy",
+                        message: Self.paneCopyReview(for: office, location: location),
                         initial: initial, fieldLabel: "Name in OneDrive") {
-                            OneDriveSession.acceptsName($0) ? nil : "Enter a valid OneDrive filename."
+                            if let office, !office.matchesFilename($0) { return "Keep the .\(office.filenameExtension) extension." }
+                            return OneDriveSession.acceptsName($0) ? nil : "Enter a valid OneDrive filename."
                         }.choose(in: window)
                 }
                 guard let name else { return nil }
                 guard current(), let receiver = OneDriveTabController.copyReceiver(destination, from: browser, in: window)
                 else { throw OneDriveFailure.changed }
-                actionStatus = "Copying the file to OneDrive…"
+                actionStatus = office == nil ? "Copying the file to OneDrive…" : "Exporting the Office copy to OneDrive…"
                 syncControls()
                 switch try await receiver.receiveConnectedCopy(.googleDrive(source), named: name, in: destination.page,
                     into: child, whileSourceIsCurrent: current) {
@@ -2612,6 +2730,130 @@ import FileOperations
 
     private static func oneDriveCopyName(_ name: String, fallback: String) -> String {
         OneDriveSession.acceptsName(name) ? name : fallback
+    }
+
+    @objc func copyToDropboxPane() {
+        guard canCopyToDropboxPane, let selected else { return }
+        beginCopyToDropboxPane(selected)
+    }
+
+    @objc private func exportOfficeCopyToDropboxPane() {
+        guard canExportOfficeCopy(to: .dropbox), let selected, let format = selected.officeExport else { return }
+        beginCopyToDropboxPane(selected, exporting: format)
+    }
+
+    @discardableResult private func beginCopyToDropboxPane(_ selected: GoogleDriveSelectedItem,
+        dropping into: DropboxTabController.CopyDestination? = nil, exporting office: GoogleDriveWorkspaceExport? = nil) -> Bool {
+        let title = office.map { "Export \($0.displayName) Copy to Dropbox Pane" } ?? "Copy to Dropbox Pane"
+        return beginAction(for: selected, message: "Checking the Google Drive file…") { [self] context in
+            let browser = context.browser, window = context.parent
+            let targets = into.map { [$0] }
+                ?? DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true)
+            guard let target = await DropboxTabController.CopyDestination.choose(targets, title: title, in: window) else { return nil }
+            try context.requirePresentation()
+            let current: @MainActor @Sendable () -> Bool = {
+                context.isCurrent() && !browser.isReadOnlyFileSession && window.attachedSheet == nil
+                    && (window.isKeyWindow || browser.isControlledVerification)
+            }
+            guard current(), DropboxTabController.copyReceiver(target, from: browser, in: window, includingPersonalFiles: true) != nil
+            else { return DropboxFailure.changed.userMessage }
+            let source = if office != nil {
+                try await session.dropboxWorkspaceOfficeCopySource(id: selected.id, in: context.page, to: target.page, confirming: current)
+            } else {
+                try await session.dropboxFileCopySource(id: selected.id, in: context.page, to: target.page, confirming: current)
+            }
+            try context.requirePresentation()
+            let initial = DropboxSession.acceptsNewName(source.name, kind: .uploadedFile) ? source.name : Self.paneCopyFallback(exporting: office)
+            let name: String?
+            if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
+            else {
+                name = await NativeTextInputSheet(title: title, confirmTitle: office == nil ? "Create Copy" : "Export Copy",
+                    message: Self.paneCopyReview(for: office, location: target.title),
+                    initial: initial, fieldLabel: "Name in Dropbox") {
+                        if let office, !office.matchesFilename($0) { return "Keep the .\(office.filenameExtension) extension." }
+                        return DropboxSession.acceptsNewName($0, kind: .uploadedFile) ? nil : "Enter a valid Dropbox filename."
+                    }.choose(in: window)
+            }
+            guard let name else { return nil }
+            guard current(),
+                  let receiver = DropboxTabController.copyReceiver(target, from: browser, in: window, includingPersonalFiles: true)
+            else { return DropboxFailure.changed.userMessage }
+            actionStatus = office == nil ? "Copying the file to Dropbox…" : "Exporting the Office copy to Dropbox…"
+            syncControls()
+            do {
+                switch try await receiver.receiveGoogleDriveCopy(source, named: name, in: target.page, whileSourceIsCurrent: current) {
+                case .created: return "Copied to Dropbox."
+                case .createdWithLocalRecord: return "Copied to Dropbox. A local record remains in Dropbox Activity."
+                case .nameInUse: return DropboxFailure.nameInUse.userMessage
+                case .needsReview, .refusedWithLocalRecord: return "Check Dropbox Activity before trying this copy again."
+                }
+            } catch let issue as DropboxFailure {
+                return issue.userMessage
+            }
+        }
+    }
+
+    @objc func copyToNextcloudPane() {
+        guard canCopyToNextcloudPane, let selected else { return }
+        beginCopyToNextcloudPane(selected)
+    }
+
+    @objc private func exportOfficeCopyToNextcloudPane() {
+        guard canExportOfficeCopy(to: .nextcloud), let selected, let format = selected.officeExport else { return }
+        beginCopyToNextcloudPane(selected, exporting: format)
+    }
+
+    @discardableResult
+    private func beginCopyToNextcloudPane(_ selected: GoogleDriveSelectedItem,
+        dropping into: WebDAVTabController.CopyDestination? = nil, exporting office: GoogleDriveWorkspaceExport? = nil) -> Bool {
+        let title = office.map { "Export \($0.displayName) Copy to Nextcloud Pane" } ?? "Copy to Nextcloud Pane"
+        return beginAction(for: selected, message: "Checking the Google Drive file…") { [self] context in
+            let browser = context.browser, window = context.parent
+            let targets = into.map { [$0] } ?? WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window)
+            guard let target = await WebDAVTabController.CopyDestination.choose(targets, title: title, in: window) else { return nil }
+            try context.requirePresentation()
+            let current: @MainActor @Sendable () -> Bool = {
+                context.isCurrent() && !browser.isReadOnlyFileSession && window.attachedSheet == nil
+                    && (window.isKeyWindow || browser.isControlledVerification)
+            }
+            guard current(), WebDAVTabController.nextcloudCopyReceiver(target, from: browser, in: window) != nil
+            else { return WebDAVFailure.changed.userMessage }
+            let source = try await session.nextcloudFileCopySource(id: selected.id, in: context.page, to: target.page,
+                exporting: office, confirming: current)
+            try context.requirePresentation()
+            let initial = WebDAVSession.acceptsFileCopyName(source.name) ? source.name : Self.paneCopyFallback(exporting: office)
+            let name: String?
+            if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
+            else {
+                name = await NativeTextInputSheet(title: title, confirmTitle: office == nil ? "Create Copy" : "Export Copy",
+                    message: Self.paneCopyReview(for: office, location: target.title),
+                    initial: initial, fieldLabel: "Name in Nextcloud") {
+                        if let office, !office.matchesFilename($0) { return "Keep the .\(office.filenameExtension) extension." }
+                        return WebDAVSession.acceptsFileCopyName($0) ? nil : "Enter a valid Nextcloud filename."
+                    }.choose(in: window)
+            }
+            guard let name else { return nil }
+            guard current(), let receiver = WebDAVTabController.nextcloudCopyReceiver(target, from: browser, in: window)
+            else { return WebDAVFailure.changed.userMessage }
+            actionStatus = office == nil ? "Copying the file to Nextcloud…" : "Exporting the Office copy to Nextcloud…"
+            syncControls()
+            do {
+                let outcome = try await receiver.receiveGoogleDriveCopy(source, named: name, in: target.page,
+                    whileSourceIsCurrent: current)
+                return WebDAVTabController.paneCopyMessage(outcome, from: "Google Drive")
+            } catch let failure as WebDAVFailure { return failure.userMessage }
+        }
+    }
+
+    private static func paneCopyFallback(exporting office: GoogleDriveWorkspaceExport?) -> String {
+        "Drive Copy" + (office.map { ".\($0.filenameExtension)" } ?? "")
+    }
+
+    private static func paneCopyReview(for office: GoogleDriveWorkspaceExport?, location: String) -> String {
+        if let office {
+            return "Export a \(office.displayName) copy into \(location). The Google Drive original stays in place. Anyone with access to the destination may see the copy."
+        }
+        return "Create a copy in \(location). Anyone with access to the destination may see the copy."
     }
 
     @discardableResult private func publishFolderSelection(copyToPane: Bool, to pane: LocalPaneDestination? = nil,
@@ -2759,6 +3001,40 @@ import FileOperations
     func copyDraggedItem(_ source: DownloadDragSelection, to receiver: OneDriveTabController, into child: OneDriveItem? = nil) -> Bool {
         guard let item = source.singleItem, let destination = oneDriveDestination(source, in: receiver, into: child) else { return false }
         return beginCopyToOneDrivePane(item, dropping: destination, child: child)
+    }
+
+    private func dropboxDestination(_ source: DownloadDragSelection, in receiver: DropboxTabController)
+        -> DropboxTabController.CopyDestination? {
+        guard isCurrentDownloadDrag(source), let item = source.singleItem, page?.allowsCopyToDropbox(item) == true,
+              let browser, !browser.isReadOnlyFileSession, let window = browser.viewIfLoaded?.window else { return nil }
+        return DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true)
+            .first { DropboxTabController.copyReceiver($0, from: browser, in: window, includingPersonalFiles: true) === receiver }
+    }
+
+    func allowsDraggedCopy(_ source: DownloadDragSelection, to receiver: DropboxTabController) -> Bool {
+        dropboxDestination(source, in: receiver) != nil
+    }
+
+    func copyDraggedItem(_ source: DownloadDragSelection, to receiver: DropboxTabController) -> Bool {
+        guard let item = source.singleItem, let destination = dropboxDestination(source, in: receiver) else { return false }
+        return beginCopyToDropboxPane(item, dropping: destination)
+    }
+
+    private func nextcloudDestination(_ source: DownloadDragSelection, in receiver: WebDAVTabController)
+        -> WebDAVTabController.CopyDestination? {
+        guard isCurrentDownloadDrag(source), let item = source.singleItem, page?.allowsCopyToNextcloud(item) == true,
+              let browser, !browser.isReadOnlyFileSession, let window = browser.viewIfLoaded?.window else { return nil }
+        return WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window)
+            .first { WebDAVTabController.nextcloudCopyReceiver($0, from: browser, in: window) === receiver }
+    }
+
+    func allowsDraggedCopy(_ source: DownloadDragSelection, to receiver: WebDAVTabController) -> Bool {
+        nextcloudDestination(source, in: receiver) != nil
+    }
+
+    func copyDraggedItem(_ source: DownloadDragSelection, to receiver: WebDAVTabController) -> Bool {
+        guard let item = source.singleItem, let target = nextcloudDestination(source, in: receiver) else { return false }
+        return beginCopyToNextcloudPane(item, dropping: target)
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {

@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import ArchiveStorage
 import CoreGraphics
 import Darwin
 @_spi(ApplicationOwnership) import ExplorerCore

@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ArchiveProduction) @_spi(Qualification) import NetworkStorage
 import ExplorerCore
 @_spi(ArchiveProduction) import FileOperations
 @_spi(ArchiveProduction) @_spi(Qualification) import LocalStorage

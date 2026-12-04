@@ -702,6 +702,13 @@ fn chart_groups(owner:Rc<Connection>,facet:u64,project_count:u64)->Result<String
     Ok(json_map(vec![("kind",quote("groups")),("groups",format!("[{}]",page.join(","))),("remainder",quote(&base64(&ranking.remainder.0))),("total_groups",quote(&ranking.total.to_string())),("project_count",quote(&project_count.to_string()))]))
 }
 
+const NO_SUPPORTED_FILE_EXTENSION: &str = "~";
+
+fn is_supported_file_suffix(suffix: &[u8]) -> bool {
+    (1..=16).contains(&suffix.len())
+        && suffix.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_'))
+}
+
 enum QueryFilter<'a> {
     Key(u64),
     Extension(&'a str),
@@ -1006,8 +1013,8 @@ pub fn query_arguments(args:&[String])->Result<()> {
         [flag, key] if flag == "--filter-key" => Some(QueryFilter::Key(super::Options::unsigned(key.as_str())?)),
         [flag, suffix] if flag == "--file-extension" => {
             let suffix = suffix.as_str();
-            if !(1..=16).contains(&suffix.len()) || !suffix.bytes().all(|byte|
-                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')) {
+            if suffix != NO_SUPPORTED_FILE_EXTENSION && (!is_supported_file_suffix(suffix.as_bytes())
+                || suffix.bytes().any(|byte| byte.is_ascii_uppercase())) {
                 return Err("query_arguments");
             }
             Some(QueryFilter::Extension(suffix))

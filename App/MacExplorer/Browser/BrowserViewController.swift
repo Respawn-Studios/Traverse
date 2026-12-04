@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
+@_spi(ApplicationOwnership) import CloudStorage
 import Combine
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
@@ -61,6 +63,18 @@ final class BrowserViewController: NSViewController {
     let s3BucketHost = ArchiveFocusHost()
     var isS3BucketLocation: Bool { if case .s3Bucket = location { true } else { false } }
     var currentS3BucketTab: S3BucketTabController? { isS3BucketLocation ? s3BucketTabs[activeID] : nil }
+    var kDriveAPITabs: [UUID: KDriveAPITabController] = [:]
+    let kDriveAPIHost = ArchiveFocusHost()
+    var isKDriveAPILocation: Bool { if case .kDriveAPI = location { true } else { false } }
+    var currentKDriveAPITab: KDriveAPITabController? { isKDriveAPILocation ? kDriveAPITabs[activeID] : nil }
+    var pCloudAPITabs: [UUID: PCloudAPITabController] = [:]
+    let pCloudAPIHost = ArchiveFocusHost()
+    var isPCloudAPILocation: Bool { if case .pCloudAPI = location { true } else { false } }
+    var currentPCloudAPITab: PCloudAPITabController? { isPCloudAPILocation ? pCloudAPITabs[activeID] : nil }
+    var koofrAPITabs: [UUID: KoofrAPITabController] = [:]
+    let koofrAPIHost = ArchiveFocusHost()
+    var isKoofrAPILocation: Bool { if case .koofrAPI = location { true } else { false } }
+    var currentKoofrAPITab: KoofrAPITabController? { isKoofrAPILocation ? koofrAPITabs[activeID] : nil }
     var archiveTabs: [UUID: ArchiveTabController] = [:]
     let archiveHost = ArchiveFocusHost()
     var isArchiveLocation: Bool { location.isArchive }
@@ -211,6 +225,8 @@ final class BrowserViewController: NSViewController {
     #if DEBUG
     var recoveryInspectionTask: Task<Void, Never>? { recoveryLookupTask ?? operationHistory.recoveryInspectionTask }
     var beforeRecoveryInspectionReturnsForVerification: (@MainActor () async -> Void)?
+    var beforeRecoveryReminderBatchReturnsForVerification: (@MainActor () async -> Void)?
+    var beforeOrdinaryUndoWorkerForVerification: (@MainActor () async -> Void)?
     var beforeSelectionGroupPerformForVerification: (@MainActor () async -> Void)?
     var beforeSelectionGroupReviewActionForVerification: (@MainActor () async -> Void)?
     var operationFolderAccessRequestForVerification: ((URL?) -> Void)?
@@ -450,6 +466,15 @@ final class BrowserViewController: NSViewController {
             case .savedS3(let shortcut):
                 workspace?.activate(self, focus: false)
                 return ApplicationS3Bucket.shared.openSaved(shortcut, from: self)
+            case .savedKDriveAPI(let shortcut):
+                workspace?.activate(self, focus: false)
+                return ApplicationKDriveAPI.shared.openSaved(shortcut, from: self)
+            case .savedPCloudAPI(let shortcut):
+                workspace?.activate(self, focus: false)
+                return ApplicationPCloudAPI.shared.openSaved(shortcut, from: self)
+            case .savedKoofrAPI(let shortcut):
+                workspace?.activate(self, focus: false)
+                return ApplicationKoofrAPI.shared.openSaved(shortcut, from: self)
             }
         }
         volumeBrowser.connectedServers.onCloudMenu = { [weak self] route in
@@ -461,6 +486,9 @@ final class BrowserViewController: NSViewController {
             case .savedWebDAV(let shortcut): self?.savedWebDAVMenu(shortcut)
             case .savedSeafile(let shortcut): self?.savedSeafileMenu(shortcut)
             case .savedS3(let shortcut): self?.savedS3Menu(shortcut)
+            case .savedKDriveAPI(let shortcut): self?.savedKDriveAPIMenu(shortcut)
+            case .savedPCloudAPI(let shortcut): self?.savedPCloudAPIMenu(shortcut)
+            case .savedKoofrAPI(let shortcut): self?.savedKoofrAPIMenu(shortcut)
             }
         }
         volumeBrowser.connectedServers.onAdd = { [weak self] in
@@ -864,6 +892,9 @@ final class BrowserViewController: NSViewController {
         pin(googleDriveHost, inside: fileContent); googleDriveHost.isHidden = true
         pin(webDAVHost, inside: fileContent); webDAVHost.isHidden = true
         pin(dropboxHost, inside: fileContent); dropboxHost.isHidden = true
+        pin(kDriveAPIHost, inside: fileContent); kDriveAPIHost.isHidden = true
+        pin(pCloudAPIHost, inside: fileContent); pCloudAPIHost.isHidden = true
+        pin(koofrAPIHost, inside: fileContent); koofrAPIHost.isHidden = true
         pin(oneDriveHost, inside: fileContent)
         oneDriveHost.isHidden = true
         pin(seafileHost, inside: fileContent)
@@ -1109,6 +1140,9 @@ final class BrowserViewController: NSViewController {
         for tab in oneDriveTabs.values { tab.leaveVisit() }
         for tab in seafileTabs.values { tab.leaveVisit() }
         for tab in s3BucketTabs.values { tab.leaveVisit() }
+        for tab in kDriveAPITabs.values { tab.leaveVisit() }
+        for tab in pCloudAPITabs.values { tab.leaveVisit() }
+        for tab in koofrAPITabs.values { tab.leaveVisit() }
         if let cloudAvailabilityFolder,
            cloudAvailabilityFolder.tab != activeID || location.directoryURL != cloudAvailabilityFolder.url {
             clearCloudFolderVisit()
@@ -1217,6 +1251,9 @@ final class BrowserViewController: NSViewController {
         if case .oneDrive(let value) = location { loadOneDriveLocation(value); return }
         if case .seafile(let value) = location { loadSeafileLocation(value); return }
         if case .s3Bucket(let value) = location { loadS3BucketLocation(value); return }
+        if case .kDriveAPI(let value) = location { loadKDriveAPILocation(value); return }
+        if case .pCloudAPI(let value) = location { loadPCloudAPILocation(value); return }
+        if case .koofrAPI(let value) = location { loadKoofrAPILocation(value); return }
         if case .archive(let value) = location { loadArchiveLocation(value); return }
         if let url = location.directoryURL, let offline = operationCoordinator.drives.offlineVolume(containing: url) {
             ApplicationDiagnostics.shared.event(.browse, .blocked, trace: token)
@@ -1464,6 +1501,7 @@ final class BrowserViewController: NSViewController {
         if updateArchiveBreadcrumbs() || updateSMBBreadcrumbs() || updateSFTPBreadcrumbs()
             || updateGoogleDriveBreadcrumbs() || updateWebDAVBreadcrumbs() || updateDropboxBreadcrumbs()
             || updateOneDriveBreadcrumbs() || updateSeafileBreadcrumbs() || updateS3BucketBreadcrumbs()
+            || updateKDriveBreadcrumbs() || updatePCloudBreadcrumbs() || updateKoofrBreadcrumbs()
             || updateSyncedDriveBreadcrumbs() { return }
         // Supplying lexical items avoids NSPathControl's automatic filesystem
         // icon/title resolution on the main actor, including for remote mounts.
@@ -1515,6 +1553,11 @@ final class BrowserViewController: NSViewController {
         if isOneDriveLocation { pathField.stringValue = "OneDrive · " + location.displayName }
         if isSeafileLocation { pathField.stringValue = "Seafile · " + location.displayName }
         if isS3BucketLocation { pathField.stringValue = "S3 · " + location.displayName }
+        if isKDriveAPILocation { pathField.stringValue = "kDrive · " + location.displayName }
+        if isPCloudAPILocation { pathField.stringValue = "pCloud · " + location.displayName }
+        if case .koofrAPI(let folder) = location {
+            pathField.stringValue = folder.folderNames.isEmpty ? folder.name : "Koofr API · " + folder.name
+        }
         if isArchiveLocation { pathField.stringValue = location.displayName }
         (pathField.superview as? AddressSurfaceView)?.setEditing(false)
         if !isRemoteLocation {
@@ -1856,6 +1899,9 @@ final class BrowserViewController: NSViewController {
         if isOneDriveLocation { renderOneDriveStatus(); return }
         if isSeafileLocation { renderSeafileStatus(); return }
         if isS3BucketLocation { renderS3BucketStatus(); return }
+        if isKDriveAPILocation { renderKDriveStatus(); return }
+        if isPCloudAPILocation { renderPCloudStatus(); return }
+        if isKoofrAPILocation { renderKoofrStatus(); return }
         updateCanvasTransition()
         quickLook.selectionDidChange()
         openAndShare.selectionDidChange()

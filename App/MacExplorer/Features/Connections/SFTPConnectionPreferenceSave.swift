@@ -1,4 +1,5 @@
 import Foundation
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 /// Only the bounded metadata owner writes. This helper cannot open a socket,

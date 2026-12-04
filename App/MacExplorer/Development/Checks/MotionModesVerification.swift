@@ -22,7 +22,7 @@
             stored.motion.mode = .reduced
             stored.motion.folders = false
             await stored.drainPreferencesForVerification()
-            let reopened = BrowserSettings(persist: false, persistenceFile: persistence)
+            let reopened = await BrowserSettings.loadStored(from: persistence, requiringPrivateDurability: false)
             try UIVerification.require(
                 reopened.motion.mode == .reduced && !reopened.motion.folders,
                 "Three-mode preferences did not survive an actual save/reopen")

@@ -1,4 +1,6 @@
 import ExplorerCore
+@_spi(Qualification) import NetworkStorage
+import ArchiveStorage
 import FileOperations
 import Foundation
 @_spi(Qualification) import LocalStorage

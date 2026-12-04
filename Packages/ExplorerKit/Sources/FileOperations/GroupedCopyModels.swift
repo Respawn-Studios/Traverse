@@ -137,8 +137,13 @@ internal struct GroupedCopyReviewIntent: Codable, Sendable {
 /// The private root changes where this grouped job stages data. Public
 /// slots keep their own destination binding and the original mount witness.
 internal struct GroupedCopyPrivateStage: Codable, Equatable, Sendable {
+    enum Location: String, Codable, Sendable { case application }
+
     let url: URL
     let identity: EntrySnapshot
+    // Version 2 records omitted this field and used registered external storage.
+    var location: Location? = nil
+    var protocolVersion: Int { location == .application ? 3 : 2 }
 }
 
 internal struct GroupedCopyHead: Codable, Sendable {
@@ -156,12 +161,33 @@ internal struct GroupedCopyHead: Codable, Sendable {
     var undoInvalidated: Bool
     var reviewIntent: GroupedCopyReviewIntent?
     var privateStage: GroupedCopyPrivateStage? = nil
+
+    var permitsDirectApplicationUndo: Bool {
+        !undoInvalidated && privateStage?.location == .application && (state == .completed || state == .stoppedSettled)
+    }
 }
 
 internal struct GroupedCopyRecord: Codable, Sendable {
+    /// A validated value for consumers sharing the same journal revision.
+    /// Every filesystem observation still needs to be made independently.
+    struct Checked: Sendable {
+        let record: GroupedCopyRecord
+
+        init(_ record: GroupedCopyRecord) throws {
+            try record.validate()
+            self.record = record
+        }
+    }
+
     var head: GroupedCopyHead
     var groups: [GroupedCopyGroup]
     var members: [GroupedCopyMember]
+
+    var isInitialManifest: Bool {
+        head.revision == 0 && head.state == .preparing && groups.isEmpty && head.groupCount == 0
+            && head.reviewIntent == nil && !head.undoInvalidated && !members.isEmpty && members.count == head.admittedCount
+            && members.allSatisfy { $0.progress.declaration == nil }
+    }
 
     var stageParent: (url: URL, identity: EntrySnapshot) {
         if let stage = head.privateStage { return (stage.url, stage.identity) }
@@ -179,7 +205,7 @@ internal struct GroupedCopyRecord: Codable, Sendable {
     }
 
     static func validateHead(_ h: GroupedCopyHead) throws {
-        guard h.protocolKind == .groupedCopyV1, h.protocolVersion == (h.privateStage == nil ? 1 : 2), h.revision >= 0,
+        guard h.protocolKind == .groupedCopyV1, h.protocolVersion == (h.privateStage?.protocolVersion ?? 1), h.revision >= 0,
               h.revision < Int.max - 1, (1...16).contains(h.groupSize),
               (1...OperationJournal.maximumInputs).contains(h.admittedCount),
               h.groupCount >= 0, h.groupCount <= (h.admittedCount + h.groupSize - 1) / h.groupSize,
@@ -187,8 +213,16 @@ internal struct GroupedCopyRecord: Codable, Sendable {
               ![.cleanupReview, .cleaned].contains(h.state) || h.undoInvalidated else { throw FileOperationFailure.recoveryUncertain }
         if let stage = h.privateStage {
             try OperationJournal.validateLocation(stage.url)
-            guard stage.url.lastPathComponent == ExternalCopyStorage.rootPrefix + h.owner.uuidString,
-                  stage.identity.isDirectory, !h.undoInvalidated else { throw FileOperationFailure.recoveryUncertain }
+            guard stage.identity.isDirectory else { throw FileOperationFailure.recoveryUncertain }
+            if stage.location == .application {
+                let name = stage.url.lastPathComponent
+                guard name.hasPrefix("."), name.hasSuffix("-payloads"), !ExternalCopyStorage.contains(stage.url),
+                      !h.undoInvalidated || [.cleanupReview, .cleaned].contains(h.state) else {
+                    throw FileOperationFailure.recoveryUncertain
+                }
+            } else if h.undoInvalidated || stage.url.lastPathComponent != ExternalCopyStorage.rootPrefix + h.owner.uuidString {
+                throw FileOperationFailure.recoveryUncertain
+            }
         }
         // Account for all member areas, group areas, source/public/private locations
         // and future native results against the existing whole-job ceilings.
@@ -227,16 +261,24 @@ internal struct GroupedCopyRecord: Codable, Sendable {
         try Self.validateHead(head)
         guard members.count == head.admittedCount, groups.count == head.groupCount else { throw FileOperationFailure.recoveryUncertain }
         var sourceObjects = Set<String>(), sourceSlots = Set<Data>(), destinationSlots = Set<Data>(), privateSlots = Set<Data>()
-        var occupiedNamespace = Set<Data>()
         var sourceNamespace = Set<Data>(), destinationNamespace = Set<Data>()
         var destinationNames = Set<String>()
         let destination = members[0].manifest.destination
         if let stage = head.privateStage {
-            let mount = stage.url.deletingLastPathComponent().path
-            guard mount != "/", stage.identity.device == destination.volume.device,
-                  destination.parent.path == mount || destination.parent.path.hasPrefix(mount + "/"),
-                  !ExternalCopyStorage.contains(destination.parent)
-            else { throw FileOperationFailure.recoveryUncertain }
+            guard stage.identity.device == destination.volume.device, !ExternalCopyStorage.contains(destination.parent) else {
+                throw FileOperationFailure.recoveryUncertain
+            }
+            let parent = stage.url.deletingLastPathComponent().path
+            if stage.location == .application {
+                guard parent != "/", !members.contains(where: {
+                    let source = $0.manifest.source.parent.path
+                    return source == parent || source.hasPrefix(parent + "/")
+                }), destination.parent.path != parent, !destination.parent.path.hasPrefix(parent + "/")
+                else { throw FileOperationFailure.recoveryUncertain }
+            } else {
+                guard parent != "/", destination.parent.path == parent || destination.parent.path.hasPrefix(parent + "/")
+                else { throw FileOperationFailure.recoveryUncertain }
+            }
         }
         for (i, m) in members.enumerated() {
             guard m.ordinal == i else { throw FileOperationFailure.recoveryUncertain }
@@ -248,9 +290,8 @@ internal struct GroupedCopyRecord: Codable, Sendable {
                   sourceSlots.insert(Self.slotKey(source)).inserted,
                   destinationSlots.insert(Self.slotKey(target)).inserted,
                   destinationNames.insert(target.name.precomposedStringWithCanonicalMapping.lowercased()).inserted else { throw FileOperationFailure.recoveryUncertain }
-            occupiedNamespace.insert(Self.namespaceKey(source)); occupiedNamespace.insert(Self.namespaceKey(target))
-            sourceNamespace.insert(Self.namespaceKey(source)); destinationNamespace.insert(Self.namespaceKey(target))
-            guard Self.namespaceKey(source) != Self.namespaceKey(target) else { throw FileOperationFailure.recoveryUncertain }
+            sourceNamespace.insert(Self.namespaceKey(source))
+            destinationNamespace.insert(Self.namespaceKey(target))
             if let d = m.progress.declaration {
                 guard privateSlots.insert(Data(d.areaURL.absoluteString.utf8)).inserted else { throw FileOperationFailure.recoveryUncertain }
             }
@@ -259,9 +300,10 @@ internal struct GroupedCopyRecord: Codable, Sendable {
         var declared = Set<Int>(), areaURLs = Set<Data>()
         for (i, group) in groups.enumerated() {
             try validateGroup(at: i)
-            let areaSlot = groupSlot(named: group.areaURL.lastPathComponent)
-            guard areaURLs.insert(Self.namespaceKey(areaSlot)).inserted,
-                  !occupiedNamespace.contains(Self.namespaceKey(areaSlot)) else { throw FileOperationFailure.recoveryUncertain }
+            let areaKey = Self.namespaceKey(groupSlot(named: group.areaURL.lastPathComponent))
+            guard areaURLs.insert(areaKey).inserted,
+                  !sourceNamespace.contains(areaKey), !destinationNamespace.contains(areaKey)
+            else { throw FileOperationFailure.recoveryUncertain }
             for ordinal in group.members {
                 guard declared.insert(ordinal).inserted else { throw FileOperationFailure.recoveryUncertain }
             }
@@ -314,7 +356,7 @@ internal struct GroupedCopyRecord: Codable, Sendable {
         case .intent(let intent), .returned(let intent, _), .confirmed(let intent, _, _):
             guard head.undoInvalidated, [.cleanupReview, .cleaned].contains(head.state), group.phase == .settled,
                   let identity = group.areaIdentity, intent.before.identity.sameObject(as: identity),
-                  intent.parent.sameObject(as: destination.parentIdentity), Self.isDigest(intent.before.digest) else { throw FileOperationFailure.recoveryUncertain }
+                  intent.parent.sameObject(as: stageParent.identity), Self.isDigest(intent.before.digest) else { throw FileOperationFailure.recoveryUncertain }
             switch group.cleanup {
             case .returned(_, let url), .confirmed(_, let url, _): try OperationJournal.validateLocation(url)
             default: break

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 @_spi(ArchiveProduction) @_spi(ApplicationOwnership) @_spi(ArchiveFixtureOperations) @testable import FileOperations
 import Testing
 
@@ -43,6 +44,34 @@ private struct RecoveryFixture {
                                   prefersPrivateTransferStorage: prefersPrivateTransferStorage)
     }
     func remove() { try? FileManager().removeItem(at: root) }
+}
+
+@Test(arguments: [false, true])
+func transferPlanningRejectsOverlappingSourcesAndPreservesIndependentSelectionOrder(move: Bool) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let engine = fixture.service()
+    let folder = try fixture.legacyTrashFolder("Folder")
+    let member = folder.appendingPathComponent("member.txt")
+    let independent = try fixture.legacyTrashFolder("Folder extra")
+    let other = independent.appendingPathComponent("member.txt")
+    let link = fixture.source.appendingPathComponent("Linked member.txt")
+    try FileManager().linkItem(at: other, to: link)
+    for selection in [[folder, member], [member, folder], [other, link]] {
+        await #expect(throws: FileOperationFailure.invalidRequest) {
+            try await engine.prepareTransfer(sources: selection, destinationDirectory: fixture.destination, move: move)
+        }
+    }
+
+    let observer = LocalFileOperations()
+    let inputs = [other, folder]
+    let selected = try await observer.observeSelection(inputs + [independent])
+    let destination = try await observer.observeDirectory(fixture.destination)
+    let plan = try await engine.prepareTransfer(sources: inputs, destinationDirectory: fixture.destination,
+        move: move, observing: selected.combining(destination))
+    #expect(plan.sources == inputs)
+    #expect(plan.conflicts.isEmpty)
+    #expect(!FileManager().fileExists(atPath: fixture.journal.path))
 }
 
 private struct ArchiveFixtureGateFixture {
@@ -1406,6 +1435,89 @@ private final class GeneratedPostRenameSaveFault: @unchecked Sendable {
     #expect(try await service.recoveryRecords().records.first?.state == "undone")
 }
 
+private enum MoveRetirementFault: String, Sendable {
+    case none, changedPublishedFile, replacedOriginal
+}
+
+@Test(arguments: [MoveRetirementFault.none, .changedPublishedFile, .replacedOriginal])
+private func regularMoveChecksPublishedFileAndOriginalBeforeRetirement(fault: MoveRetirementFault) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let source = try fixture.file("original")
+    let staged = try fixture.file("payload")
+    let publishedURL = fixture.destination.appendingPathComponent("published")
+    let journalURL = fixture.journal
+    var hooks = RecoveryHooks()
+    hooks.beforeExclusiveRename = { from, _ in
+        if from == source, fault == .changedPublishedFile {
+            // A same-inode security/metadata change after the retention intent.
+            let value = Data("changed destination".utf8)
+            guard value.withUnsafeBytes({ setxattr(publishedURL.path, "com.macexplorer.generated-test",
+                $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW) }) == 0 else { throw posixFailure() }
+        }
+    }
+    let engine = fixture.service(hooks)
+    let result = try await engine.worker(preventingMaterialization: true) { cancellation in
+        let local = OrdinaryCloudAccess(chosenCloudRoots: [])
+        let sourceParent = try DirectoryAnchor(source.deletingLastPathComponent(), resolve: false)
+        let publishedParent = try DirectoryAnchor(publishedURL.deletingLastPathComponent(), resolve: false)
+        try #require(sourceParent.device == publishedParent.device)
+        let original = try ContinuationGuard.observe(source, cancellation: cancellation, budget: .init(), cloudAccess: local)
+        let journal = try OperationJournal(journalURL, cancellation: cancellation)
+        let record = try journal.beginEdit(operation: "Move")
+        try journal.save(record)
+        // Real local publication and retention renames exercise the same guard.
+        // This fixture does not enter cross-volume planning or change a device ID.
+        let segment = cancellation.segment()
+        try engine.renameStep(staged, publishedURL, record: record, journal: journal, cancellation: segment,
+            ordinaryCloudAccess: local)
+        let publication = try #require(record.steps.last?.after)
+        let area = try engine.recoveryArea(in: sourceParent, record: record, journal: journal, ordinaryCloudAccess: local)
+        let retained = area.url.appendingPathComponent("source")
+        let displaced = sourceParent.url.appendingPathComponent("held-original")
+        var submitted = false
+        func retire() throws {
+            try engine.renameStep(source, retained, expectedTree: original.tree, expectedGuard: original,
+                expectedSourceParent: sourceParent.identity, expectedDestinationParent: area.identity,
+                record: record, journal: journal, cancellation: segment,
+                // In the replacement control, isolate the explicit pinned/name
+                // check from the ordinary cloud policy's independent name check.
+                ordinaryCloudAccess: fault == .replacedOriginal ? nil : local,
+                validatePublishedMove: {
+                    try engine.requirePublishedRegularMoveFile(publication, at: publishedURL, in: publishedParent,
+                        cancellation: segment, cloudAccess: local)
+                    if fault == .replacedOriginal {
+                        try FileManager().moveItem(at: source, to: displaced)
+                        try Data("original".utf8).write(to: source, options: .withoutOverwriting)
+                    }
+                }, observeRenameSubmission: { submitted = $0 })
+        }
+        if fault == .none {
+            try retire()
+            #expect(submitted)
+            record.setState("committed")
+            try journal.save(record)
+            #expect(!FileManager().fileExists(atPath: source.path))
+            #expect(original.tree.matches(try verifiedTree(retained, cancellation: segment)))
+        } else {
+            let failure: FileOperationFailure = fault == .changedPublishedFile ? .recoveryUncertain : .sourceChanged
+            #expect(throws: failure) { try retire() }
+            #expect(!submitted)
+            #expect(!FileManager().fileExists(atPath: retained.path))
+            let stillHeld = fault == .replacedOriginal ? displaced : source
+            #expect(original.tree.matches(try verifiedTree(stillHeld, cancellation: segment)))
+            #expect(try Data(contentsOf: source) == Data("original".utf8))
+        }
+        return record.id
+    }
+    // Reopen the closed store and verify the exact acknowledged step frontier.
+    let cold = try #require(try OperationJournal(journalURL).inspectRecord(result))
+    #expect(cold.state == (fault == .none ? "committed" : "needsReview"))
+    try #require(cold.steps.count == 2)
+    #expect(cold.steps[0].after != nil)
+    #expect((cold.steps[1].after != nil) == (fault == .none))
+}
+
 @Test func privateCopyStorageStatusRefusesOrdinaryFolderWithoutPreparingHistory() async throws {
     let fixture = try RecoveryFixture(withPrivateState: true); defer { fixture.remove() }
     let directory = try DirectoryAnchor(fixture.destination, resolve: false)
@@ -1439,6 +1551,45 @@ private final class GeneratedPostRenameSaveFault: @unchecked Sendable {
         $0.deletingLastPathComponent().path == fixture.destination.path && recoveryAreaID(for: $0.lastPathComponent) != nil
     } == true)
     #expect(await fixture.service().undo(recordID: id).result.disposition == .succeeded)
+}
+
+@Test func privateTransferStorageRejectsAReplacementBetweenBatchItems() async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true)
+    defer { fixture.remove() }
+    let first = try fixture.file("one")
+    let second = try fixture.file("two")
+    let published = fixture.destination.appendingPathComponent("one")
+    let withheld = fixture.destination.appendingPathComponent("two")
+    let root = PrivateTransferStorage.url(for: fixture.journal)
+    let originalRoot = try #require(fixture.privateState).appendingPathComponent("held-root", isDirectory: true)
+    let marker = ".traverse-operation-payloads-owner"
+    var hooks = RecoveryHooks()
+    hooks.journalHooks.afterSaveCommit = {
+        let files = FileManager()
+        guard files.fileExists(atPath: published.path), !files.fileExists(atPath: originalRoot.path) else { return }
+        try files.moveItem(at: root, to: originalRoot)
+        try files.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try files.copyItem(at: originalRoot.appendingPathComponent(marker), to: root.appendingPathComponent(marker))
+    }
+    let result = await fixture.service(hooks, prefersPrivateTransferStorage: true)
+        .perform(.copy(sources: [first, second], destinationDirectory: fixture.destination))
+    let id = try #require(result.recordID)
+    #expect(result.transferIsSettled && result.result.items.map(\.status) == [.succeeded, .failed(.copyStorageUnavailable)])
+    #expect(result.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+    let records = try await fixture.service().recoveryRecords().records
+    let record = try #require(records.first { $0.id == id })
+    #expect(record.canUndo && !record.canRecover && record.transferRefusedBeforePublication)
+    #expect(try Data(contentsOf: published) == Data(contentsOf: first))
+    #expect(try Data(contentsOf: second) == Data("original".utf8))
+    #expect(try FileManager().contentsOfDirectory(atPath: root.path) == [marker])
+    #expect(!FileManager().fileExists(atPath: withheld.path))
+
+    let rejected = originalRoot.deletingLastPathComponent().appendingPathComponent("rejected-root", isDirectory: true)
+    try FileManager().moveItem(at: root, to: rejected)
+    try FileManager().moveItem(at: originalRoot, to: root)
+    #expect(await fixture.service().undo(recordID: id).result.disposition == .succeeded)
+    #expect(!FileManager().fileExists(atPath: published.path))
+    #expect(try FileManager().contentsOfDirectory(atPath: rejected.path) == [marker])
 }
 
 @Test func interruptedPrivateRootReservationDoesNotBlockASeparateCopy() async throws {
@@ -1562,6 +1713,191 @@ func explicitReplaceRestoresDisplacedOriginalOnUndo(privateStorage: Bool) async 
     #expect(try String(contentsOf: target, encoding: .utf8) == "changed")
 }
 
+@Test(arguments: [false, true])
+func ordinaryColdUndoRefusesAChosenCloudRootBeforeChangingTheRecord(_ move: Bool) async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true)
+    defer { fixture.remove() }
+    let source = fixture.source.appendingPathComponent("Original Folder", isDirectory: true)
+    try FileManager().createDirectory(at: source, withIntermediateDirectories: false)
+    _ = try fixture.file("member.txt", in: source, text: "ordinary transfer")
+    let target = fixture.destination.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+    let worker = fixture.service(prefersPrivateTransferStorage: true)
+    let plan = try await worker.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: move)
+    let performed = await worker.perform(plan)
+    #expect(performed.result.disposition == .succeeded)
+    let id = try #require(performed.recordID)
+    let saved = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    let changed = OSAllocatedUnfairLock(initialState: 0)
+    let cold = fixture.service(.init(afterRename: { changed.withLock { $0 += 1 } }))
+    for root in move ? [fixture.source, fixture.destination] : [fixture.destination] {
+        let blocked = await cold.undo(recordID: id, chosenCloudRoots: [root])
+        #expect(blocked.result.items.first?.status == .failed(.cloudOperationUnsupported))
+        #expect(blocked.transferIsSettled && blocked.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+        #expect(changed.withLock { $0 } == 0)
+        let retained = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+        #expect(retained.state == "committed" && retained.revision == saved.revision)
+        #expect(try String(contentsOf: target.appendingPathComponent("member.txt"), encoding: .utf8) == "ordinary transfer")
+    }
+    let undone = await cold.undo(recordID: id)
+    #expect(undone.result.disposition == .succeeded)
+    #expect(changed.withLock { $0 } == 1)
+    #expect(!FileManager().fileExists(atPath: target.path))
+    #expect(try String(contentsOf: source.appendingPathComponent("member.txt"), encoding: .utf8) == "ordinary transfer")
+}
+
+@Test func interruptedOrdinaryMoveRecoveryLeavesAChosenCloudDestinationUntouched() async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let source = try fixture.file("one", text: "interrupted move")
+    let target = fixture.destination.appendingPathComponent(source.lastPathComponent)
+    let worker = fixture.service(.init(beforeSync: { path in
+        if path.path == target.path { throw FileOperationFailure.ioFailure }
+    }))
+    let plan = try await worker.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: true)
+    let interrupted = await worker.perform(plan)
+    let id = try #require(interrupted.recordID)
+    let saved = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    #expect(saved.state == "needsReview" && saved.steps.count == 1 && saved.steps.first?.after == nil)
+    let cold = fixture.service()
+    let blocked = await cold.recover(recordID: id, chosenCloudRoots: [fixture.destination])
+    #expect(blocked.result.items.first?.status == .failed(.cloudOperationUnsupported))
+    #expect(blocked.transferIsSettled && blocked.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+    let unchanged = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    #expect(unchanged.revision == saved.revision && unchanged.state == saved.state && unchanged.steps.first?.after == nil)
+    #expect(try String(contentsOf: target, encoding: .utf8) == "interrupted move")
+    #expect(!FileManager().fileExists(atPath: source.path))
+    let restored = await cold.recover(recordID: id)
+    #expect(restored.result.disposition == .succeeded)
+    #expect(try String(contentsOf: source, encoding: .utf8) == "interrupted move")
+    #expect(!FileManager().fileExists(atPath: target.path))
+}
+
+@Test func ordinaryColdUndoRefusesAReplacementBeforeSubmittingTheInverseRename() async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let source = try fixture.file("CloudStorage", text: "exact bytes")
+    let target = fixture.destination.appendingPathComponent(source.lastPathComponent)
+    let worker = fixture.service()
+    let plan = try await worker.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: true)
+    let performed = await worker.perform(plan)
+    #expect(performed.result.disposition == .succeeded)
+    let id = try #require(performed.recordID)
+    let original = try verifiedTree(target, cancellation: .init())
+    let held = fixture.destination.appendingPathComponent("Held Original")
+    let renames = OSAllocatedUnfairLock(initialState: 0)
+    let cold = fixture.service(.init(beforeExclusiveRename: { from, to in
+        guard from.path == target.path, to.path == source.path else { throw FileOperationFailure.invalidRequest }
+        try FileManager().moveItem(at: target, to: held)
+        try Data("exact bytes".utf8).write(to: target, options: .withoutOverwriting)
+    }, afterRename: { renames.withLock { $0 += 1 } }))
+    let refused = await cold.undo(recordID: id)
+    #expect(refused.result.items.first?.status == .failed(.sourceChanged) && !refused.transferIsSettled)
+    #expect(renames.withLock { $0 } == 0 && !FileManager().fileExists(atPath: source.path))
+    #expect(try original.matches(verifiedTree(held, cancellation: .init())))
+    #expect(try String(contentsOf: target, encoding: .utf8) == "exact bytes")
+    #expect(try OperationJournal(fixture.journal).inspectRecord(id)?.state == "needsReview")
+}
+
+@Test(arguments: [false, true])
+func independentLargeMoveJoinsSourceReadersBeforePublication(_ stop: Bool) async throws {
+    guard ProcessInfo.processInfo.activeProcessorCount >= 4 else { return }
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    guard try PersistentVolumeBinding.qualified(in: DirectoryAnchor(fixture.destination, resolve: false)) != nil else { return }
+    let bytes = Data(repeating: 0x69, count: 8 << 20)
+    let changed = Data(repeating: 0x7a, count: bytes.count)
+    let sources = try (0..<4).map { index in
+        let file = fixture.source.appendingPathComponent("large-move-\(index)")
+        try bytes.write(to: file, options: .withoutOverwriting)
+        return file
+    }
+    let occupied = sources[3]
+    let originalIdentities = try sources.map { try observeObject($0).snapshot }
+    let lanes = OSAllocatedUnfairLock(initialState: Set<Int>())
+    let changes = OSAllocatedUnfairLock(initialState: false)
+    let renames = OSAllocatedUnfairLock(initialState: 0)
+    var hooks = RecoveryHooks(afterRename: { renames.withLock { $0 += 1 } })
+    hooks.beforeMoveSourceVerificationLane = { lane, cancellation in
+        _ = lanes.withLock { $0.insert(lane) }
+        guard lane == 1 else { return }
+        if stop { cancellation.cancel() }
+        else {
+            changes.withLock { value in
+                do { try changed.write(to: occupied); value = true }
+                catch { value = false }
+            }
+        }
+    }
+    let service = fixture.service(hooks)
+    let plan = try await service.prepareTransfer(sources: sources, destinationDirectory: fixture.destination, move: true)
+    let result = await service.perform(plan)
+    #expect(lanes.withLock { $0 } == [0, 1])
+    #expect(renames.withLock { $0 } == (stop ? 0 : 3))
+    #expect(result.transferIsSettled)
+    let targets = sources.map { fixture.destination.appendingPathComponent($0.lastPathComponent) }
+    if stop {
+        #expect(result.result.cancellationRequested && result.recordID == nil)
+        #expect(try await service.inspectExistingHistory().records.isEmpty)
+        #expect(targets.allSatisfy { !FileManager().fileExists(atPath: $0.path) })
+    } else {
+        #expect(changes.withLock { $0 })
+        #expect(result.result.items.filter { $0.role == .transfer && $0.status == .succeeded }.count == 3)
+        #expect(result.result.items.first(where: { $0.source == occupied })?.status == .failed(.sourceChanged))
+        #expect(!FileManager().fileExists(atPath: targets[3].path))
+        for index in 0..<3 {
+            #expect(try Data(contentsOf: targets[index]) == bytes)
+            #expect(try observeObject(targets[index]).snapshot.sameObject(as: originalIdentities[index]))
+        }
+        let id = try #require(result.recordID)
+        #expect(await fixture.service().undo(recordID: id).result.disposition == .succeeded)
+    }
+    for source in sources { #expect(try Data(contentsOf: source) == (!stop && source == occupied ? changed : bytes)) }
+}
+
+@Test(arguments: [false, true])
+func independentMoveUndoDrainsItsReadersBeforeAnyInverseIntent(_ stop: Bool) async throws {
+    guard ProcessInfo.processInfo.activeProcessorCount >= 4 else { return }
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: parent) != nil else { return }
+    let bytes = Data(repeating: 0x74, count: 8 << 20)
+    let sources = try (0..<4).map { index in
+        let file = fixture.source.appendingPathComponent("item-\(index)")
+        try bytes.write(to: file, options: .withoutOverwriting)
+        return file
+    }
+    let worker = fixture.service()
+    let plan = try await worker.prepareTransfer(sources: sources, destinationDirectory: fixture.destination, move: true)
+    let moved = await worker.perform(plan)
+    #expect(moved.result.disposition == .succeeded)
+    let id = try #require(moved.recordID)
+    let before = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    let targets = sources.map { fixture.destination.appendingPathComponent($0.lastPathComponent) }
+    let altered = targets[2]
+    if !stop {
+        let date = try #require(try altered.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try Data(repeating: 0x66, count: bytes.count).write(to: altered)
+        try FileManager().setAttributes([.modificationDate: date], ofItemAtPath: altered.path)
+    }
+    let lanes = OSAllocatedUnfairLock(initialState: Set<Int>())
+    let renames = OSAllocatedUnfairLock(initialState: 0)
+    var hooks = RecoveryHooks(afterRename: { renames.withLock { $0 += 1 } })
+    hooks.beforeMoveUndoVerificationLane = { lane, cancellation in
+        _ = lanes.withLock { $0.insert(lane) }
+        if stop && lane == 1 { cancellation.cancel() }
+    }
+    let refused = await fixture.service(hooks).undo(recordID: id)
+    #expect(refused.result.items.first?.status == (stop ? .cancelled : .failed(.sourceChanged)))
+    #expect(refused.transferIsSettled == stop)
+    #expect(lanes.withLock { $0 } == [0, 1] && renames.withLock { $0 } == 0)
+    #expect(sources.allSatisfy { !FileManager().fileExists(atPath: $0.path) })
+    for target in targets where stop || target != altered { #expect(try Data(contentsOf: target) == bytes) }
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    #expect(record.steps.allSatisfy { !$0.undone })
+    #expect(stop ? record.state == "committed" && record.revision == before.revision : record.state == "needsReview")
+}
+
 @Test(arguments: [FileOperationFailure.sourceChanged, .destinationChanged, .cloudOperationUnsupported])
 func reviewedTransferRefusalLeavesTheQueueSafeToContinue(refusal: FileOperationFailure) async throws {
     let fixture = try RecoveryFixture(withPrivateState: true); defer { fixture.remove() }
@@ -1606,6 +1942,27 @@ func reviewedTransferRefusalLeavesTheQueueSafeToContinue(refusal: FileOperationF
     #expect(try FileManager().contentsOfDirectory(atPath: fixture.destination.path).isEmpty)
     #expect(try String(contentsOf: source, encoding: .utf8) == "original")
     #expect(try await fixture.service().inspectExistingHistory().records.isEmpty)
+}
+
+@Test(arguments: [false, true])
+func preparedTransferRefusedAtWorkerEntryNeedsNoRecovery(move: Bool) async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true); defer { fixture.remove() }
+    let source = try fixture.file("One.txt")
+    let refuseActivity = OSAllocatedUnfairLock(initialState: false)
+    let service = RecoverableFileOperations(journalDirectory: fixture.journal, activity: {
+        guard !refuseActivity.withLock({ $0 }) else { throw FileOperationFailure.unavailable }
+        return true
+    })
+    let plan = try await service.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: move)
+    refuseActivity.withLock { $0 = true }
+    let result = await service.perform(plan)
+    #expect(result.result.items.map(\.status) == [.failed(.unavailable), .notStarted])
+    #expect(result.transferIsSettled && result.recordID == nil && result.continuation == nil)
+    #expect(result.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.destination.path).isEmpty)
+    #expect(try String(contentsOf: source, encoding: .utf8) == "original")
+    refuseActivity.withLock { $0 = false }
+    #expect(try await service.inspectExistingHistory().records.isEmpty)
 }
 
 @Test func undoRejectsEditedCopiedBytesAndPreservesBoth() async throws {
@@ -1846,30 +2203,35 @@ func recoverableRenameRacePreservesSubstitutedOccupantAndReportsActualOriginal(a
     #expect(await fixture.service().recover(recordID: record.id).result.disposition == .failed)
 }
 
-@Test func undoRenameRacePreservesUnexpectedOccupantAndMarksUncertain() async throws {
+@Test func undoRenameReadbackPreservesUnexpectedOccupantAndTracksOriginal() async throws {
     let fixture = try RecoveryFixture(); defer { fixture.remove() }
     let source = try fixture.file("one")
     let forward = await fixture.service().perform(.move(sources: [source], destinationDirectory: fixture.destination))
     #expect(forward.result.disposition == .succeeded)
     let target = fixture.destination.appendingPathComponent("one")
     let held = fixture.destination.appendingPathComponent("held-original")
-    let undo = fixture.service(RecoveryHooks(beforeRename: {
-        try! FileManager().moveItem(at: target, to: held)
-        try! Data("substituted".utf8).write(to: target, options: .withoutOverwriting)
+    let undo = fixture.service(RecoveryHooks(afterRename: {
+        try! FileManager().moveItem(at: source, to: held)
+        try! Data("substituted".utf8).write(to: source, options: .withoutOverwriting)
     }))
-    let result = await undo.undo(recordID: try #require(forward.recordID))
-    #expect(result.result.disposition == .failed)
+    let id = try #require(forward.recordID)
+    let result = await undo.undo(recordID: id)
+    #expect(result.result.items.contains { $0.status == .failed(.recoveryUncertain) })
+    #expect(!result.transferIsSettled && !FileManager().fileExists(atPath: target.path))
     #expect(try String(contentsOf: source, encoding: .utf8) == "substituted")
     #expect(try String(contentsOf: held, encoding: .utf8) == "original")
-    #expect(try await fixture.service().recoveryRecords().records.first?.locations.contains(held) == true)
+    let record = try #require(try await fixture.service().recoveryRecords().records.first { $0.id == id })
+    #expect(record.state == "needsReview" && record.locations.contains(held))
 }
 
-@Test(arguments: [false, true])
-func stoppedCopyUndoRetainsRetryOnlyBeforeTheFirstRename(partial: Bool) async throws {
+@Test(arguments: [false, true], [false, true])
+func stoppedTransferUndoRetainsRetryOnlyBeforeTheFirstRename(move: Bool, partial: Bool) async throws {
     let fixture = try RecoveryFixture(); defer { fixture.remove() }
     let sources = try ["One.txt", "Two.txt"].map { try fixture.file($0) }
-    let copying = fixture.service()
-    let forward = await copying.perform(.copy(sources: sources, destinationDirectory: fixture.destination))
+    let transfer: FileOperationRequest = move
+        ? .move(sources: sources, destinationDirectory: fixture.destination)
+        : .copy(sources: sources, destinationDirectory: fixture.destination)
+    let forward = await fixture.service().perform(transfer)
     #expect(forward.result.disposition == .succeeded)
     let id = try #require(forward.recordID)
     let outputs = forward.result.items.compactMap(\.destination)
@@ -1889,7 +2251,21 @@ func stoppedCopyUndoRetainsRetryOnlyBeforeTheFirstRename(partial: Bool) async th
     let stopped = await work.value
     #expect(stopped.result.cancellationRequested)
     #expect(stopped.result.items.contains(where: { $0.status == .cancelled }))
-    #expect(try sources.allSatisfy { try String(contentsOf: $0, encoding: .utf8) == "original" })
+    #expect(stopped.transferIsSettled == !partial)
+    for (index, output) in outputs.enumerated() {
+        let original = try #require(forward.result.items[index].source)
+        let undone = partial && index == 1
+        if !move || undone {
+            #expect(try String(contentsOf: original, encoding: .utf8) == "original")
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: original.path))
+        }
+        if !undone {
+            #expect(try String(contentsOf: output, encoding: .utf8) == "original")
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: output.path))
+        }
+    }
     #expect(FileManager.default.fileExists(atPath: outputs[0].path))
     #expect(FileManager.default.fileExists(atPath: outputs[1].path) == !partial)
     let cold = fixture.service()
@@ -1900,7 +2276,40 @@ func stoppedCopyUndoRetainsRetryOnlyBeforeTheFirstRename(partial: Bool) async th
         #expect(stopped.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
         #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
         #expect(outputs.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        #expect(try sources.allSatisfy { try String(contentsOf: $0, encoding: .utf8) == "original" })
     }
+}
+
+@Test(arguments: [false, true])
+func stoppedOrdinaryUndoBeforeTheWorkerKeepsHistoryUnchanged(move: Bool) async throws {
+    let fixture = try RecoveryFixture(); defer { fixture.remove() }
+    let files = try ["One.txt", "Two.txt"].map { try fixture.file($0) }
+    let request: FileOperationRequest = move ? .move(sources: files, destinationDirectory: fixture.destination)
+        : .copy(sources: files, destinationDirectory: fixture.destination)
+    let engine = fixture.service()
+    let copied = await engine.perform(request)
+    try #require(copied.result.disposition == .succeeded)
+    let id = try #require(copied.recordID)
+    let original = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    let stopped = await Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        return await engine.undo(recordID: id)
+    }.value
+    #expect(stopped.result.disposition == .cancelled && stopped.result.cancellationRequested)
+    #expect(stopped.recordID == nil && stopped.transferIsSettled)
+    #expect(stopped.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+    let after = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    #expect(after.state == "committed" && after.revision == original.revision)
+    for file in files {
+        #expect(FileManager.default.fileExists(atPath: file.path) == !move)
+        let output = fixture.destination.appendingPathComponent(file.lastPathComponent)
+        #expect(try Data(contentsOf: output) == Data("original".utf8))
+    }
+    let reopened = fixture.service()
+    let history = try await reopened.inspectExistingHistory()
+    #expect(history.unfinishedCount == 0 && history.records.first { $0.id == id }?.canUndo == true)
+    #expect(await reopened.undo(recordID: id).result.disposition == .succeeded)
+    for file in files { #expect(try Data(contentsOf: file) == Data("original".utf8)) }
 }
 
 @Test func conflictReplacementBetweenConsentAndCommitPreservesForeignDestination() async throws {
@@ -2660,6 +3069,411 @@ func plannedDestinationCannotBeReboundAfterOpening(move: Bool) async throws {
     #expect(try FileManager().contentsOfDirectory(atPath: held.path).isEmpty)
 }
 
+@Test(arguments: [false, true], [false, true])
+func singleRegularSourceRefusalBeforeFirstTransferIntentIsSettled(move: Bool, afterIntent: Bool) async throws {
+    let fixture = try RecoveryFixture(); defer { fixture.remove() }
+    let source = try fixture.file("selected")
+    let replacement = try fixture.file("replacement")
+    let held = fixture.source.appendingPathComponent("held original")
+    let destination = fixture.destination.appendingPathComponent(source.lastPathComponent)
+    let originalTree = try verifiedTree(source, cancellation: .init())
+    let replacementTree = try verifiedTree(replacement, cancellation: .init())
+    try #require(!replacementTree.identity.sameObject(as: originalTree.identity))
+    let replaceSelection: @Sendable () -> Void = {
+        do {
+            try FileManager().moveItem(at: source, to: held)
+            try FileManager().moveItem(at: replacement, to: source)
+        } catch { Issue.record("Generated source substitution failed") }
+    }
+
+    var hooks = RecoveryHooks()
+    if afterIntent { hooks.afterIntent = replaceSelection }
+    else { hooks.afterAdmission = replaceSelection }
+    let service = fixture.service(hooks)
+    let plan = try await service.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: move)
+    let result = await service.perform(plan)
+    let id = try #require(result.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    let history = try await fixture.service().inspectExistingHistory()
+    let row = try #require(history.records.first { $0.id == id })
+
+    #expect(result.result.items.map(\.status) == [.failed(.sourceChanged)])
+    #expect(result.continuation == nil && !FileManager().fileExists(atPath: destination.path))
+    #expect(originalTree.matches(try verifiedTree(held, cancellation: .init())))
+    #expect(replacementTree.matches(try verifiedTree(source, cancellation: .init())))
+    if afterIntent {
+        #expect(!result.transferIsSettled && record.state == "needsReview")
+        #expect(record.steps.count == 1 && record.steps.first?.after == nil)
+        #expect(history.unfinishedCount == 1 && row.requiresReviewAttention)
+    } else {
+        #expect(result.transferIsSettled && result.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+        #expect(record.state == "committed" && record.failureStage == JournalRecord.transferRefusedStage)
+        #expect(record.steps.isEmpty && record.areas.isEmpty && record.locations.isEmpty && record.trashIntents.isEmpty)
+        #expect(history.unfinishedCount == 0 && row.transferRefusedBeforePublication)
+        #expect(!row.canUndo && !row.canRecover && !row.requiresReviewAttention)
+    }
+}
+
+private enum PrivateDirectoryCopyPublicationFault: CaseIterable, Sendable {
+    case none, editedNestedFile, replacedPublishedName
+}
+
+@Test(arguments: PrivateDirectoryCopyPublicationFault.allCases)
+private func privateDirectoryCopyChecksTheSyncedPublishedTree(_ fault: PrivateDirectoryCopyPublicationFault) async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true)
+    defer { fixture.remove() }
+    let destinationParent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: destinationParent) != nil else { return }
+
+    let source = fixture.source.appendingPathComponent("Tree", isDirectory: true)
+    let branch = source.appendingPathComponent("branch", isDirectory: true)
+    try FileManager().createDirectory(at: branch, withIntermediateDirectories: true)
+    let member = try fixture.file("member.txt", in: branch)
+    _ = try fixture.file("neighbor.txt", in: branch, text: "neighbor")
+    let target = fixture.destination.appendingPathComponent("Tree", isDirectory: true)
+    let heldTarget = fixture.root.appendingPathComponent("held-copy", isDirectory: true)
+    let before = try verifiedTree(source, cancellation: .init())
+    let changed = Data("replaced".utf8)
+
+    var hooks = RecoveryHooks()
+    if fault != .none {
+        hooks.beforeSync = { location in
+            guard location.path == target.path else { return }
+            switch fault {
+            case .none: return
+            case .editedNestedFile:
+                try rewriteCopyFixtureMember(target.appendingPathComponent("branch/member.txt"), as: changed)
+            case .replacedPublishedName:
+                let manager = FileManager()
+                try manager.moveItem(at: target, to: heldTarget)
+                try manager.copyItem(at: heldTarget, to: target)
+            }
+        }
+    }
+
+    let engine = fixture.service(hooks, prefersPrivateTransferStorage: true)
+    let selected = try await engine.observeSelection([source], preventingMaterialization: true)
+    let receiver = try await engine.observeDirectory(fixture.destination)
+    let plan = try await engine.prepareTransfer(sources: [source], destinationDirectory: fixture.destination,
+        move: false, observing: selected.combining(receiver))
+    let result = await engine.perform(plan)
+    let id = try #require(result.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    try #require(record.version == 3 && record.areas.count == 1 && record.steps.count == 1)
+    let area = try #require(record.areas.first)
+    let step = try #require(record.steps.first)
+    let seal = try #require(area.stagingProof)
+    #expect(area.url.deletingLastPathComponent().path == PrivateTransferStorage.url(for: fixture.journal).path)
+    #expect(seal.version == 2 && seal.nodeCount == 4 && seal.stepCount == 0)
+    #expect(before.matches(try verifiedTree(source, cancellation: .init())))
+    #expect(try String(contentsOf: member, encoding: .utf8) == "original")
+    let cold = fixture.service(prefersPrivateTransferStorage: true)
+    let history = try await cold.inspectExistingHistory()
+    let row = try #require(history.records.first { $0.id == id })
+
+    switch fault {
+    case .none:
+        #expect(result.result.items.map(\.status) == [.succeeded] && result.transferIsSettled)
+        #expect(record.state == "committed" && row.canUndo && history.unfinishedCount == 0)
+        let published = try #require(step.after)
+        #expect(published.matches(try verifiedTree(target, cancellation: .init())))
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+        #expect(!FileManager().fileExists(atPath: target.path))
+        #expect(published.matches(try verifiedTree(area.url.appendingPathComponent("payload"), cancellation: .init())))
+        #expect(before.matches(try verifiedTree(source, cancellation: .init())))
+    case .editedNestedFile, .replacedPublishedName:
+        #expect(result.result.items.map(\.status) == [.failed(.recoveryUncertain)] && !result.transferIsSettled)
+        #expect(result.continuation == nil && record.state == "needsReview" && step.after == nil)
+        #expect(history.unfinishedCount == 1 && row.requiresReviewAttention && !row.canUndo)
+        #expect(try String(contentsOf: target.appendingPathComponent("branch/neighbor.txt"), encoding: .utf8) == "neighbor")
+        if fault == .editedNestedFile {
+            #expect(try Data(contentsOf: target.appendingPathComponent("branch/member.txt")) == changed)
+            #expect(seal.payload.identity.sameObject(as: try observeObject(target, resolve: false).snapshot))
+        } else {
+            #expect(try String(contentsOf: target.appendingPathComponent("branch/member.txt"), encoding: .utf8) == "original")
+            #expect(!seal.payload.identity.sameObject(as: try observeObject(target, resolve: false).snapshot))
+            #expect(seal.payload.identity.sameObject(as: try observeObject(heldTarget, resolve: false).snapshot))
+            #expect(try String(contentsOf: heldTarget.appendingPathComponent("branch/member.txt"), encoding: .utf8) == "original")
+            #expect(record.locations.contains { $0.path == heldTarget.path })
+        }
+    }
+}
+
+private func rewriteCopyFixtureMember(_ url: URL, as bytes: Data) throws {
+    let descriptor = open(url.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard descriptor >= 0 else { throw posixFailure() }
+    defer { close(descriptor) }
+    var facts = stat()
+    guard fstat(descriptor, &facts) == 0 else { throw posixFailure() }
+    let original = EntrySnapshot(facts)
+    let times = [facts.st_atimespec, facts.st_mtimespec]
+    guard Int64(bytes.count) == original.size,
+          bytes.withUnsafeBytes({ pwrite(descriptor, $0.baseAddress, $0.count, 0) }) == bytes.count,
+          times.withUnsafeBufferPointer({ futimens(descriptor, $0.baseAddress) }) == 0,
+          fsync(descriptor) == 0 else { throw FileOperationFailure.ioFailure }
+    let edited = try EntrySnapshot(fd: descriptor)
+    guard edited.sameObject(as: original), edited.size == original.size,
+          edited.modifiedSeconds == original.modifiedSeconds, edited.modifiedNanos == original.modifiedNanos else {
+        throw FileOperationFailure.sourceChanged
+    }
+}
+
+@Test(arguments: [false, true], [false, true])
+private func sealedPrivateDirectoryCopyRefusesNestedEditAcrossIntent(_ afterIntent: Bool, largeMember: Bool) async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true)
+    defer { fixture.remove() }
+    let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: parent) != nil else { return }
+    let source = fixture.source.appendingPathComponent("Tree", isDirectory: true)
+    let branch = source.appendingPathComponent("branch", isDirectory: true)
+    try FileManager.default.createDirectory(at: branch, withIntermediateDirectories: true)
+    let member = try fixture.file("member.txt", in: branch)
+    let original = largeMember ? Data(repeating: 0x31, count: 8 << 20) : Data("original".utf8)
+    if largeMember {
+        try original.write(to: member)
+        try #require(chmod(member.path, 0o600) == 0)
+    }
+    let target = fixture.destination.appendingPathComponent("Tree", isDirectory: true)
+    let storage = PrivateTransferStorage.url(for: fixture.journal)
+    let stageMember: @Sendable () throws -> URL = {
+        let areas = try FileManager.default.contentsOfDirectory(at: storage, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".mac-explorer-recovery-") }
+        try #require(areas.count == 1)
+        return try #require(areas.first).appendingPathComponent("payload/branch/member.txt")
+    }
+    let changed = largeMember ? Data(repeating: 0x32, count: original.count) : Data("replaced".utf8)
+    let edit: @Sendable () throws -> Void = { try rewriteCopyFixtureMember(stageMember(), as: changed) }
+    let clones = OSAllocatedUnfairLock(initialState: 0)
+    var hooks = RecoveryHooks(beforeRename: { Issue.record("Submitted a changed private directory Copy") })
+    hooks.didClonePrivateDirectoryFile = { clones.withLock { $0 += 1 } }
+    if afterIntent {
+        hooks.afterIntent = {
+            do { try edit() }
+            catch { Issue.record("The generated after-intent edit could not run") }
+        }
+    } else {
+        hooks.afterStagingProof = edit
+    }
+    let engine = fixture.service(hooks, prefersPrivateTransferStorage: true)
+    let outcome = await engine.perform(.copy(sources: [source], destinationDirectory: fixture.destination))
+    #expect(outcome.result.items.map(\.status) == [.failed(.sourceChanged)] && !outcome.transferIsSettled)
+    #expect(!FileManager.default.fileExists(atPath: target.path))
+    #expect(clones.withLock { $0 } == (largeMember ? 1 : 0))
+    #expect(try Data(contentsOf: member) == original)
+    #expect(try Data(contentsOf: stageMember()) == changed)
+    let id = try #require(outcome.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    #expect(record.state == "needsReview")
+    #expect(record.areas.first?.stagingProof?.version == 2)
+    #expect(record.steps.count == (afterIntent ? 1 : 0) && record.steps.allSatisfy { $0.after == nil })
+}
+
+@Test(arguments: [false, true])
+private func privateDirectorySourceComparisonStillRejectsChangedOriginals(_ copyingAlreadyFinished: Bool) async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true)
+    defer { fixture.remove() }
+    let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: parent) != nil else { return }
+    let source = fixture.source.appendingPathComponent("Tree", isDirectory: true)
+    let branch = source.appendingPathComponent("branch", isDirectory: true)
+    try FileManager.default.createDirectory(at: branch, withIntermediateDirectories: true)
+    let original = Data(repeating: 0x31, count: 8 << 20)
+    let changed = Data(repeating: 0x32, count: original.count)
+    let member = branch.appendingPathComponent("member.txt")
+    try original.write(to: member, options: .withoutOverwriting)
+    try #require(chmod(member.path, 0o600) == 0)
+
+    let edits = OSAllocatedUnfairLock(initialState: 0)
+    let edit: @Sendable (URL) throws -> Void = { payload in
+        try #require(payload.lastPathComponent == "payload")
+        try rewriteCopyFixtureMember(member, as: changed)
+        edits.withLock { $0 += 1 }
+    }
+    var hooks = RecoveryHooks(beforeRename: { Issue.record("A changed source reached private folder publication") })
+    if copyingAlreadyFinished { hooks.beforeSync = edit }
+    else { hooks.beforeTransferStaging = edit }
+    let engine = fixture.service(hooks, prefersPrivateTransferStorage: true)
+    let outcome = await engine.perform(.copy(sources: [source], destinationDirectory: fixture.destination))
+    let id = try #require(outcome.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    #expect(edits.withLock { $0 } == 1)
+    #expect(outcome.result.items.map(\.status) == [.failed(.sourceChanged)] && record.steps.isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: fixture.destination.appendingPathComponent(source.lastPathComponent).path))
+    #expect(try Data(contentsOf: member) == changed)
+    let area = try #require(record.areas.first)
+    if copyingAlreadyFinished {
+        #expect(area.stagingProof?.version == 2)
+        #expect(try Data(contentsOf: area.url.appendingPathComponent("payload/branch/member.txt")) == original)
+    } else {
+        #expect(area.stagingProof == nil)
+        #expect(!FileManager.default.fileExists(atPath: area.url.appendingPathComponent("payload/branch/member.txt").path))
+    }
+}
+
+@Test(arguments: [false, true])
+private func privateDirectoryCopyBatchChecksEverySyncedPublication(_ editSecond: Bool) async throws {
+    let fixture = try RecoveryFixture(withPrivateState: true)
+    defer { fixture.remove() }
+    let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: parent) != nil else { return }
+
+    let names = ["First", "Second", "Remaining"]
+    let sources = try names.map { name in
+        let directory = fixture.source.appendingPathComponent(name, isDirectory: true)
+        let branch = directory.appendingPathComponent("branch", isDirectory: true)
+        try FileManager().createDirectory(at: branch, withIntermediateDirectories: true)
+        _ = try fixture.file("member.txt", in: branch)
+        return directory
+    }
+    let targets = names.map { fixture.destination.appendingPathComponent($0, isDirectory: true) }
+    let originals = try sources.map { try verifiedTree($0, cancellation: .init()) }
+    let secondTarget = targets[1]
+    let secondMember = secondTarget.appendingPathComponent("branch/member.txt")
+    let changed = Data("replaced".utf8)
+    var hooks = RecoveryHooks()
+    if editSecond {
+        hooks.beforeSync = { location in
+            if location.path == secondTarget.path { try rewriteCopyFixtureMember(secondMember, as: changed) }
+        }
+    }
+
+    let engine = fixture.service(hooks, prefersPrivateTransferStorage: true)
+    let result = await engine.perform(.copy(sources: sources, destinationDirectory: fixture.destination))
+    let id = try #require(result.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    let attempted = editSecond ? 2 : 3
+    try #require(record.version == 3 && record.areas.count == attempted && record.steps.count == attempted)
+    let seals = try record.areas.map { try #require($0.stagingProof) }
+    let custody = PrivateTransferStorage.url(for: fixture.journal).path
+    #expect(record.areas.allSatisfy { $0.url.deletingLastPathComponent().path == custody })
+    #expect(seals.map(\.stepCount) == Array(0..<attempted))
+    #expect(seals.allSatisfy { $0.version == 2 && $0.nodeCount == 3 })
+    #expect(record.steps.map { $0.destination.path } == targets.prefix(attempted).map(\.path))
+    #expect(record.steps.map { $0.source.path } == record.areas.map { $0.url.appendingPathComponent("payload").path })
+    let cold = fixture.service(prefersPrivateTransferStorage: true)
+    let history = try await cold.inspectExistingHistory()
+    let row = try #require(history.records.first { $0.id == id })
+
+    if editSecond {
+        #expect(result.result.items.map(\.status) == [.succeeded, .failed(.recoveryUncertain), .notStarted])
+        #expect(!result.transferIsSettled && result.continuation == nil)
+        #expect(record.state == "needsReview" && history.unfinishedCount == 1 && row.requiresReviewAttention && !row.canUndo)
+        let confirmed = try #require(record.steps[0].after)
+        #expect(confirmed.matches(try verifiedTree(targets[0], cancellation: .init())))
+        #expect(record.steps[1].after == nil && !record.steps[1].undone)
+        #expect(seals[1].payload.identity.sameObject(as: try observeObject(secondTarget, resolve: false).snapshot))
+        #expect(try Data(contentsOf: secondMember) == changed)
+        #expect(!FileManager().fileExists(atPath: targets[2].path))
+    } else {
+        #expect(result.result.items.map(\.status) == [.succeeded, .succeeded, .succeeded] && result.transferIsSettled)
+        #expect(record.state == "committed" && history.unfinishedCount == 0 && row.canUndo)
+        let published = try record.steps.map { try #require($0.after) }
+        for index in targets.indices {
+            #expect(published[index].matches(try verifiedTree(targets[index], cancellation: .init())))
+        }
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+        for index in targets.indices {
+            #expect(!FileManager().fileExists(atPath: targets[index].path))
+            #expect(published[index].matches(try verifiedTree(record.areas[index].url.appendingPathComponent("payload"), cancellation: .init())))
+        }
+    }
+    for index in sources.indices {
+        #expect(originals[index].matches(try verifiedTree(sources[index], cancellation: .init())))
+    }
+}
+
+private enum DirectoryMoveGuardFault: String, Sendable {
+    case none, beforeIntent, afterIntent, beforeSync
+}
+
+@Test(arguments: [DirectoryMoveGuardFault.none, .beforeIntent, .afterIntent, .beforeSync])
+private func sameAPFSDirectoryMoveChecksDescendantsAtTheRetainedBoundaries(fault: DirectoryMoveGuardFault) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let source = fixture.source.appendingPathComponent("Tree", isDirectory: true)
+    let branch = source.appendingPathComponent("branch", isDirectory: true)
+    try FileManager().createDirectory(at: branch, withIntermediateDirectories: true)
+    let file = try fixture.file("member", in: branch, text: "original")
+    let companion = try fixture.file("retained", in: branch, text: "neighbor")
+    let target = fixture.destination.appendingPathComponent("Tree", isDirectory: true)
+    let targetFile = target.appendingPathComponent("branch/member")
+    let targetParent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: targetParent) != nil else { return }
+    let before = try ContinuationGuard.observe(source, cancellation: .init(), budget: .init())
+    let changeBytes: @Sendable (URL) throws -> Void = { url in
+        let fd = open(url.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw posixFailure() }
+        defer { close(fd) }
+        var facts = stat()
+        guard fstat(fd, &facts) == 0 else { throw posixFailure() }
+        let original = EntrySnapshot(facts)
+        let times = [facts.st_atimespec, facts.st_mtimespec]
+        let changed = Data("replaced".utf8)
+        guard off_t(changed.count) == original.size,
+              changed.withUnsafeBytes({ pwrite(fd, $0.baseAddress, $0.count, 0) }) == changed.count,
+              times.withUnsafeBufferPointer({ futimens(fd, $0.baseAddress) }) == 0,
+              fsync(fd) == 0 else { throw FileOperationFailure.ioFailure }
+        let current = try EntrySnapshot(fd: fd)
+        guard current.sameObject(as: original), current.size == original.size,
+              current.modifiedSeconds == original.modifiedSeconds && current.modifiedNanos == original.modifiedNanos else {
+            throw FileOperationFailure.sourceChanged
+        }
+    }
+    var hooks = RecoveryHooks()
+    switch fault {
+    case .none: break
+    case .beforeIntent:
+        hooks.afterAdmission = { do { try changeBytes(file) } catch { Issue.record("Generated pre-intent edit failed") } }
+    case .afterIntent:
+        hooks.afterIntent = { do { try changeBytes(file) } catch { Issue.record("Generated post-intent edit failed") } }
+    case .beforeSync:
+        hooks.beforeSync = { location in if location.path == target.path { try changeBytes(targetFile) } }
+    }
+    let service = fixture.service(hooks)
+    let moved = await service.perform(.move(sources: [source], destinationDirectory: fixture.destination))
+    let recordID = try #require(moved.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(recordID))
+    #expect(record.areas.isEmpty)
+    let existsAtSource = FileManager().fileExists(atPath: source.path)
+    let existsAtTarget = FileManager().fileExists(atPath: target.path)
+    if fault == .none {
+        try #require(moved.result.items.map(\.status) == [.succeeded] && record.state == "committed")
+        try #require(record.steps.count == 1 && !existsAtSource && existsAtTarget)
+        let published = try ContinuationGuard.observe(target, cancellation: .init(), budget: .init())
+        #expect(before.matchesRelocated(published) && record.steps.first?.after?.matches(published.tree) == true)
+        #expect(await fixture.service().undo(recordID: record.id).result.disposition == .succeeded)
+        #expect(before.matchesRelocated(try ContinuationGuard.observe(source, cancellation: .init(), budget: .init())))
+        #expect(try String(contentsOf: companion, encoding: .utf8) == "neighbor")
+        return
+    }
+    if fault == .beforeIntent {
+        #expect(moved.transferIsSettled && moved.continuation == nil)
+        #expect(moved.result.items.map(\.status) == [.failed(.sourceChanged)])
+        #expect(moved.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+        #expect(record.state == "committed" && record.failureStage == JournalRecord.transferRefusedStage)
+        #expect(record.steps.isEmpty && record.areas.isEmpty && record.locations.isEmpty && record.trashIntents.isEmpty)
+        #expect(existsAtSource && !existsAtTarget)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "replaced")
+        let history = try await fixture.service().inspectExistingHistory()
+        let entry = try #require(history.records.first { $0.id == recordID })
+        #expect(history.unfinishedCount == 0 && entry.transferRefusedBeforePublication)
+        #expect(!entry.canUndo && !entry.canRecover && !entry.requiresReviewAttention)
+        return
+    }
+    #expect(!moved.transferIsSettled && record.state == "needsReview")
+    #expect(record.steps.count == 1 && record.steps.allSatisfy { $0.after == nil })
+    if fault == .beforeSync {
+        #expect(moved.result.items.map(\.status) == [.failed(.recoveryUncertain)])
+        #expect(!existsAtSource && existsAtTarget)
+        #expect(try EntrySnapshot(parent: targetParent.fd, name: target.lastPathComponent).sameObject(as: before.tree.identity))
+        #expect(try String(contentsOf: targetFile, encoding: .utf8) == "replaced")
+    } else {
+        #expect(moved.result.items.map(\.status) == [.failed(.sourceChanged)])
+        #expect(existsAtSource && !existsAtTarget)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "replaced")
+    }
+}
+
 @Test func sameVolumeMoveRefusesDetachedDestinationAtPublication() async throws {
     let fixture = try RecoveryFixture(); defer { fixture.remove() }
     let source = try fixture.file("one")
@@ -2673,6 +3487,270 @@ func plannedDestinationCannotBeReboundAfterOpening(move: Bool) async throws {
     #expect(try String(contentsOf: source, encoding: .utf8) == "original")
     #expect(try FileManager().contentsOfDirectory(atPath: fixture.destination.path).isEmpty)
     #expect(try FileManager().contentsOfDirectory(atPath: held.path).isEmpty)
+}
+
+@Test(arguments: [false, true])
+func vacantRegularMoveRefusesAnEditedSourceAcrossIntent(_ afterIntent: Bool) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let source = try fixture.file("input", text: "original")
+    let destination = fixture.destination.appendingPathComponent("input")
+    let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+    guard try PersistentVolumeBinding.qualified(in: parent) != nil else { return }
+    let before = try verifiedTree(source, cancellation: .init())
+    let edit: @Sendable () -> Void = {
+        let fd = open(source.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { Issue.record("Could not open the generated Move input"); return }
+        defer { close(fd) }
+        var facts = stat(), byte: UInt8 = 0x78
+        guard fstat(fd, &facts) == 0 else { Issue.record("Could not inspect the generated Move input"); return }
+        var times = [facts.st_atimespec, facts.st_mtimespec]
+        guard pwrite(fd, &byte, 1, 0) == 1, futimens(fd, &times) == 0 else {
+            Issue.record("Could not change the generated Move input")
+            return
+        }
+    }
+    var hooks = RecoveryHooks(beforeRename: { Issue.record("Submitted a rename for a changed Move input") })
+    if afterIntent { hooks.afterIntent = edit }
+    else { hooks.afterAdmission = edit }
+    let result = await fixture.service(hooks).perform(.move(sources: [source], destinationDirectory: fixture.destination))
+    #expect(result.result.items.map(\.status) == [.failed(.sourceChanged)])
+    #expect(try Data(contentsOf: source) == Data("xriginal".utf8))
+    #expect(!FileManager.default.fileExists(atPath: destination.path))
+    let id = try #require(result.recordID)
+    let inspected = try OperationJournal(fixture.journal).inspectRecord(id)
+    let record = try #require(inspected)
+    if afterIntent {
+        #expect(!result.transferIsSettled && record.state == "needsReview")
+        #expect(record.steps.count == 1 && record.steps.first?.before == before && record.steps.first?.after == nil)
+    } else {
+        #expect(result.transferIsSettled && record.steps.isEmpty)
+    }
+}
+
+private enum SiblingFolderChange: CaseIterable, Sendable {
+    case beforeExecution, betweenMoves, afterIntent
+}
+
+@Test(arguments: SiblingFolderChange.allCases, [false, true])
+private func siblingMoveContinuesOnlyAfterAnUntouchedSourceRefusal(_ change: SiblingFolderChange, mixed: Bool) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let names = ["Alpha", "Beta", "Gamma"]
+    let sources = try names.map { name in
+        if mixed && name == "Beta" { return try fixture.file(name, text: name) }
+        let folder = fixture.source.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        _ = try fixture.file("member.txt", in: folder, text: name)
+        return folder
+    }
+    let original = try sources.map { try verifiedTree($0, cancellation: .init()) }
+    let late = mixed ? sources[1] : sources[1].appendingPathComponent("new member.txt")
+    let edit: @Sendable () -> Void = {
+        do { try Data("Preserve this edit".utf8).write(to: late, options: mixed ? [] : .withoutOverwriting) }
+        catch { Issue.record("Could not change the generated source at the test boundary") }
+    }
+    let renames = OSAllocatedUnfairLock(initialState: 0)
+    let intents = OSAllocatedUnfairLock(initialState: 0)
+    let mover = fixture.service(.init(afterIntent: {
+        let count = intents.withLock { $0 += 1; return $0 }
+        if change == .afterIntent && count == 2 { edit() }
+    }, afterRename: {
+        let count = renames.withLock { $0 += 1; return $0 }
+        if change == .betweenMoves && count == 1 { edit() }
+    }))
+    let plan = try await mover.prepareTransfer(sources: sources, destinationDirectory: fixture.destination, move: true)
+    if change == .beforeExecution { edit() }
+    let result = await mover.perform(plan)
+    let continueSafely = change != .afterIntent
+    let expected: [FileOperationStatus] = [.succeeded, .failed(.sourceChanged), continueSafely ? .succeeded : .notStarted]
+    for (source, status) in zip(sources, expected) {
+        #expect(result.result.items.filter { $0.source?.path == source.path }.map(\.status) == [status])
+    }
+    #expect(result.transferIsSettled == continueSafely)
+    #expect(renames.withLock { $0 } == (continueSafely ? 2 : 1))
+    #expect(try Data(contentsOf: late) == Data("Preserve this edit".utf8))
+    #expect(!FileManager.default.fileExists(atPath: fixture.destination.appendingPathComponent("Beta").path))
+    let id = try #require(result.recordID)
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    if continueSafely {
+        #expect(record.state == "committed" && record.steps.count == 2 && record.steps.allSatisfy { $0.after != nil })
+        #expect(result.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+        let history = try await fixture.service().inspectExistingHistory()
+        #expect(history.unfinishedCount == 0)
+        #expect(await fixture.service().undo(recordID: id).result.disposition == .succeeded)
+        for index in [0, 2] {
+            #expect(try original[index].matches(verifiedTree(sources[index], cancellation: .init())))
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.destination.path).isEmpty)
+        #expect(try Data(contentsOf: late) == Data("Preserve this edit".utf8))
+    } else {
+        #expect(record.state == "needsReview" && record.steps.count == 2 && record.steps.last?.after == nil)
+        #expect(try original[2].matches(verifiedTree(sources[2], cancellation: .init())))
+    }
+}
+
+private enum SyncedTransferDestinationFault: CaseIterable, Sendable {
+    case none, replacedName, editedAndRestoredTime
+}
+
+@Test(arguments: [false, true], SyncedTransferDestinationFault.allCases)
+private func vacantRegularTransferAcknowledgesOnlyItsSyncedDestination(_ move: Bool, _ fault: SyncedTransferDestinationFault) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let first = try fixture.file("first", text: "first")
+    let second = try fixture.file("second", text: "second")
+    let target = fixture.destination.appendingPathComponent("first")
+    let nextTarget = fixture.destination.appendingPathComponent("second")
+    let parked = fixture.root.appendingPathComponent("relocated-original")
+    let owner = try DirectoryAnchor(fixture.source, resolve: false)
+    let receiver = try DirectoryAnchor(fixture.destination, resolve: false)
+    let firstIdentity = try EntrySnapshot(parent: owner.fd, name: "first")
+    let secondIdentity = try EntrySnapshot(parent: owner.fd, name: "second")
+    try #require(owner.device == receiver.device)
+
+    let hooks = RecoveryHooks(beforeSync: { url in
+        guard url == target else { return }
+        switch fault {
+        case .none: break
+        case .replacedName:
+            try FileManager.default.moveItem(at: target, to: parked)
+            try Data("unrelated occupant".utf8).write(to: target, options: .withoutOverwriting)
+        case .editedAndRestoredTime:
+            let fd = open(target.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw posixFailure() }
+            defer { close(fd) }
+            var facts = stat(), replacement: UInt8 = 0x78
+            guard fstat(fd, &facts) == 0 else { throw posixFailure() }
+            var times = [facts.st_atimespec, facts.st_mtimespec]
+            guard pwrite(fd, &replacement, 1, 0) == 1, futimens(fd, &times) == 0, fsync(fd) == 0 else { throw posixFailure() }
+            let changed = try EntrySnapshot(fd: fd)
+            let previous = EntrySnapshot(facts)
+            try #require(changed.sameObject(as: previous) && changed.size == previous.size
+                && changed.modifiedSeconds == previous.modifiedSeconds && changed.modifiedNanos == previous.modifiedNanos)
+        }
+    })
+    let service = fixture.service(hooks)
+    let plan = try await service.prepareTransfer(sources: [first, second], destinationDirectory: fixture.destination, move: move)
+    let result = await service.perform(plan)
+    let id = try #require(result.recordID)
+    let inspected = try OperationJournal(fixture.journal).inspectRecord(id)
+    let record = try #require(inspected)
+    let firstPublished = try #require(record.steps.first?.before.identity)
+    #expect(firstPublished.sameObject(as: firstIdentity) == move)
+    let cold = fixture.service()
+    if fault == .none {
+        #expect(result.result.disposition == .succeeded && result.transferIsSettled)
+        #expect(record.state == "committed" && record.steps.count == 2 && record.steps.allSatisfy { $0.after != nil })
+        #expect(try EntrySnapshot(parent: receiver.fd, name: "first").sameObject(as: firstPublished))
+        #expect(try EntrySnapshot(parent: receiver.fd, name: "second").sameObject(as: secondIdentity) == move)
+        #expect(try Data(contentsOf: target) == Data("first".utf8) && Data(contentsOf: nextTarget) == Data("second".utf8))
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+        #expect(try EntrySnapshot(parent: owner.fd, name: "first").sameObject(as: firstIdentity))
+        #expect(try EntrySnapshot(parent: owner.fd, name: "second").sameObject(as: secondIdentity))
+        #expect(try Data(contentsOf: first) == Data("first".utf8) && Data(contentsOf: second) == Data("second".utf8))
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: fixture.destination.path)
+        let retained = move ? [] : record.areas.map { $0.url.lastPathComponent }
+        #expect(Set(remaining) == Set(retained))
+    } else {
+        #expect(!result.transferIsSettled)
+        #expect(result.result.items.map(\.status) == [.failed(.recoveryUncertain), .notStarted])
+        #expect(record.state == "needsReview" && record.steps.count == 1 && record.steps.first?.after == nil)
+        #expect(record.locations.contains(target))
+        if move { #expect(!FileManager.default.fileExists(atPath: first.path)) }
+        else {
+            #expect(try EntrySnapshot(parent: owner.fd, name: "first") == firstIdentity)
+            #expect(try Data(contentsOf: first) == Data("first".utf8))
+        }
+        #expect(!FileManager.default.fileExists(atPath: nextTarget.path))
+        #expect(try EntrySnapshot(parent: owner.fd, name: "second") == secondIdentity)
+        #expect(try Data(contentsOf: second) == Data("second".utf8))
+        if fault == .replacedName {
+            let parkedParent = try DirectoryAnchor(fixture.root, resolve: false)
+            #expect(try EntrySnapshot(parent: parkedParent.fd, name: parked.lastPathComponent).sameObject(as: firstPublished))
+            #expect(record.locations.contains(parked))
+            #expect(try Data(contentsOf: parked) == Data("first".utf8))
+            #expect(try Data(contentsOf: target) == Data("unrelated occupant".utf8))
+        } else {
+            #expect(try EntrySnapshot(parent: receiver.fd, name: "first").sameObject(as: firstPublished))
+            #expect(try Data(contentsOf: target) == Data("xirst".utf8))
+        }
+    }
+}
+
+@Test(arguments: ["completed", "occupied next slot", "missing next source", "next intent rolled back", "lost next intent acknowledgement"])
+func independentSameVolumeMoveOnlyRunsAfterThePreviousOutcomeIsDurable(boundary: String) async throws {
+    let fixture = try RecoveryFixture()
+    defer { fixture.remove() }
+    let inputs = try ["first", "second", "third"].map { try fixture.file($0, text: $0) }
+    let firstTarget = fixture.destination.appendingPathComponent("first")
+    let secondTarget = fixture.destination.appendingPathComponent("second")
+    let thirdTarget = fixture.destination.appendingPathComponent("third")
+    let secondInput = inputs[1]
+    let heldInput = fixture.root.appendingPathComponent("held-second")
+    let metrics = JournalMetrics()
+    var hooks = RecoveryHooks()
+    hooks.journalHooks.metrics = metrics
+    hooks.journalHooks.beforeSaveCommit = {
+        if boundary == "next intent rolled back", FileManager().fileExists(atPath: firstTarget.path),
+           FileManager().fileExists(atPath: secondInput.path) {
+            throw FileOperationFailure.ioFailure
+        }
+    }
+    hooks.journalHooks.afterCommitBeforeAcknowledgement = {
+        if boundary == "lost next intent acknowledgement", FileManager().fileExists(atPath: firstTarget.path),
+           FileManager().fileExists(atPath: secondInput.path) {
+            throw FileOperationFailure.ioFailure
+        }
+    }
+    hooks.afterRename = {
+        if boundary == "occupied next slot", FileManager().fileExists(atPath: firstTarget.path),
+           !FileManager().fileExists(atPath: secondTarget.path) {
+            try! Data("unrelated occupant".utf8).write(to: secondTarget, options: .withoutOverwriting)
+        }
+        if boundary == "missing next source", FileManager().fileExists(atPath: firstTarget.path),
+           FileManager().fileExists(atPath: secondInput.path) {
+            try! FileManager().moveItem(at: secondInput, to: heldInput)
+        }
+    }
+    let result = await fixture.service(hooks).perform(.move(sources: inputs, destinationDirectory: fixture.destination))
+    let id = try #require(result.recordID)
+    let saved = try OperationJournal(fixture.journal).inspectRecord(id)
+    let record = try #require(saved)
+    #expect(try String(contentsOf: firstTarget, encoding: .utf8) == "first")
+    if ["next intent rolled back", "lost next intent acknowledgement"].contains(boundary) {
+        #expect(!result.transferIsSettled)
+        if boundary == "next intent rolled back" {
+            #expect(record.steps.count == 1 && record.steps.first?.after == nil)
+            #expect(record.steps.first?.destination == firstTarget)
+        } else {
+            #expect(record.steps.count == 2 && record.steps[0].after != nil && record.steps[1].after == nil)
+            #expect(record.steps.last?.destination == secondTarget)
+        }
+        #expect(!FileManager().fileExists(atPath: secondTarget.path))
+        #expect(!FileManager().fileExists(atPath: thirdTarget.path))
+        #expect(try String(contentsOf: secondInput, encoding: .utf8) == "second")
+    } else {
+        #expect(result.transferIsSettled && record.state == "committed")
+        #expect(record.steps.allSatisfy { $0.after != nil })
+        #expect(try String(contentsOf: thirdTarget, encoding: .utf8) == "third")
+        if boundary == "occupied next slot" {
+            #expect(record.steps.count == 2)
+            #expect(try String(contentsOf: secondInput, encoding: .utf8) == "second")
+            #expect(try String(contentsOf: secondTarget, encoding: .utf8) == "unrelated occupant")
+        } else if boundary == "missing next source" {
+            #expect(record.steps.count == 2)
+            #expect(!FileManager().fileExists(atPath: secondInput.path))
+            #expect(try String(contentsOf: heldInput, encoding: .utf8) == "second")
+        } else {
+            #expect(result.result.disposition == .succeeded)
+            #expect(record.steps.count == 3 && metrics.snapshot.stages["commit"]?.calls == 6)
+        }
+        #expect(await fixture.service().undo(recordID: id).result.disposition == .succeeded)
+        for source in inputs where source != secondInput || boundary != "missing next source" {
+            #expect(try String(contentsOf: source, encoding: .utf8) == source.lastPathComponent)
+        }
+    }
 }
 
 @Test func journalLatestSymlinkAndFIFOAreRefusedWithoutOpeningTargets() async throws {
@@ -2948,6 +4026,7 @@ func movedMergedContainersRetireAndUndoRestoresTheirOriginalIdentity(privateStor
     let source = try fixture.file("native-access-metadata")
     let target = fixture.destination.appendingPathComponent(source.lastPathComponent)
     let before = try verifiedTree(source, cancellation: OperationCancellation())
+    #expect(before.nativeTrashDigest == before.digest)
     let legacy = LocalFileOperations(trash: { source in
         try FileManager().moveItem(at: source, to: target)
         // Generated bytes on a disposable owned fixture, never a real access token.
@@ -4081,24 +5160,41 @@ private final class NativeTrashObservationCounter: @unchecked Sendable {
     #expect(await service.undo(recordID: try #require(result.recordID)).result.disposition == .succeeded)
 }
 
-@Test func explicitAllSkipCompletesWithoutMutationOrOperationJournal() async throws {
+@Test(arguments: [false, true])
+func explicitAllSkipCompletesWithoutMutationOrOperationJournal(_ removeReadAccessAfterPlanning: Bool) async throws {
     let fixture = try RecoveryFixture(); defer { fixture.remove() }
     let source = try fixture.file("same", text: "incoming")
     let destination = try fixture.file("same", in: fixture.destination, text: "existing")
-    let service = fixture.service()
+    let checkedPreflight = OSAllocatedUnfairLock(initialState: false)
+    let service = fixture.service(.init(afterAdmission: { checkedPreflight.withLock { $0 = true } }))
     let plan = try await service.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: true)
+    if removeReadAccessAfterPlanning { try #require(chmod(source.path, 0o000) == 0) }
+    defer { _ = chmod(source.path, 0o600) }
     let result = await service.perform(plan, resolutions: [try #require(plan.conflicts.first).id: .skip])
+    #expect(checkedPreflight.withLock { $0 } == !removeReadAccessAfterPlanning)
     #expect(result.result.disposition == .succeeded)
     #expect(result.result.items.count == 1)
     #expect(result.result.items.first?.status == .skipped)
     #expect(result.result.items.first?.source == source)
     #expect(result.result.items.first?.destination == destination)
     #expect(result.recordID == nil)
+    #expect(result.transferIsSettled)
+    #expect((result.continuation == nil) == removeReadAccessAfterPlanning)
     #expect(!result.result.cancellationRequested)
     #expect(!FileManager().fileExists(atPath: fixture.journal.path))
+    if removeReadAccessAfterPlanning {
+        var facts = stat()
+        #expect(lstat(source.path, &facts) == 0 && (facts.st_mode & 0o777) == 0)
+        try #require(chmod(source.path, 0o600) == 0)
+    }
     #expect(try String(contentsOf: source, encoding: .utf8) == "incoming")
     #expect(try String(contentsOf: destination, encoding: .utf8) == "existing")
-    #expect(try await service.recoveryRecords().records.isEmpty)
+    #expect(try await service.inspectExistingHistory().records.isEmpty)
+    let replay = await service.perform(plan, resolutions: [try #require(plan.conflicts.first).id: .replace])
+    #expect(replay.result.items.map(\.status) == [.failed(.invalidRequest), .notStarted])
+    #expect(replay.transferIsSettled && replay.recordID == nil)
+    #expect(!FileManager().fileExists(atPath: fixture.journal.path))
+    #expect(try String(contentsOf: destination, encoding: .utf8) == "existing")
 }
 
 @Test func mixedMoveAndSkipReportsBothAndJournalsOnlyMovedObject() async throws {

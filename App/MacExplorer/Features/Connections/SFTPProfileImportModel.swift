@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import Combine
 import Darwin
 import SwiftUI

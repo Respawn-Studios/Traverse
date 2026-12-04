@@ -79,21 +79,29 @@ internal struct CopyOwnership: Equatable, Sendable {
     }
 }
 internal struct NativeCopyReceipt: Sendable {
+    enum Creation: Sendable {
+        case written(EntrySnapshot, CopySecurity)
+        case cloned
+    }
+
     let relative: String
     let source: EntrySnapshot
     let destination: EntrySnapshot
-    let destinationBeforeIdentity: EntrySnapshot
+    let creation: Creation
     let destinationOwnership: CopyOwnership
     let sourceBefore: CopySecurity
-    let destinationBefore: CopySecurity
     let sourceAfter: CopySecurity
     let destinationAfter: CopySecurity
 
     /// This validates observed native propagation, not raw quarantine flag strength
     /// or exclusive OS authorship: another writer can mutate attributes on an open FD.
     func permitsSecurityTransition() -> Bool {
-        guard sourceBefore == sourceAfter,
-              destinationBeforeIdentity.device == destination.device,
+        guard sourceBefore == sourceAfter else { return false }
+        guard case .written(let destinationBeforeIdentity, let destinationBefore) = creation else {
+            return source.type == S_IFREG && destination.type == S_IFREG && source.device == destination.device
+                && source.inode != destination.inode && sourceBefore.quarantine == nil && sourceBefore == destinationAfter
+        }
+        guard destinationBeforeIdentity.device == destination.device,
               destinationBeforeIdentity.inode == destination.inode,
               destinationBeforeIdentity.type == destination.type else { return false }
         if sourceBefore.quarantine != nil {

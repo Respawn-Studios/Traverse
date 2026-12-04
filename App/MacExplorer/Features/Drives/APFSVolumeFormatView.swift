@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 import SwiftUI
 
 /// Exact image-volume review. The backend owns the erase and durable result;

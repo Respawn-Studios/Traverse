@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 /// Exact generated namespace only. No personal credential enumeration or reads.

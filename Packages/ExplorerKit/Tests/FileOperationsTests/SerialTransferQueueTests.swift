@@ -79,6 +79,9 @@ struct SerialTransferQueueTests {
         #expect(queue.requestStop(active) == true)
         #expect(queue.snapshot.isPaused)
         #expect(queue.snapshot.active?.stopRequested == true)
+        let stopping = queue.snapshot
+        #expect(queue.requestStop(active) == false)
+        #expect(queue.snapshot == stopping)
         #expect(queue.resume() == false)
         #expect(queue.startNext() == nil)
         #expect(queue.snapshot.outstandingCount == 2)
@@ -184,6 +187,32 @@ struct SerialTransferQueueTests {
         #expect(queue.startNext() == nil)
         #expect(queue.resume() == true); #expect(queue.startNext() == second)
         #expect(queue.snapshot.waiting.map(\.id) == [first, third])
+    }
+
+    @Test func multiplePriorityMovesPreserveBothOrdersAndRejectStaleSelection() {
+        var queue = SerialTransferQueue()
+        let active = UUID(), first = UUID(), second = UUID(), third = UUID(), fourth = UUID(), fifth = UUID()
+        #expect(queue.reserve(active) == true)
+        #expect(queue.markReady(active) == true)
+        #expect(queue.startNext() == active)
+        let original = [first, second, third, fourth, fifth]
+        for id in original { #expect(queue.reserve(id) == true) }
+        #expect(queue.markReady(fourth) == true)
+        queue.pause()
+        let before = queue.snapshot
+        let selected = [second, fourth]
+        #expect(queue.moveWaiting(selected, offset: -1, expectedOrder: original) == true)
+        let moved = [second, first, fourth, third, fifth]
+        #expect(queue.snapshot.waiting.map(\.id) == moved)
+        #expect(queue.snapshot.waiting.map(\.phase) == [.preparing, .preparing, .ready, .preparing, .preparing])
+        #expect(queue.snapshot.active == before.active && queue.snapshot.isPaused)
+        let staged = queue.snapshot
+        #expect(queue.moveWaiting(selected, offset: 1, expectedOrder: original) == false)
+        #expect(queue.moveWaiting([second, second], offset: 1, expectedOrder: moved) == false)
+        #expect(queue.moveWaiting([active, fourth], offset: 1, expectedOrder: moved) == false)
+        #expect(queue.snapshot == staged)
+        #expect(queue.moveWaiting(selected, offset: 1, expectedOrder: moved) == true)
+        #expect(queue.snapshot == before)
     }
 
     @Test func stalePriorityOrInvalidOffsetsNeverMoveAnotherJob() {

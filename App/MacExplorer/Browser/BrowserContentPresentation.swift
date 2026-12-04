@@ -15,6 +15,9 @@ extension BrowserViewController {
         if isOneDriveLocation { return currentOneDriveTab?.table }
         if isSeafileLocation { return currentSeafileTab?.table }
         if isS3BucketLocation { return currentS3BucketTab?.table }
+        if isKDriveAPILocation { return currentKDriveAPITab?.table }
+        if isPCloudAPILocation { return currentPCloudAPITab?.table }
+        if isKoofrAPILocation { return currentKoofrAPITab?.table }
         return isSMBLocation ? smbTabs[activeID]?.rows.table : isSFTPLocation ? sftpTabs[activeID]?.rows.table : nil
     }
     var remoteScroll: NSScrollView? {
@@ -24,6 +27,9 @@ extension BrowserViewController {
         if isOneDriveLocation { return currentOneDriveTab?.scroll }
         if isSeafileLocation { return currentSeafileTab?.scroll }
         if isS3BucketLocation { return currentS3BucketTab?.scroll }
+        if isKDriveAPILocation { return currentKDriveAPITab?.scroll }
+        if isPCloudAPILocation { return currentPCloudAPITab?.scroll }
+        if isKoofrAPILocation { return currentKoofrAPITab?.scroll }
         return isSMBLocation ? smbTabs[activeID]?.rows.scroll : isSFTPLocation ? sftpTabs[activeID]?.rows.scroll : nil
     }
     var activeFileView: NSView {
@@ -35,6 +41,9 @@ extension BrowserViewController {
             if isOneDriveLocation { return oneDriveHost }
             if isSeafileLocation { return seafileHost }
             if isS3BucketLocation { return s3BucketHost }
+            if isKDriveAPILocation { return kDriveAPIHost }
+            if isPCloudAPILocation { return pCloudAPIHost }
+            if isKoofrAPILocation { return koofrAPIHost }
             return isGoogleDriveLocation ? googleDriveHost : isSFTPLocation ? sftpHost : smbHost
         }
         return usesFileIcons ? iconBrowser.collectionView : table
@@ -140,6 +149,9 @@ extension BrowserViewController {
         googleDriveHost.isHidden = !isGoogleDriveLocation
         webDAVHost.isHidden = !isWebDAVLocation
         dropboxHost.isHidden = !isDropboxLocation
+        kDriveAPIHost.isHidden = !isKDriveAPILocation
+        pCloudAPIHost.isHidden = !isPCloudAPILocation
+        koofrAPIHost.isHidden = !isKoofrAPILocation
         oneDriveHost.isHidden = !isOneDriveLocation
         seafileHost.isHidden = !isSeafileLocation
         s3BucketHost.isHidden = !isS3BucketLocation

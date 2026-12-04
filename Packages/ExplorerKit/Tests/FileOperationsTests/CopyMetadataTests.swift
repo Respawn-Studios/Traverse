@@ -46,6 +46,24 @@ private func setMetadataAttribute(_ url: URL, _ name: String, _ value: String) t
 }
 private let fixtureQuarantine = "0083;67000000;MacExplorerGeneratedFixture;00000000-0000-0000-0000-000000000001"
 
+@Test func checkedSmallAttributeReadsPreserveTheVerifiedTreeDigest() throws {
+    let fixture = try MetadataFixture()
+    defer { fixture.remove() }
+    let parent = try DirectoryAnchor(fixture.root)
+    let file = openat(parent.fd, fixture.source.lastPathComponent, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+    guard file >= 0 else { throw posixFailure() }
+    defer { close(file) }
+    for size in [0, 15, 255, 256, 257, 2048] {
+        try setMetadataAttribute(file, "org.traverse.generated-size-\(size)", Data(repeating: UInt8(truncatingIfNeeded: size), count: size))
+    }
+    try setMetadataAttribute(file, "com.apple.ResourceFork", Data(repeating: 0x76, count: 1024))
+    try setMetadataAttribute(file, CopySecurity.quarantineName, fixtureQuarantine)
+    let expected = try verifiedTree(parent: parent.fd, name: fixture.source.lastPathComponent, cancellation: .init())
+    let checked = try verifiedTree(parent: parent.fd, name: fixture.source.lastPathComponent, cancellation: .init(),
+        matchingRootObject: expected.identity, prefersSmallAttributeReads: true)
+    #expect(checked == expected)
+}
+
 private func markGeneratedPublicQuarantine(_ source: URL) throws {
     var values = URLResourceValues()
     values.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Traverse Generated FAT Review",
@@ -1333,8 +1351,9 @@ private final class MetadataPublicationMark: @unchecked Sendable {
         let q = SecurityAttribute(Data("quarantine".utf8)), p = SecurityAttribute(Data("provenance".utf8))
         let changed = SecurityAttribute(Data("changed".utf8)), empty = SecurityAttribute(Data())
         func allowed(_ before: CopySecurity, _ after: CopySecurity, baseline: CopySecurity = CopySecurity(), sourceAfter: CopySecurity? = nil) -> Bool {
-            NativeCopyReceipt(relative: "", source: identity, destination: identity, destinationBeforeIdentity: identity, destinationOwnership: CopyOwnership(uid: geteuid(), gid: getegid()),
-                sourceBefore: before, destinationBefore: baseline, sourceAfter: sourceAfter ?? before, destinationAfter: after).permitsSecurityTransition()
+            NativeCopyReceipt(relative: "", source: identity, destination: identity, creation: .written(identity, baseline),
+                destinationOwnership: CopyOwnership(uid: geteuid(), gid: getegid()),
+                sourceBefore: before, sourceAfter: sourceAfter ?? before, destinationAfter: after).permitsSecurityTransition()
         }
         #expect(allowed(CopySecurity(quarantine: q), CopySecurity(quarantine: changed)))
         #expect(!allowed(CopySecurity(quarantine: q), CopySecurity()))
@@ -1356,8 +1375,9 @@ private final class MetadataPublicationMark: @unchecked Sendable {
         let receipts = NativeCopyReceipts()
         #expect(throws: FileOperationFailure.copyMetadataMismatch) { try receipts.validate(source: source, destination: destination, policy: .strict) }
         let security = try #require(source.nodes[""]).security
-        let receipt = NativeCopyReceipt(relative: "wrong", source: tree.identity, destination: tree.identity, destinationBeforeIdentity: tree.identity, destinationOwnership: CopyOwnership(uid: geteuid(), gid: getegid()),
-            sourceBefore: security, destinationBefore: security, sourceAfter: security, destinationAfter: security)
+        let receipt = NativeCopyReceipt(relative: "wrong", source: tree.identity, destination: tree.identity,
+            creation: .written(tree.identity, security), destinationOwnership: CopyOwnership(uid: geteuid(), gid: getegid()),
+            sourceBefore: security, sourceAfter: security, destinationAfter: security)
         try receipts.append(receipt)
         #expect(throws: FileOperationFailure.copyMetadataMismatch) { try receipts.append(receipt) }
         #expect(throws: FileOperationFailure.copyMetadataMismatch) { try receipts.validate(source: source, destination: destination, policy: .strict) }

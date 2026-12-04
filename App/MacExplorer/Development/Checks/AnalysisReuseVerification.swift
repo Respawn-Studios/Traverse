@@ -1356,13 +1356,29 @@ private enum PersistenceFixtureIO {
                         && branch.entries.dropFirst(3).map(\.title) == (1...8).map { "Z-extra-\($0).txt" }
                         && currentFile.currentFile != nil && removed.currentNode == nil && changedChild.currentFile == nil,
                         "Refresh compares the exact recorded names inside the changing project before retiring the old catalog")
+                    let otherBranch = Data("Other".utf8), nestedName = "Added-🧭.txt"
+                    guard let nestedRows = comparison.nestedRows(for: changedChild, in: projectName, metric: .logical, direction: .increases),
+                          let nestedFile = nestedRows.entries.first, nestedFile.title == nestedName,
+                          nestedFile.previous == nil, nestedFile.current == 1, nestedFile.currentFile != nil else {
+                        throw UIVerification.Failure(message: "The paired nested catalog lost the recorded added file")
+                    }
+                    try UIVerification.require(nestedRows.total == 1
+                        && comparison.nestedRows(for: changedChild, in: otherBranch, metric: .logical, direction: .increases) == nil
+                        && comparison.nestedRows(for: removed, in: projectName, metric: .logical, direction: .all) == nil,
+                        "A wrong branch or removed node received a nested comparison")
                     do {
                         window.selectOverviewForVerification()
                         let board = NSPasteboard.withUniqueName()
                         defer { board.releaseGlobally() }
                         guard let collapsed = comparison.reportText(metric: .logical, direction: .increases, expandedBranch: projectName),
                               let expanded = comparison.reportText(metric: .logical, direction: .all, expandedBranch: projectName,
-                                  showsMore: true) else { throw UIVerification.Failure(message: "Could not format the current recorded comparison") }
+                                  showsMore: true),
+                              let deeper = comparison.reportText(metric: .logical, direction: .increases, expandedBranch: projectName,
+                                  showsNested: true) else { throw UIVerification.Failure(message: "Could not format the current recorded comparison") }
+                        try UIVerification.require(!collapsed.contains(nestedName)
+                            && deeper.contains("Changes inside Project/Project · 1 of 1")
+                            && deeper.contains("\(nestedName) · Absent → 1 byte · Added"),
+                            "Copied changes did not follow the nested disclosure")
                         try UIVerification.require(collapsed.contains("Changes inside Project · 6 of 10")
                             && collapsed.contains("Two.swift · 10 bytes → 20 bytes · +10 bytes")
                             && !collapsed.contains("Delete-me.txt") && !collapsed.contains("Z-extra-8.txt")
@@ -1420,6 +1436,19 @@ private enum PersistenceFixtureIO {
                         try UIVerification.require(childResult.id == updated.catalogID && childNode == changedChild.currentFolder
                             && childAction == .properties && nested.url.path == folder.appendingPathComponent("Project/Project").path,
                             "Properties must resolve the selected nested folder and avoid the same-named parent")
+                        delivered = nil
+                        window.openComparedBranchItemForVerification(nestedFile, in: otherBranch, comparison: comparison,
+                            metric: .logical, action: .showInExplorer)
+                        try UIVerification.require(delivered == nil, "A nested node escaped the matched branch")
+                        window.openComparedBranchItemForVerification(nestedFile, in: projectName, comparison: comparison,
+                            metric: .logical, action: .showInExplorer)
+                        guard let (deeperResult, deeperNode, deeperAction) = delivered else {
+                            throw UIVerification.Failure(message: "The compared nested file did not reach checked location resolution")
+                        }
+                        let deeperFile = try await deeperResult.resolveLocation(node: deeperNode, retainingAccess: folder)
+                        try UIVerification.require(deeperResult.id == updated.catalogID && deeperNode == nestedFile.currentFile
+                            && deeperAction == .showInExplorer && deeperFile.url == folder.appendingPathComponent("Project/Project/\(nestedName)"),
+                            "The nested location did not resolve the exact new catalog node")
                     }
                     stage = "find-changed-branch-disclosure"
                     guard let native = window.window else { throw UIVerification.Failure(message: stage) }
@@ -1447,6 +1476,22 @@ private enum PersistenceFixtureIO {
                     }
                     try UIVerification.require(owner.allScanStartsForSessionReuseVerification == startsBeforeExpansion,
                         "Expanding recorded changes started a new scan")
+                    let showNested = "Show Changes in \(changedChild.title)", hideNested = "Hide Changes in \(changedChild.title)"
+                    let queriesBeforeNested = owner.pagedResultForVerification?.queryWorkerLaunchCountForQualification
+                    try UIVerification.require(compareButton(nestedName) == nil
+                        && compareButton(showNested)?.accessibilityPerformPress() == true, "Open the separate nested disclosure")
+                    try await UIVerification.waitUntil("Reveal the recorded nested file") {
+                        compareButton(nestedName) != nil && compareButton(hideNested) != nil
+                    }
+                    try UIVerification.require(compareButton(hideNested)?.accessibilityPerformPress() == true, "Close the nested disclosure")
+                    try await UIVerification.waitUntil("Return to the recorded branch") {
+                        compareButton(nestedName) == nil && compareButton(showNested) != nil
+                    }
+                    try UIVerification.require(queriesBeforeNested != nil
+                        && owner.pagedResultForVerification?.queryWorkerLaunchCountForQualification == queriesBeforeNested
+                        && owner.allScanStartsForSessionReuseVerification == startsBeforeExpansion,
+                        "The nested disclosure started another query or scan")
+                    checks.append("A matched nested change is disclosed in place without querying again and opens only its exact current recorded location.")
                     let rank = "Largest Files in \(changedChild.title)"
                     stage = "find-largest-files-action-in-changed-child"
                     try await UIVerification.waitUntil(stage) { compareButton(rank) != nil }

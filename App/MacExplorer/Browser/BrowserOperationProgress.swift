@@ -73,7 +73,7 @@ extension BrowserViewController {
         updateOperationProgressControls()
     }
 
-    func updateOperationProgressControls(updatesWorkspace: Bool = true) {
+    func updateOperationProgressControls(updatesWorkspace: Bool = true, updatesQueueInspection: Bool = true) {
         #if DEBUG
         operationProgressRendersForVerification += 1
         #endif
@@ -107,7 +107,10 @@ extension BrowserViewController {
             else if let displayedLocalID, self.operationPresentationID == displayedLocalID { self.cancelFileOperation(nil) }
         }
         operationDetails.onQueue = queueAction
-        if !transferQueueDetails.isHidden { transferQueueDetails.motion = settings.motion; transferQueueDetails.update(operationCoordinator.transfers) }
+        if updatesQueueInspection && !transferQueueDetails.isHidden {
+            transferQueueDetails.motion = settings.motion
+            transferQueueDetails.update(operationCoordinator.transfers)
+        }
         if indicator != nil, let presentation = operationPresentation, operationPresentationID != nil {
             operationCoordinator.dock.update(presentation, enabled: settings.showsDockProgress && !isVerificationSession)
         }
@@ -222,31 +225,39 @@ extension BrowserViewController {
         }
         transferQueueDetails.onClose = { [weak self] in self?.operationDetails.onClose?() }
         transferQueueDetails.onProgress = { [weak self] in self?.showFileOperationDetails(nil) }
+        transferQueueDetails.onShowChoice = { [weak self] choice in
+            guard let self, !isBrowserSuspended else { return false }
+            return operationCoordinator.transfers.showChoice(choice)
+        }
         transferQueueDetails.onCancel = { [weak self] id in
             guard let self, !self.isBrowserSuspended else { return }; _ = self.operationCoordinator.transfers.cancelWaiting(id)
+        }
+        transferQueueDetails.onCancelSelectedWaiting = { [weak self] ids in
+            guard let self, !self.isBrowserSuspended else { return false }
+            return self.operationCoordinator.transfers.cancelSelectedWaiting(ids)
         }
         transferQueueDetails.onStop = { [weak self] id in
             guard let self, !self.isBrowserSuspended else { return }; self.operationCoordinator.transfers.stopActive(expectedID: id)
         }
-        transferQueueDetails.onMoveWaiting = { [weak self] id, offset, order in
+        transferQueueDetails.onMoveWaiting = { [weak self] ids, offset, order in
             guard let self, !self.isBrowserSuspended else { return false }
-            return self.operationCoordinator.transfers.moveWaiting(id, offset: offset, expectedOrder: order)
+            return self.operationCoordinator.transfers.moveWaiting(ids, offset: offset, expectedOrder: order)
         }
-        transferQueueDetails.onPauseOrResume = { [weak self] resume, reviewResultID in
+        transferQueueDetails.onPauseOrResume = { [weak self] resume, pauseID in
             guard let self, !self.isBrowserSuspended else { return }
             let queue = self.operationCoordinator.transfers
             if resume {
-                guard queue.state.isPaused, queue.reviewResultID == reviewResultID else { return }
-                _ = queue.resume()
+                guard let pauseID else { return }
+                queue.resume(expectedPauseID: pauseID)
             } else { queue.pause() }
         }
         transferQueueDetails.onResult = { [weak self] id in
             guard let self else { return }
             self.operationCoordinator.transfers.showResult(id, in: self)
         }
-        transferQueueDetails.onClearFinished = { [weak self] in
+        transferQueueDetails.onClearFinished = { [weak self] ids in
             guard let self, !self.isBrowserSuspended else { return }
-            self.operationCoordinator.transfers.clearFinishedResults()
+            self.operationCoordinator.transfers.clearFinishedResults(ids)
         }
     }
 }

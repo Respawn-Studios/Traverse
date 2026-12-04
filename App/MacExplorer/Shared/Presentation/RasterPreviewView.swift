@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import ArchiveStorage
 @_spi(ApplicationOwnership) import LocalStorage
 
 /// Presentation only: a caller supplies an already-decoded, bounded image.

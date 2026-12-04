@@ -10,6 +10,8 @@ public struct TransferContinuation: Sendable {
     public let destinationDirectory: URL
     public let isMove: Bool
     public let metadataPolicy: TransferMetadataPolicy
+    /// Presentation can retire a used token without reopening the original paths.
+    @_spi(ApplicationOwnership) public var isUnclaimed: Bool { use.isUnclaimed }
     internal let session: UUID
     internal let units: [ContinuationUnit]
     internal let records: [ContinuationRecord]
@@ -35,19 +37,24 @@ internal struct ContinuationGuard: Sendable {
     let tree: VerifiedTree
     let identities: [String: EntrySnapshot]
     static func observe(_ url: URL, cancellation: OperationCancellation, budget: TraversalBudget,
-                        cloudAccess: OrdinaryCloudAccess? = nil) throws -> Self {
+                        cloudAccess: OrdinaryCloudAccess? = nil, copyComparison: CopyComparison? = nil) throws -> Self {
         let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
         try cloudAccess?.requireDirectory(parent)
         return try observe(parent: parent.fd, name: url.lastPathComponent, cancellation: cancellation, budget: budget,
-                           ordinarySource: cloudAccess.map { .init(root: url, access: $0) })
+                           ordinarySource: cloudAccess.map { .init(root: url, access: $0) }, copyComparison: copyComparison)
     }
     static func observe(parent: Int32, name: String, cancellation: OperationCancellation,
                         budget: TraversalBudget = TraversalBudget(), nativeRename: NativeRenameSecurityProjection? = nil,
-                        ordinarySource: OrdinaryCloudSource? = nil) throws -> Self {
-        let comparison = CopyComparison()
-        let tree = try verifiedTree(parent: parent, name: name, cancellation: cancellation, budget: budget,
-            copyComparison: comparison, nativeRename: nativeRename, ordinarySource: ordinarySource)
-        return Self(tree: tree, identities: comparison.nodes.mapValues(\.identity))
+                        ordinarySource: OrdinaryCloudSource? = nil, copyComparison: CopyComparison? = nil) throws -> Self {
+        var identities: [String: EntrySnapshot] = [:]
+        let tree = try verifiedTree(parent: parent, name: name, cancellation: cancellation, budget: budget, copyComparison: copyComparison,
+            nativeRename: nativeRename, ordinarySource: ordinarySource, observedIdentity: { path, snapshot in
+                guard identities.count < OperationLimits.maximumNodes, identities[path] == nil else {
+                    throw FileOperationFailure.copyMetadataMismatch
+                }
+                identities[path] = snapshot
+            })
+        return Self(tree: tree, identities: identities)
     }
     func matches(_ other: Self) -> Bool {
         tree.matches(other.tree) && identities == other.identities
@@ -88,20 +95,40 @@ internal struct ContinuationRecord: Sendable {
 
 /// Copies of the token and plans prepared from it share one consumption gate.
 internal final class ContinuationUse: @unchecked Sendable {
+    private enum State { case available, claimed, selectionChanged }
     private let lock = NSLock()
-    private var claimed = false
+    private var state = State.available
+    var isUnclaimed: Bool { lock.withLock { state == .available } }
+    var wasRetiredForSelectionChange: Bool { lock.withLock { state == .selectionChanged } }
     func validate() throws {
-        try lock.withLock { if claimed { throw FileOperationFailure.invalidRequest } }
+        try lock.withLock { if state != .available { throw FileOperationFailure.invalidRequest } }
     }
     func claim() throws {
         try lock.withLock {
-            guard !claimed else { throw FileOperationFailure.invalidRequest }
-            claimed = true
+            guard state == .available else { throw FileOperationFailure.invalidRequest }
+            state = .claimed
         }
+    }
+    func retireChangedSelection() {
+        lock.withLock { if state == .available { state = .selectionChanged } }
     }
 }
 
 extension RecoverableFileOperations {
+    /// One durably recorded inverse supersedes the earlier transfer consent,
+    /// even if a later inverse stopped or needs review.
+    @_spi(ApplicationOwnership)
+    public func retireOrdinaryContinuation(_ token: TransferContinuation, afterUndo outcome: RecoverableOperationResult,
+        of record: OperationRecoveryRecord) -> Bool {
+        guard token.session == continuationSession, record.kind == .ordinary,
+              record.operation == "Copy" || record.operation == "Move", outcome.recordID == record.id,
+              token.records.contains(where: { $0.id == record.id }),
+              outcome.result.items.contains(where: {
+                  $0.status == .succeeded && $0.role == .transfer && $0.source != nil && $0.destination != nil
+              }) else { return false }
+        return (try? token.use.claim()) != nil
+    }
+
     public func prepareContinuation(_ token: TransferContinuation,
         chosenCloudRoots: [URL] = [],
         progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> TransferPlan {
@@ -147,25 +174,28 @@ extension RecoverableFileOperations {
         }
         let cloud = cloudAccess ?? token.cloudAccess
         try validateGroupedContinuationDependencies(token, journal: journal, cloud: cloud, cancellation: cancellation)
+        func requireOriginal(_ matches: Bool, or failure: FileOperationFailure) throws {
+            guard matches else {
+                token.use.retireChangedSelection()
+                throw failure
+            }
+        }
         let budget = TraversalBudget()
         for unit in token.units {
             try cancellation.check()
             let entry = unit.entry
             let sourceParent = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
             let destinationParent = try DirectoryAnchor(entry.destination.deletingLastPathComponent(), resolve: false)
-            guard sourceParent.identity.sameObject(as: entry.sourceParent) else { throw FileOperationFailure.sourceChanged }
-            guard destinationParent.identity.sameObject(as: entry.destinationParent) else { throw FileOperationFailure.destinationChanged }
+            try requireOriginal(sourceParent.identity.sameObject(as: entry.sourceParent), or: .sourceChanged)
+            try requireOriginal(destinationParent.identity.sameObject(as: entry.destinationParent), or: .destinationChanged)
             try cloud.requireDirectory(destinationParent)
-            guard unit.source.matches(try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: budget, cloudAccess: cloud)) else {
-                throw FileOperationFailure.sourceChanged
-            }
+            let source = try ContinuationGuard.observe(entry.source, cancellation: cancellation, budget: budget, cloudAccess: cloud)
+            try requireOriginal(unit.source.matches(source), or: .sourceChanged)
             if let destination = unit.destination {
-                guard destination.matches(try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: budget, cloudAccess: cloud)) else {
-                    throw FileOperationFailure.destinationChanged
-                }
+                let observed = try ContinuationGuard.observe(entry.destination, cancellation: cancellation, budget: budget, cloudAccess: cloud)
+                try requireOriginal(destination.matches(observed), or: .destinationChanged)
             } else {
-                do { try requireAbsent(entry.destination.lastPathComponent, in: destinationParent.fd) }
-                catch FileOperationFailure.conflict { throw FileOperationFailure.destinationChanged }
+                try requireAbsent(entry.destination.lastPathComponent, in: destinationParent.fd)
             }
         }
     }

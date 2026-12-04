@@ -1,5 +1,7 @@
 #if DEBUG
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 import Search

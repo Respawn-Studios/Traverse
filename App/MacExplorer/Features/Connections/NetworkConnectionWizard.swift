@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 @_spi(Qualification) import LocalStorage
@@ -44,6 +46,7 @@ import AppKit
             case .cloud(.webDAV(.fastmail)): "Read-only · Fastmail My Files with a Files app password"
             case .cloud(.webDAV(.synology)): "Read-only · Synology WebDAV Server over HTTPS"
             case .cloud(.webDAV(.koofr)): "Read-only · Koofr app password"
+            case .cloud(.koofrAPI): "Read-only browsing and downloads · Koofr app password"
             case .cloud(.webDAV(.hetznerStorageBox)): "Read-only · Requires WebDAV on your Storage Box"
             case .cloud(.webDAV(.openCloud)): "Personal space · Browser sign-in is read-only"
             case .cloud(.webDAV(.ownCloudInfiniteScale)): "Personal space · App token and limited folder actions"
@@ -81,6 +84,7 @@ import AppKit
             case .cloud(.webDAV): ["WebDAV", "HTTPS"]
             case .cloud(.googleDrive): ["My Drive", "Shared drives"]
             case .cloud(.oneDrive): ["Microsoft account"]
+            case .cloud(.koofrAPI): ["Koofr", "REST", "app password"]
             case .bucket, .cloud(.s3Bucket): ["S3", "bucket", "object storage"]
             default: []
             }
@@ -111,6 +115,9 @@ import AppKit
             case .cloud(.dropbox(let access)): ApplicationDropbox.shared.show(from: browser, setup: setup, access: access)
             case .cloud(.oneDrive): ApplicationOneDrive.shared.show(from: browser, setup: setup)
             case .cloud(.googleDrive): ApplicationGoogleDrive.shared.show(from: browser, setup: setup)
+            case .cloud(.kDriveAPI): ApplicationKDriveAPI.shared.show(from: browser, setup: setup)
+            case .cloud(.pCloudAPI): ApplicationPCloudAPI.shared.show(from: browser, setup: setup)
+            case .cloud(.koofrAPI): ApplicationKoofrAPI.shared.show(from: browser, setup: setup)
             case .cloud(.syncedDrive(let drive)):
                 guard setup.isCurrent(in: browser) else { return }
                 browser.openSyncedCloudDrive(drive, setup: setup)

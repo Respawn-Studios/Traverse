@@ -8,10 +8,11 @@ private struct GroupedRetentionFixture {
     let source: URL
     let destination: URL
     let journal: URL
+    let privateState: URL?
     let fixtureTrash: URL
     let qualification: GroupedCopyQualification
     let inputs: [URL]
-    init(count: Int = 17) throws {
+    init(count: Int = 17, applicationStage: Bool = false) throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let base = package.appendingPathComponent(".build/test-fixtures", isDirectory: true)
         guard base.resolvingSymlinksInPath().path == base.path else { throw FileOperationFailure.invalidRequest }
@@ -23,9 +24,10 @@ private struct GroupedRetentionFixture {
         qualification = try GroupedCopyQualification(root: root)
         source = root.appendingPathComponent("source", isDirectory: true)
         destination = root.appendingPathComponent("destination", isDirectory: true)
-        journal = root.appendingPathComponent("journal", isDirectory: true)
+        privateState = applicationStage ? root.appendingPathComponent("state", isDirectory: true) : nil
+        journal = (privateState ?? root).appendingPathComponent("journal", isDirectory: true)
         fixtureTrash = root.appendingPathComponent("fixture-trash", isDirectory: true)
-        for url in [source, destination, fixtureTrash] {
+        for url in [source, destination, fixtureTrash] + (privateState.map { [$0] } ?? []) {
             try FileManager().createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         }
         let sourceDirectory = source
@@ -40,7 +42,8 @@ private struct GroupedRetentionFixture {
               (try? OperationJournal.read(name: GroupedCopyQualification.markerName, anchor: anchor)) == GroupedCopyQualification.marker else { return }
         try? FileManager().removeItem(at: root)
     }
-    func engine(_ configure: (inout RecoveryHooks) -> Void = { _ in }) -> RecoverableFileOperations {
+    func engine(allowApplicationCleanup: Bool = true,
+                _ configure: (inout RecoveryHooks) -> Void = { _ in }) -> RecoverableFileOperations {
         var hooks = RecoveryHooks(); hooks.groupedCopy.qualification = qualification
         let trash = fixtureTrash
         hooks.retentionTrash = { url in
@@ -51,7 +54,9 @@ private struct GroupedRetentionFixture {
             return trash.appendingPathComponent(name, isDirectory: true)
         }
         configure(&hooks)
-        return RecoverableFileOperations(journalDirectory: journal, hooks: hooks)
+        return RecoverableFileOperations(journalDirectory: journal, hooks: hooks,
+            protecting: privateState.map { [$0] } ?? [], prefersPrivateTransferStorage: privateState != nil,
+            automaticallyGroupsPrivateCopies: privateState != nil && allowApplicationCleanup)
     }
     func completed() async throws -> UUID {
         let copied = await engine().perform(.copy(sources: inputs, destinationDirectory: destination))
@@ -63,6 +68,172 @@ private struct GroupedRetentionFixture {
             throw FileOperationFailure.recoveryUncertain
         }
         return record
+    }
+}
+
+@Test(arguments: [false, true])
+func applicationGroupedRetentionRequiresReviewedSelectionAndPreservesPublicFiles(undone: Bool) async throws {
+    let fixture = try GroupedRetentionFixture(count: 17, applicationStage: true)
+    defer { fixture.remove() }
+    let id = try await fixture.completed(), engine = fixture.engine()
+    if undone { #expect(await engine.undo(recordID: id).result.disposition == .succeeded) }
+    let before = try fixture.record(id)
+    let stage = try #require(before.head.privateStage)
+    #expect(stage.location == .application && before.head.protocolVersion == 3)
+    let held = try await fixture.engine(allowApplicationCleanup: false).retentionRecord(recordID: id)
+    #expect(!held.canCleanup)
+    let reviewed = try await engine.retentionRecord(recordID: id)
+    #expect(reviewed.canCleanup && reviewed.holdsOnlyEmptyStaging == !undone)
+    #expect(await engine.cleanupRecovery(recordID: id).result.disposition == .failed)
+    #expect(try fixture.record(id).head.revision == before.head.revision)
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.fixtureTrash.path).isEmpty)
+
+    #expect(await engine.cleanupRecovery(reviewed).result.disposition == .succeeded)
+    let cleaned = try fixture.record(id)
+    #expect(cleaned.head.state == .cleaned && cleaned.head.undoInvalidated)
+    for group in cleaned.groups {
+        guard case .confirmed(let intent, let target, _) = group.cleanup else {
+            Issue.record("Missing generated private cleanup result")
+            continue
+        }
+        #expect(intent.parent.sameObject(as: stage.identity))
+        #expect(target.deletingLastPathComponent() == fixture.fixtureTrash)
+        #expect(!FileManager().fileExists(atPath: group.areaURL.path))
+        for ordinal in group.members {
+            let member = before.members[ordinal]
+            let original = try verifiedTree(member.manifest.source.url, cancellation: OperationCancellation())
+            #expect(original.matches(member.manifest.sourceTree))
+            if undone {
+                #expect(!FileManager().fileExists(atPath: member.manifest.destination.url.path))
+                let seal = try #require(member.progress.seal)
+                let declaration = try #require(member.progress.declaration)
+                let privatePayload = target.appendingPathComponent(declaration.areaURL.lastPathComponent, isDirectory: true)
+                    .appendingPathComponent("payload")
+                #expect(seal.proof.payload.matches(try verifiedTree(privatePayload, cancellation: OperationCancellation())))
+            } else {
+                let published = try #require(member.progress.publication)
+                #expect(published.matches(try verifiedTree(member.manifest.destination.url, cancellation: OperationCancellation())))
+            }
+        }
+    }
+    let retainedRoot = try DirectoryAnchor(stage.url, resolve: false)
+    #expect(retainedRoot.identity.sameObject(as: stage.identity))
+    #expect(!(try await engine.retentionRecord(recordID: id)).canCleanup)
+    #expect(await engine.undo(recordID: id).result.disposition == .failed)
+}
+
+@Test(arguments: [false, true])
+func applicationGroupedRetentionAfterContinuationPreservesLaterPublicCopies(_ replacesEarlierCopy: Bool) async throws {
+    let fixture = try GroupedRetentionFixture(count: 33, applicationStage: true)
+    defer { fixture.remove() }
+    let engine = fixture.engine { hooks in
+        hooks.groupedCopy.checkpoint = { point, cancellation in
+            if point.stage == .memberWillStage && point.memberOrdinal == 17 { cancellation.cancel() }
+        }
+    }
+    let stopped = await engine.perform(.copy(sources: fixture.inputs, destinationDirectory: fixture.destination))
+    let originalID = try #require(stopped.recordID)
+    let original = try fixture.record(originalID)
+    #expect(original.head.state == .stoppedSettled && original.members[16].progress.phase == "sealed"
+        && original.members[17].progress.phase == "neverStaged" && original.members[32].progress.phase == "notDeclared")
+    let token = try #require(stopped.continuation)
+    let resume = try await engine.prepareContinuation(token)
+    let continued = await engine.perform(resume)
+    #expect(continued.result.disposition == .succeeded)
+    let laterID = try #require(continued.recordID)
+    let cold = fixture.engine()
+    if replacesEarlierCopy {
+        let target = original.members[0].manifest.destination.url
+        let changed = Data("An unrelated replacement for an earlier published file".utf8)
+        try changed.write(to: target, options: .atomic)
+        #expect(!(try await cold.retentionRecord(recordID: originalID)).canCleanup)
+        #expect(try fixture.record(originalID).head.revision == original.head.revision)
+        #expect(try FileManager().contentsOfDirectory(atPath: fixture.fixtureTrash.path).isEmpty)
+        #expect(try Data(contentsOf: target) == changed)
+        return
+    }
+    let review = try await cold.retentionRecord(recordID: originalID)
+    try #require(review.canCleanup)
+    #expect(await cold.cleanupRecovery(review).result.disposition == .succeeded)
+    let cleaned = try fixture.record(originalID)
+    #expect(cleaned.head.state == .cleaned && cleaned.head.undoInvalidated)
+    #expect(cleaned.groups.allSatisfy { $0.cleanup.phase == "confirmed" })
+    for member in original.members {
+        #expect(try Data(contentsOf: member.manifest.destination.url) == Data(contentsOf: member.manifest.source.url))
+    }
+    #expect(await cold.undo(recordID: laterID).result.disposition == .succeeded)
+    for member in original.members {
+        #expect(FileManager().fileExists(atPath: member.manifest.destination.url.path) == (member.ordinal < 16))
+        #expect(try verifiedTree(member.manifest.source.url, cancellation: OperationCancellation()).matches(member.manifest.sourceTree))
+    }
+}
+
+@Test func applicationGroupedRetentionRefusesCopiedMarkerRootReplacement() async throws {
+    let fixture = try GroupedRetentionFixture(count: 2, applicationStage: true)
+    defer { fixture.remove() }
+    let id = try await fixture.completed()
+    let engine = fixture.engine { hooks in
+        hooks.retentionTrash = { _ in
+            Issue.record("A replaced private root reached native Trash")
+            throw FileOperationFailure.ioFailure
+        }
+    }
+    let reviewed = try await engine.retentionRecord(recordID: id)
+    #expect(reviewed.canCleanup)
+    let before = try fixture.record(id)
+    let stage = try #require(before.head.privateStage)
+    let state = try #require(fixture.privateState)
+    let parked = state.appendingPathComponent("parked-stage", isDirectory: true)
+    let marker = ".traverse-operation-payloads-owner"
+    try FileManager().moveItem(at: stage.url, to: parked)
+    try FileManager().createDirectory(at: stage.url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    try FileManager().copyItem(at: parked.appendingPathComponent(marker), to: stage.url.appendingPathComponent(marker))
+    #expect(await engine.cleanupRecovery(reviewed).result.disposition == .failed)
+    let preserved = try fixture.record(id)
+    #expect(!preserved.head.undoInvalidated && preserved.head.revision == before.head.revision)
+    #expect(!(try await engine.retentionRecord(recordID: id)).canCleanup)
+    #expect(try FileManager().contentsOfDirectory(atPath: stage.url.path) == [marker])
+    for group in before.groups {
+        #expect(FileManager().fileExists(atPath: parked.appendingPathComponent(group.areaURL.lastPathComponent).path))
+    }
+}
+
+@Test func applicationGroupedRetentionRefusesLateStateAncestorReplacement() async throws {
+    let fixture = try GroupedRetentionFixture(count: 2, applicationStage: true)
+    defer { fixture.remove() }
+    let id = try await fixture.completed()
+    let before = try fixture.record(id)
+    let stage = try #require(before.head.privateStage)
+    let state = try #require(fixture.privateState)
+    let catalog = fixture.journal
+    let parked = fixture.root.appendingPathComponent("parked-state", isDirectory: true)
+    let engine = fixture.engine { hooks in
+        hooks.groupedRetention.checkpoint = { checkpoint, _ in
+            guard checkpoint.stage == .nativeTrashWillEnter else { return }
+            let manager = FileManager()
+            try manager.moveItem(at: state, to: parked)
+            try manager.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            for child in [stage.url, catalog] {
+                try manager.moveItem(at: parked.appendingPathComponent(child.lastPathComponent, isDirectory: true), to: child)
+            }
+        }
+        hooks.retentionTrash = { _ in
+            Issue.record("A replaced private state ancestor reached native Trash")
+            throw FileOperationFailure.ioFailure
+        }
+    }
+    let reviewed = try await engine.retentionRecord(recordID: id)
+    #expect(reviewed.canCleanup)
+    #expect(await engine.cleanupRecovery(reviewed).result.disposition == .failed)
+    let held = try fixture.record(id)
+    #expect(held.head.undoInvalidated && held.head.state == .cleanupReview)
+    #expect(held.groups.map(\.cleanup.phase) == ["intent"])
+    #expect(!(try await engine.retentionRecord(recordID: id)).canCleanup)
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.fixtureTrash.path).isEmpty)
+    #expect(FileManager().fileExists(atPath: held.groups[0].areaURL.path))
+    for member in before.members {
+        let published = try #require(member.progress.publication)
+        #expect(published.matches(try verifiedTree(member.manifest.destination.url, cancellation: OperationCancellation())))
     }
 }
 

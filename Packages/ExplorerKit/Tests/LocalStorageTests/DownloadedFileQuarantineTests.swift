@@ -1,4 +1,5 @@
 import CoreServices
+@_spi(ArchiveProduction) @_spi(ApplicationOwnership) @testable import ArchiveStorage
 import Darwin
 import Foundation
 import XCTest

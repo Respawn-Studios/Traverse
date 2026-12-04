@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
 import Darwin
 import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
@@ -134,7 +135,7 @@ import ExplorerCore
             && issue.jsonRepair == nil, "Both property offsets are relative to the full editor draft")
     }
 
-    private static func verifyJSONPointerReferenceModel() throws {
+    private static func verifyJSONPointerReferenceModel() async throws {
         let draft = ##"""
         {
           "data": {"🧭": 12},
@@ -178,6 +179,131 @@ import ExplorerCore
             "JSON Lines reference results stay in the selected record")
         try need(try LocalJSONPointer.referencedValue(inJSONRecord: records, at: fragment) == .found(selection.location),
             "Follow a JSON Lines reference at its exact draft offset")
+
+        try await Task.detached {
+            let arrays = "[\"🧭\"]\r\n[2]\r\n"
+            let mixed = "[1]\n{}\n"
+            for sample in [records, arrays, mixed] {
+                guard TextSyntaxLanguage.detected(in: sample) == .jsonLines,
+                      case .checked(let issues, false) = try LocalJSONCheck.checkJSONLines(sample), issues.isEmpty else {
+                    throw Failure(stage: "Complete LF and CRLF container records suggest JSON Lines")
+                }
+            }
+            let invalid = ["\n{}\n{}", "{}\n\n{}", "{}\n \t\n{}", "{}\n{}\n\n", "{}\r{}", "{}\r \n{}",
+                           "{}\u{2028}{}", "\u{feff}{}\n{}", "{\"key\":1,\"key\":2}\n{}"]
+            for sample in invalid {
+                guard TextSyntaxLanguage.detected(in: sample) != .jsonLines,
+                      case .checked(let issues, false) = try LocalJSONCheck.checkJSONLines(sample), !issues.isEmpty else {
+                    throw Failure(stage: "An invalid record must not supply a JSON Lines opening hint")
+                }
+            }
+            let tooMany = String(repeating: "[]\n", count: 129)
+            guard TextSyntaxLanguage.detected(in: "{}\n1") != .jsonLines,
+                  TextSyntaxLanguage.detected(in: tooMany) != .jsonLines,
+                  TextSyntaxLanguage.detected(in: "[\n[1],\n[2]\n]\n") == .json,
+                  TextSyntaxLanguage.detected(in: arrays, cancelled: { true }) == nil else {
+                throw Failure(stage: "JSON Lines hints require bounded container evidence and preserve regular JSON")
+            }
+            let value = try TextDocumentValue.original(Data(arrays.utf8))
+            let request = EditorPreparationInput.presentation(ticket: nil, surfaceGeneration: UUID(), text: value.text,
+                format: value.format, language: .plain, detectsLanguage: true)
+            guard case .presentation(let prepared) = EditorPreparationOwner.prepare(request, .init()),
+                  prepared.detectedLanguage == .jsonLines, prepared.syntaxLanguage.suggestedFilenameExtension == "jsonl",
+                  prepared.value.encoded == value.encoded else {
+                throw Failure(stage: "JSON Lines opening preparation suggests its suffix and preserves the exact draft")
+            }
+        }.value
+    }
+
+    private static func verifyYAMLLocalReferences() throws {
+        let mapping = """
+            openapi: 3.1.0
+            components:
+              schemas:
+                "/Ocean~View":
+                  name: Listed
+            operation:
+              $ref: "#/components/schemas/~1Ocean~0View/name"
+            """
+        func selected(_ value: String, in text: String) -> NSRange {
+            let range = (text as NSString).range(of: value)
+            return .init(location: range.location + 1, length: 0)
+        }
+        let pointer = "#/components/schemas/~1Ocean~0View/name"
+        let name = (mapping as NSString).range(of: "name: Listed").location
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: mapping, selected: selected(pointer, in: mapping)) == .found(name),
+            "Follow a document-local reference to the written YAML mapping key")
+        let sequence = """
+            values:
+              - first
+              - "next"
+            chosen:
+              '$ref': '#/values/1'
+            """
+        let value = (sequence as NSString).range(of: "- \"next\"").location
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: sequence,
+            selected: selected("#/values/1", in: sequence)) == .found(value), "Use zero-based YAML sequence positions")
+        let escaped = mapping.replacingOccurrences(of: "~0View", with: "%7E0View")
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: escaped,
+            selected: selected("#/components/", in: escaped)) == .found(name), "Interpret percent and tilde escapes")
+        let duplicate = mapping + "\ncomponents:\n  something: else"
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: duplicate,
+            selected: selected(pointer, in: duplicate)) == .invalidDocument, "Do not choose through a repeated ancestor")
+        let multiDocument = mapping + "\n---\nkey: other"
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: multiDocument,
+            selected: selected(pointer, in: multiDocument)) == .invalidDocument, "Refuse an ambiguous YAML document root")
+        let external = mapping.replacingOccurrences(of: pointer, with: "other.yaml" + pointer)
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: external,
+            selected: selected("other.yaml", in: external)) == .missing, "Keep external references out of local navigation")
+        let flow = "values: [first, second]\n$ref: '#/values/1'"
+        try UIVerification.require(try EditorYAMLBlockStructure.localReference(in: flow,
+            selected: selected("#/values/1", in: flow)) == .missing, "Do not invent a flow-sequence location")
+    }
+
+    private static func verifyFencedContentDetection() async throws {
+        try await Task.detached {
+            let ticks = String(repeating: "\u{60}", count: 3)
+            let tildes = "~~~"
+            let python = "def greet(name):\n    return name\n"
+            let javascript = "const sample = require('./sample.js');\n"
+            let named = "Here are two examples. 🧭\n\n" + ticks + "python\n" + python + ticks + "\n\n"
+                + tildes + "javascript\n" + javascript + tildes + "\n"
+            for breaks in ["\n", "\r\n", "\r"] {
+                let sample = named.replacingOccurrences(of: "\n", with: breaks)
+                guard TextSyntaxLanguage.detected(in: sample) == .markdown else {
+                    throw Failure(stage: "Labelled Markdown examples do not supply the document's language")
+                }
+            }
+            let wider = ticks + "\u{60}"
+            let withShorterFence = wider + "python\n" + python + ticks + "\n" + javascript + wider + "\n"
+            guard TextSyntaxLanguage.detected(in: withShorterFence) == .markdown,
+                  TextSyntaxLanguage.detected(in: tildes + "\n" + python + tildes) == nil,
+                  TextSyntaxLanguage.detected(in: ticks + "python\n" + python + tildes) == nil,
+                  TextSyntaxLanguage.detected(in: "notes: |\n  ~~~python\n  def greet(name):\n    return name\n  ~~~\n") == nil,
+                  TextSyntaxLanguage.detected(in: python + "\n\"\"\"\n" + ticks + "javascript\n" + javascript
+                    + ticks + "\n\"\"\"\n") == .python else {
+                throw Failure(stage: "Fence width, open examples, and declarations outside examples")
+            }
+            let prefix = ticks + "python\n" + python
+            let padded = prefix + String(repeating: "a", count: 8_192 - prefix.count - ticks.count - 1)
+                + "\n" + ticks + " has trailing text\n"
+            guard TextSyntaxLanguage.detected(in: padded) == nil,
+                  TextSyntaxLanguage.detected(in: named, cancelled: { true }) == nil else {
+                throw Failure(stage: "A cut-off closing line or cancellation supplies no language hint")
+            }
+            let draft = try TextDocumentValue.original(Data(named.replacingOccurrences(of: "\n", with: "\r\n").utf8))
+            for language in [TextSyntaxLanguage.plain, .swift] {
+                let input = EditorPreparationInput.presentation(ticket: nil, surfaceGeneration: UUID(), text: draft.text,
+                    format: draft.format, language: language, detectsLanguage: true)
+                guard case .presentation(let prepared) = EditorPreparationOwner.prepare(input, .init()),
+                      prepared.syntaxLanguage == (language == .plain ? .markdown : .swift),
+                      prepared.detectedLanguage == (language == .plain ? .markdown : nil),
+                      prepared.syntaxLanguage.suggestedFilenameExtension == (language == .plain ? "md" : "swift"),
+                      prepared.value.encoded == draft.encoded else {
+                    throw Failure(stage: "A Markdown filename hint preserves the original bytes and explicit language")
+                }
+            }
+        }.value
     }
 
     private static func verifyYAMLBlockKeys() throws {
@@ -1013,6 +1139,81 @@ import ExplorerCore
         }
         let repeated = "fn f(value: i32) {}\nfn f(other: i32) {}\nfn run() { f(¦); }"
         try need(try template(repeated) == nil, "Two visible Rust declarations cannot supply fields")
+        try verifyRustReceiverDeclarationModel()
+    }
+
+    private static func verifyRustReceiverDeclarationModel() throws {
+        func declarations(in marked: String) throws -> [Int]? {
+            let input = marked as NSString
+            let marker = input.range(of: "¦")
+            guard marker.location != NSNotFound else { throw Failure(stage: "Rust receiver caret") }
+            let draft = input.replacingCharacters(in: marker, with: "")
+            let source = draft as NSString, lines = EditorLineIndex(draft)
+            let syntax = TextSyntax.color(draft, language: .rust)
+            guard case .tokens(let tokens) = syntax,
+                  let member = EditorCodeNameSearch.identifier(in: source, at: r(marker.location), language: .rust) else {
+                throw Failure(stage: "Rust receiver tokens")
+            }
+            let outline = EditorDocumentOutline.prepare(text: draft, syntax: syntax, language: .rust, lines: lines,
+                preparedDelimiters: EditorDelimiterWalk.capture(in: draft, syntax: syntax, language: .rust,
+                    cancelled: { false }), cancelled: { false })
+            return outline.receiverDeclarations(for: member, in: source, lines: lines, language: .rust, tokens: tokens)?.map(\.offset)
+        }
+        let local = "fn render(&self, width: usize) {}"
+        func implementation(_ statement: String, member: String = "fn render(&self, width: usize) {}",
+                            caller: String = "fn draw(&mut self)", header: String = "impl Canvas") -> String {
+            """
+            // A Unicode coordinate check: 🎨
+            fn render(global: i32) {}
+            struct Other;
+            impl Other {
+                fn render(&self, unrelated: bool) {}
+            }
+            struct Canvas;
+            \(header) {
+                \(member)
+                \(caller) {
+                    \(statement)
+                }
+            }
+            """
+        }
+        let direct = implementation("self /* receiver */ . ren¦der(12);")
+        let target = (direct as NSString).range(of: local).location
+        try need(try declarations(in: direct) == [target], "Rust self jumps to the exact method in its own impl")
+        let consuming = implementation("self.ren¦der(12);", member: "fn render(self, value: usize) {}", caller: "fn draw(self)")
+        try need(try declarations(in: consuming) == [(consuming as NSString).range(of: "fn render(self, value").location],
+            "Rust self accepts a direct by-value receiver")
+        try need(try declarations(in: implementation("other.ren¦der(12);")) == nil,
+            "Rust leaves ordinary name lookup available for other receivers")
+        for statement in [
+            "macro_call! { self.ren¦der(12); }", "if enabled { self.ren¦der(12); }", "self.ren¦der::<u32>(12);",
+            "self.r#ren¦der(12);", "let field = self.ren¦der;", "// self.ren¦der(12);",
+            #"let text = "self.ren¦der(12)";"#, "self.ren¦der(12); if unfinished {",
+        ] {
+            try need(try declarations(in: implementation(statement))?.isEmpty == true,
+                "Rust refuses a nested, opaque or unsupported call instead of guessing")
+        }
+        let call = "self.ren¦der(12);"
+        let ordinary = implementation(call)
+        let blocked = [
+            implementation(call, member: "fn render(value: usize) {}"),
+            implementation(call, member: "fn render(self: Box<Self>, value: usize) {}"),
+            implementation(call, member: local + "\n    fn render(self, duplicate: usize) {}"),
+            implementation(call, caller: "fn draw()"),
+            implementation(call, header: "impl Paint for Canvas"),
+            implementation(call, header: "impl Canvas<T>"),
+            implementation(call, header: "#[cfg(feature = \"off\")]\nimpl Canvas"),
+            implementation(call, member: "#[cfg(feature = \"off\")]\n    " + local),
+            implementation("#[cfg(feature = \"off\")] " + call),
+            "#![cfg(feature = \"off\")]\n" + ordinary,
+            "macro_rules! wrap { () => {\n" + ordinary + "\n}; }",
+            implementation(call, member: "generate_methods!();\n    " + local),
+        ]
+        for draft in blocked {
+            try need(try declarations(in: draft)?.isEmpty == true,
+                "Rust refuses an unproven, conditional, macro, trait or ambiguous declaration")
+        }
     }
 
     private static func verifyJavaCallParameterModel() throws {
@@ -7676,12 +7877,27 @@ import ExplorerCore
         let ranges = ["β", "cafe\u{301}", "one"].map { source.range(of: $0) }
         let stats = try EditorTextStatistics.measure(text, format: format, selected: ranges)
         try need(stats.document == .init(lines: 3, words: 4, characters: 15, bytes: 23)
-            && stats.selection == .init(lines: 2, words: 3, characters: 8, bytes: 11),
+            && stats.selection == .init(lines: 2, words: 3, characters: 8, bytes: 11) && stats.unicodeSelection == nil,
             "document-statistics-count-composed-text-and-selected-lines-once")
         let newline = source.range(of: "\n")
         let selectedNewline = try EditorTextStatistics.measure(text, format: format, selected: [newline])
         try need(selectedNewline.selection == .init(lines: 1, words: 0, characters: 1, bytes: 2),
             "document-statistics-selection-uses-save-line-endings-without-bom")
+        let literal = try EditorTextStatistics.measure("A\u{FEFF}B\n", format: .init(bom: false, lineEnding: .lf),
+            selected: [r(1, 2)])
+        try need(literal.selection?.characters == 2 && literal.selection?.bytes == 4,
+            "document-statistics-selection-keeps-literal-leading-u-feff")
+        let invisible = try EditorTextStatistics.measure("A\u{FEFF}B\n",
+            format: .init(bom: false, lineEnding: .lf), selected: [r(1, 1)])
+        try need(invisible.unicodeSelection?.displayValue == "U+FEFF", "document-statistics-identifies-an-invisible-scalar")
+        let decomposed = try EditorTextStatistics.measure("e\u{301}", format: format, selected: [r(0, 2)])
+        try need(decomposed.selection?.characters == 1
+            && decomposed.unicodeSelection == .init(codePoints: [0x0065, 0x0301], hasMore: false),
+            "document-statistics-identifies-original-scalar-order")
+        let combined = "a" + String(repeating: "\u{301}", count: 16)
+        let bounded = try EditorTextStatistics.measure(combined, format: format, selected: [r(0, 17)])
+        try need(bounded.unicodeSelection?.codePoints.count == 8 && bounded.unicodeSelection?.hasMore == true,
+            "document-statistics-bounds-a-single-long-grapheme")
         let utf16Format = TextDocumentFormat(bom: true, lineEnding: .crlf, encoding: .utf16BigEndian)
         let utf16Text = "A🧭\nB"
         let emoji = (utf16Text as NSString).range(of: "🧭")
@@ -8568,6 +8784,61 @@ import ExplorerCore
         let bangSearch = EditorCodeNameSearch(language: .elixir, origin: bang, tokens: names, lines: .init(references))
         try need(bangSearch.find(in: references, cancelled: { false })?.matches.map(\.line) == [7, 8],
             "Elixir follows names ending with a bang without trimming their suffix")
+    }
+
+    private static func verifyElixirCallParameters() throws {
+        func draft(_ expression: String, nested: String = "nil") -> String {
+            #"""
+            # 🧭 Open draft
+            defmodule Workspace.Outer do
+              @note ~S/def unexpected(value)/
+              defp publish!(source, mode \\ :safe), do: {source, mode}
+              def run(input) do
+                \#(expression)
+              end
+              defmodule Inner do
+                def publish!(item, limit), do: {item, limit}
+                def run do
+                  \#(nested)
+                end
+              end
+            end
+            defmodule Workspace.Neighbor do
+              def publish!(foreign), do: foreign
+            end
+            """#
+        }
+        try need(EditorCallParameterQuery.supports(.elixir) && !EditorCallParameterQuery.supportsArgumentTemplates(.elixir),
+            "Elixir signature help leaves argument insertion unavailable")
+        let marked = draft("publish!(<<1, 2>>, ¦nil)")
+        let result = try lookupCallParameters(marked, language: .elixir)
+        try need(result?.name == "publish!" && result?.argument == 2 && result?.candidates.count == 1
+            && result?.candidates.first?.signature == #"publish!(source, mode \\ :safe)"#
+            && result?.candidates.first?.parameter == #"mode \\ :safe"#
+            && result?.candidates.first?.entry.offset == (marked as NSString).range(of: "defp publish!").location,
+            "Elixir follows the active local parameter after a bitstring and preserves the declaration offset")
+
+        let piped = try lookupCallParameters(draft("input |> publish!(¦nil)"), language: .elixir)
+        let anonymous = try lookupCallParameters(draft("publish!(fn left, right -> left + right end, ¦nil)"), language: .elixir)
+        try need(piped?.argument == 2 && anonymous?.argument == 2
+            && piped?.candidates.first?.parameter == result?.candidates.first?.parameter
+            && anonymous?.candidates.first?.parameter == result?.candidates.first?.parameter,
+            "Elixir counts the pipe input and keeps nested anonymous parameters in their own argument")
+        let nested = try lookupCallParameters(draft("nil", nested: "publish!(1, ¦2)"), language: .elixir)
+        try need(nested?.candidates.map(\.signature) == ["publish!(item, limit)"] && nested?.candidates.first?.parameter == "limit",
+            "Elixir keeps neighboring and enclosing declarations out of a nested module’s call")
+
+        for expression in ["Neighbor.publish!(¦nil)", "&publish!(¦nil)", "quote do\n publish!(¦nil)\n end",
+                           #"~S/publish!(¦nil)/"#, "# publish!(¦nil)"] {
+            let refused = try lookupCallParameters(draft(expression), language: .elixir)
+            try need(refused == nil, "Elixir holds signature help for a qualified, quoted or opaque call")
+        }
+        let definition = marked.replacingOccurrences(of: "publish!(<<1, 2>>, ¦nil)", with: "nil")
+            .replacingOccurrences(of: "defp publish!(source,", with: "defp publish!(¦source,")
+        try need(try lookupCallParameters(definition, language: .elixir) == nil,
+            "Elixir does not treat the declaration as a direct call")
+        try need(try lookupCallParameters(marked, language: .elixir, cancelled: { true }) == nil,
+            "A canceled Elixir query cannot publish a signature")
     }
 
     private static func verifyCSharpSyntaxModel() throws {
@@ -9590,7 +9861,11 @@ import ExplorerCore
         }
         let continued = draft + "\nCOPY --link \u{0060}\n    --from=Builder /continued /result"
             + "\nCOPY --from=Builder \u{0060}\n    --from=0 /duplicate /result"
-            + "\nRUN --mount=type=bind,from=Builder,target=/input echo generated"
+            + "\nRUN --mount=type=bind,from=Builder,target=/input --mount=target=/opt,from=builder echo generated"
+            + "\nRUN --mount=type=cache,from=Builder,target=/cache echo generated"
+            + "\nRUN --mount=type=bind,from=Builder,from=final,target=/ambiguous echo generated"
+            + "\nRUN echo --mount=type=bind,from=Builder,target=/shell"
+            + "\n" + #"RUN --mount=type=bind,source="/a,from=Builder",target=/quoted echo generated"#
         let continuedSource = continued as NSString
         let alias = source.range(of: "    Builder").location + 4
         let caret = continuedSource.range(of: "    --from=Builder /continued").location + "    --from=".utf16.count
@@ -9601,9 +9876,13 @@ import ExplorerCore
                 in: continued, at: NSMaxRange(source.range(of: "COPY --from=")), toward: .references, cancelled: { false }),
               case .unavailable = EditorBuildSyntax.dockerStage(in: duplicated, at: alias, toward: .references, cancelled: { false })
         else { throw Failure(stage: "docker-stage-reference-resolution") }
+        let mount = NSMaxRange(continuedSource.range(of: "--mount=type=bind,from="))
+        let defaultMount = NSMaxRange(continuedSource.range(of: "--mount=target=/opt,from="))
+        guard case .matches(_, let mountTarget, false) = EditorBuildSyntax.dockerStage(in: continued, at: mount, cancelled: { false }),
+              mountTarget.map(\.offset) == [expected] else { throw Failure(stage: "docker-bind-mount-exact-target") }
         let expectedUses = [source.range(of: "FROM BuIlDeR").location + 5,
             NSMaxRange(source.range(of: "COPY --link --from=")),
-            NSMaxRange(source.range(of: "COPY --from=")), caret]
+            NSMaxRange(source.range(of: "COPY --from=")), caret, mount, defaultMount]
         try need(uses.map(\.offset) == expectedUses && uses == numericUses && target.map(\.offset) == [expected],
             "docker-stage-literal-references-and-continued-copy-positions")
         let longCopy = draft + "\nCOPY --from=builder /" + String(repeating: "x", count: 3_000) + " /destination"
@@ -9690,9 +9969,24 @@ import ExplorerCore
             guard case .matches(_, let rows, false) = try target(marker, selecting: word) else { throw Failure(stage: "sql-cte-target") }
             try need(rows.count == 1 && rows[0].line == line && rows[0].offset == source.range(of: declared).location, "sql-cte-exact-offset")
         }
+        let deletion = "-- Generated 🧭\nWITH seeds AS (SELECT 1)\nDELETE FROM seeds AS victim USING seeds AS input WHERE false;"
+        let qualified = deletion.replacingOccurrences(of: "FROM seeds AS victim", with: "FROM archive.seeds AS victim")
+        let nested = "WITH seeds AS (VALUES (1)), gone AS (DELETE FROM seeds USING seeds RETURNING 1) SELECT * FROM gone;"
+        for text in [deletion, qualified, nested] {
+            guard case .matches(_, let rows, false) = try target("USING seeds", selecting: "seeds", in: text) else {
+                throw Failure(stage: "sql-cte-delete-using-target")
+            }
+            try need(rows.map(\.offset) == [(text as NSString).range(of: "seeds AS (").location],
+                "SQL DELETE USING follows the exact CTE declaration")
+        }
         for (marker, word, text) in [("'FROM seeds'", "seeds", draft), ("SELECT * FROM seeds;", "seeds", draft),
                 ("FROM schema.seeds", "seeds", "WITH seeds AS (SELECT 1) SELECT * FROM schema.seeds;"),
                 ("FROM seeds()", "seeds", "WITH seeds AS (SELECT 1) SELECT * FROM seeds();"),
+                ("FROM seeds AS victim", "seeds", deletion), ("FROM seeds USING", "seeds", nested),
+                ("USING seeds()", "seeds", deletion.replacingOccurrences(of: "USING seeds", with: "USING seeds()")),
+                ("USING seeds", "seeds", deletion.replacingOccurrences(of: "FROM seeds AS victim", with: "FROM ONLY")),
+                ("USING seeds", "seeds", "WITH seeds AS (SELECT 1) SELECT * FROM events JOIN history USING seeds;"),
+                ("USING seeds", "seeds", "WITH seeds AS (DELETE FROM events) DELETE FROM history USING seeds;"),
                 ("DISTINCT FROM seeds", "seeds", "WITH seeds AS (SELECT 1) SELECT 1 IS DISTINCT FROM seeds;"),
                 ("FROM seeds)", "seeds", "WITH seeds AS (SELECT 1) SELECT EXTRACT(day FROM seeds);"),
                 ("FROM later)", "later", "WITH first_item AS (SELECT * FROM later), later AS (SELECT 1) SELECT * FROM first_item;"),
@@ -10398,6 +10692,7 @@ import ExplorerCore
         let proxy = [
             "# 🧭 upstream app-api { server ignored; }", "http {", "    upstream app-api { server 127.0.0.1; }",
             #"    server { location / { proxy_pass "https://app-api/records"; } }"#,
+            "    server { location /v2 { proxy_pass http://APP-API/latest; } }",
             "    server { location / { proxy_pass http://${dynamic}/records; } }", "}", "stream {",
             "    upstream app-api { server 127.0.0.1:80; }", "    server { proxy_pass app-api; }", "}",
         ].joined(separator: "\r\n")
@@ -10415,7 +10710,7 @@ import ExplorerCore
             }
         }
         try target("https://app-api", within: proxy, offset: 9, line: 3)
-        try target("proxy_pass app-api", within: proxy, offset: 12, line: 8)
+        try target("proxy_pass app-api", within: proxy, offset: 12, line: 9)
         try target("${dynamic}", within: proxy, offset: 3, line: nil)
         try target("/records", within: proxy, offset: 2, line: nil)
         try target("https://app-api", within: proxy + "}\r\n", offset: 9, line: nil)
@@ -10423,6 +10718,26 @@ import ExplorerCore
         try target("http://app-api", within: fragment, offset: 8, line: 1)
         try target("http://app-api", within: fragment + "\nupstream APP-API { server 127.0.0.1; }", offset: 8, line: nil)
         try target("http://app-api", within: fragment.replacingOccurrences(of: "app-api;", with: "app-api:80;"), offset: 8, line: nil)
+        func references(_ needle: String, in text: String, offset: Int, expected: [Int]?) throws {
+            let source = text as NSString, location = source.range(of: needle).location
+            try need(location != NSNotFound, "nginx-reference-fixture-caret")
+            let result = EditorNginxSyntax.findUpstream(in: text, at: location + offset, toward: .references, cancelled: { false })
+            switch (result, expected) {
+            case (.matches(_, let rows, false), let expected?):
+                try need(rows.map(\.line) == expected && rows.allSatisfy {
+                    source.substring(with: .init(location: $0.offset, length: 7)).lowercased() == "app-api"
+                }, "nginx-literal-references-stay-in-the-selected-context")
+            case (.unavailable, nil): break
+            default: throw Failure(stage: "nginx-reference-list-boundary")
+            }
+        }
+        try references("upstream app-api { server 127.0.0.1;", in: proxy, offset: 11, expected: [4, 5])
+        try references("https://app-api", in: proxy, offset: 9, expected: [4, 5])
+        try references("upstream app-api { server 127.0.0.1:80;", in: proxy, offset: 11, expected: [10])
+        try references("upstream app-api { server 127.0.0.1;", in: fragment, offset: 11, expected: [2])
+        try references("upstream app-api { server 127.0.0.1;", in: fragment + "\nupstream APP-API { server 2; }",
+                       offset: 11, expected: nil)
+        try references("${dynamic}", in: proxy, offset: 3, expected: nil)
     }
 
     private static func verifyRSyntaxModel() throws {
@@ -10876,7 +11191,7 @@ import ExplorerCore
             let draft = template.replacingOccurrences(of: "\n", with: newline), source = draft as NSString
             let call = source.range(of: "VeRiFyOuTpUt"), declaration = source.range(of: "VerifyOutput target").location
             func find(_ offset: Int, _ direction: EditorDraftReferenceDirection) -> EditorDraftReferenceResult {
-                EditorCMakeSyntax.findCommand(in: draft, at: offset, toward: direction, cancelled: { false })
+                EditorCMakeSyntax.findReference(in: draft, at: offset, toward: direction, cancelled: { false })
             }
             guard case .matches(let name, let definition, false) = find(NSMaxRange(call), .target),
                   case .matches("VerifyOutput", let calls, false) = find(declaration + 1, .references),
@@ -10892,14 +11207,14 @@ import ExplorerCore
         let ambiguous = template + "\nmacro(verifyoutput)\nendmacro()" + suffix
         let unfinished = "function(verifyoutput)" + suffix
         for draft in [ambiguous, unfinished] {
-            guard case .unavailable = EditorCMakeSyntax.findCommand(in: draft, at: draft.utf16.count - 4,
+            guard case .unavailable = EditorCMakeSyntax.findReference(in: draft, at: draft.utf16.count - 4,
                 toward: .target, cancelled: { false }) else { throw Failure(stage: "CMake ambiguous or unfinished declaration") }
         }
         let repeated = template + String(repeating: suffix, count: 130)
         let caret = (repeated as NSString).range(of: "VeRiFyOuTpUt").location
-        guard case .matches("VerifyOutput", let bounded, true) = EditorCMakeSyntax.findCommand(in: repeated, at: caret,
+        guard case .matches("VerifyOutput", let bounded, true) = EditorCMakeSyntax.findReference(in: repeated, at: caret,
             toward: .references, cancelled: { false }), bounded.count == EditorDraftReferenceResult.maximumMatches,
-            case .unavailable = EditorCMakeSyntax.findCommand(in: repeated, at: caret, toward: .references, cancelled: { true })
+            case .unavailable = EditorCMakeSyntax.findReference(in: repeated, at: caret, toward: .references, cancelled: { true })
         else { throw Failure(stage: "CMake command bounds and cancellation") }
 
         let arguments = """
@@ -10945,6 +11260,56 @@ import ExplorerCore
         for draft in [ambiguousArguments, unmatchedClosure, duplicateFormals, earlyCall] {
             try need(ask("   )", in: draft, inserting: true) == nil,
                 "CMake insertion refuses ambiguous, incomplete, or later declarations")
+        }
+
+        let targets = #"""
+        # 🧭 add_library(core.util STATIC)
+        add_library(core.util STATIC core.cpp)
+        add_library(Components::Core ALIAS core.util)
+        add_executable("Main-App" main.cpp)
+        add_custom_target(build+assets)
+        TARGET_LINK_LIBRARIES("Main-App" PRIVATE
+          # Checked direct dependencies
+          Components::Core optimized core.util
+          "$<TARGET_FILE:core.util>" core.util)
+        add_dependencies(Main-App build+assets)
+        target_compile_features(core.util PUBLIC cxx_std_20)
+        target_sources(core.util PRIVATE build+assets)
+        target_sources(core.util${flavor} PRIVATE extra.cpp)
+        add_dependencies(Main-App ${other} build+assets)
+        set(LIBRARY_NAME core.util)
+        message([=[target_sources(core.util PRIVATE input.cpp)]=])
+        """#.replacingOccurrences(of: "\n", with: "\r\n")
+        let targetSource = targets as NSString
+        func followTarget(_ marker: String, skipping prefix: Int = 0, toward direction: EditorDraftReferenceDirection)
+            throws -> EditorDraftReferenceResult {
+            let position = targetSource.range(of: marker).location
+            guard position != NSNotFound else { throw Failure(stage: "CMake target fixture marker") }
+            return EditorCMakeSyntax.findReference(in: targets, at: position + prefix, toward: direction,
+                                                cancelled: { false })
+        }
+        guard case .matches("Components::Core", let alias, false) = try followTarget("Components::Core optimized", toward: .target),
+              case .matches("core.util", let uses, false) = try followTarget("core.util STATIC core.cpp", toward: .references),
+              case .matches("Main-App", let quoted, false) = try followTarget("Main-App build+assets", toward: .target),
+              case .matches("build+assets", let dependencies, false) = try followTarget("build+assets)", toward: .references)
+        else { throw Failure(stage: "CMake direct target declarations and references") }
+        try need(alias.map(\.line) == [3] && uses.map(\.line) == [3, 8, 11, 12]
+            && quoted.map(\.line) == [4] && quoted.first?.offset == targetSource.range(of: "Main-App\" main.cpp").location
+            && dependencies.map(\.line) == [10] && uses.first?.offset == targetSource.range(of: "core.util)").location,
+            "CMake target links honor role and preserve UTF-16 CRLF locations")
+        for (marker, prefix) in [("core.util STATIC)", 0), ("TARGET_FILE:core.util", 12), ("core.util${flavor}", 0),
+                                 ("${other} build+assets", 9), ("PRIVATE build+assets", 8), ("NAME core.util", 5),
+                                 ("core.util PRIVATE input.cpp", 0)] {
+            guard case .unavailable = try followTarget(marker, skipping: prefix, toward: .target) else {
+                throw Failure(stage: "CMake leaves non-target arguments inert")
+            }
+        }
+        for refusal in ["add_library(core.util STATIC one.cpp)\nadd_library(core.util STATIC two.cpp)\ntarget_sources(core.util)",
+                        "add_library(CORE.util STATIC one.cpp)\ntarget_sources(core.util)",
+                        "add_library(core.util STATIC one.cpp)\ntarget_sources(\"core.util\"suffix)"] {
+            let reference = (refusal as NSString).range(of: "core.util", options: .backwards)
+            guard case .unavailable = EditorCMakeSyntax.findReference(in: refusal, at: reference.location, toward: .target,
+                cancelled: { false }) else { throw Failure(stage: "CMake refuses ambiguous or differently spelled targets") }
         }
     }
 
@@ -11369,6 +11734,51 @@ import ExplorerCore
             "Ninja variables and escapes are distinct from a command body")
         try need(EditorNinjaSyntax.prepare(draft, lines: lines, cancelled: { true }).0 == .plain(.cancelled),
             "A cancelled Ninja draft publishes no outline")
+
+        let references = """
+        # 🧭 build comment: compile
+        rule compile
+          command = echo "build recipe: compile"
+        pool compile
+          depth = 2
+        build file$:object: compile first.c
+        build out | extra: compile second.c
+        value = continued $
+        build continuation: compile
+        build alias: phony
+        build computed: compile$variant
+        build other: included
+        include ignored.ninja
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let referenceSource = references as NSString
+        func offset(of text: String, skipping writtenPrefix: Int) throws -> Int {
+            let range = referenceSource.range(of: text)
+            try need(range.location != NSNotFound, "The Ninja reference fixture was incomplete")
+            return range.location + writtenPrefix
+        }
+        let definition = try offset(of: "rule compile", skipping: 5)
+        let firstUse = try offset(of: ": compile first.c", skipping: 2)
+        let secondUse = try offset(of: ": compile second.c", skipping: 2)
+        let go = EditorNinjaSyntax.findRule(in: references, at: firstUse, toward: .target, cancelled: { false })
+        guard case .matches("compile", let declarations, false) = go else { throw Failure(stage: "Missing the Ninja rule declaration") }
+        try need(declarations.map(\.offset) == [definition] && declarations.map(\.line) == [2],
+            "Ninja resolves the literal rule after an escaped output colon using exact offsets")
+        for caret in [definition, secondUse] {
+            let uses = EditorNinjaSyntax.findRule(in: references, at: caret, toward: .references, cancelled: { false })
+            guard case .matches("compile", let rows, false) = uses else { throw Failure(stage: "Missing the Ninja rule uses") }
+            try need(rows.map(\.offset) == [firstUse, secondUse] && rows.map(\.line) == [6, 7],
+                "Only literal build statements in the current Ninja draft use the rule")
+        }
+        for (written, prefix) in [(": phony", 2), (": compile$variant", 2), (": included", 2),
+                                  ("continuation: compile", 14), ("comment: compile", 9), ("recipe: compile", 8), ("pool compile", 5)] {
+            let caret = try offset(of: written, skipping: prefix)
+            guard case .unavailable = EditorNinjaSyntax.findRule(in: references, at: caret, toward: .references, cancelled: { false })
+            else { throw Failure(stage: "An unchecked Ninja name acquired a destination") }
+        }
+        let ambiguous = references + "\r\nrule compile\r\n  command = another"
+        guard case .unavailable = EditorNinjaSyntax.findRule(in: ambiguous, at: firstUse, toward: .target, cancelled: { false }),
+              case .unavailable = EditorNinjaSyntax.findRule(in: references, at: firstUse, toward: .target, cancelled: { true })
+        else { throw Failure(stage: "Ambiguous or cancelled Ninja navigation offered a jump") }
     }
 
     private static func verifyMesonSyntaxModel() throws {
@@ -11564,6 +11974,136 @@ import ExplorerCore
             && EditorTaskfileNavigation.read(template + "\n---\nversion: 3\ntasks:\n  newer: {}", cancelled: { false }) == nil
             && EditorTaskfileNavigation.read(template, cancelled: { true }) == nil,
             "taskfile-filename-document-and-cancellation-boundary")
+    }
+
+    private static func verifyWorkflowJobNavigationModel() throws {
+        let draft = """
+        ---
+        name: Build café 🚀
+        jobs:
+          'build-api':
+            runs-on: macos-latest
+          verify:
+            needs: [build-api, 'lint']
+            strategy:
+              matrix:
+                needs: build-api
+            steps:
+              - run: |
+                  needs: build-api
+          publish:
+            needs:
+              - 'build-api'
+          docs:
+            needs: build-api
+          other:
+            needs: *build-api
+          lint:
+            runs-on: ubuntu-latest
+        ...
+        """.replacingOccurrences(of: "\n", with: "\r\n")
+        let source = draft as NSString
+        let definition = source.range(of: "'build-api':").location + 1
+        let flow = source.range(of: "[build-api,").location + 1
+        let sequence = source.range(of: "- 'build-api'").location + 3
+        let scalar = source.range(of: "needs: build-api\r\n  other:").location + "needs: ".utf16.count
+        let nested = source.range(of: "needs: build-api").location + "needs: ".utf16.count
+        func find(_ text: String, at caret: Int, toward direction: EditorDraftReferenceDirection) -> EditorDraftReferenceResult {
+            EditorYAMLDependencyNavigation.workflow.find(in: text, at: caret, toward: direction, cancelled: { false })
+        }
+        let dependentResult = find(draft, at: definition, toward: .references)
+        guard case .matches("build-api", let callers, false) = dependentResult else {
+            throw Failure(stage: "Workflow dependents: \(dependentResult)")
+        }
+        let targetResult = find(draft, at: flow, toward: .target)
+        guard case .matches("build-api", let target, false) = targetResult else {
+            throw Failure(stage: "Workflow job target: \(targetResult)")
+        }
+        guard case .unavailable = find(draft, at: nested, toward: .target) else {
+            throw Failure(stage: "Workflow nested needs must be excluded")
+        }
+        try need(target.map(\.offset) == [definition] && callers.map(\.offset) == [flow, sequence, scalar],
+            "workflow-job-navigation-literal-dependencies-and-utf16-ranges")
+        let duplicate = "jobs:\n  build: {}\n  'build': {}\n  check:\n    needs: build\n"
+        let duplicateOffset = (duplicate as NSString).range(of: "build", options: .backwards).location
+        let outsideWorkflow = URL(fileURLWithPath: "/Generated/jobs.yaml")
+        let workflow = URL(fileURLWithPath: "/Generated/.github/workflows/checks.yml")
+        guard case .unavailable = find(duplicate, at: duplicateOffset, toward: .target),
+              case .unavailable = find(draft + "\r\n---\r\njobs:\r\n  second: {}", at: flow, toward: .target),
+              case .unavailable = EditorYAMLDependencyNavigation.workflow.find(in: draft, at: flow, toward: .target, cancelled: { true })
+        else { throw Failure(stage: "Workflow job navigation refusal") }
+        try need(EditorLocationContext.local(workflow).isWorkflowFile && !EditorLocationContext.local(outsideWorkflow).isWorkflowFile
+            && !EditorLocationContext.archive(workflow, member: "jobs.yaml").isWorkflowFile,
+            "workflow-job-navigation-local-workflow-file-only")
+    }
+
+    private static func verifyComposeServiceNavigationModel() throws {
+        let draft = #"""
+        ---
+        name: Sample café 🚀
+        services:
+          '1.api': {}
+          cache: {}
+          web:
+            depends_on: [1.api, 'cache']
+          worker:
+            depends_on:
+              - '1.api'
+          gateway:
+            depends_on:
+              "1.api":
+                condition: service_healthy
+              cache: { condition: service_started }
+            labels:
+              depends_on: [1.api]
+            command: |
+              depends_on: [1.api]
+          aliased:
+            depends_on: *externals
+          scalar:
+            depends_on: 1.api
+        ...
+        """#.replacingOccurrences(of: "\n", with: "\r\n")
+        let source = draft as NSString
+        let declaration = source.range(of: "'1.api':").location + 1
+        let flow = source.range(of: "[1.api,").location + 1
+        let sequence = source.range(of: "- '1.api'").location + 3
+        let mapping = source.range(of: "\"1.api\":").location + 1
+        let nested = source.range(of: "[1.api]").location + 1
+        let blockText = source.range(of: "[1.api]", options: .backwards).location + 1
+        let scalar = source.range(of: "1.api", options: .backwards).location
+        func find(_ text: String, at caret: Int, toward direction: EditorDraftReferenceDirection) -> EditorDraftReferenceResult {
+            EditorYAMLDependencyNavigation.compose.find(in: text, at: caret, toward: direction, cancelled: { false })
+        }
+        for location in [flow, sequence, mapping] {
+            guard case .matches("1.api", let definition, false) = find(draft, at: location, toward: .target) else {
+                throw Failure(stage: "Compose dependency did not resolve its literal service")
+            }
+            try need(definition.map(\.offset) == [declaration], "compose-dependency-keeps-utf16-offset")
+        }
+        guard case .matches("1.api", let references, false) = find(draft, at: declaration, toward: .references) else {
+            throw Failure(stage: "Compose service did not report its direct dependents")
+        }
+        try need(references.map(\.offset) == [flow, sequence, mapping], "compose-dependents-exclude-nested-and-scalar-text")
+        for location in [nested, blockText, scalar] {
+            guard case .unavailable = find(draft, at: location, toward: .target) else {
+                throw Failure(stage: "Compose followed a non-dependency")
+            }
+        }
+        let ambiguous = "services:\n  db: {}\n  'db': {}\n  app:\n    depends_on: [db]\n"
+        let mixed = "services:\n  db: {}\n  app:\n    depends_on: [db, ${OTHER}]\n"
+        let repeated = "services:\n  db: {}\n  app:\n    depends_on:\n      db:\n        condition: service_started\n      'db':\n        condition: service_healthy\n"
+        guard case .unavailable = find(ambiguous, at: (ambiguous as NSString).range(of: "[db]").location + 1, toward: .target),
+              case .unavailable = find(mixed, at: (mixed as NSString).range(of: "[db,").location + 1, toward: .target),
+              case .unavailable = find(repeated, at: (repeated as NSString).range(of: "'db':").location + 1, toward: .target),
+              case .unavailable = find(draft + "\r\n---\r\nservices:\r\n  newer: {}", at: flow, toward: .target),
+              case .unavailable = EditorYAMLDependencyNavigation.compose.find(in: draft, at: flow, toward: .target, cancelled: { true })
+        else { throw Failure(stage: "Compose dependency navigation accepted an ambiguous, nonliteral or retired draft") }
+        try need(["compose.yaml", "docker-compose.yml", "compose.override.yaml"].allSatisfy {
+            EditorYAMLDependencyNavigation.supportsCompose(filename: $0)
+        } && !EditorYAMLDependencyNavigation.supportsCompose(filename: "tasks.yaml")
+            && !EditorYAMLDependencyNavigation.supportsCompose(filename: "compose.yaml.txt"),
+            "compose-dependency-filename-boundary")
     }
 
     private static func verifyPklSyntaxModel() throws {
@@ -11797,6 +12337,83 @@ import ExplorerCore
             throw Failure(stage: "Project result retains the Fortran declaration")
         }
         try need(function.offset == (program as NSString).range(of: "WeatherReading").location, "Project result carries the same exact caret")
+    }
+
+    private static func verifyGoBuildConstraintModel() throws {
+        func outline(_ source: String) -> EditorDocumentOutline {
+            EditorDocumentOutline.prepare(text: source, syntax: TextSyntax.color(source, language: .go),
+                language: .go, lines: EditorLineIndex(source), cancelled: { false })
+        }
+        let modern = """
+        /* Generated 🧭
+        //go:build hidden
+        */
+        //go:build (darwin || linux) && !cgo
+        // +build darwin linux
+
+        package generated
+        //go:build too_late
+        func Count() int { return 3 }
+        """
+        let current = outline(modern)
+        let expected = "//go:build (darwin || linux) && !cgo"
+        try need(current.entries.map(\.title) == [expected, "Count"] && current.entries.map(\.line) == [4, 9],
+                 "go-build-constraint-header-and-declarations")
+        try need(current.entries.first?.offset == (modern as NSString).range(of: expected).location
+            && current.entries.first?.kind == .property, "go-build-constraint-caret-offset")
+        let legacy = "// +build darwin linux\r\n// +build !cgo\r\n\r\npackage generated\r\n"
+        try need(outline(legacy).entries.map(\.title) == ["// +build darwin linux", "// +build !cgo"],
+                 "go-build-constraint-legacy-lines")
+        let other = "//go:builder helper\n//go:build   \npackage generated\nvar value = \"//go:build data\"\n"
+        try need(outline(other).entries.isEmpty, "go-build-constraint-distinguishes-ordinary-comments-and-strings")
+    }
+
+    private static func verifyGoEmbedModel() throws {
+        let source = """
+        //go:build darwin
+
+        package generated
+        import "embed"
+        const quoted = "//go:embed hidden"
+        var raw = `
+        //go:embed raw
+        `
+        /*
+        //go:embed block
+        */
+        //go:embed license.txt
+        // A comment above the declaration.
+        var license   string
+
+        //go:embed assets/*
+        //go:embed "file name.htm"
+        var assets embed.FS
+
+        //go:embedding unrelated
+        var embedded []byte
+        //go:embed blank
+        var first, second string
+        //go:embed assigned
+        var value = ""
+        //go:embed interrupted
+        /* a block comment */
+        var notEmbedded string
+        func Count() int {
+            //go:embed local
+            var local []byte
+            return len(local)
+        }
+        """
+        let windows = source.replacingOccurrences(of: "\n", with: "\r\n")
+        let outline = EditorDocumentOutline.prepare(text: windows, syntax: TextSyntax.color(windows, language: .go),
+            language: .go, lines: EditorLineIndex(windows), cancelled: { false })
+        let expected = ["//go:build darwin", "//go:embed license.txt", "//go:embed assets/*",
+            "//go:embed \"file name.htm\"", "Count"]
+        try need(outline.entries.map(\.title) == expected && outline.scopes.map(\.entry.title) == ["Count"],
+            "go-embed-shows-top-level-line-directives-with-a-single-variable")
+        try need(outline.entries.dropLast().allSatisfy {
+            $0.kind == .property && $0.offset == (windows as NSString).range(of: $0.title).location
+        }, "go-embed-preserves-raw-pattern-spelling-and-caret")
     }
 
     private static func verifyGoManifestModel() throws {
@@ -12736,7 +13353,7 @@ import ExplorerCore
 
     private static func verifyOpeningChoiceStorage(in root: URL) async throws {
         let file = root.appendingPathComponent("generated-opening-choices.json")
-        let settings = BrowserSettings(persist: true, persistenceFile: file, skipDiskRead: true)
+        let settings = BrowserSettings(persist: true, persistenceFile: file)
         var choices = settings.editorPreferences
         for format in EditorOpeningSupport.fileTypes {
             try choices.setTarget(format.recommendedOpening, forExtension: format.fileExtension)
@@ -12785,6 +13402,7 @@ import ExplorerCore
                 try await verifyClangDraftChecks(in: root)
             },
             "module-map-model": verifyModuleMapModel,
+            "yaml-local-reference-model": verifyYAMLLocalReferences,
             "yaml-block-keys-model": verifyYAMLBlockKeys,
             "starlark-syntax-model": verifyStarlarkModel,
             "bazel-target-model": verifyBazelTargetNavigation,
@@ -12809,6 +13427,7 @@ import ExplorerCore
             "python-receiver-declaration-model": verifyPythonReceiverDeclarationModel,
             "code-name-search-model": verifyCodeNameSearchModel,
             "markdown-heading-link-model": verifyMarkdownHeadingLinkModel, "html-fragment-model": verifyHTMLFragmentModel,
+            "markdown-fenced-content-detection-model": verifyFencedContentDetection,
             "css-custom-property-model": verifyCSSCustomPropertyModel, "xml-xpath-model": verifyXMLElementXPathModel,
             "xml-references-model": verifyXMLElementReferencesModel, "xml-project-outline-model": verifyXMLProjectOutlineModel,
             "component-syntax-model": verifyComponentSyntaxModel, "zig-syntax-model": verifyZigSyntaxModel,
@@ -12821,7 +13440,8 @@ import ExplorerCore
             "dart-syntax-model": verifyDartSyntaxModel, "lua-syntax-model": verifyLuaSyntaxModel,
             "dart-lua-code-names-model": verifyDartAndLuaCodeNames,
             "lua-call-parameters": verifyLuaCallParameters,
-            "elixir-syntax-model": verifyElixirSyntaxModel, "csharp-syntax-model": verifyCSharpSyntaxModel,
+            "elixir-syntax-model": verifyElixirSyntaxModel, "elixir-call-parameters": verifyElixirCallParameters,
+            "csharp-syntax-model": verifyCSharpSyntaxModel,
             "powershell-syntax-model": verifyPowerShellSyntaxModel, "fsharp-syntax-model": verifyFSharpSyntaxModel,
             "haskell-syntax-model": verifyHaskellSyntaxModel,
             "ocaml-syntax-model": verifyOCamlSyntaxModel, "latex-syntax-model": verifyLaTeXSyntaxModel,
@@ -12851,6 +13471,8 @@ import ExplorerCore
             },
             "prisma-syntax-model": verifyPrismaSyntaxModel,
             "go-manifest-model": verifyGoManifestModel,
+            "go-build-constraint-model": verifyGoBuildConstraintModel,
+            "go-embed-model": verifyGoEmbedModel,
             "prisma-type-reference-model": verifyPrismaTypeNavigationModel,
             "justfile-syntax-model": verifyJustfileSyntaxModel,
             "meson-syntax-model": verifyMesonSyntaxModel,
@@ -12864,6 +13486,8 @@ import ExplorerCore
             "cmake-command-model": verifyCMakeCommandModel,
             "kdl-syntax-model": verifyKDLSyntaxModel,
             "taskfile-navigation-model": verifyTaskfileNavigationModel,
+            "workflow-job-navigation-model": verifyWorkflowJobNavigationModel,
+            "compose-service-navigation-model": verifyComposeServiceNavigationModel,
             "subtitle-syntax-model": verifySubtitleSyntaxModel,
             "calendar-syntax-model": verifyCalendarSyntaxModel,
             "contact-card-syntax-model": verifyContactCardSyntaxModel,

@@ -1,4 +1,5 @@
 import AppKit
+import NetworkStorage
 import Combine
 @_spi(ArchiveProduction) @_spi(ApplicationOwnership) @_spi(ArchiveFixtureOperations) import FileOperations
 import ExplorerCore
@@ -56,17 +57,27 @@ final class ApplicationOperationCoordinator: ObservableObject {
     private let browsers = NSHashTable<BrowserViewController>.weakObjects()
     func register(_ browser: BrowserViewController) { browsers.add(browser) }
     var liveBrowsers: [BrowserViewController] { browsers.allObjects }
+    var canRefreshRecoveryHistory: Bool {
+        volumeBarrierOwner == nil && copyPreviewOwner == nil && !ApplicationFileActivity.gate.isClosed
+            && (NSApp.delegate as? ApplicationDelegate)?.isPreparingToTerminate != true
+    }
+
     /// A journal change refreshes one reader per workspace. Result cards and
     /// paging remain window-owned; unrelated engines are never inspected.
-    func refreshRecoveryHistory(for engine: RecoverableFileOperations, including origin: BrowserViewController) {
+    func refreshRecoveryHistory(for engine: RecoverableFileOperations, including origin: BrowserViewController? = nil,
+                                afterQueueCompletion: Bool = false) {
+        guard canRefreshRecoveryHistory else { return }
+        let previousHeadChanged = afterQueueCompletion || transfers.takePendingRecoveryRefresh(for: engine)
         var seen = Set<ObjectIdentifier>()
-        for browser in [origin] + liveBrowsers {
-            guard !browser.isBrowserSuspended, !browser.isReadOnlyFileSession,
+        for browser in (origin.map { [$0] } ?? []) + liveBrowsers {
+            guard canRefreshRecoveryHistory else { return }
+            guard !browser.isBrowserSuspended, !browser.isReadOnlyFileSession, browser.workspace?.isClosing != true,
                   browser.recoverableFileOperations === engine else { continue }
             if browser !== origin {
                 guard browser.isViewLoaded, browser.viewIfLoaded?.window != nil else { continue }
             }
             guard seen.insert(ObjectIdentifier(browser.operationHistory)).inserted else { continue }
+            if previousHeadChanged { browser.markRecoveryHistoryChanged(for: engine) }
             browser.readOperationRecovery()
         }
     }
@@ -78,16 +89,20 @@ final class ApplicationOperationCoordinator: ObservableObject {
     }
 
     func reloadLocalDirectories(affectedBy result: FileOperationResult, includingSources: Bool = true,
-                                excluding refreshed: BrowserViewController?) {
+                                aliases: [(captured: URL, resolved: URL)] = [], excluding refreshed: BrowserViewController?) {
         let folders = result.items.filter { $0.status == .succeeded || $0.hasRecordedUnconfirmedDestination }.flatMap { item in
             [includingSources ? item.source : nil, item.destination].compactMap { $0?.deletingLastPathComponent() }
         }
-        reloadLocalDirectories(folders, excluding: refreshed)
+        reloadLocalDirectories(folders, aliases: aliases, excluding: refreshed)
     }
 
-    private func reloadLocalDirectories(_ directories: [URL], excluding refreshed: BrowserViewController?) {
-        let paths = Set(directories.lazy.filter(\.isFileURL).map { Data($0.path.utf8) })
-        guard !paths.isEmpty else { return }
+    private func reloadLocalDirectories(_ directories: [URL], aliases: [(captured: URL, resolved: URL)] = [],
+                                        excluding refreshed: BrowserViewController?) {
+        let completedPaths = Set(directories.lazy.filter(\.isFileURL).map { Data($0.path.utf8) })
+        guard !completedPaths.isEmpty else { return }
+        let paths = completedPaths.union(aliases.lazy.filter {
+            $0.captured.isFileURL && $0.resolved.isFileURL && completedPaths.contains(Data($0.resolved.path.utf8))
+        }.map { Data($0.captured.path.utf8) })
         for browser in liveBrowsers where browser !== refreshed && browser.isViewLoaded && !browser.isBrowserSuspended {
             guard let current = browser.location.directoryURL, current.isFileURL,
                   paths.contains(Data(current.path.utf8)) else { continue }
@@ -306,6 +321,9 @@ final class ApplicationOperationCoordinator: ObservableObject {
             engine = RecoverableFileOperations(journalDirectory: directory, protecting: protectedNames,
                 activity: ApplicationFileActivity.beginOperation,
                 prefersPrivateTransferStorage: TraverseAccessPolicy.current == .localUser && !archiveQA,
+                automaticallyGroupsPrivateCopies: AppFeatureAvailability.policy.edition == .development,
+                prefersSparsePrivateCopies: ordinaryHistory && !archiveQA && TraverseAccessPolicy.current == .localUser
+                    && AppFeatureAvailability.policy.edition == .development,
                 authoredZIPMetadataPolicy: zipMetadata,
                 strictPortableTARCreationPolicy: portableTAR,
                 tarGzipCreationPolicy: tarGzipCreate,

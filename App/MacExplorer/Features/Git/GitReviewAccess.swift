@@ -1,4 +1,5 @@
 import FileOperations
+import GitStorage
 import Foundation
 import LocalStorage
 
@@ -226,6 +227,10 @@ struct GitStatusBadge: Equatable {
             return try await fileSystem.inspectGitWorktreeFile(path, in: worktree, from: location,
                 allowedRoots: worktreeRoots(combined), readingText: readingText, retaining: combined)
         }
+    }
+
+    func comparisonBranches() async throws -> [GitRevisionReference] {
+        try await read { try await fileSystem.gitComparisonBranches(in: location, retaining: $0) }
     }
 
     func catalog(pairedWith peer: Self? = nil) async throws -> GitRevisionCatalog {

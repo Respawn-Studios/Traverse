@@ -40,7 +40,7 @@ public struct StoredLargestDirectFolders: Sendable {
               end["kind"] as? String == "largest_folder_end", strictInteger(end["revision"]) == 1,
               strictInteger(end["metric"]) == metric.byteMetric.rawValue,
               strictInteger(end["file_type"]) == fileType?.rawValue,
-              end["file_extension"] as? String == fileExtension?.value,
+              end["file_extension"] as? String == fileExtension?.wireValue,
               let pair = end["startup"] as? NSNumber, CFGetTypeID(pair) == CFBooleanGetTypeID(), pair.boolValue == startup,
               let count = strictInteger(end["count"]), (0...limit).contains(count) else { throw StorageScanFailure.invalidOutput }
         let scope: (source: Int, path: Data, descendantPrefix: Data)?

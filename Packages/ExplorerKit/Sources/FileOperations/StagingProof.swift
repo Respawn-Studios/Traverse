@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Fixed-size durable evidence of a completed, verified and synced unpublished copy.
@@ -64,37 +65,96 @@ internal final class StagingCopyReceipts: @unchecked Sendable {
         }
     }
 
+    /// The descriptor copier completed exactly one regular file before sync.
+    func completedRegularRoot() throws -> EntrySnapshot {
+        try lock.withLock {
+            guard nodes.count == 1, let root = nodes[""], root.type == S_IFREG else {
+                throw FileOperationFailure.sourceChanged
+            }
+            return root
+        }
+    }
+
+    /// Only directory trees made up of checked directories and regular files
+    /// can use the copier's full snapshots through sync.
+    func completedDirectory() throws -> [String: EntrySnapshot]? {
+        try lock.withLock {
+            guard let root = nodes[""], root.isDirectory,
+                  nodes.values.allSatisfy({ $0.device == root.device }) else { throw FileOperationFailure.sourceChanged }
+            guard nodes.values.allSatisfy({ $0.isDirectory || $0.type == S_IFREG }) else { return nil }
+            return nodes
+        }
+    }
+
+    /// Accept the full, freshly verified after-sync observation of that same file.
+    func proof(forSyncedRegularFile payload: VerifiedTree, stepCount: Int, persistentVolume: PersistentVolumeBinding?) throws -> JournalStagingProof {
+        guard try completedRegularRoot() == payload.identity else { throw FileOperationFailure.sourceChanged }
+        return try proof(identities: ["": payload.identity], payload: payload, stepCount: stepCount, persistentVolume: persistentVolume)
+    }
+
+    func proof(forSyncedDirectory payload: VerifiedTree, comparison: CopyComparison, stepCount: Int,
+               persistentVolume: PersistentVolumeBinding) throws -> JournalStagingProof {
+        let identities = comparison.nodes.mapValues(\.identity)
+        guard let completed = try completedDirectory(), identities == completed,
+              identities[""] == payload.identity else { throw FileOperationFailure.sourceChanged }
+        return try proof(identities: identities, payload: payload, stepCount: stepCount, persistentVolume: persistentVolume)
+    }
+
     func proof(parent: Int32, payload: VerifiedTree, stepCount: Int,
                persistentVolume: PersistentVolumeBinding? = nil,
                cancellation: OperationCancellation) throws -> JournalStagingProof {
+        let observed = try snapshotTree(parent: parent, name: "payload", cancellation: cancellation)
+        return try proof(identities: observed.mapValues(\.snapshot), payload: payload,
+                         stepCount: stepCount, persistentVolume: persistentVolume)
+    }
+
+    /// Check the entire synced copy and its previously observed identities in
+    /// one walk, using the descriptor-copy receipts as the proof of origin.
+    func verifiedProof(parent: Int32, payload: VerifiedTree, comparison: CopyComparison,
+                       stepCount: Int, persistentVolume: PersistentVolumeBinding?,
+                       cancellation: OperationCancellation) throws -> JournalStagingProof {
+        let identities = comparison.nodes.mapValues(\.identity)
+        let budget = TraversalBudget()
+        let checked = try verifiedTree(parent: parent, name: "payload", cancellation: cancellation,
+                                       budget: budget, expectedIdentities: identities)
+        guard budget.nodes == identities.count, payload.matches(checked) else { throw FileOperationFailure.sourceChanged }
+        return try proof(identities: identities, payload: checked, stepCount: stepCount, persistentVolume: persistentVolume)
+    }
+
+    private func proof(identities: [String: EntrySnapshot], payload: VerifiedTree, stepCount: Int,
+                       persistentVolume: PersistentVolumeBinding?) throws -> JournalStagingProof {
         let expected = lock.withLock { nodes }
-        let actual = try snapshotTree(parent: parent, name: "payload", cancellation: cancellation)
-        guard !expected.isEmpty, actual.count == expected.count,
+        guard !expected.isEmpty, identities.count == expected.count,
               expected.allSatisfy({ relative, identity in
-                  actual[relative].map { identity.sameObject(as: $0.snapshot) } ?? false
+                  identities[relative].map { identity.sameObject(as: $0) } ?? false
               }) else { throw FileOperationFailure.sourceChanged }
         if let persistentVolume {
             try persistentVolume.validateRepresentation()
             guard payload.identity.device == persistentVolume.device,
-                  actual.values.allSatisfy({ $0.snapshot.device == persistentVolume.device }) else {
+                  identities.values.allSatisfy({ $0.device == persistentVolume.device }) else {
                 throw FileOperationFailure.sourceChanged
             }
         }
         return JournalStagingProof(version: persistentVolume == nil ? 1 : 2, payload: payload,
-            identityDigest: stagingIdentityDigest(actual, persistentVolume: persistentVolume),
-            nodeCount: actual.count, stepCount: stepCount, volumeUUID: persistentVolume?.uuid)
+            identityDigest: stagingIdentityDigest(identities, persistentVolume: persistentVolume),
+            nodeCount: identities.count, stepCount: stepCount, volumeUUID: persistentVolume?.uuid)
     }
 }
 
 internal func stagingIdentityDigest(_ nodes: [String: TreeNode],
                                     persistentVolume: PersistentVolumeBinding? = nil) -> String {
+    stagingIdentityDigest(nodes.mapValues(\.snapshot), persistentVolume: persistentVolume)
+}
+
+private func stagingIdentityDigest(_ identities: [String: EntrySnapshot],
+                                   persistentVolume: PersistentVolumeBinding?) -> String {
     var digest = SHA256()
     if let persistentVolume {
         digest.update(data: Data("staging-identity-v2-apfs\n".utf8))
         digest.update(data: persistentVolume.uuid)
     }
-    for relative in nodes.keys.sorted() {
-        let identity = nodes[relative]!.snapshot
+    for relative in identities.keys.sorted() {
+        let identity = identities[relative]!
         let name = Data(relative.utf8)
         digest.update(data: Data("\(name.count):".utf8)); digest.update(data: name)
         if persistentVolume != nil {
@@ -103,5 +163,5 @@ internal func stagingIdentityDigest(_ nodes: [String: TreeNode],
             digest.update(data: Data("|\(identity.device):\(identity.inode):\(identity.type):\(identity.birthSeconds):\(identity.birthNanos);".utf8))
         }
     }
-    return digest.finalize().map { String(format: "%02x", $0) }.joined()
+    return digest.finalize().lowercaseHex
 }

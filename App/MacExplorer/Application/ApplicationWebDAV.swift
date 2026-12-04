@@ -1,6 +1,8 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 
 @MainActor final class ApplicationWebDAV {
     static let shared = ApplicationWebDAV()
@@ -28,15 +30,14 @@ import AppKit
     }()
     private var connections: [ConnectionKey: WebDAVConnectionWindow] = [:]
     private var tabs: [UUID: WebDAVTabController] = [:]
-    private var drains: [UUID: Task<Void, Never>] = [:]
+    private let drains = CloudDrainCoordinator()
     private var shortcutObservation: Task<Void, Never>?
     private var openingShortcut: Task<Void, Never>?
     private var checkedShortcuts = false
-    private var drainRequests = 0
-    private var isClosing: Bool { drainRequests > 0 }
+    private var isClosing: Bool { drains.isClosing }
     private(set) var savedShortcuts: [WebDAVSavedConnections.SavedShortcut] = []
     var hasManagedSession: Bool {
-        !connections.isEmpty || !tabs.isEmpty || !drains.isEmpty || shortcutObservation != nil || openingShortcut != nil
+        !connections.isEmpty || !tabs.isEmpty || drains.hasPendingDrains || shortcutObservation != nil || openingShortcut != nil
     }
 
     private static let shortcutProviders: [WebDAVProvider] = [.nextcloud, .ownCloudServer, .ownCloudInfiniteScale, .openCloud, .standard, .synology]
@@ -69,9 +70,7 @@ import AppKit
     private func presentSavedShortcuts(_ shortcuts: [WebDAVSavedConnections.SavedShortcut]) {
         guard savedShortcuts != shortcuts else { return }
         savedShortcuts = shortcuts
-        for browser in ApplicationOperationCoordinator.shared.liveBrowsers where browser.isViewLoaded && !browser.isBrowserSuspended {
-            browser.updateSidebarVolumes()
-        }
+        BrowserVisitGuard.refreshLiveBrowserSidebars()
     }
 
     private func savedConnectionChanged(_ shortcut: WebDAVSavedConnections.SavedShortcut?, for provider: WebDAVProvider, replacing id: UUID?) {
@@ -234,6 +233,7 @@ import AppKit
                          replacing visit: WebDAVReconnectVisit? = nil, initiallySelecting selection: UUID? = nil,
                          savedShortcut: WebDAVSavedConnections.SavedShortcut? = nil, nickname: String? = nil) -> Bool {
         guard Self.available, !isClosing, page.serverChanges != .qualifiedWrites || Self.allowsServerChanges,
+              !page.canCreateStandardRootFile || Self.allowsServerChanges,
               tabs[page.folder.connectionID] == nil,
               visit.map({ $0.identity == page.reconnectIdentity }) != false else { return false }
         let tab = WebDAVTabController(session: session, page: page, initiallySelecting: selection, savedShortcut: savedShortcut)
@@ -397,24 +397,20 @@ import AppKit
     }
 
     private func keepUntilDrained(_ drain: Task<Void, Never>) {
-        let id = UUID()
-        drains[id] = Task { [weak self] in
-            await drain.value
-            self?.drains.removeValue(forKey: id)
-        }
+        drains.retain(drain)
     }
 
     func closeAndDrain() async {
-        drainRequests += 1
-        defer { drainRequests -= 1 }
-        shortcutObservation?.cancel()
-        openingShortcut?.cancel()
-        for connection in Array(connections.values) { connection.window?.close() }
-        await shortcutObservation?.value
-        await openingShortcut?.value
-        shortcutObservation = nil
-        for tab in Array(tabs.values) { disconnect(tab) }
-        for drain in Array(drains.values) { await drain.value }
+        await drains.drainAll(
+            cancelActive: {
+                for connection in Array(connections.values) { connection.window?.close() }
+                return [shortcutObservation, openingShortcut].compactMap { $0 }
+            },
+            disconnectTabs: {
+                shortcutObservation = nil
+                for tab in Array(tabs.values) { disconnect(tab) }
+            }
+        )
     }
 }
 
@@ -428,6 +424,7 @@ import AppKit
     private let replacing: WebDAVReconnectVisit?
     private let vault: WebDAVSavedConnections
     private let session: WebDAVSession
+    private let offersStandardRootFolderOption: Bool
     private let explanation = NSTextField(wrappingLabelWithString: "")
     private let setupPages = NSSegmentedControl(labels: ["Basic", "Extra"], trackingMode: .selectOne, target: nil, action: nil)
     private let address = NSTextField(string: "")
@@ -523,6 +520,7 @@ import AppKit
         self.setup = setup
         self.vault = vault
         self.replacing = replacing
+        offersStandardRootFolderOption = provider == .standard && serverChanges == .qualifiedWrites && replacing == nil
         self.checksOnlySelectedShortcut = checksOnlySelectedShortcut
         self.selectedShortcut = selectedShortcut
         self.session = session ?? WebDAVSession(serverChanges: serverChanges,
@@ -655,6 +653,10 @@ import AppKit
         self.savedActions = savedActions
         readOnly.setAccessibilityIdentifier("webdav-read-only")
         readOnly.state = replacing?.isReadOnly == true ? .on : .off
+        if offersStandardRootFolderOption {
+            readOnly.title = "Allow new files and folders here"
+            readOnly.toolTip = "Traverse checks the connected collection before creating a folder or a file up to 4 MiB."
+        }
         var rows: [NSView] = [explanation, fields]
         if let setup, provider.supportsSavedConnection {
             setupPages.selectedSegment = 0
@@ -896,6 +898,7 @@ import AppKit
         let shouldRemember = !openingSaved && !remember.isHidden && remember.state == .on
         let observedShortcut = observedShortcut
         let readOnlySelection = replacing?.isReadOnly == true || (!openingSaved && offersReadOnly && readOnly.state == .on)
+        let allowsRootFolder = !openingSaved && offersStandardRootFolderOption && readOnly.state == .on
         nicknameField.validateEditing()
         let nickname = openingSaved ? nil : setup?.enteredNickname ?? ConnectionNickname.normalized(nicknameField.stringValue)
         if showsExtraPage { setupPages.selectedSegment = 0 }
@@ -915,7 +918,8 @@ import AppKit
                     if let signIn {
                         page = if provider.usesStandardDAV {
                             try await session.connectStandard(to: newServer, username: signIn.username, appCredential: signIn.appCredential,
-                                observingAccount: shouldRemember, matching: expected, provider: provider)
+                                observingAccount: shouldRemember, matching: expected, provider: provider,
+                                allowingRootFolderCreation: allowsRootFolder, allowingRootFileCreation: allowsRootFolder)
                         } else if provider.usesPersonalSpace {
                             try await session.connectPersonalSpace(on: newServer, provider: provider,
                                 username: signIn.username, appToken: signIn.appCredential, matching: expected)
@@ -1222,8 +1226,9 @@ import AppKit
         address.action = browserSignIn ? #selector(start) : #selector(advanceCredentialInput(_:))
         explanation.stringValue = switch form {
         case .ready:
-            ready?.serverChanges == .readOnly ? "\(provider.name) is ready to browse with read-only access."
-                : "\(provider.name) is ready to open in a Traverse tab."
+            if provider == .standard && ready?.canCreateFolder == true { "New Folder is available at the connected root." }
+            else if ready?.serverChanges == .readOnly { "\(provider.name) is ready to browse with read-only access." }
+            else { "\(provider.name) is ready to open in a Traverse tab." }
         case .savedConnection:
             if let replacing { "Reopen \(replacing.identity.address) with the matching connection saved in Keychain." }
             else { "Open your \(provider.name) files with the connection saved in Keychain." }
@@ -1285,7 +1290,7 @@ import AppKit
         help.isEnabled = idle && !help.isHidden
         remember.isEnabled = newConnectionEnabled && !remember.isHidden
         nicknameField.isEnabled = newConnectionEnabled
-        readOnly.isHidden = form != .newConnection || !offersReadOnly
+        readOnly.isHidden = form != .newConnection || !(offersReadOnly || offersStandardRootFolderOption)
         readOnly.isEnabled = newConnectionEnabled && !readOnly.isHidden && replacing?.isReadOnly != true
         let pageHeight: CGFloat = switch form {
         case .newConnection: Self.newConnectionHeight(for: provider, usesAppCredential: usingAppCredential)

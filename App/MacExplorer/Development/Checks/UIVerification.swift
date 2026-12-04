@@ -4,6 +4,7 @@ import Carbon
 import ExplorerCore
 import ObjectiveC
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 import FileOperations
 @_spi(ApplicationOwnership) import StorageAnalysis
 

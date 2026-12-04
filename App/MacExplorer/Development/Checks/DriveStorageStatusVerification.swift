@@ -1,8 +1,10 @@
 #if DEBUG
 import AppKit
+@_spi(ApplicationOwnership) import DiskImages
 import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 import ObjectiveC
 
 /// Existing native Details owner with generated observations and held failures.
@@ -477,6 +479,7 @@ import ObjectiveC
                 "Check Layout displays the generated ext4 label, UUID and read-only flag from the checked superblock.",
                 "Check Layout displays the NTFS label, version and warning from matching mapped and mirrored volume records.",
                 "Copy Layout exports exact byte ranges from the checked image and retires when the selection changes.",
+                "A checked hybrid shows both layouts and explains why partition gaps may overlap the ISO volume.",
                 "Check Layout reads the generated QCOW2 guest with the same NTFS metadata, without attachment.",
                 "Check Metadata shows fixed VHDX geometry, identifies a damaged redundant copy, and refuses an active log and conflicting region tables.",
                 "Check Layout identifies the generated invalid primary GUID table and withholds the partition map."]
@@ -501,6 +504,7 @@ import ObjectiveC
         let qcowImage = directory.appendingPathComponent("Generated QCOW2 Disk Image.qcow2")
         let hfsImage = directory.appendingPathComponent("Generated Mac OS Extended Image.hfsx")
         let opticalImage = directory.appendingPathComponent("Generated Optical Disk Image.iso")
+        let hybridImage = directory.appendingPathComponent("Generated Hybrid Optical Disk Image.iso")
         let wrappedImage = directory.appendingPathComponent("Generated UDIF Disk Image.dmg")
         let damagedGUID = directory.appendingPathComponent("Generated Damaged GUID Image.img")
         let conflictingFAT = directory.appendingPathComponent("Generated Conflicting FAT32 Image.img")
@@ -515,6 +519,9 @@ import ObjectiveC
         try Self.wrapGeneratedQCOW2Image(ntfsImage, writing: qcowImage)
         try Self.writeGeneratedHFSImage(to: hfsImage)
         try Self.writeGeneratedISOImage(to: opticalImage)
+        let hybridBase = directory.appendingPathComponent("Generated Hybrid Base.img")
+        try Self.writeGeneratedNTFSImage(to: hybridBase, partitioned: true)
+        try Self.writeGeneratedISOImage(to: hybridImage, baseImage: Data(contentsOf: hybridBase))
         try Self.wrapGeneratedFAT32Image(fatImage, writing: wrappedImage)
         var damaged = Data(count: 16 * 512)
         damaged[450] = 0xee; damaged[454] = 1; damaged[458] = 15
@@ -522,7 +529,7 @@ import ObjectiveC
         damaged.replaceSubrange(512..<520, with: "EFI PART".utf8)
         try damaged.write(to: damagedGUID, options: .withoutOverwriting)
         let images: Set<URL> = [image, fatImage, logicalImage, exFATImage, ext4Image, ntfsImage, qcowImage, hfsImage,
-                                opticalImage, wrappedImage, damagedGUID, conflictingFAT]
+                                opticalImage, hybridImage, wrappedImage, damagedGUID, conflictingFAT]
         var entries: [URL: FileEntry] = [:]
         for try await event in LocalFileSystem().entries(in: directory) {
             if case .batch(let files) = event {
@@ -533,7 +540,7 @@ import ObjectiveC
               let listedLogical = entries[logicalImage],
               let listedExFAT = entries[exFATImage], let listedExt4 = entries[ext4Image],
               let listedNTFS = entries[ntfsImage], let listedQCOW = entries[qcowImage], let listedHFS = entries[hfsImage],
-              let listedISO = entries[opticalImage],
+              let listedISO = entries[opticalImage], let listedHybrid = entries[hybridImage],
               let listedUDIF = entries[wrappedImage], let listedDamaged = entries[damagedGUID],
               let listedConflict = entries[conflictingFAT] else { throw Failure.scope }
         var copiedLayout: String?
@@ -583,6 +590,7 @@ import ObjectiveC
         try await wait("fat32-copy-layout-text") {
             copiedLayout?.contains("Logical sector: 512 bytes") == true
                 && copiedLayout?.contains(partitionLine) == true
+                && copiedLayout?.contains("Unallocated in primary MBR") == true
                 && copiedLayout?.contains(directory.path) == false
         }
         properties.show(urls: [logicalImage], diskImage: .init(entry: listedLogical, excludedCloudRoots: []))
@@ -595,6 +603,21 @@ import ObjectiveC
         try require(logical.scheme == .masterBootRecord && logical.logicalSectorBytes == 512
             && logical.partitions.map(\.id) == [5] && !logical.hasUnverifiedExtendedPartition
             && logical.partitions[0].fat32BootRecord == layout.partitions[0].fat32BootRecord)
+        let extendedRange: Range<UInt64> = (16 * 512)..<(70_032 * 512)
+        try require(logical.extendedMBRContainer?.primarySlot == 1 && logical.extendedMBRContainer?.bytes == extendedRange
+            && logical.extendedMBROutsideUnallocatedRanges == [512..<extendedRange.lowerBound])
+        copiedLayout = nil
+        try await wait("logical-image-check-layout-button") { button("Check Layout") != nil }
+        try require(button("Check Layout")?.accessibilityPerformPress() == true)
+        try await wait("logical-image-extended-container") {
+            visibleTexts(window).joined(separator: " ").contains("Extended MBR container") && button("Copy Layout") != nil
+        }
+        try require(button("Copy Layout")?.accessibilityPerformPress() == true)
+        try await wait("logical-image-copy-extended-container") {
+            copiedLayout?.contains("Extended MBR container in primary slot 1 · 8192 to before 35856384") == true
+                && copiedLayout?.contains("Unallocated outside MBR primary entries\n  512 to before 8192 (7680 bytes)") == true
+                && copiedLayout?.contains("8192 to before 16384") == false
+        }
         properties.show(urls: [exFATImage], diskImage: .init(entry: listedExFAT, excludedCloudRoots: []))
         try await wait("exfat-image-properties") { properties.model.selectedObservation?.url == exFATImage && !properties.model.isLoading }
         guard let exFATSource = properties.model.diskImageSource else { throw Failure.scope }
@@ -696,6 +719,32 @@ import ObjectiveC
             && optical.opticalVolume?.name == "TRAVERSE_DISC" && optical.opticalVolume?.blockBytes == 2_048
             && optical.opticalVolume?.capacity == 32 * 2_048)
 
+        properties.show(urls: [hybridImage], diskImage: .init(entry: listedHybrid, excludedCloudRoots: []))
+        try await wait("hybrid-image-properties") {
+            properties.model.selectedObservation?.url == hybridImage && !properties.model.isLoading && layoutButton() != nil
+        }
+        guard let hybridSource = properties.model.diskImageSource else { throw Failure.scope }
+        let hybrid = try await properties.model.readDiskImage(hybridSource)
+        let hybridExtent: Range<UInt64> = (1 << 20)..<(3 << 20)
+        try require(hybrid.scheme == .masterBootRecord && !hybrid.hasUnverifiedEmbeddedMap
+            && hybrid.partitions.map(\.bytes) == [hybridExtent]
+            && hybrid.opticalVolume?.capacity == hybridExtent.upperBound
+            && hybrid.primaryMBRUnallocatedRanges == [512..<hybridExtent.lowerBound])
+        try require(layoutButton()?.accessibilityPerformPress() == true)
+        let opticalGapNote = "Areas outside the checked partitions can overlap the ISO 9660 volume."
+        try await wait("hybrid-layout-partition-and-optical-facts") {
+            visibleTexts(window).joined(separator: " ").contains(opticalGapNote) && button("Copy Layout") != nil
+        }
+        try require(button("Unallocated in primary MBR") == nil)
+        copiedLayout = nil
+        try require(button("Copy Layout")?.accessibilityPerformPress() == true)
+        try await wait("hybrid-copy-layout-distinguishes-the-volume-and-partition") {
+            copiedLayout?.contains("ISO 9660: 3145728 bytes") == true
+                && copiedLayout?.contains("Partition 1 · Microsoft Basic Data: 1048576 to before 3145728") == true
+                && copiedLayout?.contains(opticalGapNote) == true
+                && copiedLayout?.contains("Unallocated") == false
+        }
+
         properties.show(urls: [damagedGUID], diskImage: .init(entry: listedDamaged, excludedCloudRoots: []))
         try await wait("damaged-guid-check-layout-button") {
             properties.model.selectedObservation?.url == damagedGUID && !properties.model.isLoading && layoutButton() != nil
@@ -795,9 +844,11 @@ import ObjectiveC
         try image.write(to: url, options: .withoutOverwriting)
     }
 
-    private static func writeGeneratedISOImage(to url: URL) throws {
-        let sector = 2_048, count = 32
-        var image = Data(count: count * sector), primary = Data(count: sector)
+    private static func writeGeneratedISOImage(to url: URL, baseImage: Data? = nil) throws {
+        let sector = 2_048
+        var image = baseImage ?? Data(count: 32 * sector), primary = Data(count: sector)
+        guard image.count.isMultiple(of: sector), let count = UInt32(exactly: image.count / sector), count >= 32
+        else { throw Failure.scope }
         func store<T: FixedWidthInteger>(_ value: T, at offset: Int, bigEndian: Bool = false) {
             withUnsafeBytes(of: bigEndian ? value.bigEndian : value.littleEndian) {
                 primary.replaceSubrange(offset..<(offset + $0.count), with: $0)
@@ -809,7 +860,7 @@ import ObjectiveC
         primary[0] = 1; primary[6] = 1
         primary.replaceSubrange(1..<6, with: "CD001".utf8)
         primary.replaceSubrange(40..<72, with: "TRAVERSE_DISC".padding(toLength: 32, withPad: " ", startingAt: 0).utf8)
-        both(UInt32(count), at: 80)
+        both(count, at: 80)
         both(UInt16(1), at: 120); both(UInt16(1), at: 124); both(UInt16(sector), at: 128)
         both(UInt32(10), at: 132)
         store(UInt32(20), at: 140); store(UInt32(21), at: 148, bigEndian: true)

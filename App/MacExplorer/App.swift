@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import Darwin
 import FileOperations
 import Combine
@@ -171,6 +172,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private func resumeTerminationPreparations() {
         folderDefaults.resumeAfterCancelledTermination()
         ApplicationDriveDetails.shared.resumeHealthMonitoring()
+        // Some callers reset the termination flags after this method returns.
+        Task { @MainActor in ApplicationOperationCoordinator.shared.transfers.refreshPendingRecoveryHistory() }
     }
     private func reportDeferredArchiveQuit(_ message: String, from browser: BrowserViewController) {
         ApplicationDiagnostics.shared.event(.shutdown, .blocked)
@@ -184,6 +187,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
     private var isFlushingForTermination = false
     private var terminationReady = false
+    var isPreparingToTerminate: Bool { isFlushingForTermination || terminationReady }
     private let incomingFolders = IncomingFolderOpening()
     private var incomingFolderService: IncomingFolderService?
     private var startupTask: Task<Void, Never>?
@@ -751,7 +755,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 defer { self.startupTask = nil }
                 // Both QA visits avoid reading preferences or restoring a saved
                 // workspace. Their transient settings do not rewrite either.
-                let settings = BrowserSettings(persist: false, skipDiskRead: true)
+                let settings = BrowserSettings(persist: false)
                 settings.startupMode = .computer
                 self.finishLaunching(settings: settings, verification: verification)
             }
@@ -759,29 +763,19 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
         #if DEBUG
-        let portableStartup = AppStorageLocations.isPortable && (!verification
-            || ProcessInfo.processInfo.arguments.contains("--check-portable-storage")
-            || ProcessInfo.processInfo.arguments.contains("--check-sandbox-foundation"))
+        let readsStoredSettings = !verification || (AppStorageLocations.isPortable
+            && (ProcessInfo.processInfo.arguments.contains("--check-portable-storage")
+                || ProcessInfo.processInfo.arguments.contains("--check-sandbox-foundation")))
         #else
-        let portableStartup = AppStorageLocations.isPortable
+        let readsStoredSettings = true
         #endif
-        if portableStartup {
-            startupTask = Task { [weak self] in
-                await BrowsingHome.prepare()
-                guard !Task.isCancelled else { return }
-                let settings = await BrowserSettings.loadPortable()
-                guard let self else { return }
-                defer { self.startupTask = nil }
-                guard !Task.isCancelled else { return }
-                self.finishLaunching(settings: settings, verification: verification)
-            }
-            return
-        }
         startupTask = Task { [weak self] in
+            defer { self?.startupTask = nil }
             await BrowsingHome.prepare()
+            guard !Task.isCancelled else { return }
+            let settings = readsStoredSettings ? await BrowserSettings.loadStored() : BrowserSettings(persist: false)
             guard let self, !Task.isCancelled else { return }
-            defer { self.startupTask = nil }
-            self.finishLaunching(settings: BrowserSettings(persist: !verification), verification: verification)
+            self.finishLaunching(settings: settings, verification: verification)
         }
         #endif
         #endif
@@ -1069,7 +1063,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         if ApplicationGoogleDrive.shared.hasManagedSession || ApplicationWebDAV.shared.hasManagedSession
             || ApplicationDropbox.shared.hasManagedSession || ApplicationOneDrive.shared.hasManagedSession
-            || ApplicationSeafile.shared.hasManagedSession || ApplicationS3Bucket.shared.hasManagedSession {
+            || ApplicationSeafile.shared.hasManagedSession || ApplicationS3Bucket.shared.hasManagedSession
+            || ApplicationKDriveAPI.shared.hasManagedSession || ApplicationPCloudAPI.shared.hasManagedSession
+            || ApplicationKoofrAPI.shared.hasManagedSession {
             guard !isFlushingForTermination else { return .terminateCancel }
             isFlushingForTermination = true
             Task { @MainActor in
@@ -1079,22 +1075,28 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 await ApplicationOneDrive.shared.closeAndDrain()
                 await ApplicationSeafile.shared.closeAndDrain()
                 await ApplicationS3Bucket.shared.closeAndDrain()
+                await ApplicationKDriveAPI.shared.closeAndDrain()
+                await ApplicationPCloudAPI.shared.closeAndDrain()
+                await ApplicationKoofrAPI.shared.closeAndDrain()
                 isFlushingForTermination = false
                 requestTermination(sender)
             }
             return .terminateCancel
         }
         if let pending = folderDefaultTerminationReply(sender) { return pending }
-        guard let controller = browserWindow else { return .terminateNow }
-        let browser = controller.browser
-        if browser.hasPendingFileOperation {
+        let controller = browserWindow
+        let pendingFileWork = controller?.browser.hasPendingFileOperationForTermination
+            ?? ApplicationOperationCoordinator.shared.transfers.hasUnfinishedWork
+        if pendingFileWork {
             ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
             resumeTerminationPreparations()
             ApplicationDiagnostics.shared.event(.shutdown,.blocked)
-            browserWindow?.showWindow(nil)
-            browser.explainPendingOperation()
+            controller?.showWindow(nil)
+            controller?.browser.explainPendingOperation()
             return .terminateCancel
         }
+        guard let controller else { return .terminateNow }
+        let browser = controller.browser
         if terminationReady { return .terminateNow }
         guard !isFlushingForTermination else { return .terminateCancel }
         isFlushingForTermination = true
@@ -1179,7 +1181,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             if DriveManagementFeature.ordinaryEnabled { await ApplicationDriveManagement.shared.closeAndDrain() }
             await browser.operationCoordinator.drives.drainProtection()
             await controller.flushSession()
-            if browser.hasPendingFileOperation {
+            if browser.hasPendingFileOperationForTermination {
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
                 resumeTerminationPreparations()
                 isFlushingForTermination = false

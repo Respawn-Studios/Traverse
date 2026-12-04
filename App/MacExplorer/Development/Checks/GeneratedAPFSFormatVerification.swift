@@ -5,6 +5,7 @@ import ExplorerCore
 import Foundation
 import IOKit
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 #if DEBUG || TRAVERSE_DRIVE_IMAGE_QA
 struct GeneratedAPFSReceipt: Decodable, Sendable {

@@ -1,5 +1,7 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
 @_spi(Qualification) import LocalStorage
 
 /// Path-based server actions have their own durable outcomes. They never enter
@@ -60,12 +62,12 @@ import ExplorerCore
     private enum InputFailure: Error { case invalidName }
     private weak var browser: BrowserViewController?
     private var work: Task<Void, Never>?
-    private var remoteUndoBarrier = false, localRecordAtBarrier: UUID?
-    var blocksImplicitUndo: Bool {
-        guard remoteUndoBarrier, let browser else { return false }
-        return browser.lastRecoveryRecordID == localRecordAtBarrier
+    private var localUndoBoundary: LocalFileUndoBoundary?
+    func blocksImplicitUndo(for record: OperationRecoveryRecord?) -> Bool {
+        localUndoBoundary?.permits(record, using: browser?.recoverableFileOperations) == false
     }
     #if DEBUG
+    var blocksImplicitUndo: Bool { blocksImplicitUndo(for: browser?.fileUndoCandidateForVerification) }
     var confirmDeleteForVerification: (() async -> Bool)?
     var destinationForVerification: ((RemoteMoveDestinationModel) async -> String?)?
     private(set) var lastResult: SFTPRemoteActionResult?
@@ -388,7 +390,7 @@ import ExplorerCore
                 }
                 let message = Self.message(result.record) + (result.completedAfterCancellation ? " The action completed while stopping." : "")
                 if result.record.outcome == .confirmed || result.record.outcome == .needsReview {
-                    remoteUndoBarrier = true; localRecordAtBarrier = browser.lastRecoveryRecordID
+                    localUndoBoundary = .init(engine: browser.recoverableFileOperations)
                 }
                 diagnostics.event(action, result.record.outcome == .confirmed ? .completed : result.record.outcome == .failedSafe ? .blocked : .interrupted,
                     trace: trace, level: result.record.outcome == .needsReview ? .warning : .information,
@@ -420,7 +422,7 @@ import ExplorerCore
                 #endif
             } catch {
                 retainClipboard = false
-                if started { remoteUndoBarrier = true; localRecordAtBarrier = browser.lastRecoveryRecordID }
+                if started { localUndoBoundary = .init(engine: browser.recoverableFileOperations) }
                 if started && (Task.isCancelled || owner.session.latest.failure != nil) { _ = await owner.close().value }
                 diagnostics.event(action, Task.isCancelled ? .interrupted : .failed, trace: trace,
                     error: DiagnosticErrors.project(error), context: .init(.queueTerminal), causes: DiagnosticErrors.causes(error), relatedTrace: actionRecordID)

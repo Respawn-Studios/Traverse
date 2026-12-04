@@ -12,9 +12,16 @@ extension BrowserViewController {
         case review(OperationRecoveryRecord)
         case grouping(OperationRecoveryRecord, undo: Bool)
         case textVersions(OperationRecoveryRecord)
+
+        var record: OperationRecoveryRecord {
+            switch self {
+            case .ordinary(let record), .review(let record), .grouping(let record, _), .textVersions(let record): record
+            }
+        }
     }
     private var nextFileUndoCandidate: FileUndoCandidate? {
         guard !isRecoveryHistoryOutdated else { return nil }
+        if let engine = recoverableFileOperations, operationCoordinator.transfers.hasPendingRecoveryRefresh(for: engine) { return nil }
         for record in recoveryRecords {
             if record.kind == .textRevision {
                 if ["undone", "notApplied"].contains(record.state) { continue }
@@ -25,6 +32,9 @@ extension BrowserViewController {
                 return .grouping(record, undo: record.state == "completed")
             }
             if record.canUndo { return .ordinary(record) }
+            if record.kind == .groupedCopy && ["active", "needsReview"].contains(record.state) {
+                return .review(record)
+            }
             // A recorded change or inverse may still need verification. An
             // explicit Undo should address that operation before older work.
             if ["mutating", "needsReview", "undoing"].contains(record.state),
@@ -39,17 +49,19 @@ extension BrowserViewController {
         if case .review? = nextFileUndoCandidate { return "Review Latest File Operation…" }
         return "Undo File Operation"
     }
-    var canUndoFileOperation: Bool {
-        if case .ordinary(let record)? = nextFileUndoCandidate,
-           !NativeLocalProtectionPolicy.permitsTrashRecovery(record) {
-            return false
-        }
-        return !isBrowserSuspended && !isReadOnlyFileSession && hasFileCommandFocus
-            && (!isSFTPLocation || !sftpFileActions.blocksImplicitUndo)
-            && (!isSMBLocation || !smbFileActions.blocksImplicitUndo)
-            && !(view.window?.firstResponder is NSTextView) && canRunExclusiveFileCommand
-            && view.window?.attachedSheet == nil && nextFileUndoCandidate != nil
+    private var admittedFileUndoCandidate: FileUndoCandidate? {
+        guard !isBrowserSuspended, !isReadOnlyFileSession, hasFileCommandFocus,
+              !(view.window?.firstResponder is NSTextView), canRunExclusiveFileCommand,
+              view.window?.attachedSheet == nil, let candidate = nextFileUndoCandidate,
+              !isSFTPLocation || !sftpFileActions.blocksImplicitUndo(for: candidate.record),
+              !isSMBLocation || !smbFileActions.blocksImplicitUndo(for: candidate.record) else { return nil }
+        if case .ordinary(let record) = candidate, !NativeLocalProtectionPolicy.permitsTrashRecovery(record) { return nil }
+        return candidate
     }
+    var canUndoFileOperation: Bool { admittedFileUndoCandidate != nil }
+    #if DEBUG
+    var fileUndoCandidateForVerification: OperationRecoveryRecord? { nextFileUndoCandidate?.record }
+    #endif
 
     func inspectOperationRecovery(loadMore: Bool = false) {
         if loadMore { readOperationRecovery(loadMore: true); return }
@@ -64,6 +76,12 @@ extension BrowserViewController {
 
     /// Pagination belongs to this workspace; a changed journal head is shared
     /// with every open window using the same engine.
+    func markRecoveryHistoryChanged(for engine: RecoverableFileOperations) {
+        guard operationHistory.inspectedHistoryEngine === engine else { return }
+        recoveryHistoryReadiness = .changed
+        refreshWorkspaceRecoveryPresentation()
+    }
+
     func readOperationRecovery(loadMore: Bool = false) {
         guard !isBrowserSuspended, !isReadOnlyFileSession, let engine = recoverableFileOperations else { return }
         guard !loadMore || !isRecoveryHistoryOutdated else { return }
@@ -143,8 +161,10 @@ extension BrowserViewController {
             refreshWorkspaceRecoveryPresentation()
             return
         }
-        if case .available = inspection.readiness { operationHistory.inspectedHistoryEngine = engine }
-        else { operationHistory.inspectedHistoryEngine = nil }
+        if case .available = inspection.readiness {
+            operationHistory.inspectedHistoryEngine = engine
+            operationCoordinator.transfers.reconcileHistory(inspection.records + inspection.retainedSelections, using: engine)
+        } else { operationHistory.inspectedHistoryEngine = nil }
         switch mode {
         case .loadEarlierAttention:
             let fresh = Set(inspection.records.map(\.id))
@@ -171,16 +191,21 @@ extension BrowserViewController {
         refreshWorkspaceRecoveryPresentation()
     }
 
-    private func applyRequestedRecoveryRecord(_ record: OperationRecoveryRecord,
-                                              acknowledging acknowledgements: Set<OperationReviewAcknowledgement>) {
+    private func applyRequestedRecoveryRecord(_ record: OperationRecoveryRecord, from engine: RecoverableFileOperations) {
+        operationCoordinator.transfers.reconcileHistory([record], using: engine)
         recoveryRecords.removeAll { $0.id == record.id }
         recoveryRecords.append(record)
         recoveryRecords.sort { $0.createdAt > $1.createdAt }
         if let index = operationHistory.attentionRecords.firstIndex(where: { $0.id == record.id }) {
             operationHistory.attentionRecords[index] = record
         }
-        let current = operationHistory.currentReviewAcknowledgements
-        operationHistory.currentReviewAcknowledgements = current.filter { $0.recordID != record.id }.union(acknowledgements)
+        operationHistory.currentReviewAcknowledgements = operationHistory.currentReviewAcknowledgements.filter {
+            $0.recordID != record.id
+        }
+        // Another window can dismiss this exact reminder while the lookup is running.
+        if let acknowledgement = record.acknowledgement, settings.operationReviewAcknowledgements.contains(acknowledgement) {
+            operationHistory.currentReviewAcknowledgements.insert(acknowledgement)
+        }
         refreshWorkspaceRecoveryPresentation()
     }
 
@@ -256,9 +281,14 @@ extension BrowserViewController {
         defer { operationCoordinator.finishInspection(task) }
         let stored = Set(settings.operationReviewAcknowledgements)
         let snapshot = try await engine.inspectExistingHistory(acknowledging: stored, page: .dismissibleReminders)
+        #if DEBUG
+        if !Task.isCancelled, let barrier = beforeRecoveryReminderBatchReturnsForVerification { await barrier() }
+        #endif
         guard !Task.isCancelled, !isBrowserSuspended, !review.isClosed, recoveryWindow === review,
-              recoverableFileOperations === engine, Set(settings.operationReviewAcknowledgements) == stored,
+              recoverableFileOperations === engine,
               case .available = snapshot.readiness, let batch = snapshot.reminderBatch else { throw FileOperationFailure.unavailable }
+        let liveInCatalog = Set(settings.operationReviewAcknowledgements.filter { batch.matchesCatalog(of: $0) })
+        guard liveInCatalog == stored.filter({ batch.matchesCatalog(of: $0) }) else { throw FileOperationFailure.unavailable }
         guard !batch.exceedsCapacity, settings.setOperationReviewsAcknowledged(batch.records, acknowledged: true,
                 discarding: batch.obsolete) else { throw OperationRecoveryWindowController.ReminderFailure.capacity }
         operationHistory.currentReviewAcknowledgements = snapshot.currentAcknowledgements.union(batch.records)
@@ -401,14 +431,42 @@ extension BrowserViewController {
     }
 
     @objc func undoFileOperation(_ sender: Any?) {
-        guard canUndoFileOperation, let candidate = nextFileUndoCandidate else { return }
+        guard let candidate = admittedFileUndoCandidate else { return }
+        let checkingCatalog = isSFTPLocation || isSMBLocation
         switch candidate {
-        case .ordinary(let record): startRecoveryOperation(record, rollback: false)
+        case .ordinary(let record):
+            if record.canUndoApplicationGroupedCopy, AppFeatureAvailability.policy.edition == .development,
+               !TraverseAccessPolicy.requiresFolderSelection {
+                undoApplicationGroupedCopy(record, engine: recoverableFileOperations, checkingCatalog: checkingCatalog)
+            } else {
+                startRecoveryOperation(record, rollback: false, checkingUndoCatalog: checkingCatalog)
+            }
         case .review(let record): openOperationRecovery(recordID: record.id)
         case .textVersions(let record): startRecoveryOperation(record, rollback: false)
         case .grouping(let record, let undo):
-            if undo { beginSelectionGroupUndo(recordID: record.id) }
+            if undo { beginSelectionGroupUndo(recordID: record.id, checkingCatalogOf: checkingCatalog ? record : nil) }
             else { showSelectionGroupResults(recordID: record.id) }
+        }
+    }
+
+    private func undoApplicationGroupedCopy(_ record: OperationRecoveryRecord, engine: RecoverableFileOperations?,
+                                            checkingCatalog: Bool) {
+        guard let engine, startOperationPresentation("Undoing Copy…", delaysIndicator: true),
+              let owner = operationPresentationID else { return }
+        let tab = activeID, visit = sessionID
+        let progress = operationProgressSink
+        let coordinator = operationCoordinator, cloudRoots = chosenCloudRoots
+        operationTask = Task { [weak self] in
+            guard let self else { coordinator.finish(owner: owner); return }
+            let outcome = if checkingCatalog {
+                await engine.undo(checked: record, chosenCloudRoots: cloudRoots, requiringApplicationGroup: true, progress: progress)
+            } else {
+                await engine.undoApplicationGroupedCopy(recordID: record.id, chosenCloudRoots: cloudRoots, progress: progress)
+            }
+            coordinator.transfers.retireContinuations(afterGroupedUndo: outcome, using: engine)
+            let stoppedBeforeChanges = OperationResultDescription(result: outcome.result,
+                transferIsSettled: outcome.transferIsSettled).isVerifiedStopWithoutChanges
+            completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit, refreshOrigin: !stoppedBeforeChanges)
         }
     }
 
@@ -424,7 +482,6 @@ extension BrowserViewController {
         let coordinator = operationCoordinator
         guard let controller = recoveryWindow else { coordinator.finishInspection(inspectionToken); return }
         controller.requestSelection(recordID: recordID)
-        let acknowledgements = Set(settings.operationReviewAcknowledgements)
         let inspectionWindow = view.window
         let hadWindow = inspectionWindow != nil
         // An exact link belongs to this review window. Siblings and the
@@ -449,8 +506,7 @@ extension BrowserViewController {
             guard !Task.isCancelled, controller?.isRequestingRecord(recordID) == true else { return }
             let inspection: OperationRecoveryInspection?
             do {
-                inspection = try await engine.inspectExistingHistory(limit: 1, acknowledging: acknowledgements,
-                    page: .record(recordID))
+                inspection = try await engine.inspectExistingHistory(limit: 1, page: .record(recordID))
             } catch { inspection = nil }
             #if DEBUG
             if !Task.isCancelled, let barrier = self?.beforeRecoveryInspectionReturnsForVerification { await barrier() }
@@ -461,7 +517,7 @@ extension BrowserViewController {
                   controller.isRequestingRecord(recordID) else { return }
             if let inspection, case .available = inspection.readiness, let record = inspection.records.first, record.id == recordID {
                 controller.confirmRequestedRecord(recordID)
-                self.applyRequestedRecoveryRecord(record, acknowledging: inspection.currentAcknowledgements)
+                self.applyRequestedRecoveryRecord(record, from: engine)
                 if controller.selectedRecordID == recordID {
                     self.inspectRecoveryRetention(recordID)
                     onSelected?(record)
@@ -504,6 +560,7 @@ extension BrowserViewController {
     }
 
     func startRecoveryOperation(_ record: OperationRecoveryRecord, rollback: Bool,
+                                checkingUndoCatalog: Bool = false,
                                 presentsResult: Bool = true,
                                 qaOwnedTrashOriginals: [URL]? = nil,
                                 ownedTrashEntryID: Int? = nil,
@@ -567,7 +624,7 @@ extension BrowserViewController {
             host.makeKeyAndOrderFront(nil)
         }
         let tab = activeID, visit = sessionID
-        let trashRestoreCloudRoots = record.operation == "Move to Trash" ? chosenCloudRoots : []
+        let capturedCloudRoots = chosenCloudRoots
         let coordinator = operationCoordinator, preparation = UUID()
         guard coordinator.beginPreparation(owner: preparation) else { return }
         operationPreparationID = preparation
@@ -639,7 +696,7 @@ extension BrowserViewController {
                 guard self.beginPreparedRecoveryOperation(record, rollback: rollback, engine: engine,
                     preparation: preparation, lifetime: .init(leases: leases), tab: tab, visit: visit,
                     qaTrash: qaTrash, presentsResult: presentsResult, selectedTrashRestore: selected,
-                    trashRestoreCloudRoots: trashRestoreCloudRoots,
+                    capturedCloudRoots: capturedCloudRoots, checkingUndoCatalog: checkingUndoCatalog,
                     onComplete: onComplete) else {
                     throw FileOperationFailure.unavailable
                 }
@@ -667,7 +724,8 @@ extension BrowserViewController {
                                                lifetime: FileAccessLifetimes, tab: UUID, visit: UUID,
                                                qaTrash: Bool, presentsResult: Bool,
                                                selectedTrashRestore: OwnedTrashRestorePlan?,
-                                               trashRestoreCloudRoots: [URL],
+                                               capturedCloudRoots: [URL],
+                                               checkingUndoCatalog: Bool,
                                                onComplete: ((RecoverableOperationResult) -> Void)?) -> Bool {
         let title = rollback ? (record.canRestoreOriginalArchive ? "Restoring original " + record.originalArchiveFormatName + "…" : "Restoring original state…")
             : selectedTrashRestore != nil ? "Restoring selected Trash item…" : "Undoing file operation…"
@@ -715,15 +773,24 @@ extension BrowserViewController {
             let outcome: RecoverableOperationResult
             if let selectedTrashRestore {
                 outcome = await engine.restoreOwnedTrashEntry(selectedTrashRestore,
-                    chosenCloudRoots: trashRestoreCloudRoots + self.chosenCloudRoots,
+                    chosenCloudRoots: capturedCloudRoots + self.chosenCloudRoots,
                     progress: self.operationProgressSink)
             } else if rollback, record.canRestoreOriginalArchive {
                 outcome = await engine.restoreInterruptedOriginalArchive(recordID: record.id, progress: self.operationProgressSink)
             } else if rollback {
-                outcome = await engine.recover(recordID: record.id, progress: self.operationProgressSink)
+                outcome = await engine.recover(recordID: record.id, chosenCloudRoots: capturedCloudRoots + self.chosenCloudRoots,
+                    progress: self.operationProgressSink)
             } else {
-                let roots = record.operation == "Move to Trash" ? trashRestoreCloudRoots + self.chosenCloudRoots : []
-                outcome = await engine.undo(recordID: record.id, chosenCloudRoots: roots, progress: self.operationProgressSink)
+                #if DEBUG
+                if let beforeOrdinaryUndoWorkerForVerification { await beforeOrdinaryUndoWorkerForVerification() }
+                #endif
+                let roots = capturedCloudRoots + self.chosenCloudRoots
+                if checkingUndoCatalog {
+                    outcome = await engine.undo(checked: record, chosenCloudRoots: roots, progress: self.operationProgressSink)
+                } else {
+                    outcome = await engine.undo(recordID: record.id, chosenCloudRoots: roots, progress: self.operationProgressSink)
+                }
+                self.operationCoordinator.transfers.retireContinuations(afterOrdinaryUndo: outcome, of: record, using: engine)
             }
             var qaCounted = true
             if qaTrash {
@@ -737,7 +804,12 @@ extension BrowserViewController {
             if !rollback, record.operation == "Download", GeneratedSandboxReview.v7DownloadAdmitted {
                 v7ContainerVerified = await GeneratedSandboxReview.accountV7Container(phase: "after")
             }
-            self.completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit, presentsResult: presentsResult)
+            let stoppedBeforeChanges = OperationResultDescription(result: outcome.result,
+                transferIsSettled: outcome.transferIsSettled).isVerifiedStopWithoutChanges
+            let cloudRefusedBeforeChanges = outcome.transferIsSettled && outcome.result.disposition == .failed
+                && outcome.result.items.contains { $0.role == .job && $0.status == .failed(.cloudOperationUnsupported) }
+            self.completeRecoverablePresentation(outcome, initiatingTab: tab, visit: visit,
+                presentsResult: presentsResult, refreshOrigin: !stoppedBeforeChanges && !cloudRefusedBeforeChanges)
             if record.operation == "Move to Trash" { self.noteTrashContentsChanged() }
             if !v7ContainerVerified {
                 self.status.stringValue = "QA container accounting is incomplete after Undo. Stop this qualification and review the recorded result."
@@ -909,6 +981,9 @@ extension BrowserViewController {
                     guard fresh.canUndo else { self.finishOperationPresentation(); controller.showUnavailable("Undo is no longer safe. Refresh this review."); return }
                     outcome = await engine.undo(recordID: review.recordID, progress: self.operationProgressSink)
                 }
+                if action == nil || action == .confirmUndo {
+                    self.operationCoordinator.transfers.retireContinuations(afterGroupedUndo: outcome, using: engine)
+                }
                 // Once dispatched, collect the outcome even if the host retired
                 // or Stop was requested while the engine drained its mutation.
                 if !self.isBrowserSuspended, self.view.window === host,
@@ -994,7 +1069,9 @@ extension BrowserViewController {
                         chosenCloudRoots: Array(Set(initialCloudRoots + self.chosenCloudRoots)))
                     guard conflicts.isEmpty else {
                         self.finishOperationPresentation()
-                        self.showOperationError(FileOperationFailure.conflict)
+                        if !Task.isCancelled, !self.isBrowserSuspended, self.activeID == tab, self.sessionID == visit {
+                            self.showOperationError(FileOperationFailure.conflict, beforeFileChanges: true)
+                        }
                         return
                     }
                 }

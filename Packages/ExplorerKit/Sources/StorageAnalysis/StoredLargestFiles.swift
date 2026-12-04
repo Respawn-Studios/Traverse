@@ -12,19 +12,35 @@ public enum AnalysisLargestFileMetric: Int, CaseIterable, Sendable {
 public struct AnalysisFileExtension: Hashable, Sendable {
     public let value: String
 
+    private init(value: String) { self.value = value }
+
+    @_spi(ApplicationOwnership) public static let withoutSupportedSuffix = Self(value: "")
+    @_spi(ApplicationOwnership) public var isWithoutSupportedSuffix: Bool { value.isEmpty }
+    @_spi(ApplicationOwnership) public var displayName: String { isWithoutSupportedSuffix ? "No supported extension" : "." + value }
+    var wireValue: String { isWithoutSupportedSuffix ? "~" : value }
+
     public init?(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let suffix = trimmed.hasPrefix(".") ? trimmed.dropFirst().utf8 : trimmed[...].utf8
-        guard (1...16).contains(suffix.count), suffix.allSatisfy({
-            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
-        }) else { return nil }
+        guard Self.isSupported(suffix) else { return nil }
         value = String(decoding: suffix.map(Self.lowercase), as: UTF8.self)
     }
 
     internal func includes(_ name: Data) -> Bool {
-        guard let dot = name.lastIndex(of: 46), dot > name.startIndex else { return false }
-        let suffix = name.suffix(from: dot + 1)
+        guard let suffix = Self.supportedSuffix(in: name) else { return isWithoutSupportedSuffix }
         return suffix.count == value.utf8.count && zip(suffix, value.utf8).allSatisfy { Self.lowercase($0.0) == $0.1 }
+    }
+
+    fileprivate static func supportedSuffix(in name: Data) -> Data.SubSequence? {
+        guard let dot = name.lastIndex(of: 46), dot > name.startIndex else { return nil }
+        let suffix = name.suffix(from: dot + 1)
+        return isSupported(suffix) ? suffix : nil
+    }
+
+    private static func isSupported(_ suffix: some Collection<UInt8>) -> Bool {
+        (1...16).contains(suffix.count) && suffix.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
     }
 
     private static func lowercase(_ unit: UInt8) -> UInt8 { (65...90).contains(unit) ? unit + 32 : unit }
@@ -74,10 +90,8 @@ public struct StoredLargestFile: Identifiable, Sendable {
     public var fileExtension: AnalysisFileExtension? {
         let nameStart = rawRelativePath.lastIndex(of: 47).map { $0 + 1 } ?? rawRelativePath.startIndex
         let filename = Data(rawRelativePath[nameStart...])
-        guard let dot = filename.lastIndex(of: 46), dot > filename.startIndex,
-              let suffix = String(data: filename.suffix(from: dot + 1), encoding: .utf8),
-              let result = AnalysisFileExtension(suffix), result.includes(filename) else { return nil }
-        return result
+        guard let suffix = AnalysisFileExtension.supportedSuffix(in: filename) else { return nil }
+        return AnalysisFileExtension(String(decoding: suffix, as: UTF8.self))
     }
     @_spi(ApplicationOwnership)
     public func classifiedType(in revision: AnalysisClassificationRevision) -> AnalysisFileType {
@@ -131,7 +145,7 @@ public struct StoredLargestFiles: Sendable {
               Set(end.keys) == endKeys, strictInteger(end["file_type"]) == fileType?.rawValue,
               strictInteger(end["size_band"]) == sizeBand?.rawValue,
               !expanded || strictInteger(end["rank_limit"]) == limit,
-              (end["file_extension"] as? String) == fileExtension?.value,
+              (end["file_extension"] as? String) == fileExtension?.wireValue,
               end["kind"] as? String == "largest_end", strictInteger(end["largest_files_revision"]) == 1,
               strictInteger(end["metric"]) == metric.byteMetric.rawValue,
               let flag = end["startup"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue == startup,

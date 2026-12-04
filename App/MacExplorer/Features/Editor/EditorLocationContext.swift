@@ -6,10 +6,18 @@ struct EditorLocationContext: Equatable {
     let label: String
     let detail: String
     let symbol: String
+    let isWorkflowFile: Bool
+
+    init(label: String, detail: String, symbol: String, isWorkflowFile: Bool = false) {
+        self.label = label
+        self.detail = detail
+        self.symbol = symbol
+        self.isWorkflowFile = isWorkflowFile
+    }
 
     static func local(_ url: URL) -> Self {
         .init(label: url.deletingLastPathComponent().lastPathComponent + " › " + url.lastPathComponent,
-              detail: url.path, symbol: "folder")
+              detail: url.path, symbol: "folder", isWorkflowFile: EditorYAMLDependencyNavigation.supportsWorkflow(url))
     }
     static func archive(_ url: URL, member: String) -> Self {
         .init(label: url.lastPathComponent + " › " + member,

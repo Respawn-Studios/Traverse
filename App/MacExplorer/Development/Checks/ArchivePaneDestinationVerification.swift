@@ -1,5 +1,7 @@
 #if DEBUG
 import AppKit
+import NetworkStorage
+import ArchiveStorage
 import CryptoKit
 import ExplorerCore
 import FileOperations

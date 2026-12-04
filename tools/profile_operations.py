@@ -109,26 +109,36 @@ def optimization_evidence(configuration: str) -> dict:
 
 def run() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=["large", "fanout", "deep", "batch", "private-batch", "grouped-batch", "cycles"],
-                        action="append", help="Private and grouped stages are explicit generated batch comparisons.")
+    parser.add_argument("--case", choices=["large", "fanout", "deep", "batch", "private-batch", "grouped-batch",
+                                          "grouped-private-batch", "application-copy-batch", "application-copy-bodies",
+                                          "application-copy-keep-both", "application-copy-keep-both-batch", "application-copy-keep-both-mixed",
+                                          "application-copy-sparse", "application-copy-directory", "application-copy-large-directory",
+                                          "application-grouped-batch",
+                                          "application-grouped-bodies", "application-grouped-undo",
+                                          "move-batch", "move-bodies", "move-bodies-undo", "move-directory", "cycles"], action="append",
+                        help="Compare generated Copy batches, large ordinary files, same-volume Move and cold Undo.")
     parser.add_argument("--repeat", type=int, default=1, choices=range(1, 4))
     parser.add_argument("--configuration", choices=["debug", "release"], default="debug",
                         help="Measure one explicit SwiftPM configuration; never combine modes as a speedup.")
-    parser.add_argument("--batch-inputs", type=int, choices=[64, 128, 256, 512, 1024], default=1024,
+    parser.add_argument("--batch-inputs", type=int, choices=[4, 8, 16, 32, 64, 128, 256, 512, 1024], default=1024,
                         help="Generated top-level inputs for the batch workload; default retains qualification size.")
     parser.add_argument("--observer", choices=["plain", "observed", "both"], default="both",
                         help="Run without callback probes, with probes, or matched pairs (default).")
     parser.add_argument("--journal-metrics", action="store_true", help="Opt-in fixed journal timing buckets and numeric work counters.")
     parser.add_argument("--held-depth", action="store_true", help="Only depth33, observer on; sample FDs/RSS at each held-node copy hook")
+    parser.add_argument("--sparse-experiment", action="store_true", help="Request descriptor sparse data only in application-copy-sparse.")
     args = parser.parse_args()
     cases = ["deep"] if args.held_depth else list(dict.fromkeys(args.case or ["large", "fanout", "deep", "batch", "cycles"]))
+    if args.sparse_experiment and cases != ["application-copy-sparse"]:
+        parser.error("--sparse-experiment requires exactly --case application-copy-sparse")
     output = local_directory("evidence") / ("integrity-profile-" + stamp())
     output.mkdir(mode=0o700)
     configuration = runtime_configuration(args.configuration)
     initial_sources = source_fingerprint()
     (output / "configuration.json").write_text(json.dumps({"configuration": configuration,
         "sourcesAtDriverStart": initial_sources, "requestedRun": {"batchInputs": args.batch_inputs,
-            "observer": args.observer, "repeat": args.repeat, "heldDepth": args.held_depth, "journalMetrics": args.journal_metrics}}, indent=2) + "\n")
+            "observer": args.observer, "repeat": args.repeat, "heldDepth": args.held_depth,
+            "journalMetrics": args.journal_metrics, "sparseExperiment": args.sparse_experiment}}, indent=2) + "\n")
     receipts = []
     for workload in cases:
         for repetition in range(args.repeat):
@@ -139,10 +149,12 @@ def run() -> None:
                             "MAC_EXPLORER_INTEGRITY_PROFILE_CASE": workload,
                             "MAC_EXPLORER_INTEGRITY_PROFILE_BATCH_INPUTS": str(args.batch_inputs),
                             "MAC_EXPLORER_INTEGRITY_PROFILE_JOURNAL": "1" if args.journal_metrics else "0",
+                            "MAC_EXPLORER_INTEGRITY_PROFILE_SPARSE_COPY": "1" if args.sparse_experiment else "0",
                             "MAC_EXPLORER_INTEGRITY_PROFILE_OBSERVER": "1" if observer else "0",
                             "MAC_EXPLORER_INTEGRITY_PROFILE_HELD_PROBES": "1" if args.held_depth else "0"})
                 sources = source_fingerprint()
-                result = subprocess.run([sys.executable, str(ROOT / "tools/dev.py"), "test", "--configuration", args.configuration, "--filter",
+                result = subprocess.run([sys.executable, str(ROOT / "tools/dev.py"), "test", "--configuration", args.configuration,
+                                         "--test-product", "FileOperationsTests", "--filter",
                                          "IntegrityProfileTests/generatedFixtureWorker"], cwd=ROOT, env=env,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                         timeout=330, check=False)
@@ -165,9 +177,42 @@ def run() -> None:
                 report = reports[0]
                 if report["workload"] != workload or report["profiling"] != observer:
                     raise RuntimeError("Profile worker receipt does not match requested case")
-                if workload in ("batch", "private-batch", "grouped-batch") and (
+                if workload in ("batch", "private-batch", "grouped-batch", "grouped-private-batch",
+                                "application-copy-batch", "application-grouped-batch", "application-grouped-undo", "move-batch") and (
                         report["regularFileCount"] != args.batch_inputs or report["topLevelInputCount"] != args.batch_inputs):
                     raise RuntimeError("Batch receipt does not match requested input count")
+                if workload in ("application-copy-bodies", "application-grouped-bodies"):
+                    total_mib = 128 if workload == "application-grouped-bodies" else 256
+                    if (report["regularFileCount"], report["topLevelInputCount"], report["logicalSourceBytes"]) != (4, 4, total_mib << 20):
+                        raise RuntimeError("Large Copy receipt does not match the four generated inputs")
+                if workload == "move-bodies-undo" and (
+                        report["regularFileCount"], report["topLevelInputCount"], report["logicalSourceBytes"]) != (4, 4, 256 << 20):
+                    raise RuntimeError("Ordinary Move Undo receipt does not match the four generated inputs")
+                keep_both_shapes = {"application-copy-keep-both": (1, 1, 64 << 20, 1),
+                                    "application-copy-keep-both-batch": (4, 4, 128 << 20, 4),
+                                    "application-copy-keep-both-mixed": (4, 4, 128 << 20, 2)}
+                if workload in keep_both_shapes and (report["regularFileCount"], report["topLevelInputCount"],
+                        report["logicalSourceBytes"], report["keepBothOccupants"]) != keep_both_shapes[workload]:
+                    raise RuntimeError("Keep Both receipt does not match the requested inputs and occupied names")
+                if workload in ("move-directory", "application-copy-directory") and (
+                        report["regularFileCount"], report["topLevelInputCount"], report["logicalSourceBytes"],
+                        report["maximumFixtureDepth"]) != (128, 1, 128 << 20, 2):
+                    raise RuntimeError("Directory transfer receipt does not match the generated 128 MiB tree")
+                if workload == "application-copy-large-directory" and (
+                        report["regularFileCount"], report["topLevelInputCount"], report["logicalSourceBytes"],
+                        report["maximumFixtureDepth"], report.get("privatelyClonedFiles")) != (8, 1, 128 << 20, 2, 8):
+                    raise RuntimeError("Large directory Copy receipt does not match the generated 128 MiB tree and clone count")
+                if workload == "application-copy-sparse":
+                    files = report.get("sparseFiles", [])
+                    if (report["regularFileCount"], report["topLevelInputCount"], report["logicalSourceBytes"]) != (2, 2, 512 << 20):
+                        raise RuntimeError("Sparse Copy receipt does not match the two 256 MiB input files")
+                    if len(files) != 2 or any(
+                        item["source"]["logicalBytes"] != 256 << 20 or not item["source"]["hasHole"]
+                        or item["destination"]["logicalBytes"] != 256 << 20 for item in files
+                    ):
+                        raise RuntimeError("Sparse Copy receipt lacks matching input and output allocation observations")
+                if report.get("sparseRequests") != ([True, True] if args.sparse_experiment else None):
+                    raise RuntimeError("Sparse Copy receipt does not match requested native flag submission")
                 if (report.get("journalMetrics") is not None) != args.journal_metrics:
                     raise RuntimeError("Journal measurement receipt does not match requested mode")
                 report["repetition"] = repetition + 1

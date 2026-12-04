@@ -1371,13 +1371,15 @@ struct LocalJSONCheckTests {
     #expect(rows.last?.sourceOffset == text.range(of: #""unknown":"#).location)
 }
 
-@Test func stringCatalogReviewShowsSourceLinkedDevicePluralAndSubstitutionLeaves() throws {
+@Test(arguments: ["1.0", "1.1"])
+func stringCatalogReviewShowsSourceLinkedDevicePluralAndSubstitutionLeaves(_ version: String) throws {
     let draft = #"""
     {
-      "version": "1.0",
+      "version": "\#(version)",
       "sourceLanguage": "en",
       "strings": {
         "Gallery 🧭": {
+          "comment": "Gallery title above the selected images.",
           "localizations": {
             "fr": {
               "substitutions": {
@@ -1500,6 +1502,8 @@ struct LocalJSONCheckTests {
     }
     #expect(issue.line == 2)
     guard case .unsupported = try LocalStringCatalogReview.read(#"{"sourceLanguage":"en","version":"2.0","strings":{}}"#),
+          case .unsupported = try LocalStringCatalogReview.read(#"{"sourceLanguage":"en","version":"1.10","strings":{}}"#),
+          case .unsupported = try LocalStringCatalogReview.read(#"{"sourceLanguage":"en","version":"1.1","strings":[]}"#),
           case .limit = try LocalStringCatalogReview.read(String(repeating: " ", count: LocalStringCatalogReview.maximumBytes + 1)) else {
         Issue.record("A version or byte limit was ignored"); return
     }

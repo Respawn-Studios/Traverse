@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import ExplorerCore
 import FileOperations
 @_spi(Qualification) import LocalStorage

@@ -42,7 +42,9 @@ public enum LocalStringCatalogReview {
         do { root = try reader.read() }
         catch let issue as JSONCheckSyntax { return .invalid(LocalJSONCheck.location(issue, in: bytes)) }
         catch is JSONCheckLimit { return .limit }
-        guard let fields = root.dictionary, fields[Data("version".utf8)]?.string == Data("1.0".utf8),
+        // Xcode 26 can add comment and symbol metadata in a 1.1 catalog.
+        guard let fields = root.dictionary, let version = fields[Data("version".utf8)]?.string,
+              version == Data("1.0".utf8) || version == Data("1.1".utf8),
               let sourceLocale = fields[Data("sourceLanguage".utf8)]?.string, !sourceLocale.isEmpty,
               let catalog = fields[Data("strings".utf8)]?.dictionary else { return .unsupported }
 

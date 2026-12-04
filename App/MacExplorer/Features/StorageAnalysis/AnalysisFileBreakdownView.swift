@@ -13,11 +13,13 @@ struct AnalysisFileBreakdownView: View {
     let panel: PagedAnalysisBrowserModel.FileBreakdownPanel
     let folder: String
     let metric: AnalysisLargestFileMetric
+    let canSelectWithoutSupportedSuffix: Bool
     let select: (AnalysisFileExtension) -> Void
     let selectType: (AnalysisFileType) -> Void
     let selectBand: (AnalysisFileSizeBand) -> Void
     let canCopy: Bool
     let copy: () -> Void
+    let retry: () -> Void
     let dismiss: () -> Void
     var dismissTitle = "Close"
 
@@ -29,8 +31,10 @@ struct AnalysisFileBreakdownView: View {
             switch panel {
             case .loading:
                 ProgressView("Reading recorded file sizes…").controlSize(.small).padding(.vertical, 10)
+            case .busy:
+                Text("The recorded analysis is busy.").foregroundStyle(.secondary)
             case .unavailable:
-                Text("This breakdown could not be read. Try again or run a new analysis.")
+                Text("This breakdown could not be read. Run a new analysis to refresh it.")
             case .report(.distinctLimit):
                 Text("More than 4,096 extensions were recorded here. Choose a smaller folder for an exact breakdown.")
             case .report(.exact(let report)):
@@ -48,6 +52,7 @@ struct AnalysisFileBreakdownView: View {
             }
             HStack {
                 if canCopy { Button("Copy Breakdown", action: copy) }
+                if case .busy = panel { Button("Try Again", action: retry) }
                 Spacer()
                 Button(dismissTitle, action: dismiss).keyboardShortcut(.cancelAction)
             }
@@ -61,7 +66,12 @@ struct AnalysisFileBreakdownView: View {
             Entry(title: "." + item.fileExtension.value, totals: item.totals, open: { select(item.fileExtension) })
         }
         if report.remainingExtensions.names > 0 { entries.append(.init(title: "Other extensions", totals: report.remainingExtensions)) }
-        if report.withoutExtension.names > 0 { entries.append(.init(title: "No supported extension", totals: report.withoutExtension)) }
+        let without = report.withoutExtension
+        if without.names > 0 {
+            let filter = AnalysisFileExtension.withoutSupportedSuffix
+            entries.append(.init(title: filter.displayName, totals: without,
+                open: canSelectWithoutSupportedSuffix && without.names > without.unknown ? { select(filter) } : nil))
+        }
         return entries
     }
 

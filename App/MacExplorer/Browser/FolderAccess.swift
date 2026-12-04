@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
 import Combine
 import CryptoKit
 import Darwin

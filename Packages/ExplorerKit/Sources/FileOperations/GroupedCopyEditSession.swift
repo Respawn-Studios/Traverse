@@ -10,6 +10,7 @@ internal final class GroupedCopyEditSession {
     private(set) var changedGroups: Set<Int>
     private(set) var changedMembers: Set<Int>
     private(set) var valid = true
+    private(set) var firstManifestConfirmedAbsent = false
     var snapshot: GroupedCopyRecord { value }
     var id: UUID { value.head.id }
     var revision: Int { value.head.revision }
@@ -157,7 +158,15 @@ internal final class GroupedCopyEditSession {
         else { value.head.state = .needsReview }
     }
 
-    func beginReverse(member ordinal: Int, intent: UUID) throws {
+    struct FreshReverse {
+        let member: Int
+        fileprivate let job: UUID
+        fileprivate let intent: UUID
+        fileprivate let preparedRevision: Int
+    }
+
+    @discardableResult
+    func beginReverse(member ordinal: Int, intent: UUID) throws -> FreshReverse {
         try requireLive()
         guard !value.head.undoInvalidated, value.head.reviewIntent == nil,
               ([.completed, .stoppedSettled].contains(value.head.state) || (value.head.state == .active && !liveReverseMembers.isEmpty)),
@@ -166,6 +175,27 @@ internal final class GroupedCopyEditSession {
         value.members[ordinal].progress = .reverseIntent(d, s, p, intent)
         liveReverseMembers.insert(ordinal)
         value.head.state = .active; changedMembers.insert(ordinal)
+        return FreshReverse(member: ordinal, job: id, intent: intent, preparedRevision: revision)
+    }
+
+    /// The live worker proved that it did not call rename and the full inventory
+    /// still matches the one it saw before committing this fresh intent.
+    func settleUnsubmittedReverse(_ attempt: FreshReverse) throws {
+        try requireLive()
+        guard attempt.job == id, revision == attempt.preparedRevision + 1,
+              value.head.state == .active, !value.head.undoInvalidated, value.head.reviewIntent == nil,
+              changedGroups.isEmpty, changedMembers.isEmpty, liveReverseMembers.contains(attempt.member),
+              value.members.indices.contains(attempt.member),
+              case .reverseIntent(let declaration, let seal, let publication, let intent) = value.members[attempt.member].progress,
+              intent == attempt.intent else { throw FileOperationFailure.recoveryUncertain }
+        var settled = value
+        settled.members[attempt.member].progress = .published(declaration, seal, publication)
+        guard let state = settled.resolvedDisposition else { throw FileOperationFailure.recoveryUncertain }
+        settled.head.state = state
+        try settled.validate()
+        value = settled
+        changedMembers.insert(attempt.member)
+        liveReverseMembers.remove(attempt.member)
     }
 
     /// A fresh explicit Undo retry replaces only the interrupted reverse intent.
@@ -207,7 +237,8 @@ internal final class GroupedCopyEditSession {
 
     func beginCleanup() throws {
         try requireLive()
-        guard [.completed, .stoppedSettled, .undone].contains(value.head.state), !value.head.undoInvalidated,
+        guard value.head.privateStage == nil || value.head.privateStage?.location == .application,
+              [.completed, .stoppedSettled, .undone].contains(value.head.state), !value.head.undoInvalidated,
               value.head.reviewIntent == nil, value.groups.contains(where: { $0.areaIdentity != nil }) else { throw FileOperationFailure.recoveryUncertain }
         value.head.undoInvalidated = true; value.head.state = .cleanupReview
     }
@@ -217,7 +248,7 @@ internal final class GroupedCopyEditSession {
         guard value.head.state == .cleanupReview, value.head.undoInvalidated, value.groups.indices.contains(ordinal),
               value.groups[ordinal].cleanup.phase == "none", let identity = value.groups[ordinal].areaIdentity,
               intent.before.identity.sameObject(as: identity), GroupedCopyRecord.isDigest(intent.before.digest),
-              intent.parent.sameObject(as: value.members[0].manifest.destination.parentIdentity) else { throw FileOperationFailure.recoveryUncertain }
+              intent.parent.sameObject(as: value.stageParent.identity) else { throw FileOperationFailure.recoveryUncertain }
         value.groups[ordinal].cleanup = .intent(intent); changedGroups.insert(ordinal)
     }
 
@@ -244,6 +275,11 @@ internal final class GroupedCopyEditSession {
     }
 
     func invalidate() { valid = false }
+
+    func noteFirstManifestAbsence() {
+        guard !valid, value.isInitialManifest else { return }
+        firstManifestConfirmedAbsent = true
+    }
     func didCommit() {
         value.head.revision += 1; changedGroups = []; changedMembers = []
     }

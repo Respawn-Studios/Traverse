@@ -1,4 +1,5 @@
 import AppKit
+import GitStorage
 import ExplorerCore
 import LocalStorage
 import SwiftUI
@@ -268,12 +269,11 @@ import SwiftUI
 
         selectionRequest.start({ [weak self, weak parent] () async throws -> GitRevisionOption? in
             guard let self, let parent else { throw CancellationError() }
-            let catalog = try await access.catalog()
+            let references = try await access.comparisonBranches()
             restoreReadingStatus(self)
             try Task.checkCancellation()
             guard parent.isKeyWindow, let browser = currentBrowser(self, in: parent) else { throw CancellationError() }
-            let ids = Set(catalog.references.filter { $0.kind == .branch && $0.name != catalog.headName }.map(\.id))
-            let branches = GitRevisionOption.choices(catalog).filter { ids.contains($0.id) }
+            let branches = references.map(GitRevisionOption.reference)
             guard !branches.isEmpty else {
                 browser.status.stringValue = "No other local branches are available in this repository."
                 return nil

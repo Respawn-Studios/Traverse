@@ -1,6 +1,8 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 #if DEBUG
 @_spi(Qualification) import LocalStorage
 #endif
@@ -21,15 +23,14 @@ import AppKit
     }()
     private var connection: SeafileConnectionWindow?
     private var tabs: [UUID: SeafileTabController] = [:]
-    private var drains: [UUID: Task<Void, Never>] = [:]
+    private let drains = CloudDrainCoordinator()
     private var shortcutObservation: Task<Void, Never>?
     private var openingShortcut: Task<Void, Never>?
     private var checkedShortcut = false
-    private var drainRequests = 0
-    private var isClosing: Bool { drainRequests > 0 }
+    private var isClosing: Bool { drains.isClosing }
     private(set) var savedShortcuts: [SeafileSavedConnection.SavedShortcut] = []
     var hasManagedSession: Bool {
-        connection != nil || !tabs.isEmpty || !drains.isEmpty || shortcutObservation != nil || openingShortcut != nil
+        connection != nil || !tabs.isEmpty || drains.hasPendingDrains || shortcutObservation != nil || openingShortcut != nil
     }
 
     func loadSavedShortcutIfNeeded() {
@@ -55,9 +56,7 @@ import AppKit
     private func presentSavedShortcuts(_ shortcuts: [SeafileSavedConnection.SavedShortcut]) {
         guard savedShortcuts != shortcuts else { return }
         savedShortcuts = shortcuts
-        for browser in ApplicationOperationCoordinator.shared.liveBrowsers where browser.isViewLoaded && !browser.isBrowserSuspended {
-            browser.updateSidebarVolumes()
-        }
+        BrowserVisitGuard.refreshLiveBrowserSidebars()
     }
 
     func manage(_ shortcut: SeafileSavedConnection.SavedShortcut, from browser: BrowserViewController) {
@@ -221,24 +220,20 @@ import AppKit
     }
 
     private func retain(_ drain: Task<Void, Never>) {
-        let id = UUID()
-        drains[id] = Task { [weak self] in
-            await drain.value
-            self?.drains.removeValue(forKey: id)
-        }
+        drains.retain(drain)
     }
 
     func closeAndDrain() async {
-        drainRequests += 1
-        defer { drainRequests -= 1 }
-        shortcutObservation?.cancel()
-        openingShortcut?.cancel()
-        connection?.window?.close()
-        await shortcutObservation?.value
-        await openingShortcut?.value
-        shortcutObservation = nil
-        for tab in Array(tabs.values) { disconnect(tab) }
-        for drain in Array(drains.values) { await drain.value }
+        await drains.drainAll(
+            cancelActive: {
+                connection?.window?.close()
+                return [shortcutObservation, openingShortcut].compactMap { $0 }
+            },
+            disconnectTabs: {
+                shortcutObservation = nil
+                for tab in Array(tabs.values) { disconnect(tab) }
+            }
+        )
     }
 
     #if DEBUG

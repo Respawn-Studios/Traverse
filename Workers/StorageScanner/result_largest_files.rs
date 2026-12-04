@@ -3,6 +3,12 @@
 const LARGEST_FILES_LIMIT:usize=32;
 const EXPANDED_LARGEST_FILES_LIMIT: usize = 128;
 
+fn supported_file_suffix(name: &[u8]) -> Option<&[u8]> {
+    let dot = name.iter().rposition(|byte| *byte == b'.').filter(|position| *position > 0)?;
+    let suffix = &name[dot + 1..];
+    is_supported_file_suffix(suffix).then_some(suffix)
+}
+
 unsafe extern "C" {
     fn b06_filename_text_create(bytes: *const u8, length: usize) -> *const c_void;
     fn b06_filename_text_contains(name: *const c_void, query: *const c_void) -> c_int;
@@ -73,8 +79,9 @@ impl LargestFileFilter<'_> {
     fn includes(self, name: &[u8]) -> bool {
         match self {
             Self::FileType(group) => file_type(name) == group,
-            Self::Extension(suffix) => name.iter().rposition(|byte| *byte == b'.')
-                .is_some_and(|dot| dot > 0 && name[dot + 1..].eq_ignore_ascii_case(suffix.as_bytes())),
+            Self::Extension(NO_SUPPORTED_FILE_EXTENSION) => supported_file_suffix(name).is_none(),
+            Self::Extension(suffix) => supported_file_suffix(name)
+                .is_some_and(|offered| offered.eq_ignore_ascii_case(suffix.as_bytes())),
         }
     }
 }

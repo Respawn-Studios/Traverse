@@ -1,4 +1,4 @@
-import FileOperations
+@_spi(ApplicationOwnership) import FileOperations
 import Foundation
 
 /// Projects recognizable block entries from the draft's syntax tokens.
@@ -30,9 +30,24 @@ enum EditorYAMLBlockStructure {
         return .checked(issues: reader.issues, moreIssues: reader.moreIssues)
     }
 
+    static func localReference(in text: String, selected range: NSRange) throws -> LocalJSONPointer.Lookup<Int> {
+        guard text.utf8.count <= EditorDocumentPreview.maximumBytes else { return .limit }
+        let source = text as NSString
+        guard range.location >= 0, range.location <= source.length, range.length >= 0, range.length <= source.length - range.location
+        else { return .missing }
+        let cancelled: @Sendable () -> Bool = { Task.isCancelled }
+        guard case .tokens(let tokens) = TextSyntax.color(text, language: .yaml, cancelled: cancelled),
+              let reader = scan(source, lines: .init(text), tokens: tokens, checkingKeys: false,
+                                selectedReference: range, cancelled: cancelled) else {
+            try Task.checkCancellation()
+            return .invalidDocument
+        }
+        return reader.referenceTarget()
+    }
+
     private static func scan(_ source: NSString, lines: EditorLineIndex, tokens: [TextSyntaxToken], checkingKeys: Bool,
-                             cancelled: @Sendable () -> Bool) -> Reader? {
-        var reader = Reader(source: source, checkingKeys: checkingKeys)
+                             selectedReference: NSRange? = nil, cancelled: @Sendable () -> Bool) -> Reader? {
+        var reader = Reader(source: source, checkingKeys: checkingKeys, selectedReference: selectedReference)
         var nextToken = 0, coveredUntil = 0
         var flow: [UInt16] = []
         for line in 0..<lines.contentLineCount {
@@ -90,6 +105,7 @@ enum EditorYAMLBlockStructure {
         private struct Parent {
             let column: Int
             let kind: ParentKind
+            var member: Data?
             var nextItem = 1
             var keys: [Key: LocalJSONCheck.SourceLocation] = [:]
         }
@@ -108,7 +124,27 @@ enum EditorYAMLBlockStructure {
         private var hasDocumentHeading = false
         private var nextRootItem = 1
 
-        init(source: NSString, checkingKeys: Bool) { self.source = source; self.checkingKeys = checkingKeys }
+        private let selectedReference: NSRange?
+        private var pointer: LocalJSONPointer?
+        private var pathOffsets: [[Data]: Int] = [:]
+        private var repeatedPaths: Set<[Data]> = []
+
+        init(source: NSString, checkingKeys: Bool, selectedReference: NSRange?) {
+            self.source = source
+            self.checkingKeys = checkingKeys
+            self.selectedReference = selectedReference
+        }
+
+        func referenceTarget() -> LocalJSONPointer.Lookup<Int> {
+            guard document == 1, !limited else { return .invalidDocument }
+            guard let pointer else { return .missing }
+            if pointer.matches(path: []) {
+                return entries.first(where: { $0.kind != .heading }).map { .found($0.offset) } ?? .missing
+            }
+            guard let (path, offset) = pathOffsets.first(where: { pointer.matches(path: $0.key) }) else { return .missing }
+            guard !repeatedPaths.contains(where: { path.starts(with: $0) }) else { return .invalidDocument }
+            return .found(offset)
+        }
 
         mutating func addLine(_ line: Int, beginning: Int, start: Int, end: Int,
                               tokens: ArraySlice<TextSyntaxToken>) -> Bool {
@@ -141,7 +177,9 @@ enum EditorYAMLBlockStructure {
                 let value = compact ? nil : excerpt(from: next, to: end)
                 let index = takeItemIndex()
                 guard append("Item \(index)", kind: .element, line: line, at: offset, depth: depth, value: value) else { return false }
-                parents.append(.init(column: offset - beginning, kind: permitsChildren(value) ? .item : .scalar))
+                let member = selectedReference.map { _ in Data(String(index - 1).utf8) }
+                recordPath(member, at: offset)
+                parents.append(.init(column: offset - beginning, kind: permitsChildren(value) ? .item : .scalar, member: member))
                 guard compact else { return true }
                 offset = next; remaining = tail
             }
@@ -153,7 +191,14 @@ enum EditorYAMLBlockStructure {
                 let value = excerpt(from: mapping.valueStart, to: end)
                 guard append(label, kind: .property, line: line, at: offset, depth: depth, value: value) else { return false }
                 if checkingKeys { recordKey(at: offset, length: mapping.keyLength, line: line, column: column) }
-                parents.append(.init(column: column, kind: permitsChildren(value) ? .mapping : .scalar))
+                let member = referenceMember(at: offset, length: mapping.keyLength, column: column)
+                recordPath(member, at: offset)
+                if member == Data("$ref".utf8), let selection = selectedReference, let value,
+                   selection.location >= value.lowerBound, selection.location < value.upperBound,
+                   NSMaxRange(selection) <= value.upperBound {
+                    pointer = literalReference(in: value)
+                }
+                parents.append(.init(column: column, kind: permitsChildren(value) ? .mapping : .scalar, member: member))
                 return true
             }
 
@@ -196,6 +241,31 @@ enum EditorYAMLBlockStructure {
                   spelling.utf16.allSatisfy({ EditorLexicalCursor.asciiIdentifierContinuation($0) || [32, 45, 46].contains($0) })
             else { return nil }
             return .init(column: column, quoted: false, bytes: Data(spelling.utf8))
+        }
+
+        private func referenceMember(at offset: Int, length: Int, column: Int) -> Data? {
+            guard selectedReference != nil, (1...EditorDocumentOutline.maximumTitleUnits).contains(length) else { return nil }
+            let spelling = source.substring(with: .init(location: offset, length: length))
+            if spelling == "$ref" { return Data(spelling.utf8) }
+            return literalKey(spelling, column: column)?.bytes
+        }
+
+        private mutating func recordPath(_ member: Data?, at offset: Int) {
+            guard let member else { return }
+            let parentsWithPaths = parents.compactMap(\.member)
+            guard parentsWithPaths.count == parents.count else { return }
+            let path = parentsWithPaths + [member]
+            if pathOffsets.updateValue(offset, forKey: path) != nil { repeatedPaths.insert(path) }
+        }
+
+        private func literalReference(in range: Range<Int>) -> LocalJSONPointer? {
+            guard (3...4_096).contains(range.count) else { return nil }
+            let raw = source.substring(with: .init(location: range.lowerBound, length: range.count))
+                .trimmingCharacters(in: .whitespaces)
+            guard let quote = raw.first, quote == "'" || quote == "\"", raw.last == quote else { return nil }
+            let fragment = raw.dropFirst().dropLast()
+            guard !fragment.contains(quote), !fragment.contains("\\"), !fragment.contains(where: \.isWhitespace) else { return nil }
+            return LocalJSONPointer(uriFragment: String(fragment))
         }
 
         private var depth: Int { parents.count + (hasDocumentHeading ? 1 : 0) }

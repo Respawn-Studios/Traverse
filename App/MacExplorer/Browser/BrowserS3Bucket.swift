@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -46,12 +47,15 @@ import FileOperations
     private var lastCheckedEncryption: S3BucketEncryption?
     private var lastCheckedLifecycle: S3BucketLifecycle?
     private var lastCheckedBucketObjectLock: S3BucketObjectLock?
+    private var lastCheckedWasabiCompliance: (page: UUID, status: WasabiBucketCompliance.Status)?
     private var lastCheckedObjectLifecycle: (page: UUID, item: UUID, report: S3ObjectLockStatus)?
     private(set) var page: S3BucketPage?
     private(set) var notice: String?
     private(set) var hasFailure = false
     private(set) var isConnected = true
     private(set) var hasUploadActivity = false
+    private(set) var hasAWSOriginalSaveActivity = false
+    private(set) var hasEarlierVersionActivity = false
     private(set) var activityUnavailable = false
     private(set) var transferProgress: BrowserViewController.StatusContextProgress?
 
@@ -79,6 +83,11 @@ import FileOperations
         case .disabled: detail + " · MFA Delete disabled"
         case nil: detail
         }
+    }
+    fileprivate var wasabiComplianceCaption: String? {
+        guard isConnected, offersWasabiCompliance, let lastCheckedWasabiCompliance,
+              page?.id == lastCheckedWasabiCompliance.page else { return nil }
+        return lastCheckedWasabiCompliance.status == .enabled ? "Wasabi Compliance enabled" : "Wasabi Compliance disabled"
     }
     fileprivate var publicAccessCaption: String? {
         guard isConnected, let access = lastCheckedPublicAccess else { return nil }
@@ -155,7 +164,18 @@ import FileOperations
     }
     var canReviewArchiveRestores: Bool {
         session.allowsArchiveRestores && isConnected && !isLoading && currentBrowser?.isActiveCommandPane == true
-            && page?.service == .amazon && page?.folder.nameSearch == nil && offersUploadCommands && archiveRestoreHistory != nil
+            && page?.canReviewArchiveRestores == true && archiveRestoreHistory != nil
+    }
+    var canReviewAWSOriginalSaves: Bool {
+        ApplicationS3Bucket.allowsAWSOriginalTextSave && isConnected && request == nil
+            && page?.canReviewEarlierTextPromotions == true && awsOriginalSaveHistory != nil
+    }
+
+    var canReviewR2OriginalSaves: Bool {
+        guard session.allowsR2OriginalTextSave, isConnected, !isLoading,
+              currentBrowser?.isActiveCommandPane == true, let page, page.service == .cloudflare,
+              page.folder.nameSearch == nil else { return false }
+        return r2OriginalSaveHistory != nil
     }
     var canRequestArchiveRestore: Bool {
         canReviewArchiveRestores && canCheckArchiveAvailability && page?.canUpload == true
@@ -195,7 +215,8 @@ import FileOperations
             && EditorOpeningSupport.key(forFilename: item.name).map(EditorOpeningSupport.extensions.contains) == true
     }
     var canOpenFolderInNewTab: Bool {
-        guard isConnected, !hasFailure, canOpenSelection, selected?.folderToOpenInNewTab != nil, let browser = currentBrowser,
+        guard isConnected, !hasFailure, page?.reconnectIdentity.scalewayProjectID == nil,
+              canOpenSelection, selected?.folderToOpenInNewTab != nil, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window else { return false }
         return canPresentFolderTab(in: window)
     }
@@ -211,7 +232,7 @@ import FileOperations
               let browser = currentBrowser, browser.hasFileCommandFocus, !browser.isReadOnlyFileSession,
               browser.recoverableFileOperations != nil, let window = browser.viewIfLoaded?.window,
               window.attachedSheet == nil, !(window.firstResponder is NSTextView) else { return false }
-        return EditorOpeningSupport.key(forFilename: selected.name).map(EditorOpeningSupport.extensions.contains) == true
+        return EditorOpeningSupport.supportsExplicitTextDraft(forFilename: selected.name)
     }
     var offersNameSearch: Bool { service == .amazon }
     var canFindNames: Bool {
@@ -230,12 +251,36 @@ import FileOperations
         else { return false }
         return window.attachedSheet == nil && !(window.firstResponder is NSTextView)
     }
-    var offersVersionHistory: Bool { service == .amazon && page?.folder.nameSearch == nil }
+    var offersAmazonVersionHistory: Bool { service == .amazon && page?.folder.nameSearch == nil }
+    var offersVersionHistory: Bool {
+        if offersAmazonVersionHistory { return true }
+        #if DEBUG
+        guard ApplicationS3Bucket.available, AppFeatureAvailability.policy.edition == .development else { return false }
+        if service == .scaleway { return page?.canBrowseScalewayVersions == true }
+        return (service == .backblaze || service == .digitalOcean || service == .wasabi)
+            && page?.service == service && page?.folder.nameSearch == nil
+        #else
+        return false
+        #endif
+    }
     var canBrowseVersions: Bool {
         offersVersionHistory && isConnected && !hasFailure && canShowProperties && selected?.canDownload == true
             && currentBrowser?.isActiveCommandPane == true
     }
-    var canCopyEarlierVersion: Bool { canBrowseVersions && canUploadFile }
+    var offersEarlierVersionCopy: Bool {
+        offersVersionHistory && (service == .amazon && offersUploadCommands || service == .scaleway && offersScalewayUpload)
+    }
+    var canCopyEarlierVersion: Bool { offersEarlierVersionCopy && canBrowseVersions && canChooseUploadFile }
+    var copyEarlierVersionTitle: String {
+        service == .scaleway ? "Copy Earlier Version in Scaleway" : "Copy Earlier S3 Version"
+    }
+    var canReviewEarlierVersionActivity: Bool {
+        isConnected && !isLoading && currentBrowser?.isActiveCommandPane == true && offersEarlierVersionActivity
+            && earlierVersionHistory != nil
+    }
+    private var offersEarlierVersionActivity: Bool {
+        ApplicationS3Bucket.allowsAWSVersionPromotion && page?.canReviewEarlierTextPromotions == true
+    }
     var canInspectObjectVersionMetadata: Bool {
         canCopyAddress && selected.map { page?.canCheckObjectVersionMetadata($0) == true } == true
     }
@@ -249,6 +294,48 @@ import FileOperations
         guard canCheckBucketVersioning, let window = currentBrowser?.viewIfLoaded?.window else { return false }
         return canPresentMetadata(in: window)
     }
+    var offersScalewayVersioning: Bool {
+        #if DEBUG
+        guard ApplicationS3Bucket.available, AppFeatureAvailability.policy.edition == .development,
+              let page, page.canCheckScalewayVersioning, let browser = currentBrowser else { return false }
+        return browser.location == .s3Bucket(page.folder)
+        #else
+        false
+        #endif
+    }
+    var canCheckScalewayVersioning: Bool {
+        guard offersScalewayVersioning, canCopyAddress, let window = currentBrowser?.viewIfLoaded?.window else { return false }
+        return canPresentMetadata(in: window)
+    }
+    var offersWasabiCompliance: Bool {
+        #if DEBUG
+        guard ApplicationS3Bucket.available, AppFeatureAvailability.policy.edition == .development,
+              let page, page.canCheckWasabiCompliance, let browser = currentBrowser else { return false }
+        return browser.location == .s3Bucket(page.folder)
+        #else
+        false
+        #endif
+    }
+    var canCheckWasabiCompliance: Bool {
+        guard offersWasabiCompliance, canCopyAddress, let window = currentBrowser?.viewIfLoaded?.window else { return false }
+        return canPresentMetadata(in: window)
+    }
+
+    var offersBackblazeLifecycle: Bool {
+        #if DEBUG
+        guard ApplicationS3Bucket.available, AppFeatureAvailability.policy.edition == .development,
+              let page, page.canCheckBackblazeLifecycle, let browser = currentBrowser else { return false }
+        return browser.location == .s3Bucket(page.folder)
+        #else
+        false
+        #endif
+    }
+
+    var canCheckBackblazeLifecycle: Bool {
+        guard offersBackblazeLifecycle, canCopyAddress, let window = currentBrowser?.viewIfLoaded?.window else { return false }
+        return canPresentMetadata(in: window)
+    }
+
     var canCopyToLocalPane: Bool {
         guard let browser = currentBrowser, browser.isActiveCommandPane else { return false }
         if canDownloadFolder, let selected { return CloudDownloadPresentation.canCopyToPane(named: selected.name, from: browser) }
@@ -292,27 +379,48 @@ import FileOperations
             })
     }
     var offersUploadCommands: Bool { page?.canReviewUploads == true }
+    private var offersScalewayActivity: Bool {
+        ApplicationS3Bucket.allowsScalewayProjects && page?.canReviewScalewayUploads == true
+    }
+    var offersUploadActivity: Bool { offersUploadCommands || offersScalewayActivity }
     var canReviewUploads: Bool {
-        isConnected && !isLoading && currentBrowser != nil && offersUploadCommands && uploadHistory != nil
+        isConnected && !isLoading && currentBrowser != nil && offersUploadActivity && uploadHistory != nil
     }
     var canUploadFile: Bool {
         canReviewUploads && !hasFailure && page?.canUpload == true && currentBrowser?.isReadOnlyFileSession == false
     }
-    private var uploadProviderName: String { service == .cloudflare ? service.name : "S3" }
+    private var offersScalewayUpload: Bool { offersScalewayActivity && page?.canUploadScalewayFile == true }
+    private var canUploadScalewayFile: Bool {
+        offersScalewayUpload && canReviewUploads && !hasFailure && currentBrowser?.isReadOnlyFileSession == false
+    }
+    var offersFileUpload: Bool { offersUploadCommands || offersScalewayUpload }
+    var canChooseUploadFile: Bool { canUploadFile || canUploadScalewayFile }
+    private var uploadProviderName: String {
+        switch service {
+        case .scaleway: "Scaleway"
+        case .cloudflare: service.name
+        default: "S3"
+        }
+    }
     var fileUploadTitle: String { "Upload to \(uploadProviderName)…" }
+    var uploadActivityTitle: String { offersScalewayActivity ? "Scaleway Upload Activity" : "S3 Activity" }
     var offersLocalFolderUpload: Bool { offersUploadCommands && page?.service == .amazon }
     var canCreateFolder: Bool { canCreate(.folder) }
     var canCreateTextFile: Bool { canCreate(.textFile) }
     private func canCreate(_ kind: S3EmptyItemKind) -> Bool {
-        canUploadFile && page?.canCreate(kind) == true && currentBrowser?.hasFileCommandFocus == true
+        canChooseUploadFile && page?.canCreate(kind) == true && currentBrowser?.hasFileCommandFocus == true
     }
-    var canUploadLocalFolder: Bool { canCreateFolder }
-    private var canReceiveLocalFolder: Bool { canUploadFile && page?.canCreate(.folder) == true }
+    var canUploadLocalFolder: Bool { canReceiveLocalFolder && currentBrowser?.hasFileCommandFocus == true }
+    private var canReceiveLocalFolder: Bool { canUploadFile && page?.canUploadLocalFolder == true }
     var canImportLocalCopies: Bool { canUploadFile && (page?.service == .amazon || page?.service == .cloudflare) }
-    var canPasteLocalFiles: Bool { canImportLocalCopies && currentBrowser?.canPasteLocalCopies == true }
+    private var canAcceptLocalFileOffer: Bool { canImportLocalCopies || canUploadScalewayFile }
+    func canReceiveLocalPaneFiles(_ count: Int) -> Bool {
+        canAcceptLocalFileOffer && (1...CloudUploadGroupReport.maximumFiles).contains(count)
+    }
+    var canPasteLocalFiles: Bool { canAcceptLocalFileOffer && currentBrowser?.canPasteLocalCopies == true }
     private var canReceivePaneCopy: Bool { canUploadFile && (page?.service == .amazon || page?.service == .cloudflare) }
     var canDuplicateSelection: Bool {
-        guard canUploadFile, currentBrowser?.hasFileCommandFocus == true, let page, let selected else { return false }
+        guard canChooseUploadFile, currentBrowser?.hasFileCommandFocus == true, let page, let selected else { return false }
         return page.canDuplicate(selected)
     }
 
@@ -328,6 +436,27 @@ import FileOperations
         if currentBrowser?.isControlledVerification == true { return archiveRestoreHistoryForVerification }
         #endif
         return AppStorageLocations.stateDirectory.map { S3ArchiveRestoreHistory(stateDirectory: $0) }
+    }
+
+    private var earlierVersionHistory: S3EarlierTextPromotionHistory? {
+        #if DEBUG
+        if currentBrowser?.isControlledVerification == true { return earlierVersionHistoryForVerification }
+        #endif
+        return AppStorageLocations.stateDirectory.map { S3EarlierTextPromotionHistory(stateDirectory: $0) }
+    }
+
+    private var awsOriginalSaveHistory: S3AWSOriginalTextSaveHistory? {
+        #if DEBUG
+        if currentBrowser?.isControlledVerification == true { return awsOriginalSaveHistoryForVerification }
+        #endif
+        return AppStorageLocations.stateDirectory.map { S3AWSOriginalTextSaveHistory(stateDirectory: $0) }
+    }
+
+    private var r2OriginalSaveHistory: R2OriginalTextSaveHistory? {
+        #if DEBUG
+        if currentBrowser?.isControlledVerification == true { return r2OriginalSaveHistoryForVerification }
+        #endif
+        return AppStorageLocations.stateDirectory.map { R2OriginalTextSaveHistory(stateDirectory: $0) }
     }
 
     private var selected: S3BucketItem? {
@@ -466,10 +595,13 @@ import FileOperations
         lastCheckedEncryption = nil
         lastCheckedLifecycle = nil
         lastCheckedBucketObjectLock = nil
+        lastCheckedWasabiCompliance = nil
         lastCheckedObjectLifecycle = nil
         prepared = nil
         notice = nil
         hasUploadActivity = false
+        hasEarlierVersionActivity = false
+        hasAWSOriginalSaveActivity = false
         activityUnavailable = false
         transferProgress = nil
         listing.clear()
@@ -643,7 +775,7 @@ import FileOperations
             guard let self, let window, current(), selection(), canPresentArchiveSheet(in: window) else { return nil }
             let detail = "Amazon S3 will prepare a temporary copy of “\(item.name)” using Standard retrieval for one day. "
                 + "This may take several hours. AWS may charge for the request, retrieval and temporary storage."
-            guard await confirmArchiveAction("Request Amazon S3 Restore?", detail: detail, button: "Request Restore", in: window),
+            guard await confirmS3Action("Request Amazon S3 Restore?", detail: detail, button: "Request Restore", in: window),
                   current(), selection(), canPresentArchiveSheet(in: window) else { return nil }
             notice = "Requesting the Amazon S3 restore…"
             currentBrowser?.renderS3BucketStatus()
@@ -674,7 +806,7 @@ import FileOperations
             guard current(), canPresentArchiveSheet(in: window), records.indices.contains(choice.index) else { throw S3Failure.changed }
             let record = records[choice.index]
             if choice.action == .clear {
-                guard await confirmArchiveAction("Clear Local Archive Record?",
+                guard await confirmS3Action("Clear Local Archive Record?",
                     detail: "Amazon S3 may still be processing this request. Check its status before requesting another restore.",
                     button: "Clear Local Record", in: window), current(), canPresentArchiveSheet(in: window) else { return nil }
                 try await session.clearArchiveRestore(record, in: page, history: history)
@@ -697,7 +829,8 @@ import FileOperations
         return window.isVisible && window.isKeyWindow || browser.isControlledVerification && archiveRestoreHistory != nil
     }
 
-    private func confirmArchiveAction(_ title: String, detail: String, button: String, in window: NSWindow) async -> Bool {
+    private func confirmS3Action(_ title: String, detail: String, button: String,
+        returningKeyFocus: Bool = false, in window: NSWindow) async -> Bool {
         guard !Task.isCancelled else { return false }
         let alert = NSAlert()
         alert.messageText = title
@@ -711,7 +844,123 @@ import FileOperations
                 if alert.window.sheetParent === window { window.endSheet(alert.window, returnCode: .cancel) }
             }
         }
-        return answer == .alertFirstButtonReturn && !Task.isCancelled
+        let accepted = answer == .alertFirstButtonReturn && !Task.isCancelled
+        if accepted, returningKeyFocus, window.isVisible, NSApp.keyWindow === alert.window,
+           !alert.window.isVisible, alert.window.sheetParent == nil { window.makeKeyAndOrderFront(nil) }
+        return accepted
+    }
+
+    @objc func reviewAWSOriginalSaves() {
+        guard canReviewAWSOriginalSaves, let page, let history = awsOriginalSaveHistory, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, canPresentAWSActivity(in: window) else { return }
+        read(message: "Opening S3 Save Activity…", { [weak self, weak browser, weak window, session] current -> String? in
+            guard let self, let browser, let window else { return nil }
+            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak window] in
+                guard let self, let window else { return false }
+                return current() && self.page?.id == page.id && self.canPresentAWSActivity(in: window)
+            }
+            let records = try await session.pendingAWSOriginalTextSaves(in: page, history: history)
+            guard isCurrent() else { throw S3AWSOriginalTextSaveFailure.changed }
+            if records.isEmpty { return "No saved S3 records in this folder." }
+            guard let choice = await CloudActivitySheet.chooseWithBackup(title: "S3 Save Activity", names: records.map(\.displayName),
+                message: "Check the current numbered version or save the previous text to this Mac.",
+                checkTitle: "Check Current Version", backupTitle: "Save Previous Text…", in: window),
+                isCurrent(), records.indices.contains(choice.index) else { return nil }
+            let record = records[choice.index]
+            switch choice.action {
+            case .check:
+                let status = try await session.checkAWSOriginalTextSave(record, in: page, history: history)
+                guard isCurrent() else { throw S3AWSOriginalTextSaveFailure.changed }
+                return switch status {
+                case .verifiedCurrentVersion: "The edited text is the verified current S3 version. The previous version is still available."
+                case .priorVersionStillCurrent: "The recorded previous version is current."
+                case .needsReview: "S3 could not confirm the save. The previous text is still available in this local record."
+                }
+            case .saveBackup:
+                guard !browser.isReadOnlyFileSession else { throw S3AWSOriginalTextSaveFailure.unavailable }
+                let contents = try await session.readAWSOriginalTextBackup(record, in: page, history: history)
+                guard isCurrent() else { throw S3AWSOriginalTextSaveFailure.changed }
+                return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: contents, suggestedName: record.filename,
+                    from: browser, in: window, copyMessage: "Save the previous text as a new local file.", whileCurrent: isCurrent)
+            case .clear:
+                guard !browser.isReadOnlyFileSession, await confirmS3Action("Clear Local S3 Backup?",
+                    detail: "This clears the local copy of the previous text. Save any text you still need first.",
+                    button: "Clear Local Backup", in: window), isCurrent() else { return nil }
+                try await session.clearAWSOriginalTextRecord(record, in: page, history: history, confirming: isCurrent)
+                return "Local S3 backup cleared."
+            }
+        }) { [weak self] message, _ in self?.notice = message }
+    }
+
+    private func canPresentAWSActivity(in window: NSWindow) -> Bool {
+        guard let browser = currentBrowser, browser.isActiveCommandPane,
+              browser.viewIfLoaded?.window === window, window.attachedSheet == nil else { return false }
+        #if DEBUG
+        if browser.isControlledVerification { return awsOriginalSaveHistoryForVerification != nil }
+        #endif
+        return window.isVisible && window.isKeyWindow
+    }
+
+    @objc func reviewR2OriginalSaves() {
+        guard canReviewR2OriginalSaves, let page, let history = r2OriginalSaveHistory, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, canPresentR2Activity(in: window) else { return }
+        read(message: "Opening R2 Original Save Activity…", { [weak self, weak browser, weak window, session] current -> String? in
+            guard let self, let browser, let window else { return nil }
+            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak window] in
+                guard let self, let window else { return false }
+                return current() && self.page?.id == page.id && self.canPresentR2Activity(in: window)
+            }
+            let activity = try await session.r2OriginalTextSaveActivity(in: page, history: history)
+            let records = activity.entries
+            guard isCurrent() else { throw R2OriginalTextSaveFailure.changed }
+            if records.isEmpty {
+                return activity.verifiedBackupsUnavailable
+                    ? "Couldn’t read verified backups on this Mac." : "There are no saved R2 backups in this folder."
+            }
+            let names = records.map { record in
+                if let date = record.verifiedAt { return record.displayName + " · Saved " + date.formatted(date: .abbreviated, time: .shortened) }
+                return record.displayName + " · Review"
+            }
+            let message = "Check the current R2 object, save the previous text on this Mac, or clear the local backup."
+                + (activity.verifiedBackupsUnavailable ? " Some verified backups couldn’t be read." : "")
+            guard let choice = await CloudActivitySheet.chooseWithBackup(title: "R2 Original Save Activity",
+                names: names, message: message,
+                checkTitle: "Check Current Object", backupTitle: "Save Previous Text…", in: window),
+                isCurrent(), records.indices.contains(choice.index) else { return nil }
+            let record = records[choice.index]
+            switch choice.action {
+            case .check:
+                let status = try await session.checkR2OriginalTextSave(record, in: page, history: history)
+                guard isCurrent() else { throw R2OriginalTextSaveFailure.changed }
+                return switch status {
+                case .matchingSubmission: "R2 has the verified edited text."
+                case .matchingOriginal: "R2 still has the recorded previous text."
+                case .missingObject: "The recorded object is missing from R2."
+                case .differentObject: "R2 has different content or metadata. The local backup is still available."
+                }
+            case .saveBackup:
+                guard !browser.isReadOnlyFileSession else { throw R2OriginalTextSaveFailure.unavailable }
+                let contents = try await history.readBackup(record)
+                guard isCurrent() else { throw R2OriginalTextSaveFailure.changed }
+                return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: contents, suggestedName: record.filename,
+                    from: browser, in: window, copyMessage: "Save this backup as a new local file.", whileCurrent: isCurrent)
+            case .clear:
+                guard await confirmS3Action("Clear Local R2 Backup?",
+                    detail: "Traverse will remove the copy of the previous text from this Mac. Check the current object and save any text you still need first.",
+                    button: "Clear Local Backup", in: window), isCurrent() else { return nil }
+                try await session.retireR2OriginalTextSaveBackup(record, in: page, history: history, confirming: isCurrent)
+                return "Local R2 backup cleared."
+            }
+        }) { [weak self] message, _ in self?.notice = message }
+    }
+
+    private func canPresentR2Activity(in window: NSWindow) -> Bool {
+        guard let browser = currentBrowser, browser.isActiveCommandPane,
+              browser.viewIfLoaded?.window === window, window.attachedSheet == nil else { return false }
+        #if DEBUG
+        if browser.isControlledVerification { return r2OriginalSaveHistoryForVerification != nil }
+        #endif
+        return window.isVisible && window.isKeyWindow
     }
 
     @objc func downloadFolderSelection() { publishFolderSelection(copyToPane: false) }
@@ -957,80 +1206,243 @@ import FileOperations
             }
     }
 
+    private enum VersionHistoryResult: Sendable {
+        case display(CloudVersionPresentation.Result)
+        case localDraft(String)
+        case promotion(S3EarlierTextPromotionOutcome, S3BucketPage?)
+    }
+
     @objc func showVersions() {
         guard canBrowseVersions, let page, let selected, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window, canPresentVersions(in: window) else { return }
+        let provider = switch service {
+        case .backblaze, .digitalOcean, .wasabi: service.name
+        case .scaleway: "Scaleway"
+        default: "S3"
+        }
         let roots = browser.chosenCloudRoots
         let revision = listing.selectionRevision
         versionReport = nil
         let selectionIsCurrent = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == selected.id
         }
-        read(selected: selected.id, message: "Checking S3 version history…", deliveringAfterStop: true,
-            { [weak self, weak browser, weak window, session] current -> CloudVersionPresentation.Result? in
-                let report = try await session.versionHistory(for: selected, in: page)
-                guard let self, let browser, let window else { throw S3Failure.changed }
-                let stillCurrent: @MainActor @Sendable () -> Bool = {
-                    current() && selectionIsCurrent() && browser.viewIfLoaded?.window === window
-                }
-                guard stillCurrent(), canPresentVersions(in: window) else { throw S3Failure.changed }
-                let count = CloudVersionPresentation.ReportedCount(page: page.id, selection: revision,
-                    count: report.entries.count, isIncomplete: report.isIncomplete)
-                versionReport = (count, report.glacierArchiveCount)
-                browser.renderS3BucketStatus()
-                guard !report.entries.isEmpty else { return .empty(isIncomplete: report.isIncomplete) }
-                let rows = report.entries.map {
-                    CloudVersionPresentation.Row(id: $0.id, timestamp: $0.timestamp, byteCount: $0.byteCount,
-                        canOpen: $0.canReadText, canDownload: $0.canDownload && (!$0.requiresDownloadStaging || downloadStagingDirectory != nil),
-                        storageClass: $0.storageClass.map(Self.storageClassName))
-                }
-                let canDownload = !browser.isReadOnlyFileSession && browser.recoverableFileOperations != nil
-                let choice = await versions.choose(provider: "S3", file: selected.name, versions: rows,
-                    isIncomplete: report.isIncomplete, canCompare: selected.canReadText, canOpenMore: snapshots.count < 8,
-                    canDownload: canDownload, in: window, whileCurrent: stillCurrent,
-                    verification: versionChoiceProbe(report))
-                guard let choice else { return nil }
-                guard stillCurrent(), canPresentVersions(in: window), let version = report.entries.first(where: { $0.id == choice.id })
-                else { throw S3Failure.changed }
-                switch choice.action {
-                case .open:
-                    return .snapshot(version.timestamp, try await session.readTextVersion(version.id, from: report, in: page))
-                case .compare:
-                    return .comparison(version.timestamp, try await session.compareTextVersion(version.id, from: report, in: page))
-                case .download:
-                    guard canDownload, !browser.isReadOnlyFileSession else { throw S3Failure.changed }
-                    let admit: @MainActor @Sendable () -> Bool = { stillCurrent() && !browser.isReadOnlyFileSession }
-                    notice = "Downloading the earlier S3 version…"
-                    browser.renderS3BucketStatus()
-                    let result = try await CloudDownloadPresentation.chooseAndPublish(
-                        named: CloudVersionPresentation.suggestedDownloadName(for: selected.name), provider: "S3", from: browser,
-                        in: window, initialCloudRoots: roots, current: admit, chooseForVerification: versionDownloadProbe) {
-                            destination, operations, roots, access in
-                            try await session.prepareVersionDownload(version.id, from: report, in: page, to: destination,
-                                using: operations, chosenCloudRoots: roots, retaining: access, stagingIn: downloadStagingDirectory,
-                                receivedBytes: downloadProgress(confirming: admit), confirming: admit)
-                        }
-                    return result.map(CloudVersionPresentation.Result.download)
-                }
-            }) { [weak self, weak window] result, browser in
-                guard let self, let result else { return }
-                if case .download(let settled) = result {
-                    notice = CloudVersionPresentation.downloadStatus(for: settled)
-                    return
-                }
-                guard !Task.isCancelled, selectionIsCurrent(), let window, canPresentVersions(in: window) else { return }
-                switch result {
-                case .empty(let incomplete):
-                    notice = incomplete ? "S3 returned no earlier versions that Traverse could show." : "S3 returned no earlier object versions."
-                case .snapshot(let date, let text):
-                    showSnapshot(text, named: selected.name, from: browser, savedAt: date)
-                    notice = "Opened a read-only S3 version."
-                case .comparison(let date, let pair):
-                    let opened = versions.showComparison(pair, provider: "S3", file: selected.name, savedAt: date, in: window, from: browser)
-                    notice = opened ? "Opened the saved and current S3 versions." : "The comparison is busy."
-                case .download: break
-                }
+        let promotionHistory: S3EarlierTextPromotionHistory? = if offersEarlierVersionActivity
+            && page.permitsAWSVersionPromotion && !page.isIncomplete
+            && !browser.isReadOnlyFileSession { earlierVersionHistory } else { nil }
+        let stopNotice = promotionHistory == nil ? nil : "Stopping. Check S3 Version Activity if you confirmed the version change."
+        let load: (@escaping @MainActor @Sendable () -> Bool) async throws -> VersionHistoryResult? = {
+            [weak self, weak browser, weak window, session] current in
+            let report = try await session.versionHistory(for: selected, in: page)
+            guard let self, let browser, let window else { throw S3Failure.changed }
+            let stillCurrent: @MainActor @Sendable () -> Bool = {
+                current() && selectionIsCurrent() && browser.viewIfLoaded?.window === window
             }
+            guard stillCurrent(), canPresentVersions(in: window) else { throw S3Failure.changed }
+            let count = CloudVersionPresentation.ReportedCount(page: page.id, selection: revision,
+                count: report.entries.count, isIncomplete: report.isIncomplete)
+            versionReport = (count, report.glacierArchiveCount)
+            browser.renderS3BucketStatus()
+            guard !report.entries.isEmpty else { return .display(.empty(isIncomplete: report.isIncomplete)) }
+            let rows = report.entries.map {
+                CloudVersionPresentation.Row(id: $0.id, timestamp: $0.timestamp, byteCount: $0.byteCount,
+                    canOpen: $0.canReadText, canDownload: $0.canDownload && (!$0.requiresDownloadStaging || downloadStagingDirectory != nil),
+                    storageClass: $0.storageClass.map(Self.storageClassName))
+            }
+            let canDownload = !browser.isReadOnlyFileSession && browser.recoverableFileOperations != nil
+            let canDraft = canDownload && AppFeatureAvailability.policy.edition == .development
+                && browser.canRunExclusiveFileCommand && browser.isActiveCommandPane
+            let canPromote: ((UUID) -> Bool)? = promotionHistory == nil ? nil : { id in
+                report.canOfferEarlierTextPromotion(id)
+            }
+            let choice = await versions.choose(provider: provider, file: selected.name, versions: rows,
+                isIncomplete: report.isIncomplete, canCompare: report.canCompareCurrentText, canOpenMore: snapshots.count < 8,
+                canDownload: canDownload, canDraft: canDraft, in: window, whileCurrent: stillCurrent,
+                canMakeCurrent: canPromote,
+                verification: versionChoiceProbe(report))
+            guard let choice else { return nil }
+            guard stillCurrent(), canPresentVersions(in: window), let version = report.entries.first(where: { $0.id == choice.id })
+            else { throw S3Failure.changed }
+            if choice.makesEarlierVersionCurrent {
+                guard let promotionHistory, report.canOfferEarlierTextPromotion(version.id) else {
+                    throw S3EarlierTextPromotionFailure.unavailable
+                }
+                let admit: @MainActor @Sendable () -> Bool = { [weak self, weak browser, weak window] in
+                    guard let self, let browser, let window else { return false }
+                    return stillCurrent() && browser.isActiveCommandPane && !browser.isReadOnlyFileSession
+                        && self.page?.permitsAWSVersionPromotion == true && self.canPresentVersions(in: window)
+                }
+                return try await promoteEarlierVersion(version, from: report, page: page, history: promotionHistory,
+                    in: window, browser: browser, confirming: admit)
+            }
+            switch choice.action {
+            case .open:
+                let text = try await session.readTextVersion(version.id, from: report, in: page)
+                guard choice.opensEditableDraft else { return .display(.snapshot(version.timestamp, text)) }
+                guard canDraft, stillCurrent(), canPresentVersions(in: window), !browser.isReadOnlyFileSession,
+                      browser.canRunExclusiveFileCommand else { throw S3Failure.changed }
+                let status = try await ApplicationLocalTextEditors.shared.editLocalCopy(of: text,
+                    suggestedName: CloudVersionPresentation.suggestedDownloadName(for: selected.name), from: browser, in: window,
+                    copyMessage: "Choose a local folder and an unused name for the selected earlier version.",
+                    whileCurrent: { stillCurrent() && !browser.isReadOnlyFileSession })
+                return status.map(VersionHistoryResult.localDraft)
+            case .compare:
+                return .display(.comparison(version.timestamp, try await session.compareTextVersion(version.id, from: report, in: page)))
+            case .download:
+                guard canDownload, !browser.isReadOnlyFileSession else { throw S3Failure.changed }
+                let admit: @MainActor @Sendable () -> Bool = { stillCurrent() && !browser.isReadOnlyFileSession }
+                notice = "Downloading the earlier \(provider) version…"
+                browser.renderS3BucketStatus()
+                let result = try await CloudDownloadPresentation.chooseAndPublish(
+                    named: CloudVersionPresentation.suggestedDownloadName(for: selected.name), provider: provider, from: browser,
+                    in: window, initialCloudRoots: roots, current: admit, chooseForVerification: versionDownloadProbe) {
+                        destination, operations, roots, access in
+                        try await session.prepareVersionDownload(version.id, from: report, in: page, to: destination,
+                            using: operations, chosenCloudRoots: roots, retaining: access, stagingIn: downloadStagingDirectory,
+                            receivedBytes: downloadProgress(confirming: admit), confirming: admit)
+                    }
+                guard let result else { return nil }
+                return .display(.download(result))
+            }
+        }
+        let present: (VersionHistoryResult?, BrowserViewController) -> Void = { [weak self, weak window] result, browser in
+            guard let self, let result else { return }
+            if case .promotion(let outcome, let refreshed) = result {
+                showEarlierVersionOutcome(outcome, refreshed: refreshed)
+                return
+            }
+            if case .localDraft(let status) = result {
+                notice = status
+                return
+            }
+            guard case .display(let result) = result else { return }
+            if case .download(let settled) = result {
+                notice = CloudVersionPresentation.downloadStatus(for: settled)
+                return
+            }
+            guard !Task.isCancelled, selectionIsCurrent(), let window, canPresentVersions(in: window) else { return }
+            switch result {
+            case .empty(let incomplete):
+                notice = incomplete ? "\(provider) returned no earlier versions that Traverse could show." : "\(provider) returned no earlier object versions."
+            case .snapshot(let date, let text):
+                showSnapshot(text, named: selected.name, from: browser, savedAt: date)
+                notice = "Opened a read-only \(provider) version."
+            case .comparison(let date, let pair):
+                let opened = versions.showComparison(pair, provider: provider, file: selected.name, savedAt: date, in: window, from: browser)
+                notice = opened ? "Opened the saved and current \(provider) versions." : "The comparison is busy."
+            case .download: break
+            }
+        }
+        read(selected: selected.id, message: "Checking \(provider) version history…", deliveringAfterStop: true,
+             stopNotice: stopNotice, load, delivering: present)
+    }
+
+    private func promoteEarlierVersion(_ version: S3VersionHistory.Entry, from versions: S3VersionHistory, page: S3BucketPage,
+        history: S3EarlierTextPromotionHistory, in window: NSWindow, browser: BrowserViewController,
+        confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> VersionHistoryResult? {
+        notice = "Checking both Amazon S3 versions…"
+        browser.renderS3BucketStatus()
+        let activity = try await session.earlierTextPromotionActivity(in: page, history: history)
+        guard !activity.isAtCapacity else { throw S3EarlierTextPromotionFailure.capacityReached }
+        guard current() else { throw S3EarlierTextPromotionFailure.changed }
+        let plan = try await session.prepareEarlierTextPromotion(version.id, from: versions, in: page, confirming: current)
+        guard current() else { throw S3EarlierTextPromotionFailure.changed }
+        let destination = page.folder.bucketName + "/" + page.prefix + plan.filename
+        let date = version.timestamp.formatted(date: .abbreviated, time: .shortened)
+        let info = """
+            \(destination)
+
+            Currently in use: \(plan.priorVersionID) · \(FileSizeText.string(Int64(plan.currentByteCount)))
+            Earlier text selected: \(plan.earlierVersionID) · \(date) · \(FileSizeText.string(Int64(plan.earlierByteCount)))
+
+            This requests a new current version at the same key. Traverse checks both recorded versions afterward and keeps the text currently in use as a private backup on this Mac.
+            """
+        guard await confirmS3Action("Make Earlier Version Current?", detail: info, button: "Make Current",
+                                    returningKeyFocus: true, in: window) else { return nil }
+        guard current() else { throw S3EarlierTextPromotionFailure.changed }
+        notice = "Making the earlier Amazon S3 text current…"
+        transferProgress = .init(completed: 0, total: 1)
+        browser.renderS3BucketStatus()
+        let outcome = try await session.promoteEarlierTextVersion(plan, in: page, history: history, confirming: current)
+        let refreshed: S3BucketPage?
+        if case .verified = outcome, current() { refreshed = try? await session.list(page.folder) }
+        else { refreshed = nil }
+        return .promotion(outcome, refreshed)
+    }
+
+    private func showEarlierVersionOutcome(_ outcome: S3EarlierTextPromotionOutcome, refreshed: S3BucketPage?) {
+        if let refreshed { show(refreshed) }
+        hasEarlierVersionActivity = true
+        notice = switch outcome {
+        case .verified: "S3 verified the new current version and both recorded versions. The local backup is in S3 Version Activity."
+        case .notSubmitted: "Traverse stopped before sending the version change. The local backup is in S3 Version Activity."
+        case .sawPreconditionFailure: "S3 rejected a request condition. Check the current version in S3 Version Activity."
+        case .needsReview: "Traverse couldn’t confirm this version change. Check S3 Version Activity before trying again."
+        }
+    }
+
+    @objc func reviewEarlierVersionActivity() {
+        guard canReviewEarlierVersionActivity, let page, let history = earlierVersionHistory, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, canPresentEarlierVersionActivity(in: window) else { return }
+        read(message: "Opening S3 Version Activity…", { [weak self, weak browser, weak window, session] current -> (Bool, String)? in
+            guard let self, let browser, let window else { return nil }
+            let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak window] in
+                guard let self, let window else { return false }
+                return current() && self.page?.id == page.id && self.canPresentEarlierVersionActivity(in: window)
+            }
+            let activity = try await session.earlierTextPromotionActivity(in: page, history: history)
+            guard isCurrent() else { throw S3EarlierTextPromotionFailure.changed }
+            let records = activity.entries
+            if records.isEmpty {
+                return (activity.isAtCapacity, activity.isAtCapacity
+                    ? "S3 version backup storage is full. Open the starting folder of your original S3 connection to find its backups."
+                    : "There are no local S3 version backups in this folder.")
+            }
+            let message = "Check the current version in Amazon S3, save the previously current text as a local file, or clear the private backup."
+                + (activity.isAtCapacity ? "\n\nBackup storage is full. Clear a backup you no longer need before making another version current." : "")
+            let names = records.map { "\($0.displayName) · \(FileSizeText.string(Int64($0.backupByteCount))) local backup" }
+            guard let choice = await CloudActivitySheet.chooseWithBackup(title: "S3 Version Activity", names: names, message: message,
+                checkTitle: "Check Current Version", backupTitle: "Save Previous Text…", in: window),
+                isCurrent(), records.indices.contains(choice.index) else { return nil }
+            let selected = records[choice.index]
+            switch choice.action {
+            case .check:
+                let result = try await session.checkEarlierTextPromotion(selected, in: page, history: history)
+                guard isCurrent() else { throw S3EarlierTextPromotionFailure.changed }
+                let resultMessage = switch result {
+                case .matchingCurrentVersion: "The recorded earlier text is current in the marked new version. Both recorded versions are available."
+                case .previousVersionStillCurrent: "The previously recorded current version is still current."
+                case .needsReview: "The current version could not be matched. The local backup is still available."
+                }
+                return (true, resultMessage)
+            case .saveBackup:
+                guard !browser.isReadOnlyFileSession else { throw S3EarlierTextPromotionFailure.unavailable }
+                let contents = try await session.readEarlierTextPromotionBackup(selected, in: page, history: history)
+                guard isCurrent() else { throw S3EarlierTextPromotionFailure.changed }
+                guard let message = try await ApplicationLocalTextEditors.shared.editLocalCopy(of: contents, suggestedName: selected.filename,
+                    from: browser, in: window, copyMessage: "Save the text that was previously current as a new local file.", whileCurrent: isCurrent)
+                else { return nil }
+                return (true, message)
+            case .clear:
+                guard await confirmS3Action("Clear Local S3 Version Backup?",
+                    detail: "Traverse will remove this private backup from this Mac. Save a local copy first if you need it. Versions in Amazon S3 stay as they are.",
+                    button: "Clear Local Backup", returningKeyFocus: true, in: window), isCurrent() else { return nil }
+                try await session.clearEarlierTextPromotionBackup(selected, in: page, history: history, confirming: isCurrent)
+                return (records.count > 1, "Local S3 version backup cleared.")
+            }
+        }) { [weak self] result, _ in
+            guard let self, let (hasRecords, message) = result else { return }
+            hasEarlierVersionActivity = hasRecords
+            notice = message
+        }
+    }
+
+    private func canPresentEarlierVersionActivity(in window: NSWindow) -> Bool {
+        guard let browser = currentBrowser, browser.isActiveCommandPane,
+              browser.viewIfLoaded?.window === window, window.attachedSheet == nil else { return false }
+        #if DEBUG
+        if browser.isControlledVerification { return earlierVersionHistoryForVerification != nil }
+        #endif
+        return window.isVisible && window.isKeyWindow
     }
 
     private static func storageClassName(_ storageClass: S3VersionStorageClass) -> String {
@@ -1157,6 +1569,95 @@ import FileOperations
         }
     }
 
+    @objc func checkScalewayVersioning() {
+        guard canCheckScalewayVersioning, let page, let window = currentBrowser?.viewIfLoaded?.window else { return }
+        read(message: "Checking Scaleway bucket versioning…", { [weak self, weak window, session] current in
+            guard let self, let window else { throw S3Failure.changed }
+            let stillCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak window] in
+                guard let self, let window else { return false }
+                return current() && self.page?.id == page.id && self.offersScalewayVersioning && self.canPresentMetadata(in: window)
+            }
+            return try await session.scalewayBucketVersioning(in: page, confirming: stillCurrent)
+        }) { [weak self, weak window] report, _ in
+            guard let self, let window, self.page?.id == page.id, offersScalewayVersioning,
+                  canPresentMetadata(in: window) else { return }
+            let alert = NSAlert()
+            alert.messageText = "Scaleway Bucket Versioning"
+            let status = switch report {
+            case .enabled: "Enabled"
+            case .suspended: "Suspended"
+            case .unreported: "Unreported"
+            }
+            alert.informativeText = "“\(page.folder.bucketName)”\n\nStatus · \(status)"
+            presentMetadata(alert, in: window)
+        }
+    }
+
+    @objc func checkWasabiCompliance() {
+        guard canCheckWasabiCompliance, let page, let window = currentBrowser?.viewIfLoaded?.window else { return }
+        lastCheckedWasabiCompliance = nil
+        read(message: "Checking Wasabi bucket Compliance…", { [session] _ in
+            try await session.wasabiBucketCompliance(in: page)
+        }) { [weak self, weak window] report, _ in
+            guard let self, let window, self.page?.id == page.id, offersWasabiCompliance,
+                  canPresentMetadata(in: window) else { return }
+            lastCheckedWasabiCompliance = (page.id, report.status)
+            let lockState = report.isLocked.map { $0 ? "Locked" : "Unlocked" } ?? "Unreported"
+            let lockTime = switch report.lockTime {
+            case .off: "Off"
+            case .immediate: "Immediate"
+            case .date(let date): date.formatted(date: .abbreviated, time: .shortened)
+            case nil: "Unreported"
+            }
+            let retention = report.retentionDays.map { $0.formatted() + ($0 == 1 ? " day" : " days") } ?? "Unreported"
+            let rows = [
+                "Compliance policy · " + (report.status == .enabled ? "Enabled" : "Disabled"),
+                "Policy lock · " + lockState,
+                "Lock time · " + lockTime,
+                "Minimum retention · " + retention,
+                "Conditional hold for new objects · " + (report.conditionalHold.map { $0 ? "On" : "Off" } ?? "Unreported"),
+                "Delete after retention · " + (report.deletesAfterRetention.map { $0 ? "On" : "Off" } ?? "Unreported")
+            ]
+            let alert = NSAlert()
+            alert.messageText = "Wasabi Bucket Compliance"
+            alert.informativeText = "Bucket-wide settings reported by Wasabi for “\(page.folder.bucketName)”.\n\n"
+                + rows.joined(separator: "\n")
+            presentMetadata(alert, in: window)
+        }
+    }
+
+    @objc func checkBackblazeLifecycle() {
+        guard canCheckBackblazeLifecycle, let page, let window = currentBrowser?.viewIfLoaded?.window else { return }
+        read(message: "Checking Backblaze B2 lifecycle rules…", { [weak self, weak window, session] current in
+            let currentPresentation: @MainActor @Sendable () -> Bool = { [weak self, weak window] in
+                guard let self, let window else { return false }
+                return current() && self.page?.id == page.id && self.offersBackblazeLifecycle && self.canPresentMetadata(in: window)
+            }
+            return try await session.backblazeBucketLifecycle(in: page, confirming: currentPresentation)
+        }) { [weak self, weak window] report, _ in
+            guard let self, let window, self.page?.id == page.id, offersBackblazeLifecycle,
+                  canPresentMetadata(in: window) else { return }
+            let alert = NSAlert()
+            alert.messageText = "Backblaze B2 Lifecycle Rules"
+            let bucket = "“\(page.folder.bucketName)”"
+            switch report {
+            case .configured(let rules):
+                var rows = ["Reported rules · \(rules.reportedRules.formatted())", "Rules with a prefix · \(rules.prefixFilteredRules.formatted())"]
+                for (label, count) in [("Hide current files", rules.hideCurrent), ("Delete earlier versions", rules.deleteEarlier),
+                                       ("Remove orphaned delete markers", rules.removeOrphanMarkers),
+                                       ("Cancel unfinished large file uploads", rules.abortIncompleteUploads)] where count > 0 {
+                    rows.append(label + " · " + count.formatted())
+                }
+                alert.informativeText = "Rules reported for \(bucket).\n\n" + rows.joined(separator: "\n")
+            case .unconfigured:
+                alert.informativeText = "Backblaze reports no lifecycle configuration for \(bucket)."
+            case .unavailable:
+                alert.informativeText = "Lifecycle configuration unavailable for \(bucket)."
+            }
+            presentMetadata(alert, in: window)
+        }
+    }
+
     @objc func showDeletedObjects() {
         guard canReviewDeletedObjects, let page, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window, canPresentDeletedObjects(in: window) else { return }
@@ -1271,7 +1772,9 @@ import FileOperations
         let selectionIsCurrent = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == selected.id
         }
-        read(selected: selected.id, message: "Checking S3 version history…", trackingUpload: true, deliveringAfterStop: true,
+        let provider = service == .scaleway ? "Scaleway" : "S3"
+        let title = copyEarlierVersionTitle
+        read(selected: selected.id, message: "Checking \(provider) version history…", trackingUpload: true, deliveringAfterStop: true,
              { [weak self, weak browser, weak window, session] current -> (S3UploadOutcome?, S3BucketPage?, String)? in
             let versions = try await session.versionHistory(for: selected, in: page)
             guard let self, let browser, let window else { throw S3Failure.changed }
@@ -1280,13 +1783,12 @@ import FileOperations
                     && self.canPresentUpload(in: window)
             }
             guard admit() else { throw S3Failure.changed }
-            guard !versions.isIncomplete else { return (nil, nil, "S3 returned an incomplete version history.") }
+            guard !versions.isIncomplete else { return (nil, nil, "\(provider) returned an incomplete version history.") }
             let rows = versions.entries.filter(\.canCopyToNewObject).map {
                 NativeChoiceSheet<UUID>.Row(title: $0.timestamp.formatted(date: .abbreviated, time: .shortened),
                     detail: $0.byteCount.map(FileSizeText.string) ?? "", value: $0.id)
             }
             guard !rows.isEmpty else { return (nil, nil, "There are no eligible earlier versions of 1 byte to 4 MiB.") }
-            let title = "Copy Earlier S3 Version"
             let sheet = NativeChoiceSheet(title: title, heading: selected.name, confirm: "Choose Version", rows: rows)
             let chosen: UUID?
             #if DEBUG
@@ -1477,7 +1979,10 @@ import FileOperations
         read(selected: selected.id, message: "Reading the selected S3 object…", { [weak self, weak browser, weak window, session] current in
             let draft = try await session.readEditorDraft(selected, in: page)
             guard current(), let self, let browser, let window, browser.viewIfLoaded?.window === window else { throw S3Failure.changed }
-            let origin = S3DraftOrigin(tab: self, draft: draft, page: page, offersPublishing: uploadHistory != nil && page.canUpload)
+            let origin = S3DraftOrigin(tab: self, draft: draft, page: page,
+                offersPublishing: uploadHistory != nil && (page.canUpload || offersScalewayUpload),
+                offersOriginalSave: page.permitsR2OriginalTextSave && !page.isIncomplete && r2OriginalSaveHistory != nil,
+                offersAWSOriginalSave: page.permitsAWSOriginalTextSave && !page.isIncomplete && awsOriginalSaveHistory != nil)
             return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: draft.contents, suggestedName: draft.name,
                 from: browser, in: window, connectedDraft: origin.editorDraft,
                 copyMessage: "Save a local draft of this object to edit in Traverse.", whileCurrent: current)
@@ -1514,7 +2019,183 @@ import FileOperations
     }
 
     func canPublishDraft(_ draft: S3EditorDraft) -> Bool {
-        canUploadFile && (service == .amazon || service == .cloudflare) && page?.showsOriginal(for: draft) == true
+        (canUploadScalewayFile || canUploadFile && (service == .amazon || service == .cloudflare))
+            && page?.showsOriginal(for: draft) == true
+    }
+
+    func canSaveAWSDraft(_ draft: S3EditorDraft) -> Bool {
+        guard canReviewAWSOriginalSaves, currentBrowser?.isReadOnlyFileSession == false, let page,
+              page.permitsAWSOriginalTextSave, !page.isIncomplete else { return false }
+        return page.showsOriginal(for: draft)
+    }
+
+    func saveAWSDraft(_ contents: TextDocumentValue, of original: S3EditorDraft, in window: NSWindow,
+        confirming currentEditor: @escaping @MainActor @Sendable () -> Bool) async throws
+        -> (message: String, rebound: S3EditorDraft?, needsFreshDraft: Bool)? {
+        guard canSaveAWSDraft(original), let page, let history = awsOriginalSaveHistory, let browser = currentBrowser,
+              currentEditor(), window.attachedSheet == nil else { throw S3AWSOriginalTextSaveFailure.changed }
+        #if DEBUG
+        let controlledWindow = browser.isControlledVerification && awsOriginalSaveHistoryForVerification != nil
+            && browser.viewIfLoaded?.window === window
+        #else
+        let controlledWindow = false
+        #endif
+        guard window.isKeyWindow || controlledWindow else { throw S3AWSOriginalTextSaveFailure.changed }
+        let visit = browser.locationVisitID
+        let ownsPage: @MainActor @Sendable (UUID) -> Bool = { [weak self, weak browser] pageID in
+            guard let self, let browser else { return false }
+            return isConnected && currentBrowser === browser && browser.locationVisitID == visit && self.page?.id == pageID
+        }
+        let editorCanSave: @MainActor @Sendable () -> Bool = { [weak window, weak browser] in
+            guard let window, browser?.isActiveCommandPane == true else { return false }
+            return currentEditor() && (window.isKeyWindow || controlledWindow)
+                && window.attachedSheet == nil && !Task.isCancelled
+        }
+        let maySave: @MainActor @Sendable () -> Bool = { ownsPage(page.id) && editorCanSave() }
+        let checking = "Checking the current Amazon S3 version…", publishing = "Saving a new Amazon S3 version…"
+        let reading = CloudDraftRead { [weak self, weak window, session] () async throws
+            -> (S3AWSOriginalTextSaveOutcome, S3EditorDraft?)? in
+            guard let self, let window else { throw S3AWSOriginalTextSaveFailure.changed }
+            let draft = try await session.readAWSOriginalTextDraft(matching: original, in: page, confirming: maySave)
+            guard maySave() else { throw S3AWSOriginalTextSaveFailure.changed }
+            let detail = "Save the edited text as a new version of “\(original.name)”? This requires the bucket to stay versioned. Traverse keeps a local backup until it verifies the saved version and the previous one in S3."
+            guard await confirmS3Action("Save New Amazon S3 Version?", detail: detail, button: "Save Version", returningKeyFocus: true, in: window)
+            else { return nil }
+            guard maySave() else { throw S3AWSOriginalTextSaveFailure.changed }
+            notice = publishing
+            currentBrowser?.renderS3BucketStatus()
+            let outcome = try await session.saveAWSOriginalText(contents, from: draft, in: page, history: history, confirming: maySave)
+            guard case .verified(let receipt, let retained) = outcome, ownsPage(page.id), !Task.isCancelled,
+                  let refreshed = try? await session.list(page.folder), ownsPage(page.id) else { return (outcome, nil) }
+            // The session already adopted this page. Keep the visible table in step even
+            // if its pane or the editor lost focus while the listing was loading.
+            show(refreshed)
+            guard !retained, receipt.canSaveAnotherVersion else { return (outcome, nil) }
+            let rebound = try? await session.rebindAWSOriginalTextDraft(receipt, in: refreshed) {
+                ownsPage(refreshed.id) && editorCanSave()
+            }
+            return (outcome, rebound)
+        }
+        activityRead?.task.cancel()
+        request = (reading.id, reading.drain, "Stopping. Check S3 Save Activity for any submitted save.")
+        notice = checking
+        browser.renderS3BucketStatus()
+        defer {
+            if request?.id == reading.id {
+                request = nil
+                if notice == checking || notice == publishing { notice = nil }
+                currentBrowser?.renderS3BucketStatus()
+                checkLocalUploadActivity()
+            }
+        }
+        guard let (outcome, rebound) = try await reading.result(deliveringSettlement: true) else { return nil }
+        if currentBrowser === browser, browser.locationVisitID == visit, request?.id == reading.id {
+            switch outcome {
+            case .verified(_, let retained): hasAWSOriginalSaveActivity = hasAWSOriginalSaveActivity || retained
+            case .stoppedWithLocalRecord, .needsReview: hasAWSOriginalSaveActivity = true
+            case .refused: break
+            }
+        }
+        return switch outcome {
+        case .verified(let receipt, let retained):
+            if retained { ("Saved and verified. A local backup remains in S3 Save Activity.", nil, true) }
+            else if !receipt.canSaveAnotherVersion { ("Saved and verified. This file reached Traverse’s checked version limit.", nil, true) }
+            else if rebound == nil { ("Saved and verified. Reopen the current S3 file to save another version.", nil, true) }
+            else { ("Saved and verified the new S3 version.", rebound, false) }
+        case .refused: ("S3 refused the save because the current version changed. Your local draft is still here.", nil, true)
+        case .stoppedWithLocalRecord: ("The save stopped. Review the local record in S3 Save Activity.", nil, true)
+        case .needsReview: ("Check S3 Save Activity before saving again. Your local draft is still here.", nil, true)
+        }
+    }
+
+    func canSaveR2Draft(_ draft: S3EditorDraft) -> Bool {
+        guard canReviewR2OriginalSaves, currentBrowser?.isReadOnlyFileSession == false, let page,
+              page.permitsR2OriginalTextSave, !page.isIncomplete else { return false }
+        return page.showsOriginal(for: draft)
+    }
+
+    func saveR2Draft(_ contents: TextDocumentValue, of original: S3EditorDraft, in window: NSWindow,
+                     confirming currentEditor: @escaping @MainActor @Sendable () -> Bool) async throws
+        -> (message: String, rebound: S3EditorDraft?, needsFreshDraft: Bool)? {
+        guard canSaveR2Draft(original), let page, let history = r2OriginalSaveHistory, let browser = currentBrowser,
+              currentEditor(), window.attachedSheet == nil else { throw R2OriginalTextSaveFailure.changed }
+        #if DEBUG
+        let controlledWindow = browser.isControlledVerification && r2OriginalSaveHistoryForVerification != nil
+            && browser.viewIfLoaded?.window === window
+        #else
+        let controlledWindow = false
+        #endif
+        guard window.isKeyWindow || controlledWindow else { throw R2OriginalTextSaveFailure.changed }
+        let visit = browser.locationVisitID
+        let ownsPage: @MainActor @Sendable (UUID) -> Bool = { [weak self, weak browser] pageID in
+            guard let self, let browser else { return false }
+            return isConnected && currentBrowser === browser && browser.locationVisitID == visit && self.page?.id == pageID
+        }
+        let editorCanSave: @MainActor @Sendable () -> Bool = { [weak browser, weak window] in
+            guard let window, browser?.isActiveCommandPane == true else { return false }
+            return currentEditor() && (window.isKeyWindow || controlledWindow)
+                && window.attachedSheet == nil && !Task.isCancelled
+        }
+        let maySave: @MainActor @Sendable () -> Bool = { ownsPage(page.id) && editorCanSave() }
+        let message = "Checking the original R2 object…"
+        let reading = CloudDraftRead { [weak self, weak window, session] () async throws -> (R2OriginalTextSaveOutcome, S3EditorDraft?)? in
+            guard let self, let window else { throw R2OriginalTextSaveFailure.changed }
+            let checked = try await session.readR2OriginalTextDraft(matching: original, in: page)
+            guard maySave() else { throw R2OriginalTextSaveFailure.changed }
+            let detail = "Save your edits to “\(original.name)”? Traverse keeps the previous text on this Mac and checks the result in R2. Bucket access rules still apply."
+            guard await confirmS3Action("Save Changes to Cloudflare R2?", detail: detail, button: "Save Changes", returningKeyFocus: true, in: window)
+            else { return nil }
+            guard maySave() else { throw R2OriginalTextSaveFailure.changed }
+            notice = "Saving changes to Cloudflare R2…"
+            currentBrowser?.renderS3BucketStatus()
+            let outcome = try await session.saveR2OriginalText(contents, from: checked, in: page, history: history,
+                                                              confirming: maySave)
+            guard case .verified(let receipt) = outcome, ownsPage(page.id), !Task.isCancelled,
+                  let refreshed = try? await session.list(page.folder), ownsPage(page.id), !Task.isCancelled else { return (outcome, nil) }
+            show(refreshed)
+            guard receipt.canContinueEditing else { return (outcome, nil) }
+            let rebound = try? await session.rebindR2OriginalTextDraft(receipt, in: refreshed) {
+                ownsPage(refreshed.id) && editorCanSave()
+            }
+            return (outcome, rebound)
+        }
+        activityRead?.task.cancel()
+        request = (reading.id, reading.drain, "Stopping. Check R2 Original Save Activity for any submitted save.")
+        notice = message
+        browser.renderS3BucketStatus()
+        defer {
+            if request?.id == reading.id {
+                request = nil
+                if notice == message || notice == "Saving changes to Cloudflare R2…" { notice = nil }
+                currentBrowser?.renderS3BucketStatus()
+                checkLocalUploadActivity()
+            }
+        }
+        guard let (outcome, rebound) = try await reading.result(deliveringSettlement: true) else { return nil }
+        let result: String
+        let needsFreshDraft: Bool
+        switch outcome {
+        case .verified(let receipt):
+            if receipt.verifiedAt == nil {
+                result = "R2 verified your changes. Review the local backup in R2 Original Save Activity before saving again."
+            } else if rebound == nil {
+                result = "R2 verified your changes. Reopen the current object to make another save."
+            } else {
+                result = "R2 verified your changes. The previous text is in R2 Original Save Activity."
+            }
+            needsFreshDraft = rebound == nil
+        case .notSubmitted:
+            result = "Traverse stopped before sending the save. The previous text is in R2 Original Save Activity."
+            needsFreshDraft = false
+        case .sawPreconditionFailure:
+            result = "The R2 object changed before the save. Review the local backup in R2 Original Save Activity."
+            needsFreshDraft = true
+        case .needsReview:
+            result = "The save needs verification. Check R2 Original Save Activity. Your editor text is still here."
+            needsFreshDraft = true
+        }
+        if request?.id == reading.id, currentBrowser === browser, browser.locationVisitID == visit { notice = result }
+        return (result, rebound, needsFreshDraft)
     }
 
     func publishDraft(_ contents: TextDocumentValue, named name: String, of original: S3EditorDraft,
@@ -1558,11 +2239,11 @@ import FileOperations
             case .created: notice = "Published “\(name)” to \(uploadProviderName)."
             case .createdWithLocalRecord:
                 hasUploadActivity = true
-                notice = "Published “\(name)” to \(uploadProviderName). A record remains in S3 Activity."
+                notice = "Published “\(name)” to \(uploadProviderName). A record remains in \(uploadActivityTitle)."
             case .nameInUse: notice = S3Failure.nameInUse.userMessage
             case .needsReview, .stoppedWithLocalRecord:
                 hasUploadActivity = true
-                notice = "Check S3 Activity before trying this name again."
+                notice = "Check \(uploadActivityTitle) before trying this name again."
             }
         }
         return result.outcome
@@ -1575,6 +2256,7 @@ import FileOperations
         guard canCreate(kind), let history = uploadHistory, let browser = currentBrowser, let page,
               let window = browser.viewIfLoaded?.window, canPresentUpload(in: window) else { return }
         let isFolder = kind == .folder
+        let isCloudflareFolder = isFolder && service == .cloudflare
         let provider = service.name
         let title = "\(isFolder ? "New Folder" : "New File") in \(provider)"
         let target = page.prefix.isEmpty ? page.folder.bucketName : page.folder.bucketName + "/" + page.prefix
@@ -1586,7 +2268,7 @@ import FileOperations
             if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
             else {
                 let message = isFolder
-                    ? "Create a folder in “\(target)”. Amazon S3 represents the folder with an empty marker. The bucket’s access rules apply."
+                    ? "Create a folder in “\(target)”. \(provider) represents it with an empty marker. The bucket’s access rules apply."
                     : "Create an empty file in “\(target)”. The bucket’s access rules apply. " + FilenamePrompt.newFileInstructions
                 name = await NativeTextInputSheet(title: title, confirmTitle: isFolder ? "Create Folder" : "Create File",
                     message: message, initial: initial, fieldLabel: isFolder ? "Folder name" : "File name") { text in
@@ -1608,7 +2290,8 @@ import FileOperations
             return (outcome, refreshed, name)
         }) { [weak self] result, _ in
             guard let self, let (outcome, refreshed, name) = result else { return }
-            showPublication(outcome, refreshed: refreshed, completed: "Created “\(name)” in \(provider).")
+            let completed = isCloudflareFolder ? "Created folder placeholder “\(name)” in \(provider)." : "Created “\(name)” in \(provider)."
+            showPublication(outcome, refreshed: refreshed, completed: completed)
             if let refreshed, let index = refreshed.items.firstIndex(where: {
                 $0.name.utf8.elementsEqual(name.utf8) && $0.isFolder == isFolder
             }) { listing.selectSourceIndex(index) }
@@ -1618,7 +2301,7 @@ import FileOperations
     @objc func uploadFile() { prepareLocalUpload(nil) }
 
     func receiveLocalPaneFiles(_ offer: BrowserLocalCopyOffer, for pageID: UUID) -> Bool {
-        guard canImportLocalCopies, page?.id == pageID, offer.isCurrent else { return false }
+        guard canReceiveLocalPaneFiles(offer.urls.count), page?.id == pageID, offer.isCurrent else { return false }
         return prepareLocalUpload(offer)
     }
 
@@ -1633,7 +2316,7 @@ import FileOperations
     }
 
     private func checkedLocalDrop(_ dragging: NSDraggingInfo) -> LocalFileDropSource? {
-        guard canImportLocalCopies, let browser = currentBrowser,
+        guard canAcceptLocalFileOffer, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window, canPresentUpload(in: window, requiresActivePane: false),
               let source = BrowserDragDropController.captureLocalFileCopies(dragging, upTo: CloudUploadGroupReport.maximumFiles,
                 excluding: browser.chosenCloudRoots, controlAliases: table.behavior.controlAliasesEnabled,
@@ -1655,40 +2338,57 @@ import FileOperations
     }
 
     @discardableResult private func prepareLocalUpload(_ offer: BrowserLocalCopyOffer?) -> Bool {
-        guard canUploadFile, let history = uploadHistory, let browser = currentBrowser, let page,
+        guard canChooseUploadFile, offer.map({ $0.urls.count <= CloudUploadGroupReport.maximumFiles }) != false,
+              let history = uploadHistory, let browser = currentBrowser, let page,
               let window = browser.viewIfLoaded?.window, canPresentUpload(in: window) else { return false }
         let isR2 = page.service == .cloudflare
+        let isScaleway = page.service == .scaleway
         let provider = uploadProviderName
+        let activityTitle = uploadActivityTitle
         let capturedRoots = browser.chosenCloudRoots
         typealias Result = CloudUploadPresentation.Result<(S3UploadOutcome, String), S3BucketPage>
-        read(message: "Preparing an upload to \(provider)…", trackingUpload: true, deliveringAfterStop: true,
+        let stop = isScaleway ? "Stopping. Check \(activityTitle) for any submitted upload." : nil
+        read(message: "Preparing an upload to \(provider)…", trackingUpload: true, deliveringAfterStop: true, stopNotice: stop,
              { [weak self, weak browser, weak window, session] current -> Result? in
             guard let self, let browser, let window else { throw S3Failure.changed }
             try offer?.requireCurrent()
-            let files = if let offer { offer.urls } else { await chooseLocalUpload(in: window, r2: isR2) }
+            let files = if let offer { offer.urls } else { await chooseLocalUpload(in: window, service: page.service) }
             guard let files else { return nil }
             guard (1...CloudUploadGroupReport.maximumFiles).contains(files.count), Set(files).count == files.count
             else { throw S3Failure.invalidUploadGroup }
             let canSubmit: @MainActor @Sendable () -> Bool = { [weak self, weak browser, weak window] in
                 guard let self, let browser, let window else { return false }
                 return current() && self.page?.id == page.id && canPresentUpload(in: window)
+                    && (!isScaleway || self.page?.canUploadScalewayFile == true)
                     && !browser.isReadOnlyFileSession && offer?.isCurrent != false
                     && !files.contains(where: { KnownCloudLocation.contains($0, including: browser.chosenCloudRoots) })
             }
             let observed = try await CloudUploadPresentation.observe(files, from: offer, in: browser,
                 excluding: capturedRoots, whileCurrent: canSubmit) { url, roots, access, selection, row in
-                    try await S3UploadSource.observe(url, excluding: roots, retaining: access, matching: selection, listedRow: row,
+                do {
+                    return try await S3UploadSource.observe(url, excluding: roots, retaining: access, matching: selection, listedRow: row,
                         allowsStagedFile: page.service == .amazon && files.count == 1)
+                } catch S3Failure.responseLimit where isR2 {
+                    throw files.count == 1 ? S3Failure.cloudflareUploadSize : S3Failure.invalidUploadGroup
+                }
             }
             guard let source = observed.first, canSubmit() else { throw S3Failure.changed }
-            if isR2, !observed.allSatisfy({ (1...S3BucketSession.maximumCloudflareUploadBytes).contains($0.byteCount) }) {
-                throw S3Failure.cloudflareUploadSize
+            if isScaleway, observed.count == 1, !(1...S3BucketSession.maximumScalewayUploadBytes).contains(source.byteCount) {
+                throw S3Failure.localUploadUnavailable
             }
             let target = page.prefix.isEmpty ? page.folder.bucketName : page.folder.bucketName + "/" + page.prefix
             if observed.count > 1 {
-                guard observed.allSatisfy({ $0.byteCount <= CloudUploadGroupReport.maximumFileBytes })
+                guard observed.allSatisfy({ $0.byteCount <= CloudUploadGroupReport.maximumFileBytes && (!isScaleway || $0.byteCount > 0) })
                 else { throw S3Failure.invalidUploadGroup }
-                guard await CloudUploadPresentation.review(observed.map(\.name), bytes: observed.map(\.byteCount),
+                let names = observed.map(\.name)
+                if isScaleway {
+                    let keys = Set(names.map { Data($0.utf8) })
+                    guard keys.count == names.count, names.allSatisfy(S3BucketSession.acceptsUploadName)
+                    else { throw S3Failure.invalidUploadGroup }
+                    guard !page.items.contains(where: { keys.contains(Data($0.name.utf8)) })
+                    else { throw S3Failure.nameInUse }
+                }
+                guard await CloudUploadPresentation.review(names, bytes: observed.map(\.byteCount),
                     destination: target, in: browser, window: window, kind: .objectStorage) else { return nil }
                 try offer?.requireCurrent()
                 guard canSubmit() else { throw S3Failure.changed }
@@ -1703,14 +2403,16 @@ import FileOperations
             }
             let initial = S3BucketSession.acceptsUploadName(source.name) ? source.name : "New Object"
             let name: String?
-            let title = "Upload to \(provider)"
+            let title = isScaleway ? "Upload File to Scaleway" : "Upload to \(provider)"
             if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
             else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: "Upload New Object",
-                    message: "Create one object in “\(target)”. It will use the bucket’s access rules. \(provider) refuses an existing object with the same key.",
-                    initial: initial, fieldLabel: "Object name") { text in
+                let message = "Create one object in “\(target)”. It will use the bucket’s access rules. \(provider) refuses an existing object with the same key."
+                let sheet = NativeTextInputSheet(title: title, confirmTitle: isScaleway ? "Upload File" : "Upload New Object",
+                    message: message, initial: initial, fieldLabel: isScaleway ? "File name" : "Object name") { text in
                         S3BucketSession.acceptsUploadName(text) ? nil : "Enter a valid object name."
-                    }.choose(in: window)
+                    }
+                name = await sheet.choose(in: window)
+                if isScaleway, name != nil, current(), sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             }
             guard let name else { return nil }
             try offer?.requireCurrent()
@@ -1718,23 +2420,29 @@ import FileOperations
             let isStaged = source.byteCount > S3UploadSource.maximumSingleFileBytes
             let uploading = "Uploading to \(provider)…", verifying = "Verifying the object in \(provider)…"
             transferProgress = .init(completed: 0, total: isStaged ? source.byteCount : 1)
-            notice = isStaged ? "Preparing the local upload…" : uploading
+            notice = isScaleway ? "Uploading and verifying in Scaleway…" : isStaged ? "Preparing the local upload…" : uploading
             browser.renderS3BucketStatus()
             let roots = Array(Set(capturedRoots + browser.chosenCloudRoots))
-            let outcome = try await session.upload(source, named: name, in: page, excluding: roots, history: history,
-                reporting: { [weak self, weak browser] update in
-                    guard let self, let browser, canSubmit() else { return }
-                    switch update {
-                    case .transmitting(let count, let total):
-                        guard notice != verifying, count > (transferProgress?.completed ?? 0) else { return }
-                        notice = uploading
-                        transferProgress = .init(completed: count, total: total)
-                    case .verifying(let total):
-                        notice = verifying
-                        transferProgress = .init(completed: total, total: total)
-                    }
-                    browser.renderS3BucketStatus()
-                }, confirming: canSubmit)
+            let outcome: S3UploadOutcome
+            if isScaleway {
+                outcome = try await session.uploadScalewayFile(source, named: name, in: page, excluding: roots, history: history,
+                    confirming: canSubmit)
+            } else {
+                outcome = try await session.upload(source, named: name, in: page, excluding: roots, history: history,
+                    reporting: { [weak self, weak browser] update in
+                        guard let self, let browser, canSubmit() else { return }
+                        switch update {
+                        case .transmitting(let count, let total):
+                            guard notice != verifying, count > (transferProgress?.completed ?? 0) else { return }
+                            notice = uploading
+                            transferProgress = .init(completed: count, total: total)
+                        case .verifying(let total):
+                            notice = verifying
+                            transferProgress = .init(completed: total, total: total)
+                        }
+                        browser.renderS3BucketStatus()
+                    }, confirming: canSubmit)
+            }
             let created = outcome == .created || outcome == .createdWithLocalRecord
             let refreshed = created && canSubmit() ? try? await session.list(page.folder) : nil
             return .single((outcome, name), refreshed)
@@ -1745,7 +2453,7 @@ import FileOperations
                 showPublication(outcome, refreshed: refreshed, completed: "Uploaded “\(name)” to \(provider).")
             case .group(let report, let refreshed):
                 if let refreshed { show(refreshed) }
-                let feedback = CloudUploadPresentation.message(for: report, reviewName: "S3 Activity")
+                let feedback = CloudUploadPresentation.message(for: report, reviewName: activityTitle)
                 hasUploadActivity = hasUploadActivity || feedback.review
                 notice = feedback.message
             }
@@ -1820,7 +2528,8 @@ import FileOperations
 
     private func showGroupProgress(completed: Int, total: Int, in browser: BrowserViewController) {
         transferProgress = .init(completed: completed, total: total)
-        notice = "Uploading \(completed + 1) of \(total) files to Amazon S3…"
+        let provider = service == .amazon ? service.name : uploadProviderName
+        notice = "Uploading \(completed + 1) of \(total) files to \(provider)…"
         browser.renderS3BucketStatus()
     }
 
@@ -1959,20 +2668,23 @@ import FileOperations
         case .created: notice = completed + (refreshed == nil ? " Refresh to see it." : "")
         case .createdWithLocalRecord:
             hasUploadActivity = true
-            notice = completed + " A record remains in S3 Activity."
+            notice = completed + " A record remains in \(uploadActivityTitle)."
         case .nameInUse: notice = S3Failure.nameInUse.userMessage
         case .needsReview, .stoppedWithLocalRecord:
             hasUploadActivity = true
-            notice = "Check S3 Activity before trying this name again."
+            notice = "Check \(uploadActivityTitle) before trying this name again."
         }
     }
 
-    private func chooseLocalUpload(in window: NSWindow, r2: Bool) async -> [URL]? {
+    private func chooseLocalUpload(in window: NSWindow, service: S3ObjectStorageService) async -> [URL]? {
         #if DEBUG
         if currentBrowser?.isControlledVerification == true { return localUploadsForVerification }
         #endif
-        let message = r2 ? "Choose up to eight available local files of 1 byte to 4 MiB each."
-            : "Choose one available local file up to 64 MiB or up to eight files of 4 MiB each."
+        let message = switch service {
+        case .scaleway: "Choose one available local file of 1 byte to 16 MiB, or up to eight files of 1 byte to 4 MiB each."
+        case .cloudflare: "Choose one available local file up to 16 MiB or up to eight files of 4 MiB each."
+        default: "Choose one available local file up to 64 MiB or up to eight files of 4 MiB each."
+        }
         return await ResidentFileChooser.chooseFiles(in: window, prompt: "Choose Files", message: message, allowsMultiple: true)
     }
 
@@ -1988,24 +2700,35 @@ import FileOperations
     @objc func reviewUploads() {
         guard canReviewUploads, let history = uploadHistory, let browser = currentBrowser, let page,
               let window = browser.viewIfLoaded?.window, canPresentUpload(in: window) else { return }
-        read(message: "Opening S3 Activity…", { [weak self, weak window, session] current -> (Bool, String)? in
-            let records = try await session.pendingUploads(in: page, history: history)
+        let isScaleway = page.canReviewScalewayUploads
+        let title = uploadActivityTitle
+        read(message: "Opening \(title)…", { [weak self, weak window, session] current -> (Bool, String)? in
+            let records = if isScaleway { try await session.pendingScalewayUploads(in: page, history: history) }
+                else { try await session.pendingUploads(in: page, history: history) }
             guard let self, let window, current(), canPresentUpload(in: window) else { throw S3Failure.changed }
-            if records.isEmpty { return (false, "There are no local records for new S3 items here.") }
-            guard let choice = await CloudActivitySheet.choose(title: "S3 Activity", names: records.map(\.displayName), in: window) else { return nil }
+            if records.isEmpty {
+                return (false, isScaleway ? "There are no local Scaleway upload records here." : "There are no local records for new S3 items here.")
+            }
+            let message = isScaleway ? "Check the current version and file bytes, or clear the record on this Mac."
+                : "Check what currently uses the name on the server, or clear its local record."
+            guard let choice = await CloudActivitySheet.choose(title: title, names: records.map(\.displayName),
+                message: message, checkTitle: isScaleway ? "Check Uploaded File" : "Check Name", in: window) else { return nil }
             guard current(), canPresentUpload(in: window), records.indices.contains(choice.index) else { throw S3Failure.changed }
             let record = records[choice.index]
             if choice.action == .clear {
-                try await session.clearUpload(record, in: page, history: history)
+                if isScaleway { try await session.clearScalewayUpload(record, in: page, history: history) }
+                else { try await session.clearUpload(record, in: page, history: history) }
                 return (records.count > 1, "Local record cleared.")
             }
-            let check = try await session.checkUpload(record, in: page, history: history)
-            let message = switch check {
-            case .matchingObject: "The current S3 object matches the local record."
-            case .missingObject: "S3 reports no object at the recorded key."
+            let check = if isScaleway { try await session.checkScalewayUpload(record, in: page, history: history) }
+                else { try await session.checkUpload(record, in: page, history: history) }
+            let result = switch check {
+            case .matchingObject: isScaleway ? "The current Scaleway version matches the local upload record."
+                : "The current S3 object matches the local record."
+            case .missingObject: isScaleway ? "Scaleway reports no file at the recorded name." : "S3 reports no object at the recorded key."
             case .differentObject: "The current object could not be matched to the local record."
             }
-            return (true, message)
+            return (true, result)
         }) { [weak self] result, _ in
             guard let self, let (hasRecords, message) = result else { return }
             activityUnavailable = false
@@ -2015,7 +2738,10 @@ import FileOperations
     }
 
     func checkLocalUploadActivity() {
-        guard canReviewUploads, let history = uploadHistory, let page, let browser = currentBrowser else { return }
+        guard let page, let browser = currentBrowser else { return }
+        let history = canReviewUploads ? uploadHistory : nil
+        let aws = canReviewAWSOriginalSaves ? awsOriginalSaveHistory : nil
+        guard history != nil || aws != nil else { return }
         let previous = activityRead?.task
         previous?.cancel()
         let id = UUID(), visit = browser.locationVisitID
@@ -2028,11 +2754,18 @@ import FileOperations
             }
             await previous?.value
             guard !Task.isCancelled else { return }
-            let result = try? await session.pendingUploads(in: page, history: history)
+            let uploadRecords: [S3UploadReview]?
+            if let history {
+                uploadRecords = if page.canReviewScalewayUploads { try? await session.pendingScalewayUploads(in: page, history: history) }
+                    else { try? await session.pendingUploads(in: page, history: history) }
+            } else { uploadRecords = nil }
+            let saves = if let aws { try? await session.pendingAWSOriginalTextSaves(in: page, history: aws) }
+                else { nil as [S3AWSOriginalTextSaveReview]? }
             guard let self, let browser, currentBrowser === browser, browser.locationVisitID == visit,
                   self.page?.id == page.id, activityRead?.id == id, !isLoading, !Task.isCancelled else { return }
-            activityUnavailable = result == nil
-            if let result { hasUploadActivity = !result.isEmpty }
+            if history != nil { activityUnavailable = uploadRecords == nil }
+            if let uploadRecords { hasUploadActivity = !uploadRecords.isEmpty }
+            if let saves { hasAWSOriginalSaveActivity = !saves.isEmpty }
         }
         activityRead = (id, task)
     }
@@ -2078,8 +2811,16 @@ import FileOperations
                 hasFailure = message == nil
                 if error as? S3Failure == .uploadNeedsReview { hasUploadActivity = true }
                 if error as? S3Failure == .activityUnavailable { activityUnavailable = true }
+                if let failure = error as? S3EarlierTextPromotionFailure, failure == .awaitingReview || failure == .capacityReached {
+                    hasEarlierVersionActivity = true
+                }
                 notice = CloudRasterPresentation.failureMessage(error) ?? (error as? BrowserLocalCopyOffer.Changed)?.message
                     ?? (error as? FileOperationFailure)?.userMessage
+                    ?? (error as? S3AWSOriginalTextSaveFailure)?.userMessage
+                    ?? (error as? S3AWSOriginalTextBucketFailure)?.userMessage
+                    ?? (error as? R2OriginalTextSaveFailure)?.userMessage
+                    ?? (error as? S3EarlierTextPromotionFailure)?.userMessage
+                    ?? (error as? WasabiBucketComplianceFailure)?.userMessage
                     ?? (error as? S3Failure ?? .unavailable).userMessage
             }
         }
@@ -2088,7 +2829,10 @@ import FileOperations
     }
 
     private func show(_ page: S3BucketPage) {
-        if !page.canReviewUploads || self.page?.folder != page.folder {
+        if lastCheckedWasabiCompliance?.page != page.id { lastCheckedWasabiCompliance = nil }
+        if !page.canReviewEarlierTextPromotions || self.page?.folder != page.folder { hasAWSOriginalSaveActivity = false }
+        if !page.canReviewEarlierTextPromotions || self.page?.folder != page.folder { hasEarlierVersionActivity = false }
+        if !(page.canReviewUploads || page.canReviewScalewayUploads) || self.page?.folder != page.folder {
             activityUnavailable = false
             hasUploadActivity = false
         }
@@ -2153,8 +2897,20 @@ import FileOperations
             menu.addItem(BrowserMenus.item("Lifecycle Rules…", #selector(checkBucketLifecycle), target: self))
             menu.addItem(BrowserMenus.item("Object Lock Defaults…", #selector(checkBucketObjectLock), target: self))
         }
+        if canCheckScalewayVersioning {
+            menu.addItem(BrowserMenus.item("Check Bucket Versioning…", #selector(checkScalewayVersioning), target: self))
+        }
+        if canCheckWasabiCompliance {
+            menu.addItem(BrowserMenus.item("Check Wasabi Compliance…", #selector(checkWasabiCompliance), target: self))
+        }
+        if canCheckBackblazeLifecycle {
+            menu.addItem(BrowserMenus.item("Check Lifecycle Rules…", #selector(checkBackblazeLifecycle), target: self))
+        }
         if canBrowseVersions { menu.addItem(BrowserMenus.item("Version History…", #selector(showVersions), target: self)) }
-        if canCopyEarlierVersion { menu.addItem(BrowserMenus.item("Copy Earlier S3 Version…", #selector(copyEarlierVersion), target: self)) }
+        if canReviewEarlierVersionActivity {
+            menu.addItem(BrowserMenus.item("S3 Version Activity…", #selector(reviewEarlierVersionActivity), target: self))
+        }
+        if canCopyEarlierVersion { menu.addItem(BrowserMenus.item(copyEarlierVersionTitle + "…", #selector(copyEarlierVersion), target: self)) }
         if canDownload {
             menu.addItem(BrowserMenus.item(hasDownloadGroup ? "Download Selected Files…" : "Download…",
                 #selector(downloadSelection), target: self))
@@ -2164,6 +2920,12 @@ import FileOperations
         if canRequestArchiveRestore { menu.addItem(BrowserMenus.item("Request Restore…", #selector(requestArchiveRestore), target: self)) }
         if canDownloadRestoredArchive { menu.addItem(BrowserMenus.item("Download Restored Copy…", #selector(downloadRestoredArchive), target: self)) }
         if canReviewArchiveRestores { menu.addItem(BrowserMenus.item("Archive Activity…", #selector(reviewArchiveRestores), target: self)) }
+        if canReviewAWSOriginalSaves {
+            menu.addItem(BrowserMenus.item("S3 Save Activity…", #selector(reviewAWSOriginalSaves), target: self))
+        }
+        if canReviewR2OriginalSaves {
+            menu.addItem(BrowserMenus.item("R2 Original Save Activity…", #selector(reviewR2OriginalSaves), target: self))
+        }
         if canCopyToLocalPane { menu.addItem(BrowserMenus.item(localPaneCopyTitle, #selector(copyToLocalPane), target: self)) }
         if canCopyToS3Pane, let page { menu.addItem(BrowserMenus.item("Copy to \(page.service.name) Pane…", #selector(copyToS3Pane), target: self)) }
         if canCopyToNextcloudPane { menu.addItem(BrowserMenus.item("Copy to Nextcloud Pane…", #selector(copyToNextcloudPane), target: self)) }
@@ -2180,11 +2942,11 @@ import FileOperations
             if canCreateTextFile {
                 menu.addItem(BrowserMenus.item(FilenamePrompt.newFileTitle + "…", #selector(createTextFile), target: self))
             }
-            if canUploadFile { menu.addItem(BrowserMenus.item(fileUploadTitle, #selector(uploadFile), target: self)) }
+            if canChooseUploadFile { menu.addItem(BrowserMenus.item(fileUploadTitle, #selector(uploadFile), target: self)) }
             if canPasteLocalFiles { menu.addItem(BrowserMenus.item("Paste a Copy…", #selector(pasteLocalCopies), target: self)) }
             if canUploadLocalFolder { menu.addItem(BrowserMenus.item("Upload Folder to Amazon S3…", #selector(uploadLocalFolder), target: self)) }
             if canDuplicateSelection { menu.addItem(BrowserMenus.item("Duplicate…", #selector(duplicateSelection), target: self)) }
-            if canReviewUploads { menu.addItem(BrowserMenus.item("S3 Activity…", #selector(reviewUploads), target: self)) }
+            if canReviewUploads { menu.addItem(BrowserMenus.item(uploadActivityTitle + "…", #selector(reviewUploads), target: self)) }
             menu.addItem(BrowserMenus.item("Refresh", #selector(refresh), target: self))
             menu.addItem(BrowserMenus.item("Disconnect S3", #selector(disconnectHere), target: self))
         } else if currentBrowser?.canConnectS3Bucket == true {
@@ -2207,6 +2969,9 @@ import FileOperations
     var localFolderForVerification: URL?
     var uploadHistoryForVerification: S3UploadHistory? { didSet { checkLocalUploadActivity() } }
     var archiveRestoreHistoryForVerification: S3ArchiveRestoreHistory? { didSet { currentBrowser?.renderS3BucketStatus() } }
+    var awsOriginalSaveHistoryForVerification: S3AWSOriginalTextSaveHistory?
+    var r2OriginalSaveHistoryForVerification: R2OriginalTextSaveHistory?
+    var earlierVersionHistoryForVerification: S3EarlierTextPromotionHistory?
     #endif
 }
 
@@ -2227,6 +2992,11 @@ struct S3ReconnectVisit: Equatable {
 
     @MainActor func isCurrent(in browser: BrowserViewController) -> Bool {
         browser.isActiveCommandPane && Self(from: browser) == self
+    }
+
+    func accepts(_ candidate: S3ReconnectIdentity) -> Bool {
+        if identity.scalewayProjectID != nil { return identity.permitsReadOnlyScalewayReconnect(to: candidate) }
+        return identity == candidate
     }
 }
 
@@ -2265,7 +3035,7 @@ struct S3ReconnectVisit: Equatable {
         guard !isBrowserSuspended else { return false }
         var name = nickname
         if let disconnected {
-            guard owner.isConnected, owner.reconnectIdentity == disconnected.identity, disconnected.isCurrent(in: self) else { return false }
+            guard owner.isConnected, disconnected.accepts(owner.reconnectIdentity), disconnected.isCurrent(in: self) else { return false }
             if let prior = currentS3BucketTab, name == nil { name = tabs[activeIndex].connectionName(for: .s3Bucket(prior.root)) }
             guard tabs[activeIndex].replaceDisconnectedS3Location(disconnected.location, with: owner.root) else { return false }
             s3BucketTabs[activeID] = owner
@@ -2284,21 +3054,9 @@ struct S3ReconnectVisit: Equatable {
     }
 
     func loadS3BucketLocation(_ folder: S3BucketLocation) {
-        isLoading = false
-        folderLoadingFeedbackTask?.cancel()
-        folderLoadingFeedbackTask = nil
-        overlay.isHidden = true
-        guard let owner = currentS3BucketTab, owner.root.connectionID == folder.connectionID else {
-            s3BucketHost.subviews.forEach { $0.removeFromSuperview() }
-            renderS3BucketStatus()
-            return
-        }
-        if owner.superview !== s3BucketHost {
-            s3BucketHost.subviews.forEach { $0.removeFromSuperview() }
-            owner.removeFromSuperview()
-            pin(owner, inside: s3BucketHost)
-        }
-        owner.attach(to: self, location: folder)
+        let owner = currentS3BucketTab.flatMap { $0.root.connectionID == folder.connectionID ? $0 : nil }
+        mountCloudTabView(owner, in: s3BucketHost) { renderS3BucketStatus() }
+        owner?.attach(to: self, location: folder)
     }
 
     func renderS3BucketStatus() {
@@ -2326,10 +3084,18 @@ struct S3ReconnectVisit: Equatable {
                 : nil
         } else if owner?.page?.folder.nameSearch != nil {
             currentStatusAction(title: "Back to Folder", description: "Return to the prefix searched in S3") { $0.goUp(nil) }
+        } else if owner?.hasAWSOriginalSaveActivity == true && owner?.canReviewAWSOriginalSaves == true {
+            currentStatusAction(title: "Review Save…", description: "Review S3 Save Activity") { $0.currentS3BucketTab?.reviewAWSOriginalSaves() }
+        } else if owner?.hasEarlierVersionActivity == true && owner?.canReviewEarlierVersionActivity == true {
+            currentStatusAction(title: "Review Versions…", description: "Review S3 Version Activity") {
+                $0.currentS3BucketTab?.reviewEarlierVersionActivity()
+            }
         } else if owner?.activityUnavailable == true && owner?.canReviewUploads == true {
             currentStatusAction(title: "Check Again", description: "Check this Mac’s S3 upload records") { $0.currentS3BucketTab?.checkLocalUploadActivity() }
         } else if owner?.hasUploadActivity == true && owner?.canReviewUploads == true {
-            currentStatusAction(title: "Review…", description: "Review S3 Activity") { $0.currentS3BucketTab?.reviewUploads() }
+            currentStatusAction(title: "Review…", description: "Review \(owner?.uploadActivityTitle ?? "S3 Activity")") {
+                $0.currentS3BucketTab?.reviewUploads()
+            }
         } else if owner?.canDownloadRestoredArchive == true {
             currentStatusAction(title: "Download…", description: "Download a local copy of the restored S3 object") { $0.currentS3BucketTab?.downloadRestoredArchive() }
         } else if owner?.canRequestArchiveRestore == true {
@@ -2340,6 +3106,11 @@ struct S3ReconnectVisit: Equatable {
             currentStatusAction(title: "Check Versioning", description: "Read versioning for this Amazon S3 bucket") { $0.currentS3BucketTab?.checkBucketVersioning() }
         } else if owner?.canShowBucketSettings == true && owner?.publicAccessCaption == nil && owner?.listing.selectedSourceIndices.isEmpty == true {
             currentStatusAction(title: "Block Public Access…", description: "Read the bucket’s Block Public Access settings") { $0.currentS3BucketTab?.checkBucketPublicAccess() }
+        } else if owner?.canCheckWasabiCompliance == true && owner?.wasabiComplianceCaption == nil
+                    && owner?.listing.selectedSourceIndices.isEmpty == true {
+            currentStatusAction(title: "Check Compliance…", description: "Check the reported Wasabi bucket Compliance policy") {
+                $0.currentS3BucketTab?.checkWasabiCompliance()
+            }
         } else if connected {
             currentStatusAction(title: "Refresh", description: "Refresh this S3 prefix") { $0.currentS3BucketTab?.refresh() }
         } else if owner != nil, canConnectS3Bucket {
@@ -2351,7 +3122,8 @@ struct S3ReconnectVisit: Equatable {
         if connected {
             if let prefix = owner?.page?.prefix, !prefix.isEmpty { context += " · " + prefix }
             if let query = owner?.page?.folder.nameSearch { context += " · Name Search · “\(query)”" }
-            else if owner?.page?.canUpload == false { context += " · Read-only" }
+            else if owner?.page?.canUpload == false && owner?.offersFileUpload != true { context += " · Read-only" }
+            if let compliance = owner?.wasabiComplianceCaption { context += " · " + compliance }
             if let objectLock = owner?.bucketObjectLockCaption { context += " · " + objectLock }
             if let versioning = owner?.versioningCaption { context += " · " + versioning }
             if let access = owner?.publicAccessCaption { context += " · " + access }
@@ -2399,6 +3171,9 @@ struct S3ReconnectVisit: Equatable {
     @objc func downloadS3RestoredArchive(_ sender: Any?) { currentS3BucketTab?.downloadRestoredArchive() }
     @objc func requestS3ArchiveRestore(_ sender: Any?) { currentS3BucketTab?.requestArchiveRestore() }
     @objc func reviewS3ArchiveRestores(_ sender: Any?) { currentS3BucketTab?.reviewArchiveRestores() }
+    @objc func reviewAWSOriginalSaves(_ sender: Any?) { currentS3BucketTab?.reviewAWSOriginalSaves() }
+    @objc func reviewR2OriginalSaves(_ sender: Any?) { currentS3BucketTab?.reviewR2OriginalSaves() }
+    @objc func reviewS3EarlierVersionActivity(_ sender: Any?) { currentS3BucketTab?.reviewEarlierVersionActivity() }
     @objc func downloadS3FolderSelection(_ sender: Any?) { currentS3BucketTab?.downloadFolderSelection() }
     @objc func openS3FolderInNewTab(_ sender: Any?) { currentS3BucketTab?.openSelectedFolderInNewTab() }
     @objc func findNamesInS3(_ sender: Any?) { currentS3BucketTab?.findNames() }
@@ -2413,6 +3188,9 @@ struct S3ReconnectVisit: Equatable {
     @objc func checkS3BucketEncryption(_ sender: Any?) { currentS3BucketTab?.checkBucketEncryption() }
     @objc func checkS3BucketLifecycle(_ sender: Any?) { currentS3BucketTab?.checkBucketLifecycle() }
     @objc func checkS3BucketObjectLock(_ sender: Any?) { currentS3BucketTab?.checkBucketObjectLock() }
+    @objc func checkScalewayBucketVersioning(_ sender: Any?) { currentS3BucketTab?.checkScalewayVersioning() }
+    @objc func checkWasabiBucketCompliance(_ sender: Any?) { currentS3BucketTab?.checkWasabiCompliance() }
+    @objc func checkBackblazeBucketLifecycle(_ sender: Any?) { currentS3BucketTab?.checkBackblazeLifecycle() }
     @objc func copyEarlierS3Version(_ sender: Any?) { currentS3BucketTab?.copyEarlierVersion() }
     @objc func uploadS3File(_ sender: Any?) { currentS3BucketTab?.uploadFile() }
     @objc func uploadS3Folder(_ sender: Any?) { currentS3BucketTab?.uploadLocalFolder() }

@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import NetworkStorage
 import Darwin
 import ExplorerCore
 import LocalStorage

@@ -94,8 +94,8 @@ import FileOperations
         func painted(_ ids: [UUID]) async throws {
             try await wait { inspector.rowIDsForVerification.filter { waitingIDs.contains($0) } == ids }
         }
-        let earlier = try accessibleButton(in: inspector, label: "Move waiting transfer earlier")
-        let later = try accessibleButton(in: inspector, label: "Move waiting transfer later")
+        let earlier = try accessibleButton(in: inspector, label: "Move waiting transfers earlier")
+        let later = try accessibleButton(in: inspector, label: "Move waiting transfers later")
         try select(fourth); try UIVerification.require(earlier.isEnabled && later.isEnabled, "Native waiting priority controls are unavailable")
         earlier.performClick(nil); try await painted([fourth, third, canceled])
         try UIVerification.require(selected() == fourth && queue.state.active?.id == active, "Priority changed the selected identity or running job")
@@ -158,7 +158,7 @@ import FileOperations
         let expected = queue.state.waiting.map(\.id)
         let retiredMove = inspector.onMoveWaiting, retiredStop = inspector.onStop, retiredCancel = inspector.onCancel
         owner.suspendBrowsing()
-        let movedWhileRetired = retiredMove?(third, -1, expected) ?? false
+        let movedWhileRetired = retiredMove?([third], -1, expected) ?? false
         retiredStop?(active); retiredCancel?(fourth)
         try UIVerification.require(!movedWhileRetired && queue.state.active?.stopRequested == false && queue.state.waiting.map(\.id) == expected,
             "A suspended browser retained queue-control authority")

@@ -15,10 +15,10 @@ def main():
     args=parser.parse_args()
     case=reserve('native-upload-protocol-'+args.configuration)
     source=directory(case/'source')
-    names=['Sources/LocalStorage/SFTPWorkerProtocol.swift','Sources/LocalStorage/SFTPDownloadSelection.swift',
-        'Sources/LocalStorage/SFTPUploadSelection.swift','Tests/LocalStorageTests/SFTPUploadProtocolTests.swift',
-        'Tests/LocalStorageTests/SFTPDownloadProtocolTests.swift','Tests/LocalStorageTests/SFTPWorkerProtocolTests.swift',
-        'Tests/LocalStorageTests/SFTPStoredProtocolTests.swift']
+    names=['Sources/NetworkStorage/SFTPWorkerProtocol.swift','Sources/NetworkStorage/SFTPDownloadSelection.swift',
+        'Sources/NetworkStorage/SFTPUploadSelection.swift','Tests/NetworkStorageTests/SFTPUploadProtocolTests.swift',
+        'Tests/NetworkStorageTests/SFTPDownloadProtocolTests.swift','Tests/NetworkStorageTests/SFTPWorkerProtocolTests.swift',
+        'Tests/NetworkStorageTests/SFTPStoredProtocolTests.swift']
     inputs=[REPO/'Packages/ExplorerKit'/name for name in names]
     hashes={str(p.relative_to(REPO)):hashlib.sha256(p.read_bytes()).hexdigest()for p in inputs}
     for index,path in enumerate(inputs):(source/(str(index)+'-'+path.name)).write_bytes(path.read_bytes())

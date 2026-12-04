@@ -213,9 +213,21 @@ import Sparkle
         credentialNotice = settings?.updateInvitationSaved == true ? "A saved invitation remains until you replace or forget it." : ""
         #endif
     }
+    #if TRAVERSE_PRIVATE_UPDATER || TRAVERSE_PUBLIC_UPDATER
+    private var hasWorkBlockingRestart: Bool {
+        let operations = ApplicationOperationCoordinator.shared
+        return operations.transfers.hasUnfinishedWork
+            || operations.liveBrowsers.contains(where: \.hasPendingFileOperation)
+            || ApplicationPrivateNames.shared.isSaving || Self.unsavedNamesWindow != nil
+    }
+    #endif
     func retryRestart() {
         #if TRAVERSE_PRIVATE_UPDATER || TRAVERSE_PUBLIC_UPDATER
         guard let restartHandler, !shuttingDown else { return }
+        guard !hasWorkBlockingRestart else {
+            notice = "Finish the current file work, then choose Restart to Update."
+            return
+        }
         self.restartHandler = nil; retryRestartAvailable = false; restartHandler()
         #endif
     }
@@ -394,8 +406,7 @@ extension ApplicationUpdates: SPUUpdaterDelegate {
         ApplicationDiagnostics.shared.event(.updates,.committing,trace:trace,count:UInt64(item.versionString))
     }
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem, untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
-        guard ApplicationOperationCoordinator.shared.liveBrowsers.contains(where: \.hasPendingFileOperation)
-                || ApplicationPrivateNames.shared.isSaving || Self.unsavedNamesWindow != nil else { return false }
+        guard hasWorkBlockingRestart else { return false }
         restartHandler = installHandler; retryRestartAvailable = true
         notice = "Finish the current file work, then choose Restart to Update."
         ApplicationDiagnostics.shared.event(.updates,.waiting,trace:trace); return true

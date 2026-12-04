@@ -215,6 +215,7 @@ private struct RecordedAccessAdapter: RetainedFreshAccessProvider {
     public var supportsLargestFiles: Bool { result.supportsLargestFiles }
     public var supportsFolderLargestFiles: Bool { result.supportsFolderLargestFiles }
     public var supportsLargestFilesByExtension: Bool { result.supportsLargestFilesByExtension }
+    public var supportsFilesWithoutSupportedExtension: Bool { result.supportsFilesWithoutSupportedExtension }
     public var supportsLargestFilesByName: Bool { result.supportsLargestFilesByName }
     public var supportsLargestFilesByMinimumSize: Bool { result.supportsLargestFilesByMinimumSize }
     public var supportsCombinedLargestFilters: Bool { result.supportsCombinedLargestFilters }

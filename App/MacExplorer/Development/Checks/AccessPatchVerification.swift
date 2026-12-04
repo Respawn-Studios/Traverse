@@ -30,11 +30,11 @@ import SwiftUI
             let completed = BrowserSettings(persist: false, restoredData: try settings.encodedSnapshot())
             try require(completed.initialSetupCompleted, "Setup round trip")
             let persistedFile = root.appendingPathComponent("settings/preferences.json")
-            let persistent = BrowserSettings(persist: false, persistenceFile: persistedFile, skipDiskRead: true)
+            let persistent = BrowserSettings(persist: false, persistenceFile: persistedFile)
             try await persistent.completeInitialSetup()
             let persistedData = try await Task.detached { try Data(contentsOf: persistedFile) }.value
             try require(BrowserSettings(persist: false, restoredData: persistedData).initialSetupCompleted, "Setup completion was not actually saved")
-            let failed = BrowserSettings(persist: false, persistenceFile: root.appendingPathComponent("Blocker/preferences.json"), skipDiskRead: true)
+            let failed = BrowserSettings(persist: false, persistenceFile: root.appendingPathComponent("Blocker/preferences.json"))
             do { try await failed.completeInitialSetup(); throw UIVerification.Failure(message: "Blocked setup write reported success") }
             catch is UIVerification.Failure { throw UIVerification.Failure(message: "Blocked setup write reported success") }
             catch { try require(!failed.initialSetupCompleted, "Failed setup write suppressed future setup") }

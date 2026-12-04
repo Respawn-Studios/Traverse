@@ -1,4 +1,5 @@
 import Compression
+@_spi(ArchiveProduction) @_spi(ApplicationOwnership) @testable import ArchiveStorage
 import CoreGraphics
 import CoreServices
 import CryptoKit

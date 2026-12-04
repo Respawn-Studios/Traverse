@@ -73,12 +73,22 @@ public struct SerialTransferQueue: Sendable {
     /// Preparation, active ownership and pause/review state remain unchanged.
     @discardableResult
     public mutating func moveWaiting(_ id: UUID, offset: Int, expectedOrder: [UUID]) -> Bool {
-        guard offset == -1 || offset == 1, expectedOrder.count == waiting.count,
-              expectedOrder == waiting.map(\.id), let index = waiting.firstIndex(where: { $0.id == id }) else { return false }
-        let target = index + offset
-        guard waiting.indices.contains(target) else { return false }
-        let value = waiting.remove(at: index); waiting.insert(value, at: target)
-        return true
+        moveWaiting([id], offset: offset, expectedOrder: expectedOrder)
+    }
+
+    /// Move each selected block one position while keeping both relative orders.
+    @discardableResult
+    public mutating func moveWaiting(_ ids: [UUID], offset: Int, expectedOrder: [UUID]) -> Bool {
+        let selected = Set(ids)
+        guard offset == -1 || offset == 1, !ids.isEmpty, expectedOrder == waiting.map(\.id),
+              expectedOrder.filter(selected.contains) == ids else { return false }
+        let indices = offset < 0 ? Array(waiting.indices.dropFirst()) : Array(waiting.indices.dropLast().reversed())
+        var moved = false
+        for index in indices where selected.contains(waiting[index].id) && !selected.contains(waiting[index + offset].id) {
+            waiting.swapAt(index, index + offset)
+            moved = true
+        }
+        return moved
     }
 
     public mutating func startNext() -> UUID? {
@@ -92,7 +102,7 @@ public struct SerialTransferQueue: Sendable {
     /// successful safe-step completion after Stop must not start another job.
     @discardableResult
     public mutating func requestStop(_ id: UUID) -> Bool {
-        guard active?.id == id else { return false }
+        guard active?.id == id, active?.stopRequested == false else { return false }
         isPaused = true
         active?.stopRequested = true
         return true

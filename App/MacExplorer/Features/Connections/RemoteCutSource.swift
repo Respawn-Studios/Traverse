@@ -1,4 +1,5 @@
 import Foundation
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 /// In-memory observations only. They grant no local-file, reconnect or mutation

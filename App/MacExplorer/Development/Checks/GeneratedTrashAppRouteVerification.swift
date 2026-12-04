@@ -4,6 +4,7 @@ import Darwin
 import ExplorerCore
 @_spi(Qualification) import FileOperations
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 /// Exercises the actual Browser Trash command with a sealed generated rename
 /// adapter. This process cannot invoke the native system Trash from the test.

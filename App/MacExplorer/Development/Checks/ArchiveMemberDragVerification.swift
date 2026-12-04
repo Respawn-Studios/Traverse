@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import ArchiveStorage
 import CryptoKit
 import Darwin
 import ExplorerCore

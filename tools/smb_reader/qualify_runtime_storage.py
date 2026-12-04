@@ -20,14 +20,14 @@ def main():
     args = parser.parse_args()
     case = reserve('runtime-storage-' + args.configuration)
     source = directory(case / 'source')
-    files = [REPO / 'Packages/ExplorerKit/Sources/LocalStorage/SMBTemporaryCatalog.swift',
-             REPO / 'Packages/ExplorerKit/Tests/LocalStorageTests/SMBTemporaryCatalogTests.swift']
+    files = [REPO / 'Packages/ExplorerKit/Sources/NetworkStorage/SMBTemporaryCatalog.swift',
+             REPO / 'Packages/ExplorerKit/Tests/NetworkStorageTests/SMBTemporaryCatalogTests.swift']
     if args.contracts:
         files += [REPO / 'Packages/ExplorerKit/Sources/LocalStorage' / name for name in ['SMBPreparedConnection.swift', 'SMBBrowserSession.swift', 'SMBBrowserLaunch.swift']]
-        files += [REPO / 'Packages/ExplorerKit/Tests/LocalStorageTests/SMBPreparedConnectionTests.swift']
+        files += [REPO / 'Packages/ExplorerKit/Tests/NetworkStorageTests/SMBPreparedConnectionTests.swift']
     if args.setup:
         files += [REPO / 'Packages/ExplorerKit/Sources/LocalStorage' / name for name in ['SMBConnectionCoordinator.swift', 'SMBServerRemembering.swift']]
-        files += [REPO / 'Packages/ExplorerKit/Tests/LocalStorageTests/SMBConnectionCoordinatorTests.swift']
+        files += [REPO / 'Packages/ExplorerKit/Tests/NetworkStorageTests/SMBConnectionCoordinatorTests.swift']
     if args.identity:
         files += [REPO / 'Packages/ExplorerKit/Sources/LocalStorage/SMBBundledHelperIdentity.swift',
             REPO / 'Packages/ExplorerKit/Tests/LocalStorageTests/SMBHelperManifestTests.swift']

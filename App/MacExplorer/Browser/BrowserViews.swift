@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 import QuickLookUI
@@ -545,6 +546,9 @@ final class SidebarNode: NSObject {
         case openSavedWebDAV(WebDAVSavedConnections.SavedShortcut)
         case openSavedSeafile(SeafileSavedConnection.SavedShortcut)
         case openSavedS3(S3SavedConnection.SavedShortcut)
+        case openSavedKDriveAPI(KDriveSavedConnection.SavedShortcut)
+        case openSavedPCloudAPI(PCloudRESTSavedConnection.SavedShortcut)
+        case openSavedKoofrAPI(KoofrRESTSavedConnection.SavedShortcut)
     }
     let acceptsFolderPins: Bool
     let title: String

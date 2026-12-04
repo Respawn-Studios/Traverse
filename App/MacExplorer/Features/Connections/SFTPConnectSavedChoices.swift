@@ -1,4 +1,5 @@
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 /// Pure App presentation mapping. Inspecting saved metadata never fetches a
 /// password, opens a key file or changes an existing worker/session policy.

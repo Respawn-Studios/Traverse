@@ -323,8 +323,12 @@ final class OperationProgressButton: NSButton {
 final class OperationProgressDetailsView: NSView {
     static let cardSize = NSSize(width: 380, height: 250)
     var presentation: OperationProgressPresentation? { didSet { updatePresentation() } }
-    var onStop: (() -> Void)? { didSet { updatePresentation() } }
-    var onQueue: (() -> Void)? { didSet { updatePresentation() } }
+    var onStop: (() -> Void)? {
+        didSet { if (oldValue == nil) != (onStop == nil) { updateActionControls() } }
+    }
+    var onQueue: (() -> Void)? {
+        didSet { if (oldValue == nil) != (onQueue == nil) { updateActionControls() } }
+    }
     var onClose: (() -> Void)?
     var onHoverEnter: (() -> Void)?
     var onHoverExit: (() -> Void)?
@@ -342,6 +346,9 @@ final class OperationProgressDetailsView: NSView {
     private let closeButton = NSButton(title: "Close", target: nil, action: nil)
     private let queueButton = NSButton(title: "Queue", target: nil, action: nil)
     private var hoverTracking: NSTrackingArea?
+    #if DEBUG
+    private(set) var contentRendersForVerification = 0
+    #endif
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -432,6 +439,9 @@ final class OperationProgressDetailsView: NSView {
     }
 
     private func updatePresentation() {
+        #if DEBUG
+        contentRendersForVerification += 1
+        #endif
         heading.stringValue = presentation.map { "\($0.phaseTitle)  \($0.percentageText)" } ?? "Operation details"
         summaryField.stringValue = (presentation?.summary ?? "No active operation")
             + (presentation?.queueSummary.map { " · " + $0 } ?? "")
@@ -444,6 +454,10 @@ final class OperationProgressDetailsView: NSView {
         for field in [sourceField, destinationField, itemField] { field.toolTip = field.stringValue }
         graph.samples = presentation?.samples ?? []
         graph.setAccessibilityValue(presentation?.speedText ?? "Copy speed not measured")
+        updateActionControls()
+    }
+
+    private func updateActionControls() {
         stopButton.isHidden = onStop == nil || presentation?.terminal != false
         stopButton.isEnabled = presentation?.stopping == false && presentation?.terminal == false
         stopButton.title = presentation?.stopping == true ? "Stopping…" : "Stop"

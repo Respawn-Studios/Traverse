@@ -33,6 +33,7 @@ import FileOperations
         let id: UUID
         var action: Action = .open
         var opensEditableDraft = false
+        var makesEarlierVersionCurrent = false
     }
 
     enum Result: Sendable {
@@ -46,7 +47,7 @@ import FileOperations
 
     func choose(provider: String, file: String, versions: [Row], isIncomplete: Bool, canCompare: Bool,
                 canOpenMore: Bool, canDownload: Bool, canDraft: Bool = false, in window: NSWindow, whileCurrent current: () -> Bool,
-                verification: ((NSView) -> Choice?)? = nil) async -> Choice? {
+                canMakeCurrent: ((UUID) -> Bool)? = nil, verification: ((NSView) -> Choice?)? = nil) async -> Choice? {
         let isText = EditorOpeningSupport.key(forFilename: file).map(EditorOpeningSupport.extensions.contains) == true
         let canOpenRow: (Choice) -> Bool = { choice in
             isText && versions.contains { $0.id == choice.id && $0.canOpen }
@@ -77,17 +78,26 @@ import FileOperations
             ? .init(title: "Download Version…", identifier: provider.lowercased() + "-download-version", admits: canDownloadRow) { choice, _ in
                 .init(id: choice.id, action: .download)
             } : nil
+        let makeCurrent: Button? = hasText && versions.contains(where: { canMakeCurrent?($0.id) == true })
+            ? .init(title: "Make Earlier Version Current…", identifier: "s3-make-earlier-version-current",
+                admits: { canOpenRow($0) && canMakeCurrent?($0.id) == true }) { choice, _ in
+                .init(id: choice.id, makesEarlierVersionCurrent: true)
+            } : nil
         let sheet = NativeChoiceSheet(title: "\(provider) Version History", heading: file, rows: rows,
             primary: hasText ? open : download ?? open, alternate: compare, additional: hasText ? download : nil,
             option: offersDraft ? .init(title: "Open as an editable local draft",
                 help: "Applies to Open Version. Saves the earlier text as a new local file.", initial: false) : nil,
-            note: isIncomplete ? "Some versions could not be shown." : nil,
-            size: .init(width: hasText && download != nil ? 660 : 560, height: 320))
+            note: isIncomplete ? "Some versions could not be shown." : nil, selectionAction: makeCurrent,
+            size: .init(width: hasText && download != nil ? 660 : 560, height: makeCurrent == nil ? 320 : 356))
         #if DEBUG
         if let verification {
             guard let root = sheet.contentForVerification, let chosen = verification(root),
                   rows.contains(where: { $0.value.id == chosen.id && $0.isEnabled }),
                   !chosen.opensEditableDraft || offersDraft && chosen.action == .open else { return nil }
+            if chosen.makesEarlierVersionCurrent {
+                guard chosen.action == .open, !chosen.opensEditableDraft, let makeCurrent, makeCurrent.canChoose(chosen) else { return nil }
+                return makeCurrent.resolve(chosen, false)
+            }
             switch chosen.action {
             case .open: return open.canChoose(chosen) ? open.resolve(chosen, chosen.opensEditableDraft) : nil
             case .compare: return compare?.canChoose(chosen) == true ? chosen : nil

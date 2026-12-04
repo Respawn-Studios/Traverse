@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -184,6 +185,15 @@ import FileOperations
         canUploadFile && canShowProperties && selected?.canDownload == true && page?.canCopyEarlierVersions == true
             && currentBrowser?.hasFileCommandFocus == true
     }
+    var canCopyEarlierVersionToSeafilePane: Bool { !earlierVersionPaneDestinations.isEmpty }
+
+    private var earlierVersionPaneDestinations: [CopyDestination] {
+        guard canShowProperties, request == nil, let selected, selected.canDownload || selected.requiresDownloadStaging,
+              let page, let browser = currentBrowser, browser.isActiveCommandPane, browser.hasFileCommandFocus,
+              !browser.isReadOnlyFileSession, let window = browser.viewIfLoaded?.window,
+              canPresentUpload(in: window, requiringVerificationHistory: false) else { return [] }
+        return Self.copyDestinations(from: browser, in: window, receiving: page, selected: selected)
+    }
     var canCheckStorage: Bool {
         currentBrowser != nil && page != nil && page?.folder.nameSearch == nil && isConnected && !isLoading && !hasFailure
     }
@@ -198,7 +208,9 @@ import FileOperations
     }
     var canReviewTrash: Bool { canBrowseLibraryCollections }
     var canReviewLibraryHistory: Bool { canBrowseLibraryCollections && page?.canReviewLibraryHistory == true }
-    var canReviewUploads: Bool { canCheckStorage && request == nil && uploadHistory != nil }
+    var canReviewUploads: Bool {
+        canCheckStorage && request == nil && uploadHistory != nil && (allowsServerChanges || hasUploadActivity || activityUnavailable)
+    }
     var canUploadFile: Bool { canReviewUploads && page?.canUploadNewFile == true && currentBrowser?.isReadOnlyFileSession == false }
     var canCreateTextFile: Bool { canUploadFile && page?.canCreateNewItem == true }
     var canCreateFolder: Bool { canUploadFile && page?.canCreateNewFolder == true }
@@ -219,13 +231,13 @@ import FileOperations
               browser.isActiveCommandPane, browser.hasFileCommandFocus, !browser.isReadOnlyFileSession,
               let window = browser.viewIfLoaded?.window, window.attachedSheet == nil,
               browser.isControlledVerification || window.isKeyWindow && window.isVisible else { return false }
-        return !Self.copyDestinations(from: browser, in: window, receiving: page, selected: selected).isEmpty
+        return !Self.copyDestinations(from: browser, in: window, receiving: page, selected: selected,
+                                      allowingDifferentAccount: !selected.isFolder).isEmpty
     }
     var canPasteLocalFile: Bool { canUploadFile && currentBrowser?.canPasteLocalCopies == true }
     var allowsServerChanges: Bool { session.allowsServerChanges }
 
     private var uploadHistory: SeafileUploadHistory? {
-        guard allowsServerChanges else { return nil }
         #if DEBUG
         if currentBrowser?.isControlledVerification == true { return uploadHistoryForVerification }
         #endif
@@ -236,7 +248,7 @@ import FileOperations
               browser.hasFileCommandFocus, !browser.isReadOnlyFileSession, browser.recoverableFileOperations != nil,
               let window = browser.viewIfLoaded?.window, window.attachedSheet == nil,
               !(window.firstResponder is NSTextView) else { return false }
-        return canOpenText(selected)
+        return selected.canReadText && EditorOpeningSupport.supportsExplicitTextDraft(forFilename: selected.name)
     }
 
     private func canOpenText(_ item: SeafileItem) -> Bool {
@@ -798,12 +810,14 @@ import FileOperations
     @objc func editLocalCopy() {
         guard canEditLocalCopy, let browser = currentBrowser, let page, let selected,
               let window = browser.viewIfLoaded?.window else { return }
-        let origin = SeafileDraftOrigin(tab: self, folder: page.folder, original: selected,
-            offersPublishing: page.canUploadNewFile && uploadHistory != nil)
-        read(selectedID: selected.id, message: "Reading the selected Seafile file…", { [weak browser, weak window, session] current in
-            let text = try await session.readText(selected, in: page)
-            guard current(), let browser, let window, browser.viewIfLoaded?.window === window else { throw SeafileFailure.changed }
-            return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: text, suggestedName: selected.name,
+        let offersPublishing = page.canUploadNewFile && uploadHistory != nil
+        read(selectedID: selected.id, message: "Reading the selected Seafile file…", { [weak self, weak browser, weak window, session] current in
+            let draft = try await session.readTextForLocalDraft(selected, in: page)
+            guard current(), let self, let browser, let window, browser.viewIfLoaded?.window === window
+            else { throw SeafileFailure.changed }
+            let origin = SeafileDraftOrigin(tab: self, folder: page.folder, original: selected,
+                cached: draft.source, offersPublishing: offersPublishing)
+            return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: draft.contents, suggestedName: selected.name,
                 from: browser, in: window, connectedDraft: origin.editorDraft,
                 copyMessage: "Save a local draft of this Seafile file to edit in Traverse.", whileCurrent: current)
         }) { [weak self] message, _ in self?.notice = message }
@@ -847,11 +861,41 @@ import FileOperations
         canUploadFile && draftOriginal(original, in: folder) != nil
     }
 
+    struct CachedDraftDestination {
+        let page: SeafilePage
+        let visit: UUID
+        var name: String { page.path.dropFirst().map(\.name).joined(separator: " › ") }
+    }
+
+    func cachedDraftDestination(for source: SeafileCachedDraftSource) -> CachedDraftDestination? {
+        guard canUploadFile, let browser = currentBrowser, let page, source.canPublish(to: page) else { return nil }
+        return .init(page: page, visit: browser.locationVisitID)
+    }
+
+    func publishCachedDraft(_ contents: TextDocumentValue, named name: String, from source: SeafileCachedDraftSource,
+        into target: CachedDraftDestination, confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> SeafileUploadOutcome {
+        guard let browser = currentBrowser, let shown = cachedDraftDestination(for: source),
+              shown.page.id == target.page.id, shown.visit == target.visit,
+              let history = uploadHistory, current() else { throw SeafileFailure.changed }
+        return try await performDraftPublication(in: shown.page, from: browser, confirming: current) { [session] isCurrent in
+            try await session.publishCachedTextCopy(contents, named: name, from: source, in: shown.page, history: history, confirming: isCurrent)
+        }
+    }
+
     func publishDraft(_ contents: TextDocumentValue, named name: String, of original: SeafileItem, in folder: SeafileLocation,
                       earlier: SeafileEarlierDraft? = nil, confirming current: @escaping @MainActor @Sendable () -> Bool)
         async throws -> SeafileUploadOutcome {
         guard canPublishDraft(original, in: folder), let browser = currentBrowser, let page, let history = uploadHistory,
               let row = draftOriginal(original, in: folder), current() else { throw SeafileFailure.changed }
+        return try await performDraftPublication(in: page, from: browser, confirming: current) { [session] isCurrent in
+            try await session.publishTextCopy(contents, named: name, of: row, in: page, history: history, earlier: earlier, confirming: isCurrent)
+        }
+    }
+
+    private func performDraftPublication(in page: SeafilePage, from browser: BrowserViewController,
+        confirming current: @escaping @MainActor @Sendable () -> Bool,
+        submitting publish: @escaping @MainActor (@escaping @MainActor @Sendable () -> Bool) async throws -> SeafileUploadOutcome)
+        async throws -> SeafileUploadOutcome {
         let id = UUID(), visit = browser.locationVisitID
         let ownsVisit: @MainActor @Sendable () -> Bool = { [weak self, weak browser] in
             guard let self, let browser else { return false }
@@ -860,9 +904,7 @@ import FileOperations
         }
         activityRead?.task.cancel()
         let task = Task { [session] in
-            let outcome = try await session.publishTextCopy(contents, named: name, of: row, in: page, history: history, earlier: earlier) {
-                ownsVisit() && current() && !Task.isCancelled
-            }
+            let outcome = try await publish { ownsVisit() && current() && !Task.isCancelled }
             let refreshed = if case .created = outcome, ownsVisit(), !Task.isCancelled {
                 try? await session.refreshFolder(page.folder, confirming: ownsVisit)
             }
@@ -1061,12 +1103,16 @@ import FileOperations
     private typealias CopyDestination = CloudPaneCopyDestination<SeafilePage>
 
     private static func copyDestinations(from browser: BrowserViewController, in window: NSWindow,
-                                         receiving source: SeafilePage, selected: SeafileItem) -> [CopyDestination] {
+                                         receiving source: SeafilePage, selected: SeafileItem,
+                                         allowingDifferentAccount: Bool = false) -> [CopyDestination] {
         CopyDestination.available(from: browser, in: window) { peer in
-            guard let receiver = peer.currentSeafileTab, receiver.canUploadFile,
-                  let page = receiver.page,
-                  selected.isFolder ? page.canReceiveFolderCopy(selected, from: source) : page.canReceiveFileCopy(from: source)
-            else { return nil }
+            guard let receiver = peer.currentSeafileTab, receiver.canUploadFile, let page = receiver.page else { return nil }
+            let eligible = selected.isFolder ? page.canReceiveFolderCopy(selected, from: source)
+                : page.canReceiveFileCopy(from: source, allowingDifferentAccount: allowingDifferentAccount)
+            guard eligible else { return nil }
+            if page.reconnectIdentity != source.reconnectIdentity, let account = page.reconnectIdentity.accountLabel {
+                return (page, [account, page.reconnectIdentity.serverAddress] + page.path.dropFirst().map(\.name))
+            }
             return (page, page.path.map(\.name))
         }
     }
@@ -1082,7 +1128,8 @@ import FileOperations
         guard canCopyToSeafilePane, let selected, let page, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window else { return }
         let title = selected.isFolder ? "Copy Folder to Seafile Pane" : "Copy to Seafile Pane"
-        let destinations = Self.copyDestinations(from: browser, in: window, receiving: page, selected: selected)
+        let destinations = Self.copyDestinations(from: browser, in: window, receiving: page, selected: selected,
+                                                allowingDifferentAccount: !selected.isFolder)
         let selectionIsCurrent = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == selected.id
         }
@@ -1136,7 +1183,8 @@ import FileOperations
             guard stillSelected(), let receiver = Self.copyReceiver(destination, from: browser, in: window) else { throw SeafileFailure.changed }
             notice = "Copying to the Seafile pane…"
             browser.renderSeafileStatus()
-            let outcome = try await receiver.receivePaneCopy(source, named: name, in: destination.page, whileSourceIsCurrent: stillSelected)
+            let outcome = try await receiver.receivePaneCopy(source, named: name, in: destination.page,
+                allowingDifferentAccount: true, whileSourceIsCurrent: stillSelected)
             return switch outcome {
             case .created: "Copied to the Seafile pane."
             case .needsReview, .stoppedWithLocalRecord: "Check the receiving pane’s Seafile Activity before trying this name again."
@@ -1145,10 +1193,12 @@ import FileOperations
     }
 
     private func receivePaneCopy(_ source: SeafilePaneCopySource, named name: String, in expected: SeafilePage,
+                                 allowingDifferentAccount: Bool = false,
                                  whileSourceIsCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> SeafileUploadOutcome {
         try await receivePaneCopy(in: expected, whileSourceIsCurrent: whileSourceIsCurrent, published: { $0 },
             publishing: { session, history, current in
-                try await session.copyFromConnectedFolder(source, named: name, in: expected, history: history, confirming: current)
+                try await session.copyFromConnectedFolder(source, named: name, in: expected, history: history,
+                                                          allowingDifferentAccount: allowingDifferentAccount, confirming: current)
             }, delivering: { owner, outcome, refreshed in owner.present(outcome, refreshed: refreshed, verb: "Copied") })
     }
 
@@ -1543,8 +1593,10 @@ import FileOperations
         var report = ActivityReport()
         do { report.records += try await session.pendingUploads(in: page, history: history).map(ActivityRecord.upload) }
         catch SeafileFailure.activityUnavailable { report.unavailable = true }
-        do { report.records += try await session.pendingLibraryChanges(in: page, history: history).map(ActivityRecord.library) }
-        catch SeafileFailure.activityUnavailable { report.unavailable = true }
+        if session.allowsServerChanges {
+            do { report.records += try await session.pendingLibraryChanges(in: page, history: history).map(ActivityRecord.library) }
+            catch SeafileFailure.activityUnavailable { report.unavailable = true }
+        }
         return report
     }
 
@@ -1559,9 +1611,12 @@ import FileOperations
                 return (report.unavailable && hasUploadActivity, report.unavailable, report.unavailable ? SeafileFailure.activityUnavailable.userMessage
                     : "There are no locally recorded Seafile changes.")
             }
-            let instruction = "Check what currently uses the name on the server, or clear its local record."
+            let allowsClearing = session.allowsServerChanges
+            let instruction = allowsClearing ? "Check what currently uses the name on the server, or clear its local record."
+                : "Check the current server state for a recorded upload."
             let message = report.unavailable ? "Part of Seafile Activity is unavailable. " + instruction : instruction
-            let chosen = await CloudActivitySheet.choose(title: "Seafile Activity", names: report.records.map(\.title), message: message, in: window)
+            let chosen = await CloudActivitySheet.choose(title: "Seafile Activity", names: report.records.map(\.title),
+                message: message, allowsClearing: allowsClearing, in: window)
             guard let chosen, current(), browser.isActiveCommandPane, canPresentUpload(in: window) else {
                 return (true, report.unavailable, "")
             }
@@ -1576,11 +1631,15 @@ import FileOperations
             case (.check, .upload(let upload)):
                 let state = try await session.checkUpload(upload, in: page, history: history)
                 let note = switch state {
-                case .matchingCopy(let name): "“\(name)” currently matches the recorded item."
-                case .noMatchingCopy: "There is no currently visible matching item."
-                case .cannotIdentifyCopy: "Traverse couldn’t identify a single matching item."
+                case .acknowledgedCopy(let name):
+                    "Seafile reported “\(name)”. Its current data matches the upload."
+                case .unverifiedAcknowledgedCopy(let name):
+                    "Seafile reported “\(name)”. Traverse couldn’t verify its current data."
+                case .matchingCopy(let name): "“\(name)” currently matches the recorded item. The original request remains unconfirmed."
+                case .noMatchingCopy: "There is no currently visible matching item. The original request remains unconfirmed."
+                case .cannotIdentifyCopy: "Traverse couldn’t identify a single matching item. The original request remains unconfirmed."
                 }
-                return (true, report.unavailable, note + " The original request remains unconfirmed.")
+                return (true, report.unavailable, note)
             case (.check, .library(.creation(let library))):
                 let state = try await session.checkLibraryCreation(library, in: page, history: history)
                 let note = switch state {
@@ -1637,10 +1696,10 @@ import FileOperations
         activityRead = (id, task)
     }
 
-    private func canPresentUpload(in window: NSWindow) -> Bool {
+    private func canPresentUpload(in window: NSWindow, requiringVerificationHistory: Bool = true) -> Bool {
         guard currentBrowser?.viewIfLoaded?.window === window, window.attachedSheet == nil else { return false }
         #if DEBUG
-        if currentBrowser?.isControlledVerification == true { return uploadHistoryForVerification != nil }
+        if currentBrowser?.isControlledVerification == true { return !requiringVerificationHistory || uploadHistoryForVerification != nil }
         #endif
         return window.isKeyWindow && window.isVisible
     }
@@ -1765,11 +1824,34 @@ import FileOperations
     private enum EarlierCopyResult: Sendable {
         case empty
         case settled(SeafileUploadOutcome, SeafilePage?)
+        case received(SeafileUploadOutcome)
+    }
+
+    private enum EarlierCopyTarget {
+        case here(SeafileUploadHistory)
+        case peer([CopyDestination])
+
+        var inSourceFolder: Bool {
+            if case .here = self { return true }
+            return false
+        }
     }
 
     @objc func copyEarlierVersion() {
-        guard canCopyEarlierVersion, let selected, let page, let history = uploadHistory,
-              let browser = currentBrowser, let window = browser.viewIfLoaded?.window, canPresentUpload(in: window) else { return }
+        guard canCopyEarlierVersion, let history = uploadHistory else { return }
+        presentEarlierVersionCopy(to: .here(history))
+    }
+
+    @objc func copyEarlierVersionToSeafilePane() {
+        let destinations = earlierVersionPaneDestinations
+        guard !destinations.isEmpty else { return }
+        presentEarlierVersionCopy(to: .peer(destinations))
+    }
+
+    private func presentEarlierVersionCopy(to target: EarlierCopyTarget) {
+        let inSourceFolder = target.inSourceFolder
+        guard let selected, let page, let browser = currentBrowser, let window = browser.viewIfLoaded?.window,
+              canPresentUpload(in: window, requiringVerificationHistory: inSourceFolder) else { return }
         let selectionIsCurrent = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == selected.id
         }
@@ -1779,7 +1861,7 @@ import FileOperations
             guard let self, let browser, let window else { throw SeafileFailure.changed }
             let admit: @MainActor @Sendable () -> Bool = {
                 current() && selectionIsCurrent() && browser.isActiveCommandPane && !browser.isReadOnlyFileSession
-                    && self.canPresentUpload(in: window)
+                    && self.canPresentUpload(in: window, requiringVerificationHistory: inSourceFolder)
             }
             guard admit() else { throw SeafileFailure.changed }
             let rows = report.versions.filter(\.canCopyToNewFile).map {
@@ -1787,7 +1869,7 @@ import FileOperations
                     detail: FileSizeText.string($0.byteCount), value: $0.id)
             }
             guard !rows.isEmpty else { return .empty }
-            let title = "Copy Earlier Seafile Version"
+            let title = inSourceFolder ? "Copy Earlier Seafile Version" : "Copy Earlier Version to Seafile Pane"
             let sheet = NativeChoiceSheet(title: title, heading: selected.name, confirm: "Choose Version", rows: rows,
                 note: report.isIncomplete ? "Some versions could not be shown." : nil)
             let chosen: UUID?
@@ -1801,22 +1883,48 @@ import FileOperations
             guard let version = chosen else { return nil }
             if sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             guard admit() else { throw SeafileFailure.changed }
+            let destination: CopyDestination?
+            switch target {
+            case .here: destination = nil
+            case .peer(let candidates):
+                guard let chosen = await CopyDestination.choose(candidates, title: title, in: window) else { return nil }
+                guard admit(), Self.copyReceiver(chosen, from: browser, in: window) != nil else { throw SeafileFailure.changed }
+                destination = chosen
+            }
+            func acceptsName(_ name: String) -> Bool {
+                if inSourceFolder { return SeafileSession.acceptsDraftName(name, differingFrom: selected.name) }
+                return SeafileSession.acceptsUploadName(name)
+            }
             let suggested = CloudVersionPresentation.suggestedDownloadName(for: selected.name)
-            let initial = SeafileSession.acceptsDraftName(suggested, differingFrom: selected.name) ? suggested : "Earlier Version Copy"
+            let initial = acceptsName(suggested) ? suggested : "Earlier Version Copy"
             let name: String?
             if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
             else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: "Create Copy",
-                    message: "Create a new file from the selected version in “\(page.folder.name)”. The new file uses the folder’s access rules.",
-                    initial: initial, fieldLabel: "Copy name") {
-                        SeafileSession.acceptsDraftName($0, differingFrom: selected.name) ? nil : "Enter a different filename."
-                    }.choose(in: window)
+                let message = if let destination {
+                    "Copy the selected version to \(destination.title). The original stays in place, and the copy uses the receiving folder’s access rules. If the name becomes occupied, Seafile may number the copy. Check Seafile Activity before trying again."
+                } else {
+                    "Create a new file from the selected version in “\(page.folder.name)”. The new file uses the folder’s access rules."
+                }
+                let nameSheet = NativeTextInputSheet(title: title, confirmTitle: "Create Copy", message: message,
+                    initial: initial, fieldLabel: "Copy name") { input in
+                        if acceptsName(input) { return nil }
+                        return inSourceFolder ? "Enter a different filename." : "Enter a valid Seafile filename."
+                    }
+                name = await nameSheet.choose(in: window)
+                if name != nil, nameSheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             }
             guard let name else { return nil }
             guard admit() else { throw SeafileFailure.changed }
             transferProgress = .init(completed: 0, total: 1)
             notice = "Checking and copying the earlier version…"
             browser.renderSeafileStatus()
+            if let destination {
+                let source = try await session.priorVersionPaneCopySource(version, from: report, in: page, to: destination.page)
+                guard admit(), let receiver = Self.copyReceiver(destination, from: browser, in: window) else { throw SeafileFailure.changed }
+                let outcome = try await receiver.receivePaneCopy(source, named: name, in: destination.page, whileSourceIsCurrent: admit)
+                return .received(outcome)
+            }
+            guard case .here(let history) = target else { throw SeafileFailure.changed }
             let outcome = try await session.copyEarlierVersion(version, from: report, named: name, in: page,
                 history: history, confirming: admit)
             let refreshed = if case .created = outcome, admit() {
@@ -1828,6 +1936,10 @@ import FileOperations
             switch result {
             case .empty: notice = "There are no eligible earlier revisions from 1 byte through 4 MiB in this history."
             case .settled(let outcome, let refreshed): present(outcome, refreshed: refreshed, verb: "Copied the earlier version as")
+            case .received(.created(_, false)): notice = "Copied the earlier version to the Seafile pane."
+            case .received(.created(_, true)): notice = "Copied the earlier version. A local record remains in the receiving pane’s Seafile Activity."
+            case .received(.needsReview), .received(.stoppedWithLocalRecord):
+                notice = "Check the receiving pane’s Seafile Activity before trying this name again."
             }
         }
     }
@@ -2073,6 +2185,9 @@ import FileOperations
         if canDownloadFolder { menu.addItem(BrowserMenus.item("Download Folder…", #selector(downloadFolderSelection), target: self)) }
         if canBrowseVersions { menu.addItem(BrowserMenus.item("Version History…", #selector(showVersions), target: self)) }
         if canCopyEarlierVersion { menu.addItem(BrowserMenus.item("Copy Earlier Seafile Version…", #selector(copyEarlierVersion), target: self)) }
+        if canCopyEarlierVersionToSeafilePane {
+            menu.addItem(BrowserMenus.item("Copy Earlier Version to Seafile Pane…", #selector(copyEarlierVersionToSeafilePane), target: self))
+        }
         if canDuplicateFile { menu.addItem(BrowserMenus.item("Duplicate…", #selector(duplicateSelectedFile), target: self)) }
         if canCopyToLocalPane { menu.addItem(BrowserMenus.item(localPaneCopyTitle, #selector(copyToLocalPane), target: self)) }
         if canCopyToSeafilePane { menu.addItem(BrowserMenus.item(copyToSeafilePaneTitle, #selector(copyToSeafilePane), target: self)) }
@@ -2201,21 +2316,9 @@ struct SeafileReconnectVisit: Equatable {
     }
 
     func loadSeafileLocation(_ folder: SeafileLocation) {
-        isLoading = false
-        folderLoadingFeedbackTask?.cancel()
-        folderLoadingFeedbackTask = nil
-        overlay.isHidden = true
-        guard let owner = currentSeafileTab, owner.root.connectionID == folder.connectionID else {
-            seafileHost.subviews.forEach { $0.removeFromSuperview() }
-            renderSeafileStatus()
-            return
-        }
-        if owner.superview !== seafileHost {
-            seafileHost.subviews.forEach { $0.removeFromSuperview() }
-            owner.removeFromSuperview()
-            pin(owner, inside: seafileHost)
-        }
-        owner.attach(to: self, location: folder)
+        let owner = currentSeafileTab.flatMap { $0.root.connectionID == folder.connectionID ? $0 : nil }
+        mountCloudTabView(owner, in: seafileHost) { renderSeafileStatus() }
+        owner?.attach(to: self, location: folder)
     }
 
     func renderSeafileStatus() {
@@ -2321,6 +2424,7 @@ struct SeafileReconnectVisit: Equatable {
     @objc func showSeafileVersionHistory(_ sender: Any?) { currentSeafileTab?.showVersions() }
     @objc func showSeafileLibraryHistory(_ sender: Any?) { currentSeafileTab?.showLibraryHistory() }
     @objc func copyEarlierSeafileVersion(_ sender: Any?) { currentSeafileTab?.copyEarlierVersion() }
+    @objc func copyEarlierSeafileVersionToPane(_ sender: Any?) { currentSeafileTab?.copyEarlierVersionToSeafilePane() }
     @objc func uploadSeafileFile(_ sender: Any?) { currentSeafileTab?.uploadFile() }
     @objc func uploadSeafileFolder(_ sender: Any?) { currentSeafileTab?.uploadLocalFolder() }
     @objc func createSeafileLibrary(_ sender: Any?) { currentSeafileTab?.createLibrary() }

@@ -1,4 +1,5 @@
 import AppKit
+import GitStorage
 import ExplorerCore
 import LocalStorage
 

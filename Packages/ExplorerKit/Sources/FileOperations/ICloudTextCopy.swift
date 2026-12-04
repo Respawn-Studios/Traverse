@@ -17,6 +17,7 @@ public struct ICloudTextCopyPlan: Sendable {
 private enum ICloudCopyPayload: Sendable {
     case file(Data, localSource: ICloudLocalCopySource? = nil, cloudRoots: [URL] = [])
     case document(ICloudLocalCopySource, protection: ICloudDocumentData.Source, cloudRoots: [URL])
+    case residentDuplicate(ICloudResidentCopySelection)
     case emptyFolder
 
     var isFolder: Bool {
@@ -102,7 +103,7 @@ internal enum ICloudDocumentData {
         }
     }
 
-    struct Output: Codable {
+    struct Output: Codable, Equatable, Sendable {
         let provenanceDigest: Data?
         let provenanceLength: Int?
 
@@ -142,31 +143,39 @@ internal enum ICloudDocumentData {
     /// borrower owns the checked path and validates the descriptor's claims.
     static func digest(_ fd: Int32, copyingTo stage: Int32? = nil, reportingStagedBytes: (@Sendable (Int, Int) -> Void)? = nil,
                        cancellation: OperationCancellation) throws -> Data {
-        try cancellation.check()
+        var previous = 0
+        return try digest(fd, copyingTo: stage, maximumBytes: ICloudLocalCopySource.maximumDocumentBytes, check: cancellation.check) { offset, size in
+            if stage != nil, offset == size || offset >> 20 != previous >> 20 {
+                reportingStagedBytes?(offset, size)
+            }
+            previous = offset
+        }
+    }
+
+    static func digest(_ fd: Int32, copyingTo stage: Int32?, maximumBytes: Int, check: () throws -> Void,
+                       advanced: (Int, Int) throws -> Void) throws -> Data {
+        try check()
         let before = try EntrySnapshot(fd: fd)
-        guard before.type == S_IFREG, (0...off_t(ICloudLocalCopySource.maximumDocumentBytes)).contains(before.size) else {
+        guard before.type == S_IFREG, (0...off_t(maximumBytes)).contains(before.size) else {
             throw FileOperationFailure.unsupported
         }
         var hash = SHA256(), offset: off_t = 0
         var buffer = Data(count: 64 << 10)
         while offset < before.size {
-            try cancellation.check()
+            try check()
             let amount = buffer.withUnsafeMutableBytes {
                 pread(fd, $0.baseAddress, min($0.count, Int(before.size - offset)), offset)
             }
             if amount < 0 && errno == EINTR { continue }
             guard amount > 0 else { throw FileOperationFailure.sourceChanged }
             let chunk = buffer.prefix(amount)
-            if let stage { try writeAllFileBytes(chunk, to: stage, check: cancellation.check) }
+            if let stage { try writeAllFileBytes(chunk, to: stage, check: check) }
             hash.update(data: chunk)
-            let previous = offset
             offset += off_t(amount)
-            if stage != nil, offset == before.size || offset >> 20 != previous >> 20 {
-                reportingStagedBytes?(Int(offset), Int(before.size))
-            }
+            try advanced(Int(offset), Int(before.size))
         }
         guard try EntrySnapshot(fd: fd) == before else { throw FileOperationFailure.sourceChanged }
-        try cancellation.check()
+        try check()
         return Data(hash.finalize())
     }
 
@@ -183,7 +192,7 @@ internal enum ICloudDocumentData {
         return marks
     }
 
-    static func createStage(in receipt: DirectoryAnchor, name: String, source: Source,
+    static func createStage(in receipt: DirectoryAnchor, name: String, source: CopySecurity,
                             cancellation: OperationCancellation, write: (Int32) throws -> Void) throws -> (fd: Int32, output: Output) {
         try receipt.validate()
         try cancellation.check()
@@ -198,7 +207,7 @@ internal enum ICloudDocumentData {
             try marks.requireOnlyProvenanceAttributes(on: fd, allowProvenance: true)
             // A new native origin can stand in for the source's origin.
             // The stage never borrows the source's mark.
-            guard source.protection.provenance == nil || marks.provenance != nil else {
+            guard source.provenance == nil || marks.provenance != nil else {
                 throw FileOperationFailure.copyMetadataMismatch
             }
             let output = Output(provenanceDigest: marks.provenance?.digest, provenanceLength: marks.provenance?.length)
@@ -231,8 +240,9 @@ public enum ICloudTextCopyOutcome: Sendable {
 public struct ICloudTextCopyPublication: Equatable, Sendable {
     public let destination: URL
     public var isFolder: Bool { installed.isDirectory }
-    fileprivate let parent: EntrySnapshot
-    fileprivate let installed: EntrySnapshot
+    let parent: EntrySnapshot
+    let installed: EntrySnapshot
+    let contents: ICloudPublishedCopyContents?
 
     /// Identifies the receipt's object in a fresh listing without reopening it.
     public func matchesListedItem(_ item: FileEntry) -> Bool {
@@ -431,8 +441,8 @@ public struct ICloudTextCopyFolder: Sendable {
             && relative.allSatisfy { (try? validateName($0)) != nil }
     }
 
-    fileprivate func openCopyReviewParent(_ parent: URL, within scope: DirectoryAnchor, includingSubfolders: Bool,
-                                          admittedBy admission: NativeAdmission) throws -> DirectoryAnchor {
+    func openCopyReviewParent(_ parent: URL, within scope: DirectoryAnchor, includingSubfolders: Bool,
+                              admittedBy admission: NativeAdmission) throws -> DirectoryAnchor {
         guard containsCopyReviewParent(parent, includingSubfolders: includingSubfolders) else {
             throw FileOperationFailure.recoveryUncertain
         }
@@ -738,6 +748,26 @@ extension RecoverableFileOperations {
         return plans
     }
 
+    /// Publish this one new sibling only after the user approves a coordinated read.
+    /// macOS can fetch the selected file if it was evicted before coordination completes.
+    @_spi(ApplicationOwnership)
+    public func prepareICloudResidentDuplicate(_ selected: ICloudResidentCopySelection, named name: String,
+        retaining access: (any Sendable)? = nil) async throws -> ICloudTextCopyPlan {
+        try await prepareICloudResidentDuplicate(selected, named: name, retaining: access, admission: .native)
+    }
+
+    internal func prepareICloudResidentDuplicate(_ selected: ICloudResidentCopySelection, named name: String,
+        retaining access: (any Sendable)? = nil, admission: ICloudResidentAdmission) async throws -> ICloudTextCopyPlan {
+        guard selected.contents == .text, selected.duplicateNameIssue(name) == nil else {
+            throw FileOperationFailure.invalidRequest
+        }
+        return try await prepareICloudItem(in: selected.folder, name: name, retaining: access, admitting: admission.folder) { cancellation in
+            _ = try selected.checkedParent(in: admission)
+            try cancellation.check()
+            return .residentDuplicate(selected)
+        }
+    }
+
     @_spi(ApplicationOwnership)
     public func prepareICloudFolder(in folder: ICloudTextCopyFolder, name: String,
                                     retaining access: (any Sendable)? = nil) async throws -> ICloudTextCopyPlan {
@@ -807,6 +837,7 @@ extension RecoverableFileOperations {
 
     internal func publishICloudTextCopy(_ plan: ICloudTextCopyPlan, retaining access: (any Sendable)? = nil,
                                        admitting: @escaping ICloudTextCopyFolder.NativeAdmission,
+                                       admittingResidentFile: @escaping @Sendable (URL) throws -> Bool = ICloudResidentFile.nativeCurrent,
                                        reportingStagedBytes: (@Sendable (Int, Int) -> Void)? = nil) async throws -> ICloudTextCopyOutcome {
         let coordination = ICloudFileCoordination()
         return try await withTaskCancellationHandler {
@@ -815,7 +846,8 @@ extension RecoverableFileOperations {
                 guard plan.engine == self.continuationSession, plan.claim.claim() else {
                     throw FileOperationFailure.invalidRequest
                 }
-                return try self.performICloudTextCopy(plan, admitting: admitting, coordinator: coordination.native,
+                let admission = ICloudResidentAdmission(folder: admitting, currentFile: admittingResidentFile)
+                return try self.performICloudTextCopy(plan, admitting: admission, coordinator: coordination.native,
                     reportingStagedBytes: reportingStagedBytes, cancellation: cancellation)
             }
         } onCancel: {
@@ -823,11 +855,11 @@ extension RecoverableFileOperations {
         }
     }
 
-    private func performICloudTextCopy(_ plan: ICloudTextCopyPlan, admitting: ICloudTextCopyFolder.NativeAdmission,
+    private func performICloudTextCopy(_ plan: ICloudTextCopyPlan, admitting admission: ICloudResidentAdmission,
         coordinator: NSFileCoordinator, reportingStagedBytes: (@Sendable (Int, Int) -> Void)?,
         cancellation: OperationCancellation) throws -> ICloudTextCopyOutcome {
         try cancellation.check()
-        let target = try plan.folder.openCurrent(admittedBy: admitting)
+        let target = try plan.folder.openCurrent(admittedBy: admission.folder)
         let name = plan.destination.lastPathComponent
         try requireAbsent(name, in: target.fd)
         if let (source, roots) = plan.payload.localSource {
@@ -873,7 +905,7 @@ extension RecoverableFileOperations {
         var submitted = false
         do {
             let result = try writeICloudTextCopy(plan, to: target, from: receipt, id: receiptID, volume: volume,
-                admitting: admitting, coordinator: coordinator, reportingStagedBytes: reportingStagedBytes,
+                admitting: admission, coordinator: coordinator, reportingStagedBytes: reportingStagedBytes,
                 cancellation: cancellation, submitted: &submitted)
             if case .createdLocally(let publication, _) = result {
                 let retired = (try? retireICloudCopyReceipt(receipt, in: local, owner: receiptID)) != nil
@@ -891,7 +923,7 @@ extension RecoverableFileOperations {
     }
 
     private func writeICloudTextCopy(_ plan: ICloudTextCopyPlan, to target: DirectoryAnchor, from receipt: DirectoryAnchor,
-                                    id: UUID, volume: PersistentVolumeBinding, admitting: ICloudTextCopyFolder.NativeAdmission,
+                                    id: UUID, volume: PersistentVolumeBinding, admitting admission: ICloudResidentAdmission,
                                     coordinator: NSFileCoordinator, reportingStagedBytes: (@Sendable (Int, Int) -> Void)?,
                                     cancellation: OperationCancellation,
                                     submitted: inout Bool) throws -> ICloudTextCopyOutcome {
@@ -899,17 +931,39 @@ extension RecoverableFileOperations {
         let name = plan.destination.lastPathComponent
         let payloadFD: Int32, documentOutput: ICloudDocumentData.Output?
         let contents: Data?, byteCount: Int, digest: Data
+        let duplicate: (ICloudResidentCopySelection, ICloudResidentCopySnapshot)?
         switch plan.payload {
+        case .residentDuplicate(let source):
+            let history = try HistoryProtection(directory, cancellation: cancellation, protecting: protectedLocations)
+            try history.requireEntry(parent: target, name: source.name, snapshot: source.file.entry.identity)
+            try history.requireEntry(parent: target, name: name)
+            try plan.folder.validate(target, admittedBy: admission.folder)
+            try requireAbsent(name, in: target.fd)
+            // The user approved this read. Finish it before coordinating publication.
+            let captured = try Self.coordinateResidentCopy(source, admitting: admission, using: coordinator, check: cancellation.check)
+            _ = try TextDocumentValue.original(captured.data)
+            try plan.folder.validate(target, admittedBy: admission.folder)
+            try requireAbsent(name, in: target.fd)
+            duplicate = (source, captured)
+            contents = nil
+            byteCount = captured.data.count
+            digest = Data(SHA256.hash(data: captured.data))
+            (payloadFD, documentOutput) = try ICloudDocumentData.createStage(in: receipt, name: payload,
+                source: captured.protection, cancellation: cancellation) { stage in
+                    try writeAllFileBytes(captured.data, to: stage, check: cancellation.check)
+                }
         case .document(let source, let protection, let roots):
+            duplicate = nil
             contents = nil
             byteCount = source.byteCount
             digest = source.digest
             (payloadFD, documentOutput) = try ICloudDocumentData.createStage(in: receipt, name: payload,
-                source: protection, cancellation: cancellation) { stage in
+                source: protection.protection, cancellation: cancellation) { stage in
                     try self.requireICloudDocumentBytes(source, excluding: roots, copyingTo: stage,
                         reportingStagedBytes: reportingStagedBytes, cancellation: cancellation)
             }
         case .file(let data, _, _):
+            duplicate = nil
             contents = data
             byteCount = data.count
             digest = Data(SHA256.hash(data: data))
@@ -917,6 +971,7 @@ extension RecoverableFileOperations {
             payloadFD = openat(receipt.fd, payload, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
             documentOutput = nil
         case .emptyFolder:
+            duplicate = nil
             contents = nil
             byteCount = 0
             digest = Data(SHA256.hash(data: Data()))
@@ -960,9 +1015,11 @@ extension RecoverableFileOperations {
             }
         }
         try validateStage()
-        let intent = ICloudTextCopyIntent(version: 1, destination: plan.destination, folder: plan.folder.identity, volume: volume,
-            staged: staged, bytes: byteCount, sha256: digest, kind: plan.payload.isFolder ? .folder : nil,
-            document: documentOutput)
+        let kind: ICloudTextCopyIntent.Kind? = if plan.payload.isFolder { .folder }
+            else if duplicate != nil { .residentText } else { nil }
+        let intent = ICloudTextCopyIntent(version: kind == .residentText ? 2 : 1, destination: plan.destination,
+            folder: plan.folder.identity, volume: volume, staged: staged, bytes: byteCount, sha256: digest,
+            kind: kind, document: documentOutput)
         try OperationJournal.writeExclusive(try JSONEncoder().encode(intent), name: "intent.json", anchor: receipt)
         try cancellation.check()
 
@@ -978,13 +1035,13 @@ extension RecoverableFileOperations {
                         throw FileOperationFailure.destinationChanged
                     }
                     try cancellation.check()
-                    try plan.folder.validate(target, admittedBy: admitting)
+                    try plan.folder.validate(target, admittedBy: admission.folder)
                     try requireAbsent(name, in: target.fd)
                     try cancellation.check()
                     try target.validate()
                     try receipt.validate()
                     try self.hooks.beforeExclusiveRename?(source, destination)
-                    try plan.folder.validate(target, admittedBy: admitting)
+                    try plan.folder.validate(target, admittedBy: admission.folder)
                     if let (selection, roots) = plan.payload.localSource {
                         if selection.document != nil {
                             try self.requireICloudDocumentBytes(selection, excluding: roots, cancellation: cancellation)
@@ -994,6 +1051,12 @@ extension RecoverableFileOperations {
                         }
                     }
                     try validateStage()
+                    if let (source, captured) = duplicate {
+                        let history = try HistoryProtection(self.directory, cancellation: cancellation, protecting: self.protectedLocations)
+                        try history.requireEntry(parent: target, name: source.name, snapshot: source.file.entry.identity)
+                        try history.requireEntry(parent: target, name: name)
+                        try Self.requireICloudCopyRevision(captured, of: source, in: target, admitting: admission, check: cancellation.check)
+                    }
                     try target.validate()
                     try plan.folder.validateRoot()
                     try cancellation.check()
@@ -1020,7 +1083,7 @@ extension RecoverableFileOperations {
                         try validatePayload(named: name, in: target, matching: installed, beforePublication: false)
                         try syncDirectory(target)
                         try syncDirectory(receipt)
-                        try plan.folder.validate(target, admittedBy: admitting)
+                        try plan.folder.validate(target, admittedBy: admission.folder)
                         guard try EntrySnapshot(parent: target.fd, name: name) == installed else {
                             throw FileOperationFailure.destinationChanged
                         }
@@ -1031,7 +1094,10 @@ extension RecoverableFileOperations {
                         guard try EntrySnapshot(parent: target.fd, name: name) == installed else {
                             throw FileOperationFailure.destinationChanged
                         }
-                        return .createdLocally(.init(destination: plan.destination, parent: target.identity, installed: installed),
+                        let contents = plan.payload.isFolder ? nil
+                            : ICloudPublishedCopyContents(bytes: byteCount, sha256: digest, document: documentOutput)
+                        return .createdLocally(.init(destination: plan.destination, parent: target.identity, installed: installed,
+                            contents: contents),
                                                privateReviewPending: false)
                     } catch {
                         return .needsReview(intendedDestination: plan.destination)
@@ -1225,16 +1291,9 @@ extension RecoverableFileOperations {
                 guard winner.identity == current else { throw FileOperationFailure.destinationChanged }
                 try winner.validate()
             } else {
-                let digest: Data
-                if let protection = intent.document {
-                    digest = try Self.iCloudDocumentDigest(at: intent.destination, in: target, expecting: current,
-                        protection: protection, cancellation: cancellation)
-                } else {
-                    let bytes = try LocalTextComparisonRead.fileBytes(at: intent.destination, within: target,
-                        maximumBytes: TextDocumentValue.maximumBytes, expecting: current, checkCancellation: cancellation.check)
-                    digest = Data(SHA256.hash(data: bytes))
-                }
-                guard digest == intent.sha256 else { throw FileOperationFailure.copyContentMismatch }
+                try Self.requirePublishedICloudCopyContents(
+                    .init(bytes: intent.bytes, sha256: intent.sha256, document: intent.document),
+                    at: intent.destination, in: target, expecting: current, cancellation: cancellation)
             }
             try folder.validate(scope, admittedBy: admitting)
             if target !== scope {
@@ -1262,8 +1321,10 @@ extension RecoverableFileOperations {
         do { data = try OperationJournal.read(name: "intent.json", anchor: receipt) }
         catch let failure as FileOperationFailure where failure == .notFound { return (owner, receipt, nil) }
         let intent = try JSONDecoder().decode(ICloudTextCopyIntent.self, from: data)
-        let maximumBytes = intent.document != nil ? ICloudLocalCopySource.maximumDocumentBytes : TextDocumentValue.maximumBytes
-        guard intent.version == 1, intent.destination.isFileURL, intent.destination.path.hasPrefix("/"),
+        let residentText = intent.kind == .residentText
+        let maximumBytes = if residentText { ICloudResidentCopySelection.Contents.text.maximumBytes }
+            else if intent.document != nil { ICloudLocalCopySource.maximumDocumentBytes } else { TextDocumentValue.maximumBytes }
+        guard intent.version == (residentText ? 2 : 1), intent.destination.isFileURL, intent.destination.path.hasPrefix("/"),
               intent.folder.isDirectory, intent.staged.type == (intent.kind == .folder ? S_IFDIR : S_IFREG),
               intent.volume.device == intent.folder.device, intent.staged.device == intent.folder.device,
               intent.sha256.count == 32, intent.matchesSize(intent.staged),
@@ -1272,12 +1333,15 @@ extension RecoverableFileOperations {
             throw FileOperationFailure.recoveryUncertain
         }
         if let document = intent.document {
-            guard intent.kind == nil, ICloudDocumentData.uploadExtension(intent.destination) != nil,
+            let expectedExtension = if residentText {
+                ICloudResidentCopySelection.Contents.textExtensions.contains(intent.destination.pathExtension.lowercased())
+            } else { intent.kind == nil && ICloudDocumentData.uploadExtension(intent.destination) != nil }
+            guard expectedExtension,
                   document.provenanceDigest.map({ $0.count == 32 }) ?? true,
                   document.provenanceLength.map({ (1...4_096).contains($0) }) ?? true,
                   (document.provenanceDigest == nil) == (document.provenanceLength == nil),
                   intent.staged.mode & 0o7777 == 0o600 else { throw FileOperationFailure.recoveryUncertain }
-        }
+        } else if residentText { throw FileOperationFailure.recoveryUncertain }
         try intent.volume.validateRepresentation()
         return (owner, receipt, intent)
     }
@@ -1299,8 +1363,32 @@ package final class ICloudFileCoordination: @unchecked Sendable {
     package func cancel() { native.cancel() }
 }
 
+/// Only a positively verified file publication supplies this content witness.
+internal struct ICloudPublishedCopyContents: Codable, Equatable, Sendable {
+    let bytes: Int
+    let sha256: Data
+    let document: ICloudDocumentData.Output?
+}
+
+extension RecoverableFileOperations {
+    internal static func requirePublishedICloudCopyContents(_ expected: ICloudPublishedCopyContents, at url: URL,
+        in parent: DirectoryAnchor, expecting file: EntrySnapshot, cancellation: OperationCancellation) throws {
+        guard file.size == off_t(expected.bytes) else { throw FileOperationFailure.copyContentMismatch }
+        let digest: Data
+        if let protection = expected.document {
+            digest = try iCloudDocumentDigest(at: url, in: parent, expecting: file,
+                protection: protection, cancellation: cancellation)
+        } else {
+            let bytes = try LocalTextComparisonRead.fileBytes(at: url, within: parent,
+                maximumBytes: TextDocumentValue.maximumBytes, expecting: file, checkCancellation: cancellation.check)
+            digest = Data(SHA256.hash(data: bytes))
+        }
+        guard digest == expected.sha256 else { throw FileOperationFailure.copyContentMismatch }
+    }
+}
+
 private struct ICloudTextCopyIntent: Codable {
-    enum Kind: String, Codable { case folder }
+    enum Kind: String, Codable { case folder, residentText }
     let version: Int
     let destination: URL
     let folder: EntrySnapshot

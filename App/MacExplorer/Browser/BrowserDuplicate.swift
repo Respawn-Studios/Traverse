@@ -1,5 +1,6 @@
 import AppKit
-import FileOperations
+@_spi(ApplicationOwnership) import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
 
 enum DuplicateActivation {
     static let enabled = true
@@ -24,6 +25,9 @@ enum DuplicateActivation {
             return currentOneDriveTab?.canDuplicateSelectedFile == true || currentOneDriveTab?.canDuplicateSelectedFolder == true
         }
         if isSeafileLocation { return currentSeafileTab?.canDuplicateFile == true }
+        if isPCloudAPILocation { return currentPCloudAPITab?.canDuplicateFile == true }
+        if isKoofrAPILocation { return currentKoofrAPITab?.canDuplicateFile == true }
+        if isKDriveAPILocation { return currentKDriveAPITab?.canDuplicateFile == true }
         if isWebDAVLocation { return currentWebDAVTab?.canDuplicateSelection == true }
         if isS3BucketLocation { return currentS3BucketTab?.canDuplicateSelection == true }
         if isArchiveLocation {
@@ -32,6 +36,7 @@ enum DuplicateActivation {
         }
         if isSFTPLocation, let owner = sftpTabs[activeID] { return sftpFileActions.canCopy(from: owner) }
         if isSMBLocation, let owner = smbTabs[activeID] { return smbFileActions.canCopy(from: owner) }
+        if chosenICloudTextFolder != nil { return iCloudDuplicateSelection != nil }
         return DuplicateActivation.available && canAdmitTransfer && recoverableFileOperations != nil
             && (1...1_024).contains(selectedItemCount) && !showsComputerVolumes
             && !(view.window?.firstResponder is NSTextView)
@@ -55,6 +60,9 @@ enum DuplicateActivation {
             return
         }
         if isSeafileLocation { currentSeafileTab?.duplicateSelectedFile(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.duplicateFile(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.duplicateSelectedFile(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.duplicateFile(); return }
         if isWebDAVLocation { currentWebDAVTab?.duplicateSelection(); return }
         if isS3BucketLocation { currentS3BucketTab?.duplicateSelection(); return }
         if isArchiveLocation {
@@ -65,6 +73,12 @@ enum DuplicateActivation {
         if isSMBLocation, let owner = smbTabs[activeID] {
             smbFileActions.requestCopy(from: owner, duplicate: true); return
         }
+        if chosenICloudTextFolder != nil {
+            if let selection = iCloudDuplicateSelection {
+                ApplicationLocalTextEditors.shared.duplicateICloudFile(selection.row, in: selection.folder, from: self)
+            }
+            return
+        }
         guard canDuplicateSelection, let engine = recoverableFileOperations,
               let parent = location.directoryURL else { return }
         let sources = orderedSelectedURLs(upTo: 1_025)
@@ -74,6 +88,17 @@ enum DuplicateActivation {
             move: false, title: "Duplicating items…", origin: self, engine: engine,
             metadataPolicy: .strict, duplicate: true)
         if id != nil { status.stringValue = "Duplicate added to the queue." }
+    }
+
+    var iCloudDuplicateSelection: (folder: BrowserICloudTextFolder, row: FileEntry)? {
+        guard let folder = chosenICloudTextFolder, canModifyCurrentFolder,
+              selectedURLs.count == 1, let url = selectedURLs.first,
+              url.deletingLastPathComponent().path.utf8.elementsEqual(folder.folder.url.path.utf8),
+              let index = rowsByURL[url], displayedEntries.indices.contains(index),
+              canRunICloudFolderAction(.developmentOnly), !(view.window?.firstResponder is NSTextView) else { return nil }
+        let row = displayedEntries[index]
+        guard row.hasListedFileIdentity, !row.isDataless, ICloudResidentCopySelection.supportsDuplicate(row) else { return nil }
+        return (folder, row)
     }
 }
 

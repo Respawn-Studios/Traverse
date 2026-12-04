@@ -554,8 +554,12 @@ package final class DirectoryAnchor {
     /// walk remains authoritative where a full path or this flag is unsupported.
     internal static func openDescriptor(_ url: URL,
         openPath: (String, Int32) -> Int32 = { Darwin.open($0, $1) }) throws -> Int32 {
-        let components = url.pathComponents.dropFirst()
-        for component in components { try validateName(component) }
+        for component in url.pathComponents.dropFirst() { try validateName(component) }
+        return try reopenDescriptor(for: url, openPath: openPath)
+    }
+
+    private static func reopenDescriptor(for url: URL,
+        openPath: (String, Int32) -> Int32 = { Darwin.open($0, $1) }) throws -> Int32 {
         // Preserve search-only directory access; listing permission is not required.
         let opened = openPath(url.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
         if opened >= 0 { return opened }
@@ -567,7 +571,7 @@ package final class DirectoryAnchor {
         var current = Darwin.open("/", O_SEARCH | O_DIRECTORY | O_CLOEXEC)
         guard current >= 0 else { throw posixFailure() }
         do {
-            for component in components {
+            for component in url.pathComponents.dropFirst() {
                 let next = openat(current, component, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 guard next >= 0 else { throw posixFailure() }
                 close(current)
@@ -578,8 +582,11 @@ package final class DirectoryAnchor {
     }
 
     package func validate() throws {
-        let current = try DirectoryAnchor(url, resolve: false)
-        guard current.identity.sameObject(as: identity) else { throw FileOperationFailure.destinationChanged }
+        // This anchor's immutable URL contains only the components admitted
+        // when it was opened. The fresh reopen still refuses every symlink.
+        let reopened = try Self.reopenDescriptor(for: url)
+        defer { close(reopened) }
+        guard try EntrySnapshot(fd: reopened).sameObject(as: identity) else { throw FileOperationFailure.destinationChanged }
     }
     var currentURL: URL? { directoryURL(for: fd, matching: identity) }
     deinit { close(fd) }

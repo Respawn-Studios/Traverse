@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import ArchiveStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage

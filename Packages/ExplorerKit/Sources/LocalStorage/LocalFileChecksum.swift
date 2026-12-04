@@ -1,4 +1,5 @@
 import CryptoKit
+@_spi(ApplicationOwnership) @_spi(ArchiveProduction) import ArchiveStorage
 import Darwin
 import ExplorerCore
 import FileOperations
@@ -52,8 +53,8 @@ public struct LocalFileChecksumSelection: Sendable {
     }
 }
 
-enum ResidentChecksumRead {
-    static func run<Value: Sendable, Failure: Error & Sendable>(
+package enum ResidentChecksumRead {
+    package static func run<Value: Sendable, Failure: Error & Sendable>(
         changed: Failure, unavailable: Failure, _ read: @escaping @Sendable () throws -> Value
     ) async throws -> Value {
         let worker = Task.detached(priority: .userInitiated) {

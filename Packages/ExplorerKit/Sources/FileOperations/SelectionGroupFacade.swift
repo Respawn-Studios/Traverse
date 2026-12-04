@@ -177,6 +177,17 @@ extension RecoverableFileOperations {
                 ((state.canCloseUnpublished && core.record.maximumEvents - core.record.events.count >= 4) ||
                  (state.container == .publicFolder && [.active, .completed, .undoing, .membersRestored, .stoppedSettled].contains(state.state))), core: core)
     }
+
+    @_spi(ApplicationOwnership)
+    public func inspectSelectionGroup(checked record: OperationRecoveryRecord,
+        progress: (@Sendable (OperationProgress) -> Void)? = nil) async throws -> SelectionGroupReview {
+        let review = try await inspectSelectionGroup(recordID: record.id, progress: progress)
+        guard let catalog = record.localUndoCatalog, let history = review.core.history, catalog.matches(history) else {
+            throw FileOperationFailure.sourceChanged
+        }
+        return review
+    }
+
     public func undoSelectionGroup(_ review: SelectionGroupReview,
         progress: (@Sendable (OperationProgress) -> Void)? = nil) async -> SelectionGroupResult {
         guard review.canUndo else { return await selectionPublicResult(id: review.recordID, status: .failed(.recoveryUncertain), history: review.core.history, locations: review.core.locations) }

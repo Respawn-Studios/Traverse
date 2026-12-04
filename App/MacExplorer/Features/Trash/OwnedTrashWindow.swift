@@ -145,12 +145,15 @@ final class OwnedTrashWindow: NSWindowController, NSWindowDelegate, NSTableViewD
     }
     required init?(coder: NSCoder) { nil }
 
-    func present(relativeTo parent: NSWindow?) {
+    func present(relativeTo parent: NSWindow?, visible: Bool = true) {
         guard let window else { return }
         if !wasPresented { ToolWindowChrome.position(window, relativeTo: parent); wasPresented = true }
         isOpen = true
         ToolWindowCloseMotion.cancel(window)
-        showWindow(nil); window.makeKeyAndOrderFront(nil)
+        if visible {
+            showWindow(nil)
+            window.makeKeyAndOrderFront(nil)
+        }
         if !wasSizedSidebar {
             window.contentView?.layoutSubtreeIfNeeded()
             split.splitView.setPosition(240, ofDividerAt: 0)

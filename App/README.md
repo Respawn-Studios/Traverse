@@ -7,15 +7,15 @@ folders do not create extra targets, libraries or build copies.
 Start with `MacExplorer/App.swift` (app entry/composition) and
 `MacExplorer/AppStorageLocations.swift` (profile locations). Then follow:
 
-- `Application/`: app-wide operation/queue, access, analysis, editor and server owners.
+- `Application/`: app-wide operation/queue, access, analysis, editor, server and cloud coordinators (including shared `CloudProviderLifecycle.swift` visit-guard and drain coordination).
 - `Browser/`: the real browser controller, table/icon canvas, address, tabs,
-  selection, clipboard, sidebar and commands.
-- `Features/`: Archives, Connections, Drives, Editor, FolderComparison, Git,
+  selection, clipboard, sidebar, commands, and shared `CloudTabLifecycle.swift` tab helpers.
+- `Features/`: Archives, Connections, Drives, Editor (including `EditorBackgroundWork.swift` and modular `NativeTextEditorWindow*.swift`), FolderComparison, Git,
   Help, Onboarding, Operations, PrivateNames, Search, Settings, Sharing,
-  StorageAnalysis, Trash and Workspace.
+  StorageAnalysis (including `FilePropertiesModel.swift`, `FilePropertiesWindow.swift`, `StorageAccountingViews.swift`), Trash and Workspace.
 - `Shared/Presentation/`: `ToolWindowPresentation.swift`, `Appearance.swift`,
   `InterfaceSizing.swift`, material, motion and reusable control appearance.
-- `Development/Checks/`: generated native checks and debug-only support.
+- `Development/Checks/`: build-guarded (`#if DEBUG`) generated native checks and debug-only support.
 
 Each source file has one location. Debug fixture guards bind checks to the
 compiled checkout and its generated roots.

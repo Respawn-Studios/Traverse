@@ -1,6 +1,8 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 
 @MainActor final class ApplicationS3Bucket {
     static let shared = ApplicationS3Bucket()
@@ -8,6 +10,30 @@ import AppKit
         (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
             || PreviewCloudConnections.available
     }
+    static var allowsScalewayProjects: Bool {
+        #if DEBUG
+        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
+        #else
+        false
+        #endif
+    }
+
+    static var allowsAWSVersionPromotion: Bool {
+        #if DEBUG
+        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
+        #else
+        false
+        #endif
+    }
+
+    static var allowsAWSOriginalTextSave: Bool {
+        #if DEBUG
+        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
+        #else
+        false
+        #endif
+    }
+
     private static var allowsServerChanges: Bool {
         supportsNewObjects(in: AppFeatureAvailability.policy.edition, localPreview: PreviewCloudConnections.available)
     }
@@ -29,23 +55,23 @@ import AppKit
     }()
     private var connections: [ConnectionKey: S3BucketConnectionWindow] = [:]
     private var tabs: [UUID: S3BucketTabController] = [:]
-    private var drains: [UUID: Task<Void, Never>] = [:]
+    private let drains = CloudDrainCoordinator()
     private var shortcutRead: Task<Void, Never>?
     private var openingSaved: Task<Void, Never>?
     private var checkedShortcuts = false
-    private var closeRequests = 0
+    private var isClosing: Bool { drains.isClosing }
     private var shortcuts: [S3SavedConnection.Provider: [S3SavedConnection.SavedShortcut]] = [:]
     var savedShortcuts: [S3SavedConnection.SavedShortcut] {
         S3SavedConnection.Provider.allCases.flatMap { shortcuts[$0] ?? [] }
     }
-    var hasManagedSession: Bool { !connections.isEmpty || !tabs.isEmpty || !drains.isEmpty || shortcutRead != nil || openingSaved != nil }
+    var hasManagedSession: Bool { !connections.isEmpty || !tabs.isEmpty || drains.hasPendingDrains || shortcutRead != nil || openingSaved != nil }
 
     func loadSavedShortcutsIfNeeded() {
         if !checkedShortcuts { refreshSavedShortcuts() }
     }
 
     private func refreshSavedShortcuts() {
-        guard Self.available, closeRequests == 0, !vaults.isEmpty else { return }
+        guard Self.available, !isClosing, !vaults.isEmpty else { return }
         checkedShortcuts = true
         shortcutRead?.cancel()
         shortcutRead = Task { [weak self, vaults] in
@@ -53,7 +79,7 @@ import AppKit
                 guard !Task.isCancelled else { return }
                 do {
                     let saved = try await vault.savedShortcuts()
-                    if !Task.isCancelled, self?.closeRequests == 0 { self?.presentShortcuts(saved, for: provider) }
+                    if !Task.isCancelled, self?.isClosing == false { self?.presentShortcuts(saved, for: provider) }
                 } catch {
                     // An unavailable store leaves the last checked shortcut visible.
                 }
@@ -65,16 +91,14 @@ import AppKit
     private func presentShortcuts(_ saved: [S3SavedConnection.SavedShortcut], for provider: S3SavedConnection.Provider) {
         guard saved.allSatisfy({ $0.provider == provider }), shortcuts[provider, default: []] != saved else { return }
         shortcuts[provider] = saved
-        for browser in ApplicationOperationCoordinator.shared.liveBrowsers where browser.isViewLoaded && !browser.isBrowserSuspended {
-            browser.updateSidebarVolumes()
-        }
+        BrowserVisitGuard.refreshLiveBrowserSidebars()
     }
 
     func manage(_ shortcut: S3SavedConnection.SavedShortcut, from browser: BrowserViewController) {
         let provider = shortcut.provider
         guard let vault = vaults[provider] else { return }
         browser.manageSavedCloudConnection(named: shortcut.nickname ?? provider.service.name, mark: .objectStorage(provider.service),
-            checking: { [weak self] in self?.closeRequests == 0 && self?.savedShortcuts.contains(shortcut) == true },
+            checking: { [weak self] in self?.isClosing == false && self?.savedShortcuts.contains(shortcut) == true },
             adding: { [weak self, weak browser] in
                 if let browser { self?.show(from: browser, initialService: provider.service) }
             }, renaming: { [weak self] name in
@@ -97,7 +121,7 @@ import AppKit
 
     @discardableResult func openSaved(_ shortcut: S3SavedConnection.SavedShortcut, from browser: BrowserViewController) -> Bool {
         let provider = shortcut.provider
-        guard savedShortcuts.contains(shortcut), !browser.isVerificationSession, Self.available, closeRequests == 0,
+        guard savedShortcuts.contains(shortcut), !browser.isVerificationSession, Self.available, !isClosing,
               openingSaved == nil, connections.isEmpty, let vault = vaults[provider], browser.canConnectS3Bucket, browser.isActiveCommandPane,
               browser.canOpenBrowserTab || browser.savedS3Tab(for: shortcut) != nil,
               let window = browser.viewIfLoaded?.window, window.isKeyWindow, window.attachedSheet == nil else { return false }
@@ -116,7 +140,7 @@ import AppKit
                     && window.isVisible && !browser.isBrowserSuspended && browser.isActiveCommandPane
             }
             @MainActor func canOpen() -> Bool {
-                !Task.isCancelled && closeRequests == 0 && sameVisit() && window.isKeyWindow
+                !Task.isCancelled && !isClosing && sameVisit() && window.isKeyWindow
                     && window.attachedSheet == nil && savedShortcuts.contains(shortcut)
             }
             var opened = false
@@ -142,9 +166,12 @@ import AppKit
                     if browser.focusCloudStorageLocation(.s3Bucket(existing.root)) { opened = true; return }
                 }
                 let session = S3BucketSession(allowingServerChanges: Self.allowsServerChanges,
-                    allowingCloudflareNewFiles: AppFeatureAvailability.policy.edition == .development)
+                    allowingCloudflareNewFiles: AppFeatureAvailability.policy.edition == .development,
+                    allowingArchiveRestores: AppFeatureAvailability.policy.edition == .development,
+                    allowingR2OriginalTextSave: AppFeatureAvailability.policy.edition == .development,
+                    allowingScalewaySingleFileCreation: Self.allowsScalewayProjects)
                 do {
-                    let page = try await session.connectSaved(shortcut, from: vault)
+                    let page = try await session.connectSaved(shortcut, from: vault, allowingScalewayProject: Self.allowsScalewayProjects)
                     if canOpen(), install(session, page: page, in: browser, shortcut: shortcut) {
                         opened = true
                         browser.focusBrowserContent()
@@ -174,7 +201,7 @@ import AppKit
 
     private func show(from browser: BrowserViewController, replacing visit: S3ReconnectVisit?, setup: NetworkConnectionSetup? = nil,
                       initialService: S3ObjectStorageService? = nil) {
-        guard Self.available, closeRequests == 0, openingSaved == nil,
+        guard Self.available, !isClosing, openingSaved == nil,
               !browser.isBrowserSuspended, setup?.isCurrent(in: browser) != false else { return }
         let key = visit.map { ConnectionKey.reconnect($0.visit) } ?? .new
         let controller: S3BucketConnectionWindow
@@ -188,7 +215,11 @@ import AppKit
         } else {
             controller = S3BucketConnectionWindow(settings: browser.settings, allowingServerChanges: Self.allowsServerChanges,
                 allowingCloudflareNewFiles: AppFeatureAvailability.policy.edition == .development,
-                allowingArchiveRestores: AppFeatureAvailability.policy.edition == .development, replacing: visit,
+                allowingArchiveRestores: AppFeatureAvailability.policy.edition == .development,
+                allowingR2OriginalTextSave: AppFeatureAvailability.policy.edition == .development,
+                allowingScalewayProjects: Self.allowsScalewayProjects,
+                allowingAWSVersionPromotion: Self.allowsAWSVersionPromotion,
+                allowingAWSOriginalTextSave: Self.allowsAWSOriginalTextSave, replacing: visit,
                 setup: setup, initialService: initialService, vaults: browser.isVerificationSession ? [:] : vaults)
             connections[key] = controller
             controller.adopt = { [weak self] session, page, browser, shortcut, nickname in
@@ -217,9 +248,13 @@ import AppKit
     private func install(_ session: S3BucketSession, page: S3BucketPage, in browser: BrowserViewController,
                          replacing visit: S3ReconnectVisit? = nil, initiallySelecting selection: UUID? = nil,
                          shortcut: S3SavedConnection.SavedShortcut? = nil, nickname: String? = nil) -> Bool {
-        guard Self.available, closeRequests == 0, !session.allowsServerChanges || Self.allowsServerChanges,
+        guard Self.available, !isClosing, !session.allowsServerChanges || Self.allowsServerChanges,
               tabs[page.folder.connectionID] == nil,
-              visit.map({ $0.identity == page.reconnectIdentity }) != false else { return false }
+              page.reconnectIdentity.scalewayProjectID == nil
+                || Self.allowsScalewayProjects && (shortcut == nil || shortcut?.provider == .scaleway),
+              !page.permitsAWSOriginalTextSave || Self.allowsAWSOriginalTextSave && shortcut == nil && visit == nil,
+              !page.permitsAWSVersionPromotion || Self.allowsAWSVersionPromotion && shortcut == nil && visit == nil,
+              visit.map({ $0.accepts(page.reconnectIdentity) }) != false else { return false }
         let tab = S3BucketTabController(session: session, page: page, initiallySelecting: selection, savedShortcut: shortcut)
         tabs[page.folder.connectionID] = tab
         guard browser.installS3BucketTab(tab, replacing: visit, nickname: nickname ?? shortcut?.nickname) else {
@@ -245,31 +280,31 @@ import AppKit
     }
 
     private func retain(_ drain: Task<Void, Never>, refreshingShortcut: Bool = false) {
-        let id = UUID()
-        drains[id] = Task { [weak self] in
-            await drain.value
-            self?.drains.removeValue(forKey: id)
-            if refreshingShortcut { self?.refreshSavedShortcuts() }
+        if refreshingShortcut {
+            drains.retain(drain) { [weak self] in self?.refreshSavedShortcuts() }
+        } else {
+            drains.retain(drain)
         }
     }
 
     func closeAndDrain() async {
-        closeRequests += 1
-        defer { closeRequests -= 1 }
-        shortcutRead?.cancel()
-        openingSaved?.cancel()
-        for connection in Array(connections.values) { connection.window?.close() }
-        await shortcutRead?.value
-        await openingSaved?.value
-        shortcutRead = nil
-        for tab in Array(tabs.values) { disconnect(tab) }
-        for drain in Array(drains.values) { await drain.value }
+        await drains.drainAll(
+            cancelActive: {
+                for connection in Array(connections.values) { connection.window?.close() }
+                return [shortcutRead, openingSaved].compactMap { $0 }
+            },
+            disconnectTabs: {
+                shortcutRead = nil
+                for tab in Array(tabs.values) { disconnect(tab) }
+            }
+        )
     }
 
     #if DEBUG
     func installGenerated(_ session: S3BucketSession, page: S3BucketPage, in browser: BrowserViewController,
-                          replacing visit: S3ReconnectVisit? = nil) -> Bool {
-        browser.isControlledVerification && page.folder.isRoot && install(session, page: page, in: browser, replacing: visit)
+                          replacing visit: S3ReconnectVisit? = nil, shortcut: S3SavedConnection.SavedShortcut? = nil) -> Bool {
+        browser.isControlledVerification && page.folder.isRoot
+            && install(session, page: page, in: browser, replacing: visit, shortcut: shortcut)
     }
 
     func verifyConnectionSurface(settings: BrowserSettings, capture: URL, allowingServerChanges: Bool = true,
@@ -308,7 +343,8 @@ import AppKit
 
     func verifyReconnectSurface(_ visit: S3ReconnectVisit, settings: BrowserSettings, capture: URL) async throws -> Bool {
         let controller = S3BucketConnectionWindow(settings: settings,
-            allowingCloudflareNewFiles: visit.identity.target.allowsCloudflareNewFiles, replacing: visit)
+            allowingCloudflareNewFiles: visit.identity.target.allowsCloudflareNewFiles,
+            allowingScalewayProjects: Self.allowsScalewayProjects, replacing: visit)
         guard let window = controller.window else { return false }
         var drain: Task<Void, Never>?
         controller.didClose = { drain = $0 }
@@ -356,6 +392,7 @@ import AppKit
     private enum SetupPage: Int { case basic, advanced, extra }
 
     private let session: S3BucketSession
+    private let allowsScalewayProjects: Bool
     private let replacing: S3ReconnectVisit?
     private let vaults: [S3SavedConnection.Provider: S3SavedConnection]
     private var readyShortcut: S3SavedConnection.SavedShortcut?
@@ -379,6 +416,11 @@ import AppKit
     private let token = NSSecureTextField(string: "")
     private let allowUploads = NSButton(checkboxWithTitle: "Allow new AWS S3 objects", target: nil, action: nil)
     private let allowArchiveRestores = NSButton(checkboxWithTitle: "Allow reviewed AWS S3 archive restores", target: nil, action: nil)
+    private let allowVersionPromotion = NSButton(checkboxWithTitle: "Allow making earlier S3 text versions current", target: nil, action: nil)
+    private let allowAWSOriginalSave = NSButton(checkboxWithTitle: "Allow saving new versions of existing S3 text files", target: nil, action: nil)
+    private let allowR2OriginalSave = NSButton(checkboxWithTitle: "Allow edits to existing R2 text files", target: nil, action: nil)
+    private let scalewayProject = NSTextField(string: "")
+    private let allowScalewayUploads = NSButton(checkboxWithTitle: "Allow creating new objects", target: nil, action: nil)
     private let bucketOwner = NSTextField(string: "")
     private let form = NSGridView()
     private let primary = NSButton(title: "Connect", target: nil, action: nil)
@@ -407,25 +449,40 @@ import AppKit
     private var ownerRow: NSGridRow { form.row(at: form.numberOfRows - 1) }
     private var offersAWSUploads: Bool { service == .amazon && session.allowsServerChanges }
     private var offersArchiveRestores: Bool { offersAWSUploads && session.allowsArchiveRestores && allowUploads.state == .on }
+    private var offersVersionPromotion: Bool { offersAWSUploads && session.allowsAWSVersionPromotion && replacing == nil }
     private var offersUploads: Bool { offersAWSUploads || service == .cloudflare && session.allowsCloudflareNewFiles }
     private var savedProvider: S3SavedConnection.Provider? { S3SavedConnection.Provider(service) }
     private var vault: S3SavedConnection? { savedProvider.flatMap { vaults[$0] } }
-    private var offersExtraOptions: Bool { service == .amazon || offersUploads || vault != nil }
+    private var offersScalewayProject: Bool { service == .scaleway && allowsScalewayProjects }
+    private var scalewayProjectText: String { scalewayProject.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasScalewayProject: Bool { offersScalewayProject && !scalewayProjectText.isEmpty }
+    private var offersExtraOptions: Bool { service == .amazon || offersUploads || offersR2OriginalSave || offersScalewayProject || vault != nil }
     private var permitsRemembering: Bool {
-        guard let savedProvider, vault != nil, token.stringValue.isEmpty else { return false }
-        if savedProvider != .amazon { return true }
+        guard let savedProvider, vault != nil, token.stringValue.isEmpty,
+              allowVersionPromotion.state == .off, allowAWSOriginalSave.state == .off else { return false }
+        if savedProvider != .amazon { return allowR2OriginalSave.state == .off }
         let owner = bucketOwner.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         return owner.utf8.count == 12 && owner.utf8.allSatisfy { (48...57).contains($0) }
     }
+    private var offersAWSOriginalSave: Bool {
+        offersAWSUploads && session.allowsAWSOriginalTextSave && replacing == nil
+    }
+    private var offersR2OriginalSave: Bool { service == .cloudflare && session.allowsR2OriginalTextSave }
     private var offersSessionToken: Bool { ![.digitalOcean, .hetzner, .scaleway].contains(service) }
-    private var offersConnectionTest: Bool { setup != nil && replacing == nil && ready == nil && setupPage == .basic }
+    private var offersConnectionTest: Bool {
+        setup != nil && replacing == nil && ready == nil && setupPage == .basic && !hasScalewayProject
+    }
 
     init(settings: BrowserSettings, allowingServerChanges: Bool = true, allowingCloudflareNewFiles: Bool = false,
-         allowingArchiveRestores: Bool = false,
+         allowingArchiveRestores: Bool = false, allowingR2OriginalTextSave: Bool = false, allowingScalewayProjects: Bool = false,
+         allowingAWSVersionPromotion: Bool = false, allowingAWSOriginalTextSave: Bool = false,
          replacing: S3ReconnectVisit? = nil, setup: NetworkConnectionSetup? = nil, initialService: S3ObjectStorageService? = nil,
          session: S3BucketSession? = nil, vaults: [S3SavedConnection.Provider: S3SavedConnection] = [:]) {
         self.session = session ?? S3BucketSession(allowingServerChanges: allowingServerChanges, allowingCloudflareNewFiles: allowingCloudflareNewFiles,
-            allowingArchiveRestores: allowingArchiveRestores)
+            allowingArchiveRestores: allowingArchiveRestores, allowingR2OriginalTextSave: allowingR2OriginalTextSave,
+            allowingScalewaySingleFileCreation: allowingScalewayProjects, allowingAWSVersionPromotion: allowingAWSVersionPromotion,
+            allowingAWSOriginalTextSave: allowingAWSOriginalTextSave)
+        self.allowsScalewayProjects = allowingScalewayProjects
         self.replacing = replacing
         self.setup = setup
         self.vaults = replacing == nil ? vaults : [:]
@@ -465,6 +522,7 @@ import AppKit
             field.widthAnchor.constraint(greaterThanOrEqualToConstant: 210).isActive = true
             form.addRow(with: [NSTextField(labelWithString: label), field === bucket ? bucketEntry : field])
         }
+        form.addRow(with: [NSTextField(labelWithString: "Project ID"), scalewayProject])
         form.addRow(with: [NSTextField(labelWithString: "Bucket Owner"), bucketOwner])
         form.rowSpacing = 6
         form.columnSpacing = 9
@@ -476,15 +534,33 @@ import AppKit
         for index in 0..<form.numberOfRows { form.row(at: index).height = 26 }
         allowUploads.state = .off
         allowUploads.target = self
-        allowUploads.action = #selector(uploadAccessChanged)
+        allowUploads.action = #selector(uploadAccessChanged(_:))
         allowUploads.toolTip = "Allow new objects in this prefix while connected. Existing objects are protected from replacement."
         allowArchiveRestores.state = .off
         allowArchiveRestores.toolTip = "Each restore requires confirmation. AWS may charge for the request, retrieval and temporary storage."
+        allowVersionPromotion.state = .off
+        allowVersionPromotion.target = self
+        allowVersionPromotion.action = #selector(uploadAccessChanged(_:))
+        allowVersionPromotion.toolTip = "Applies to this session. Each version change needs a separate review and keeps a private backup on this Mac."
+        allowR2OriginalSave.state = .off
+        allowAWSOriginalSave.state = .off
+        allowAWSOriginalSave.target = self
+        allowAWSOriginalSave.action = #selector(uploadAccessChanged(_:))
+        allowAWSOriginalSave.toolTip = "Save one checked version in a private, versioned S3 bucket. Traverse verifies the previous version and the saved copy."
+        allowR2OriginalSave.target = self
+        allowR2OriginalSave.action = #selector(uploadAccessChanged(_:))
+        allowR2OriginalSave.toolTip = "Traverse checks the original before each save and keeps a private backup on this Mac. Permission applies to this connection."
+        allowScalewayUploads.state = .off
+        allowScalewayUploads.toolTip = "Upload one file up to 16 MiB, or up to eight files of 4 MiB each, under new names."
+        scalewayProject.placeholderString = "Optional Scaleway project UUID"
+        scalewayProject.setAccessibilityLabel("Scaleway Project ID")
+        scalewayProject.setAccessibilityIdentifier("s3-scaleway-project")
+        scalewayProject.widthAnchor.constraint(greaterThanOrEqualToConstant: 210).isActive = true
         bucketOwner.placeholderString = "Optional 12-digit AWS account ID"
         bucketOwner.setAccessibilityLabel("AWS bucket owner account ID")
         bucketOwner.toolTip = "Check the expected AWS bucket owner. Uploads require this ID."
         bucketOwner.widthAnchor.constraint(greaterThanOrEqualToConstant: 210).isActive = true
-        for field in fields + [bucketOwner] {
+        for field in fields + [scalewayProject, bucketOwner] {
             field.delegate = self
             field.target = self
             field.action = #selector(advanceFromField(_:))
@@ -523,7 +599,9 @@ import AppKit
             ?? stack([NSTextField(labelWithString: "Name"), nickname], orientation: .horizontal)
         nicknameRow = nameRow
         remember.state = .off
-        let body = stack([descriptionLabel] + pageControl + [form, allowUploads, allowArchiveRestores, nameRow, remember, status, actions],
+        let body = stack([descriptionLabel] + pageControl
+            + [form, allowUploads, allowArchiveRestores, allowVersionPromotion, allowAWSOriginalSave, allowR2OriginalSave,
+               allowScalewayUploads, nameRow, remember, status, actions],
                          orientation: .vertical, spacing: 11)
         content.view.addSubview(body)
         NSLayoutConstraint.activate([
@@ -545,9 +623,12 @@ import AppKit
             region.stringValue = target.region
             prefix.stringValue = target.firstPrefix
             bucketOwner.stringValue = target.expectedBucketOwner ?? ""
+            let project = replacing?.identity.scalewayProjectID
+            scalewayProject.stringValue = project?.uuidString.lowercased() ?? ""
             allowUploads.state = replacing?.identity.permitsNewObjects == true ? .on : .off
-            for field in [endpoint, bucket, prefix, region, bucketOwner] { field.isEditable = false }
-            descriptionLabel.stringValue = "Enter the same access key ID to reopen this bucket and prefix."
+            for field in [endpoint, bucket, prefix, region, scalewayProject, bucketOwner] { field.isEditable = false }
+            descriptionLabel.stringValue = project == nil ? "Enter the same access key ID to reopen this bucket and prefix."
+                : "Enter the same access key ID to reopen this project and prefix for browsing and Upload Activity."
             window.initialFirstResponder = accessKey
             update()
         }
@@ -559,7 +640,7 @@ import AppKit
 
     @objc private func advanceFromField(_ field: NSTextField) {
         guard pending == nil, !closed, let window else { return }
-        let inputs = (fields + [bucketOwner]).filter { $0.isEnabled && $0.isEditable && !$0.isHiddenOrHasHiddenAncestor }
+        let inputs = (fields + [scalewayProject, bucketOwner]).filter { $0.isEnabled && $0.isEditable && !$0.isHiddenOrHasHiddenAncestor }
         guard let index = inputs.firstIndex(where: { $0 === field }) else { return }
         field.validateEditing()
         if field === bucket, !applyBucketAddress() { return }
@@ -585,7 +666,16 @@ import AppKit
         clearTestFeedback()
         fields.forEach { $0.validateEditing() }
         bucketOwner.validateEditing()
-        guard applyBucketAddress() else { return }
+        scalewayProject.validateEditing()
+        let project = hasScalewayProject ? UUID(uuidString: scalewayProjectText) : nil
+        if hasScalewayProject && project == nil {
+            if setup != nil { setupPages.selectedSegment = SetupPage.extra.rawValue }
+            feedback.stringValue = "Enter the Project ID shown in your Scaleway project settings."
+            update()
+            window.makeFirstResponder(scalewayProject)
+            return
+        }
+        guard !testing || project == nil, applyBucketAddress() else { return }
         let target: S3BucketTarget, access: S3AccessKey
         let permitsUploads = replacing?.identity.permitsNewObjects ?? (offersUploads && allowUploads.state == .on)
         do {
@@ -625,11 +715,23 @@ import AppKit
         clearKeys()
         let tab = browser.activeID, visit = browser.locationVisitID, expected = replacing?.identity
         let permitsRestore = offersArchiveRestores && allowArchiveRestores.state == .on
+        let permitsOriginalR2Text = offersR2OriginalSave && allowR2OriginalSave.state == .on
+        let permitsPromotion = offersVersionPromotion && permitsUploads && allowVersionPromotion.state == .on
+        let permitsOriginalAWSText = offersAWSOriginalSave && permitsUploads && allowAWSOriginalSave.state == .on
+        let permitsScalewayUpload = project != nil && replacing == nil && allowScalewayUploads.state == .on
         pending = Task { [weak self, weak browser, weak owner, session] in
             defer { self?.pending = nil; self?.update() }
             do {
-                let page = try await session.connect(to: target, using: access, matching: expected,
-                    permittingNewObjects: permitsUploads, permittingArchiveRestoreRequests: permitsRestore)
+                let page: S3BucketPage
+                if let project {
+                    page = try await session.connectScaleway(to: target, using: access, projectID: project,
+                        permittingFileCreation: permitsScalewayUpload, matching: expected)
+                } else {
+                    page = try await session.connect(to: target, using: access, matching: expected,
+                        permittingNewObjects: permitsUploads, permittingArchiveRestoreRequests: permitsRestore,
+                        permittingR2OriginalTextSave: permitsOriginalR2Text, permittingAWSVersionPromotion: permitsPromotion,
+                        permittingAWSOriginalTextSave: permitsOriginalAWSText)
+                }
                 guard let self, !closed else { return }
                 if let setup, browser.map({ setup.isCurrent(in: $0) }) != true {
                     feedback.stringValue = NetworkConnectionSetup.expiredMessage
@@ -657,7 +759,15 @@ import AppKit
                 } else { feedback.stringValue = "The bucket is ready. Open it from your current pane." }
             } catch {
                 guard let self, !closed else { return }
-                feedback.stringValue = Task.isCancelled ? "Connection stopped." : (error as? S3Failure ?? .unavailable).userMessage
+                if Task.isCancelled { feedback.stringValue = "Connection stopped." }
+                else if project != nil, error as? S3Failure == .uploadUnavailable {
+                    feedback.stringValue = permitsScalewayUpload
+                        ? "Choose a bucket listed in this project with versioning enabled, or connect for browsing and Activity."
+                        : "Choose a bucket listed in this Scaleway project."
+                } else {
+                    feedback.stringValue = (error as? S3EarlierTextPromotionFailure)?.userMessage
+                        ?? (error as? R2OriginalTextSaveFailure)?.userMessage ?? (error as? S3Failure ?? .unavailable).userMessage
+                }
             }
         }
         feedback.stringValue = "Checking the bucket…"
@@ -696,7 +806,12 @@ import AppKit
 
     func controlTextDidChange(_ notification: Notification) {
         clearTestFeedback()
-        if let field = notification.object as? NSTextField, field === bucketOwner || field === token { update() }
+        guard let field = notification.object as? NSTextField else { return }
+        if field === scalewayProject {
+            allowScalewayUploads.state = .off
+            feedback.stringValue = ""
+        }
+        if field === bucketOwner || field === token || field === scalewayProject { update() }
     }
 
     private func clearTestFeedback() {
@@ -833,9 +948,13 @@ import AppKit
         else { window?.close() }
     }
 
-    @objc private func uploadAccessChanged() {
+    @objc private func uploadAccessChanged(_ sender: NSButton? = nil) {
         clearTestFeedback()
         if !offersArchiveRestores { allowArchiveRestores.state = .off }
+        if !offersVersionPromotion || allowUploads.state == .off { allowVersionPromotion.state = .off }
+        if !offersAWSOriginalSave || allowUploads.state == .off { allowAWSOriginalSave.state = .off }
+        if sender === allowAWSOriginalSave, allowAWSOriginalSave.state == .on { allowVersionPromotion.state = .off }
+        if sender === allowVersionPromotion, allowVersionPromotion.state == .on { allowAWSOriginalSave.state = .off }
         update()
     }
 
@@ -903,15 +1022,23 @@ import AppKit
         remember.state = .off
         endpoint.stringValue = ""
         bucketOwner.stringValue = ""
+        scalewayProject.stringValue = ""
+        allowScalewayUploads.state = .off
         allowUploads.state = .off
         allowArchiveRestores.state = .off
+        allowVersionPromotion.state = .off
+        allowAWSOriginalSave.state = .off
+        allowR2OriginalSave.state = .off
         showsTestFeedback = false
         feedback.stringValue = ""
         let selected = service
         allowUploads.title = selected == .cloudflare ? "Allow new files in this R2 prefix" : "Allow new AWS S3 objects"
-        remember.toolTip = selected == .cloudflare
-            ? "Reopen this bucket and prefix from Locations or This Mac. Use a bucket-scoped Object Read only key without a session token."
-            : "Reopen this bucket and prefix from Locations or This Mac. Enter its owner’s AWS account ID and use a key without a session token."
+        remember.toolTip = switch selected {
+        case .amazon: "Reopen this bucket and prefix from Locations or This Mac. Enter the AWS owner account ID and use a key without a session token."
+        case .cloudflare: "Reopen this bucket and prefix from Locations or This Mac. Use a bucket-scoped key without a session token."
+        case .scaleway: "Reopen this bucket and prefix from Locations or This Mac. If you enter a project, Traverse checks it again when reopening."
+        default: "Reopen this bucket and prefix from Locations or This Mac using the saved key."
+        }
         endpoint.placeholderString = selected == .cloudflare ? "https://<account-id>.r2.cloudflarestorage.com" : "https://storage.example.com"
         region.placeholderString = switch selected {
         case .backblaze: "For example, us-west-004"
@@ -927,13 +1054,15 @@ import AppKit
             ? "Use your bucket’s AWS region and access keys. Choose read-only access to save the connection."
             : "Browse your Amazon S3 bucket with its region and access keys."
         case .cloudflare: session.allowsCloudflareNewFiles
-            ? "Use your Cloudflare S3 endpoint and R2 access keys. You can allow new text files and single-file uploads up to 4 MiB for this session."
+            ? "Use your Cloudflare S3 endpoint and R2 access keys. Allow new files and single-file uploads up to 16 MiB."
             : "Use the S3 endpoint and R2 access keys from your Cloudflare dashboard. Opens read-only."
         case .backblaze: "Use your bucket’s region, application key ID and application key. Opens read-only."
         case .wasabi: "Use your bucket’s region and Wasabi access keys. Opens read-only."
         case .digitalOcean: "Use your Space’s region and a Spaces access key. Opens read-only."
         case .hetzner: "Enter your bucket’s Hetzner location and S3 access keys. Opens read-only."
-        case .scaleway: "Enter your bucket’s Scaleway region and API access keys. Opens read-only."
+        case .scaleway: offersScalewayProject
+            ? "Enter the bucket’s region and API access keys. Add a Project ID for checked browsing, Version History and Upload Activity. You can allow uploads for this connection."
+            : "Enter your bucket’s Scaleway region and API access keys. Opens read-only."
         }
         if setup != nil {
             setupPages.segmentCount = offersExtraOptions ? 3 : 2
@@ -969,6 +1098,16 @@ import AppKit
         allowUploads.isEnabled = offersUploads && canChangeTarget
         allowArchiveRestores.isHidden = !extra || !offersArchiveRestores
         allowArchiveRestores.isEnabled = canEdit && offersArchiveRestores
+        allowVersionPromotion.isHidden = !extra || !offersVersionPromotion
+        allowVersionPromotion.isEnabled = canEdit && offersVersionPromotion && allowUploads.state == .on
+        allowAWSOriginalSave.isHidden = !extra || !offersAWSOriginalSave
+        allowAWSOriginalSave.isEnabled = canEdit && offersAWSOriginalSave && allowUploads.state == .on
+        allowR2OriginalSave.isHidden = !extra || !offersR2OriginalSave
+        allowR2OriginalSave.isEnabled = canEdit && offersR2OriginalSave
+        form.cell(for: scalewayProject)?.row?.isHidden = !extra || !offersScalewayProject
+        scalewayProject.isEnabled = canEdit && offersScalewayProject
+        allowScalewayUploads.isHidden = !extra || !offersScalewayProject || replacing != nil
+        allowScalewayUploads.isEnabled = canChangeTarget && offersScalewayProject && UUID(uuidString: scalewayProjectText) != nil
         ownerRow.isHidden = !extra || service != .amazon
         bucketOwner.isEnabled = canEdit && !ownerRow.isHidden
         bucketOwner.placeholderString = allowUploads.state == .on ? "12-digit AWS account ID" : "Optional 12-digit AWS account ID"

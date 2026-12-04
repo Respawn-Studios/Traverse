@@ -112,7 +112,7 @@ jobs:
           TRAVERSE_TEST_HOSTED_INTEL_SEQUOIA: ${{ matrix.os-major == '15' && matrix.host-arch == 'x86_64' && runner.environment == 'github-hosted' }}
         run: |
           df -h .
-          python3 -B tools/dev.py test --serial
+          exec python3 -B tools/dev.py test --serial
       - name: Show package test diagnostics
         if: ${{ failure() && steps.packages.conclusion == 'failure' }}
         run: |

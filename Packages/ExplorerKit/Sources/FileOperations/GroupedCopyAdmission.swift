@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Private admission evidence with distinct generated and production routes.
+/// Private admission evidence for generated, reviewed and application-private routes.
 /// Only the generated-root initializer uses the disposable fixture marker.
 internal struct GroupedCopyQualification: Sendable {
     static let markerName = ".mac-explorer-grouped-copy-fixture-v1"
@@ -10,6 +10,7 @@ internal struct GroupedCopyQualification: Sendable {
     let identity: EntrySnapshot
     let groupSize: Int
     internal let production: ProductionCopySession?
+    let application: ApplicationGroupedCopyStorage?
 
     init(root: URL, groupSize: Int = 16) throws {
         guard root.pathComponents.contains(".build"), (1...16).contains(groupSize) else { throw FileOperationFailure.invalidRequest }
@@ -17,27 +18,74 @@ internal struct GroupedCopyQualification: Sendable {
         var info = stat()
         guard fstat(anchor.fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
               try OperationJournal.read(name: Self.markerName, anchor: anchor) == Self.marker else { throw FileOperationFailure.invalidRequest }
-        self.root = anchor.url; identity = anchor.identity; self.groupSize = groupSize; production = nil
+        self.root = anchor.url; identity = anchor.identity; self.groupSize = groupSize
+        production = nil; application = nil
     }
 
     init(production: ProductionCopySession) {
         root = production.directory; identity = production.receipt.root
-        groupSize = 16; self.production = production
+        groupSize = 16; self.production = production; application = nil
+    }
+
+    init(application: ApplicationGroupedCopyStorage) {
+        root = application.journal; identity = application.history.root
+        groupSize = 16; production = nil; self.application = application
     }
 
     func validate(sources: [URL], destinations: [URL], journal: URL) throws {
         if let production {
             guard journal == production.directory else { throw FileOperationFailure.invalidRequest }
             _ = try production.checkedHistory()
+        } else if let application {
+            guard journal == application.journal else { throw FileOperationFailure.invalidRequest }
+            try application.validate()
         } else { try validate(locations: sources + destinations + [journal]) }
     }
 
     func validate(locations: [URL]) throws {
-        // App preference admission remains strictly the repository-root route.
-        guard production == nil else { throw FileOperationFailure.invalidRequest }
+        guard production == nil, application == nil else { throw FileOperationFailure.invalidRequest }
         let anchor = try DirectoryAnchor(root, resolve: false)
         guard anchor.identity.sameObject(as: identity), try OperationJournal.read(name: Self.markerName, anchor: anchor) == Self.marker,
               locations.allSatisfy({ $0.path.hasPrefix(root.path + "/") }) else { throw FileOperationFailure.invalidRequest }
+    }
+}
+
+/// A warm optimization for ordinary Copy. Preparation observes existing
+/// custody only. Execution must use the same catalog, root and live APFS mount.
+internal struct ApplicationGroupedCopyStorage: Sendable {
+    let journal: URL
+    let history: SelectionGroupHistoryIdentity
+    let stage: EntrySnapshot
+    let volume: NativeRenameVolume
+    private let owner: UUID
+    private let protecting: [URL]
+
+    init?(journal: URL, destination: DirectoryAnchor, protecting: [URL], cancellation: OperationCancellation) throws {
+        let history = try SelectionGroupHistoryIdentity(journal)
+        guard let value = String(data: history.owner, encoding: .utf8), let owner = UUID(uuidString: value),
+              let volume = try NativeRenameVolume.qualified(in: destination),
+              history.root.device == volume.device else { return nil }
+        let anchor = try DirectoryAnchor(journal, resolve: false)
+        guard anchor.identity.sameObject(as: history.root), try NativeRenameVolume.qualified(in: anchor) == volume else { return nil }
+        let stageURL = PrivateTransferStorage.url(for: journal)
+        let stage = try DirectoryAnchor(stageURL, resolve: false)
+        guard try NativeRenameVolume.qualified(in: stage) == volume else { return nil }
+        _ = try PrivateTransferStorage.openRecordedRoot(stageURL, identity: stage.identity, journalDirectory: journal,
+            owner: owner, protecting: protecting)
+        let store = try SQLiteJournalStore(readOnly: anchor, owner: owner,
+            budget: OperationHistoryReadBudget(cancellation: cancellation))
+        guard [4, 7, 9, 10].contains(store.inspectedCatalogVersion),
+              store.fileIdentity.sameObject(as: history.database) else { return nil }
+        try history.validate(journal)
+        self.journal = journal; self.history = history; self.stage = stage.identity
+        self.volume = volume; self.owner = owner; self.protecting = protecting
+    }
+
+    func validate() throws {
+        try history.validate(journal)
+        let root = try PrivateTransferStorage.openRecordedRoot(PrivateTransferStorage.url(for: journal),
+            identity: stage, journalDirectory: journal, owner: owner, protecting: protecting)
+        guard try NativeRenameVolume.qualified(in: root) == volume else { throw FileOperationFailure.copyStorageUnavailable }
     }
 }
 
@@ -61,6 +109,8 @@ internal struct GroupedCopyAdmission: Sendable {
             guard let fromVolume = try NativeRenameVolume.qualified(in: source), let toVolume = try NativeRenameVolume.qualified(in: destination) else { return nil }
             if let production = qualification.production,
                (!production.scope.permits(fromVolume) || !production.scope.permits(toVolume)) { return nil }
+            if let application = qualification.application,
+               fromVolume != application.volume || toVolume != application.volume { return nil }
             do { try requireLocalLocation(source.url); try requireLocalLocation(destination.url) }
             catch FileOperationFailure.unsupported { return nil }
             let native = try NativeRenameEntry.observe(parent: source, name: entry.source.lastPathComponent)
@@ -98,9 +148,10 @@ internal struct GroupedCopyAdmission: Sendable {
         return Self(qualification: qualification, members: members, itemIDs: entries.map(\.id))
     }
 
-    func revalidate(journal: URL, cloudAccess: OrdinaryCloudAccess, cancellation: OperationCancellation) throws {
+    func revalidate(journal: URL, cloudAccess: OrdinaryCloudAccess, cancellation: OperationCancellation,
+                    verifyingContents: Bool, recordingComparison: ((Int, CopyComparison) -> Void)? = nil) throws {
         try qualification.validate(sources: members.map { $0.source.url }, destinations: members.map { $0.destination.url }, journal: journal)
-        for member in members {
+        for (ordinal, member) in members.enumerated() {
             try cancellation.check()
             let source = try GroupedCopyFilesystemEvidence.checkedParent(member.source)
             let destination = try GroupedCopyFilesystemEvidence.checkedParent(member.destination)
@@ -110,7 +161,16 @@ internal struct GroupedCopyAdmission: Sendable {
             let native = try NativeRenameEntry.observe(parent: source, name: member.source.name)
             guard native.nameBytes == member.source.nameBytes, native.identity == member.sourceTree.identity else { throw FileOperationFailure.sourceChanged }
             try Self.requireResidentRegular(parent: source, name: member.source.name, expected: member.sourceTree.identity)
-            guard member.sourceTree.matches(try verifiedTree(parent: source.fd, name: member.source.name, cancellation: cancellation)) else { throw FileOperationFailure.sourceChanged }
+            if verifyingContents {
+                let comparison = recordingComparison == nil ? nil : CopyComparison()
+                let ordinarySource: OrdinaryCloudSource? = if comparison != nil {
+                    .init(root: member.source.url, access: cloudAccess)
+                } else { nil }
+                let current = try verifiedTree(parent: source.fd, name: member.source.name, cancellation: cancellation,
+                    copyComparison: comparison, ordinarySource: ordinarySource)
+                guard member.sourceTree.matches(current) else { throw FileOperationFailure.sourceChanged }
+                if let comparison { recordingComparison?(ordinal, comparison) }
+            }
             try requireAbsent(member.destination.name, in: destination.fd)
             try source.validate(); try destination.validate()
         }

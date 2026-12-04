@@ -197,7 +197,9 @@ internal final class DirectoryProductionPlan: @unchecked Sendable {
     }
 }
 internal struct ArchiveProductionHooks: Sendable {
-    internal enum Stage: String, Sendable { case admitted, payloadCreated, produced, receiptsChecked, validated, synced, originalRetained, committed }
+    internal enum Stage: String, Sendable {
+        case admitted, payloadCreated, iCloudDocumentFirstChunk, produced, receiptsChecked, validated, synced, originalRetained, committed
+    }
     var stage: (@Sendable (Stage, URL) throws -> Void)?
 }
 

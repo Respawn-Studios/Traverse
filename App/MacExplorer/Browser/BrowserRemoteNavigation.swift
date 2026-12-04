@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
 
@@ -43,6 +44,9 @@ typealias BrowserAddressEditingContext = BreadcrumbNavigationContext
         case .oneDrive: currentOneDriveTab?.listing
         case .seafile: currentSeafileTab?.listing
         case .s3Bucket: currentS3BucketTab?.listing
+        case .kDriveAPI: currentKDriveAPITab?.listing
+        case .pCloudAPI: currentPCloudAPITab?.listing
+        case .koofrAPI: currentKoofrAPITab?.listing
         default: nil
         }
     }
@@ -64,6 +68,9 @@ typealias BrowserAddressEditingContext = BreadcrumbNavigationContext
             case .oneDrive: renderOneDriveStatus()
             case .seafile: renderSeafileStatus()
             case .s3Bucket: renderS3BucketStatus()
+            case .kDriveAPI: renderKDriveStatus()
+            case .pCloudAPI: renderPCloudStatus()
+            case .koofrAPI: renderKoofrStatus()
             default: break
             }
         }

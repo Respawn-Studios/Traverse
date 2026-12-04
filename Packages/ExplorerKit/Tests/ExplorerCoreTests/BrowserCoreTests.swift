@@ -18,6 +18,31 @@ import Testing
     #expect(BrowserTab(location: root).displayName == root.displayName)
 }
 
+@Test func knownCloudHintsMatchWholeComponentsAndOnlyFileRoots() {
+    let chosen = URL(fileURLWithPath: "/fixture/Custom Sync", isDirectory: true)
+    let unrelated = URL(fileURLWithPath: "/elsewhere", isDirectory: true)
+    for component in ["CloudStorage", "mObIlE DoCuMeNtS", "FileProvider"] {
+        let file = URL(fileURLWithPath: "/fixture/\(component)/Child.txt")
+        #expect(KnownCloudLocation.contains(file))
+        #expect(KnownCloudLocation.contains(file, including: [unrelated]))
+    }
+    let keptLocal = URL(fileURLWithPath: "/fixture/CloudStorage Backup/Child.txt")
+    #expect(!KnownCloudLocation.contains(keptLocal))
+    #expect(!KnownCloudLocation.contains(keptLocal, including: [chosen]))
+
+    let child = URL(fileURLWithPath: "/fixture/cUsToM sYnC/Child.txt")
+    let near = URL(fileURLWithPath: "/fixture/Custom Sync Backup/Child.txt")
+    #expect(!KnownCloudLocation.contains(child))
+    #expect(KnownCloudLocation.contains(chosen, including: [chosen]))
+    #expect(KnownCloudLocation.contains(child, including: [unrelated, chosen]))
+    #expect(!KnownCloudLocation.contains(near, including: [chosen]))
+
+    let remoteRoot = URL(string: "https://example.invalid/fixture/Custom%20Sync")!
+    let remoteCloud = URL(string: "https://example.invalid/CloudStorage/Child.txt")!
+    #expect(!KnownCloudLocation.contains(child, including: [remoteRoot]))
+    #expect(!KnownCloudLocation.contains(remoteCloud, including: [chosen]))
+}
+
 @Test func onlineOnlyFolderFilterComposesWithNamesAndStaysInItsVisit() {
     let folder = URL(fileURLWithPath: "/fixture", isDirectory: true)
     let local = FileEntry(url: folder.appendingPathComponent("Café.txt"), name: "Café.txt", kind: .file)

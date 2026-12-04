@@ -27,14 +27,13 @@ enum StorageChartPreferenceVerification {
         }
         settings.analysisChartStyle = .orbitable
         await settings.drainPreferencesForVerification()
-        let saved = try await Task.detached(priority: .utility) { try Data(contentsOf: file) }.value
-        let reopened = BrowserSettings(persist: false, restoredData: saved)
+        let reopened = await BrowserSettings.loadStored(from: file, requiringPrivateDurability: false)
         try UIVerification.require(reopened.analysisChartStyle == .orbitable && reopened.showsHiddenFiles,
             "Saved chart style did not survive actual file reopening")
         let invalid = evidence.appendingPathComponent("chart-style-invalid-" + UUID().uuidString + ".json")
         let invalidBytes = Data(#"{"version":15,"analysisChartStyle":"future-style","showsHiddenFiles":true}"#.utf8)
         try await Task.detached(priority: .utility) { try invalidBytes.write(to: invalid, options: .withoutOverwriting) }.value
-        let refused = BrowserSettings(persist: false, persistenceFile: invalid)
+        let refused = await BrowserSettings.loadStored(from: invalid, requiringPrivateDurability: false)
         refused.analysisChartStyle = .flat; await refused.drainPreferencesForVerification()
         let retained = try await Task.detached(priority: .utility) { try Data(contentsOf: invalid) }.value
         try UIVerification.require(!refused.preferencesPersistenceStatus.isEmpty && retained == invalidBytes,

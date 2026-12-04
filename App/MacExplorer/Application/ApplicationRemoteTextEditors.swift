@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import Combine
 import FileOperations
 @_spi(Qualification) import LocalStorage

@@ -190,7 +190,7 @@ public struct StoredSizeBreakdown: Sendable {
         if minimumBytes != nil { keys.insert("minimum_bytes") }
         guard frames.count == 1, let frame = frames.first, Set(frame.keys) == keys, frame["kind"] as? String == "size-breakdown",
               strictInteger(frame["revision"]) == 1, strictInteger(frame["metric"]) == metric.byteMetric.rawValue,
-              strictInteger(frame["file_type"]) == fileType?.rawValue, frame["file_extension"] as? String == fileExtension?.value,
+              strictInteger(frame["file_type"]) == fileType?.rawValue, frame["file_extension"] as? String == fileExtension?.wireValue,
               try storedNumber(frame["folder"]) == folder, matchesBreakdownScope(frame, directFilesOnly: directFilesOnly),
               let rawRows = frame["rows"] as? [[String: Any]], rawRows.count <= AnalysisFileSizeBand.allCases.count
         else { throw StorageScanFailure.invalidOutput }

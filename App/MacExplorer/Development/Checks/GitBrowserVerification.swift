@@ -1,5 +1,6 @@
 #if DEBUG && !TRAVERSE_NETWORK_QUALIFICATION
 import AppKit
+import GitStorage
 import ExplorerCore
 import FileOperations
 import LocalStorage

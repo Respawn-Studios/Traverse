@@ -1,13 +1,12 @@
-import FileOperations
 import Foundation
 
-/// Relay one editor read through the browser's ordinary Stop and visit owner.
-@MainActor struct CloudDraftRead {
+/// Relay one editor request through the browser's ordinary Stop and visit owner.
+@MainActor struct CloudDraftRead<Value: Sendable> {
     let id = UUID()
     let drain: Task<Void, Never>
-    private let worker: Task<TextDocumentValue, Error>
+    private let worker: Task<Value, Error>
 
-    init(_ read: @escaping @MainActor () async throws -> TextDocumentValue) {
+    init(_ read: @escaping @MainActor () async throws -> Value) {
         let worker = Task { try await read() }
         self.worker = worker
         drain = Task {
@@ -15,10 +14,10 @@ import Foundation
         }
     }
 
-    func result() async throws -> TextDocumentValue {
+    func result(deliveringSettlement: Bool = false) async throws -> Value {
         try await withTaskCancellationHandler {
             let value = try await worker.value
-            try Task.checkCancellation()
+            if !deliveringSettlement { try Task.checkCancellation() }
             return value
         } onCancel: { worker.cancel() }
     }

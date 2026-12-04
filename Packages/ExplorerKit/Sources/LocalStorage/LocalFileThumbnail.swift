@@ -1,4 +1,5 @@
 import CoreGraphics
+@_spi(ApplicationOwnership) @_spi(ArchiveProduction) import ArchiveStorage
 import Darwin
 import ExplorerCore
 import FileOperations
@@ -135,10 +136,10 @@ public enum LocalFileThumbnail {
     }
 }
 
-enum OfficeDocumentPackage {
-    static let relationshipsPart = "_rels/.rels"
+package enum OfficeDocumentPackage {
+    package static let relationshipsPart = "_rels/.rels"
 
-    static func requiredParts(for suffix: String) -> Set<String>? {
+    package static func requiredParts(for suffix: String) -> Set<String>? {
         let main: String
         switch suffix {
         case "docx": main = "word/document.xml"

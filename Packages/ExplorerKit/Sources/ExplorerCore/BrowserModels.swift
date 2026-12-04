@@ -182,9 +182,15 @@ public enum BrowserLocation: Hashable, Sendable {
     case oneDrive(OneDriveFolderLocation)
     case seafile(SeafileLocation)
     case s3Bucket(S3BucketLocation)
+    case kDriveAPI(KDriveFolderLocation)
+    case pCloudAPI(PCloudFolderLocation)
+    case koofrAPI(KoofrFolderLocation)
     case archive(ArchiveLocation)
     public var isRemote: Bool {
-        switch self { case .smb, .sftp, .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket: true; default: false }
+        switch self {
+        case .smb, .sftp, .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .kDriveAPI, .pCloudAPI, .koofrAPI: true
+        default: false
+        }
     }
     public var isArchive: Bool { if case .archive = self { true } else { false } }
 
@@ -208,6 +214,9 @@ public enum BrowserLocation: Hashable, Sendable {
         case (.oneDrive(let lhs), .oneDrive(let rhs)): lhs == rhs
         case (.seafile(let lhs), .seafile(let rhs)): lhs == rhs
         case (.s3Bucket(let lhs), .s3Bucket(let rhs)): lhs == rhs
+        case (.kDriveAPI(let lhs), .kDriveAPI(let rhs)): lhs == rhs
+        case (.pCloudAPI(let lhs), .pCloudAPI(let rhs)): lhs == rhs
+        case (.koofrAPI(let lhs), .koofrAPI(let rhs)): lhs == rhs
         case (.archive(let lhs), .archive(let rhs)): lhs == rhs
         default: false
         }
@@ -226,6 +235,9 @@ public enum BrowserLocation: Hashable, Sendable {
         case .oneDrive(let value): hasher.combine(8); hasher.combine(value)
         case .seafile(let value): hasher.combine(9); hasher.combine(value)
         case .s3Bucket(let value): hasher.combine(10); hasher.combine(value)
+        case .kDriveAPI(let value): hasher.combine(11); hasher.combine(value)
+        case .pCloudAPI(let value): hasher.combine(12); hasher.combine(value)
+        case .koofrAPI(let value): hasher.combine(13); hasher.combine(value)
         }
     }
 
@@ -241,6 +253,9 @@ public enum BrowserLocation: Hashable, Sendable {
         case .oneDrive(let value): value.name
         case .seafile(let value): value.name
         case .s3Bucket(let value): value.name
+        case .kDriveAPI(let value): value.name
+        case .pCloudAPI(let value): value.name
+        case .koofrAPI(let value): value.name
         case .archive(let value): value.displayName
         }
     }
@@ -252,7 +267,8 @@ public enum BrowserLocation: Hashable, Sendable {
 
     public var parent: BrowserLocation? {
         switch self {
-        case .computer, .smb, .sftp, .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket: return nil
+        case .computer, .smb, .sftp, .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .kDriveAPI, .pCloudAPI, .koofrAPI:
+            return nil
         case .archive(let value):
             return value.parent.map(BrowserLocation.archive) ?? .directory(value.source.deletingLastPathComponent())
         case .directory(let url):
@@ -587,7 +603,7 @@ public struct BrowserTab: Identifiable, Sendable {
     @_spi(ApplicationOwnership)
     public mutating func setConnectionDisplayName(_ name: String?, for root: BrowserLocation) {
         switch root {
-        case .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket:
+        case .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .kDriveAPI, .pCloudAPI, .koofrAPI:
             if let name = ConnectionNickname.normalized(name) { displayedConnectionName = (root, name) }
             else if displayedConnectionName?.root == root { displayedConnectionName = nil }
         default: break

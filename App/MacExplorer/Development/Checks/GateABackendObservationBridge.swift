@@ -1,5 +1,6 @@
 #if DEBUG
 import ExplorerCore
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 // App-side source proposal for Main's v3 GateABackendObservationSource.

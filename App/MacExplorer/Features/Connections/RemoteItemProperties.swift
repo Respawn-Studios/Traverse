@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 import Combine
 import ExplorerCore
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage

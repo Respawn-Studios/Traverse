@@ -42,6 +42,9 @@ import Combine
             else if case .openSavedWebDAV(let shortcut) = node.action { menu = self.savedWebDAVMenu(shortcut) }
             else if case .openSavedSeafile(let shortcut) = node.action { menu = self.savedSeafileMenu(shortcut) }
             else if case .openSavedS3(let shortcut) = node.action { menu = self.savedS3Menu(shortcut) }
+            else if case .openSavedKDriveAPI(let shortcut) = node.action { menu = self.savedKDriveAPIMenu(shortcut) }
+            else if case .openSavedPCloudAPI(let shortcut) = node.action { menu = self.savedPCloudAPIMenu(shortcut) }
+            else if case .openSavedKoofrAPI(let shortcut) = node.action { menu = self.savedKoofrAPIMenu(shortcut) }
             else if let url = node.location?.directoryURL, let group = self.outline.parent(forItem: node) as? SidebarNode,
                     self.sidebarLayout.section(for: group) == .locations, let driveMenu = self.syncedCloudLocationMenu(url) {
                 menu = driveMenu

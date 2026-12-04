@@ -14,8 +14,8 @@ def main():
     if args.publication:args.staging=True
     case=reserve(('download-staging-' if args.staging else 'download-quarantine-')+args.configuration,entries=1024 if args.staging else 256);source=directory(case/'source')
     paths=[REPO/'Packages/ExplorerKit'/p for p in ['Sources/LocalStorage/DownloadedFileQuarantine.swift','Tests/LocalStorageTests/DownloadedFileQuarantineTests.swift']]
-    if args.staging:paths += [REPO/'Packages/ExplorerKit'/p for p in ['Sources/LocalStorage/RemoteDownloadStore.swift','Tests/LocalStorageTests/RemoteDownloadStoreTests.swift']]
-    if args.publication:paths += [REPO/'Packages/ExplorerKit'/p for p in ['Sources/FileOperations/ArchiveFileProduction.swift','Sources/FileOperations/ReceivedFileProduction.swift','Sources/LocalStorage/DownloadedFilePublication.swift','Tests/LocalStorageTests/DownloadedFilePublicationTests.swift']]
+    if args.staging:paths += [REPO/'Packages/ExplorerKit'/p for p in ['Sources/NetworkStorage/RemoteDownloadStore.swift','Tests/NetworkStorageTests/RemoteDownloadStoreTests.swift']]
+    if args.publication:paths += [REPO/'Packages/ExplorerKit'/p for p in ['Sources/FileOperations/ArchiveFileProduction.swift','Sources/FileOperations/ReceivedFileProduction.swift','Sources/NetworkStorage/DownloadedFilePublication.swift','Tests/NetworkStorageTests/DownloadedFilePublicationTests.swift']]
     for index,path in enumerate(paths):(source/(str(index)+'-'+path.name)).write_bytes(path.read_bytes())
     put(case/'inputs.json',dict(sourceSHA256={str(p.relative_to(REPO)):hashlib.sha256(p.read_bytes()).hexdigest()for p in paths},personalFiles=0,networkConnections=0,keychainQueries=0))
     failure=None;log=None

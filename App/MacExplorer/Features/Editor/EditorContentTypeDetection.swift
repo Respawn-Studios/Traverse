@@ -1,3 +1,4 @@
+@_spi(ApplicationOwnership) import FileOperations
 import Foundation
 
 extension TextSyntaxLanguage {
@@ -9,7 +10,8 @@ extension TextSyntaxLanguage {
         let complete = sample.count <= 32 * 1024
         let document = String(decoding: sample.prefix(32 * 1024), as: UTF8.self)
         let body = document.first == "\u{feff}" ? document.dropFirst() : document[...]
-        let head = String(body.prefix(8_192))
+        let leadingText = body.prefix(8_192)
+        let head = String(leadingText)
         let first = head.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: \.isNewline).first
             .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
         if first.hasPrefix("#!") {
@@ -18,20 +20,45 @@ extension TextSyntaxLanguage {
         }
         if let declared = declaredFormat(in: head, first: first) { return declared }
         let trimmed = head.trimmingCharacters(in: .whitespacesAndNewlines)
-        if complete, let lead = trimmed.first, lead == "{" || lead == "[", !cancelled() {
-            if isJSONContainer(body) { return cancelled() ? nil : .json }
-            if lead == "{", isJSONLines(body, cancelled: cancelled) { return cancelled() ? nil : .jsonLines }
+        if complete, !cancelled(), let lead = trimmed.first,
+           lead == "{" || lead == "[" || trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") {
+            if let grammar = LocalJSONCheck.containerGrammar(body, cancelled: cancelled) {
+                return switch grammar {
+                case .json: .json
+                case .jsonc: .jsonc
+                case .json5: .json5
+                }
+            }
+            if lead == "{" || lead == "[",
+               LocalJSONCheck.isJSONLineContainerSequence(document[...], cancelled: cancelled) {
+                return cancelled() ? nil : .jsonLines
+            }
         }
         guard !cancelled() else { return nil }
-        let evidence = NSRange(head.startIndex..<head.endIndex, in: head)
+        let evidenceText: String
+        let hasLabelledFence: Bool
+        if head.contains("```") || head.contains("~~~") {
+            // A truncated closing line cannot confirm the end of a fence.
+            let sample = complete && leadingText.endIndex == body.endIndex ? head
+                : head.lastIndex(where: \.isNewline).map { String(head[...$0]) } ?? ""
+            guard let masked = EditorMarkdownSyntax.contentTypeSample(sample, cancelled: cancelled) else { return nil }
+            evidenceText = masked.exterior
+            hasLabelledFence = masked.hasLabelledFence
+        } else {
+            evidenceText = head
+            hasLabelledFence = false
+        }
+        let evidence = NSRange(evidenceText.startIndex..<evidenceText.endIndex, in: evidenceText)
         var candidate: Self?
         for rule in contentRules {
             guard !cancelled() else { return nil }
-            guard rule.expression.firstMatch(in: head, range: evidence) != nil else { continue }
+            guard rule.expression.firstMatch(in: evidenceText, range: evidence) != nil else { continue }
             if let candidate, candidate != rule.language { return nil }
             candidate = rule.language
         }
-        return candidate ?? (complete ? tabularFormat(in: body, cancelled: cancelled) : nil)
+        if let candidate { return candidate }
+        if hasLabelledFence { return .markdown }
+        return complete ? tabularFormat(in: body, cancelled: cancelled) : nil
     }
 
     private static func declaredFormat(in head: String, first: String) -> Self? {
@@ -71,20 +98,6 @@ extension TextSyntaxLanguage {
         "runghc": .haskell, "runhaskell": .haskell, "ocaml": .ocaml, "php": .php, "Rscript": .r,
         "julia": .julia, "lua": .lua, "luajit": .lua, "tclsh": .tcl, "wish": .tcl
     ]
-
-    private static func isJSONContainer(_ sample: Substring) -> Bool {
-        guard let value = try? JSONSerialization.jsonObject(with: Data(sample.utf8)) else { return false }
-        return value is [String: Any] || value is [Any]
-    }
-
-    private static func isJSONLines(_ sample: Substring, cancelled: @Sendable () -> Bool) -> Bool {
-        let lines = sample.split(whereSeparator: \.isNewline)
-        guard (2...128).contains(lines.count) else { return false }
-        return lines.allSatisfy { line in
-            !cancelled() && line.utf8.count <= 4_096
-                && line.trimmingCharacters(in: .whitespaces).hasPrefix("{") && isJSONContainer(line)
-        }
-    }
 
     // Table text and prose can look alike. Require a named header, a stable
     // field count and structured values. Leave multiline and ambiguous CSV

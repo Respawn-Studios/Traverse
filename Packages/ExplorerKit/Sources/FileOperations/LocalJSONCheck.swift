@@ -135,6 +135,71 @@ public enum LocalJSONCheck {
         }
     }
 
+    @_spi(ApplicationOwnership)
+    public enum ContainerGrammar: Equatable, Sendable { case json, jsonc, json5 }
+
+    /// Classify one complete, small object or array using the editor grammar.
+    @_spi(ApplicationOwnership)
+    public static func containerGrammar(_ sample: Substring, cancelled: @Sendable () -> Bool) -> ContainerGrammar? {
+        guard !cancelled(), sample.utf8.count <= 32 << 10 else { return nil }
+        let bytes = Array(sample.utf8)
+        return withoutActuallyEscaping(cancelled) { mayStop in
+            func accepts(comments: Bool, json5: Bool = false) -> Bool? {
+                guard !mayStop() else { return nil }
+                var reader = JSONCheckReader(bytes, allowsComments: comments, forJSON5Navigation: json5, cancelled: mayStop)
+                do {
+                    try reader.validateSyntax()
+                    return mayStop() ? nil : true
+                } catch is JSONCheckSyntax {
+                    return false
+                } catch { return nil }
+            }
+            var cursor = 0
+            while let token = try? JSONTextTokens.next(bytes, cursor: &cursor, allowsComments: true,
+                                                     allowsJSON5: true, cancelled: mayStop) {
+                switch token.kind {
+                case .lineComment, .blockComment: continue
+                case .symbol(123), .symbol(91):
+                    guard let strict = accepts(comments: false) else { return nil }
+                    if strict { return .json }
+                    guard let withComments = accepts(comments: true) else { return nil }
+                    if withComments { return .jsonc }
+                    // Preserve the bounded grammar check even before asking
+                    // Foundation to verify the JSON5-only syntax.
+                    guard accepts(comments: true, json5: true) == true,
+                          case .checked(let issues, false)? = try? checkJSON5(String(sample), cancelled: mayStop),
+                          issues.isEmpty else { return nil }
+                    return .json5
+                default: return nil
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Conservative opening hint for an extensionless draft with multiple
+    /// complete container records. Use the same physical rows and strict
+    /// document checks as the JSON Lines editor tool.
+    @_spi(ApplicationOwnership)
+    public static func isJSONLineContainerSequence(_ sample: Substring, cancelled: @Sendable () -> Bool) -> Bool {
+        guard !cancelled(), sample.utf8.count <= 32 << 10 else { return false }
+        var records = JSONLineRecords(Array(sample.utf8))
+        return withoutActuallyEscaping(cancelled) { mayStop in
+            var count = 0
+            while let record = records.next() {
+                guard !mayStop(), record.line <= 128, record.bytes.count <= 4_096,
+                      let first = record.bytes.first(where: { $0 != 9 && $0 != 32 }),
+                      first == 123 || first == 91 else { return false }
+                do {
+                    var reader = try record.reader(cancelled: mayStop)
+                    try reader.validateDocument()
+                } catch { return false }
+                count = record.line
+            }
+            return count >= 2 && !mayStop()
+        }
+    }
+
     public static func check(_ text: String, allowsComments: Bool, schemaFile: URL) throws -> Result {
         switch try readSchema(schemaFile) {
         case .loaded(let schema): return try check(text, allowsComments: allowsComments, schema: schema)

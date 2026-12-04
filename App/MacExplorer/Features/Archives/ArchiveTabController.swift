@@ -1,4 +1,5 @@
 import AppKit
+import ArchiveStorage
 import Combine
 import ExplorerCore
 import LocalStorage

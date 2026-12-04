@@ -4,48 +4,6 @@ Public Traverse releases live here. Each download also has its own notes on
 [GitHub Releases](https://github.com/Respawn-Studios/Traverse/releases).
 Earlier private-beta version numbers belong to a separate release history.
 
-## [0.5.0] - 2026-12-02
-
-Build 134 makes it easier to set up network storage, recognize extensionless
-files, and work in narrow or split windows. It supports Apple Silicon and
-Intel Macs running macOS 15 or later.
-
-### Features
-
-- Add SMB, SFTP and synced folders from **This Mac → Network Storage**.
-  Search the catalog, use a server address or look for nearby servers.
-- Open iCloud Drive through macOS and browse named synced folders for
-  Google Drive, OneDrive, Dropbox and other supported sync apps.
-- Recognize more extensionless text and suggest an editable extension
-  when saving a new copy. Preview reads supported document, image, archive
-  and media headers while keeping the original name.
-- Set up **Private Copy Storage…** on an eligible external APFS volume for
-  supported folder or grouped file copies into vacant names.
-- Dismiss several eligible recovery reminders while keeping History and
-  retained recovery data. Compare saved analyses, filter by minimum size,
-  and copy measured changes or breakdowns without rescanning.
-
-### Improvements
-
-- Keep the staged count in the Git footer and search the full list of
-  supported text formats with **Find in Project**.
-- Keep project search, selection commands and JSON tools organized in
-  the editor. Stack document previews below the text in narrow windows.
-- Reflow drive cards as the workspace and panes resize. The search field
-  keeps room for the query and its scope.
-- Review folder access in Permissions and Diagnostic Details. The update
-  confirmation offers What's New, project links and a setting to turn off
-  future notices. About Traverse links to the bundled third-party licenses.
-
-### Fixes
-
-- Show a visible, searchable Git branch chooser with Escape to return to
-  the browser. Keep revision commands readable at larger interface sizes.
-
-Direct cloud account sign-in and provider API writes remain in configured
-Preview and Development builds. The [0.5.0 guide](docs/guides/traverse-0.5.md)
-explains the public workflows and limits.
-
 ## [0.4.1] - 2026-11-21
 
 This patch makes split-pane controls easier to see and keeps the sidebar
@@ -463,7 +421,6 @@ The [feature guide](docs/guides/features.md) covers formats, limits and supporte
 workflows. Intel builds, broad external-drive SMART support and physical drive
 formatting were not qualified for this release.
 
-[0.5.0]: docs/guides/traverse-0.5.md
 [0.4.1]: https://github.com/Respawn-Studios/Traverse/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Respawn-Studios/Traverse/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Respawn-Studios/Traverse/releases/tag/v0.3.0

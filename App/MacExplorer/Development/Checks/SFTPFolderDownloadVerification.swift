@@ -11,6 +11,7 @@ import Darwin
 import ExplorerCore
 import FileOperations
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 /// Exact signed-app composition over generated peers/targets. No OS password
 /// backend, personal location, arbitrary provider or distribution activation.

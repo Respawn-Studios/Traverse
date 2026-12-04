@@ -5,6 +5,7 @@ import Darwin
 import ExplorerCore
 @_spi(Qualification) import FileOperations
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 import Security
 
 /// Draft only. A later source-bound, signed App packet must review this file.

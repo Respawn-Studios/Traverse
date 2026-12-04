@@ -7,6 +7,16 @@ enum EditorCMakeSyntax {
         "block", "endblock", "if", "elseif", "else", "endif", "while", "endwhile", "foreach", "endforeach",
         "function", "endfunction", "macro", "endmacro", "project", "cmake_minimum_required"
     ]
+    private static let targetDeclarations: Set<String> = ["add_library", "add_executable", "add_custom_target"]
+    private static let targetCommands: Set<String> = [
+        "add_dependencies", "target_compile_definitions", "target_compile_features", "target_compile_options",
+        "target_include_directories", "target_link_directories", "target_link_libraries", "target_link_options",
+        "target_precompile_headers", "target_sources"
+    ]
+    private static let linkModifiers: Set<String> = [
+        "INTERFACE", "LINK_INTERFACE_LIBRARIES", "LINK_PRIVATE", "LINK_PUBLIC", "PRIVATE", "PUBLIC",
+        "debug", "general", "optimized"
+    ]
 
     static func color(_ units: [UInt16], cancelled: @Sendable () -> Bool) -> TextSyntaxResult {
         withoutActuallyEscaping(cancelled) { cancellation in
@@ -124,8 +134,8 @@ enum EditorCMakeSyntax {
         let headerLine: Int
     }
 
-    static func findCommand(in draft: String, at caret: Int, toward direction: EditorDraftReferenceDirection,
-                            cancelled: @Sendable () -> Bool) -> EditorDraftReferenceResult {
+    static func findReference(in draft: String, at caret: Int, toward direction: EditorDraftReferenceDirection,
+                              cancelled: @Sendable () -> Bool) -> EditorDraftReferenceResult {
         guard case .tokens(let tokens) = TextSyntax.color(draft, language: .cmake, cancelled: cancelled) else {
             return .unavailable("The CMake draft is too large or could not be scanned.")
         }
@@ -144,7 +154,7 @@ enum EditorCMakeSyntax {
         }) {
             identifier = declaration.title
         } else {
-            return .unavailable("Place the caret on a CMake command name.")
+            return findTarget(in: draft, source: source, tokens: tokens, at: caret, toward: direction, cancelled: cancelled)
         }
         let folded = identifier.lowercased()
         let matching = declarations.filter { $0.title.lowercased() == folded }
@@ -169,6 +179,108 @@ enum EditorCMakeSyntax {
         }
         guard !matches.isEmpty else { return .unavailable("No calls to this command appear in the current draft.") }
         return .locations(matches, named: definition.title, in: draft)
+    }
+
+    private struct TargetArgument {
+        let name: String
+        let range: NSRange
+    }
+
+    private static func findTarget(in draft: String, source: NSString, tokens: [TextSyntaxToken], at caret: Int,
+                                   toward direction: EditorDraftReferenceDirection,
+                                   cancelled: @Sendable () -> Bool) -> EditorDraftReferenceResult {
+        var definitions: [TargetArgument] = []
+        var references: [TargetArgument] = []
+        for (index, token) in tokens.enumerated() {
+            if index.isMultiple(of: 128), cancelled() { return .unavailable("The CMake target search was stopped.") }
+            guard token.kind == .function, token.range.length <= 32 else { continue }
+            let command = source.substring(with: token.range).lowercased()
+            let declaresTarget = targetDeclarations.contains(command)
+            guard declaresTarget || targetCommands.contains(command),
+                  let bounds = arguments(after: index, in: source, tokens: tokens, cancelled: cancelled) else { continue }
+            let argumentCount = switch command {
+            case "add_dependencies", "target_link_libraries": 64
+            case "add_library", "add_executable": 3
+            default: 1
+            }
+            let targets = leadingTargetArguments(in: bounds, after: index, source: source, tokens: tokens,
+                                                 maximumCount: argumentCount)
+            guard let target = targets.first else { continue }
+            if declaresTarget {
+                let alias = targets.count == 3 && targets[1].name == "ALIAS"
+                let imported = command == "add_executable" && targets.dropFirst().first?.name == "IMPORTED"
+                    || command == "add_library" && targets.count == 3 && targets[2].name == "IMPORTED"
+                guard !target.name.contains("::") || alias || imported else { continue }
+                definitions.append(target)
+                if alias { references.append(targets[2]) }
+            } else {
+                references.append(target)
+                if command == "add_dependencies" {
+                    references.append(contentsOf: targets.dropFirst())
+                } else if command == "target_link_libraries" {
+                    references.append(contentsOf: targets.dropFirst().filter {
+                        !linkModifiers.contains($0.name) && !$0.name.hasPrefix("-")
+                    })
+                }
+            }
+            guard definitions.count + references.count <= 8_192 else {
+                return .unavailable("The CMake draft has too many target references to check.")
+            }
+        }
+        guard !cancelled() else { return .unavailable("The CMake target search was stopped.") }
+        let selected = definitions.first(where: { ($0.range.location...NSMaxRange($0.range)).contains(caret) })
+            ?? references.first(where: { ($0.range.location...NSMaxRange($0.range)).contains(caret) })
+        guard let selected else { return .unavailable("Place the caret on a CMake command or literal target name.") }
+        let matching = definitions.filter { $0.name == selected.name }
+        guard matching.count == 1, let definition = matching.first else {
+            return .unavailable(matching.isEmpty ? "No target with this name appears in the current draft."
+                : "More than one target has this name in the current draft.")
+        }
+        if direction == .target { return .locations([definition.range], named: definition.name, in: draft) }
+        let matches = references.lazy.filter { $0.name == definition.name }.prefix(EditorDraftReferenceResult.maximumMatches + 1)
+        guard !matches.isEmpty else { return .unavailable("No direct references to this target appear in the current draft.") }
+        return .locations(matches.map(\.range), named: definition.name, in: draft)
+    }
+
+    /// An expansion can change argument positions. Only inspect the literal
+    /// prefix of recognized calls, preserving source ranges inside quotes.
+    private static func leadingTargetArguments(in bounds: Range<Int>, after command: Int, source: NSString,
+                                               tokens: [TextSyntaxToken], maximumCount: Int) -> [TargetArgument] {
+        var arguments: [TargetArgument] = []
+        var position = bounds.lowerBound
+        var tokenIndex = command + 2
+        let limit = min(bounds.upperBound, position + 4_096)
+        while position < limit, arguments.count < maximumCount {
+            let first = source.character(at: position)
+            if EditorLexicalCursor.white(first) { position += 1; continue }
+            if first == 35 {
+                while tokenIndex < tokens.count, tokens[tokenIndex].range.location < position { tokenIndex += 1 }
+                guard tokenIndex < tokens.count, tokens[tokenIndex].kind == .comment,
+                      tokens[tokenIndex].range.location == position else { break }
+                position = NSMaxRange(tokens[tokenIndex].range)
+                continue
+            }
+            let quoted = first == 34
+            if quoted { position += 1 }
+            let start = position
+            while position < limit {
+                let unit = source.character(at: position)
+                guard EditorLexicalCursor.asciiIdentifierContinuation(unit) || [43, 45, 46, 58].contains(unit) else { break }
+                position += 1
+            }
+            let range = NSRange(location: start, length: position - start)
+            guard (1...180).contains(range.length) else { break }
+            if quoted {
+                guard position < limit, source.character(at: position) == 34 else { break }
+                position += 1
+            }
+            guard position == bounds.upperBound || position < limit &&
+                (EditorLexicalCursor.white(source.character(at: position)) || source.character(at: position) == 35) else { break }
+            let name = source.substring(with: range)
+            guard name.components(separatedBy: "::").allSatisfy({ !$0.isEmpty && !$0.contains(":") }) else { break }
+            arguments.append(.init(name: name, range: range))
+        }
+        return arguments
     }
 
     static func callParameters(_ query: EditorCallParameterQuery, in source: NSString, preparingInsertion: Bool,

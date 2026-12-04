@@ -35,6 +35,9 @@ extension BrowserViewController {
         if isOneDriveLocation { return currentOneDriveTab?.canEditLocalCopy == true }
         if isSeafileLocation { return currentSeafileTab?.canEditLocalCopy == true }
         if isS3BucketLocation { return currentS3BucketTab?.canEditLocalCopy == true }
+        if isKDriveAPILocation { return currentKDriveAPITab?.canEditLocalCopy == true }
+        if isPCloudAPILocation { return currentPCloudAPITab?.canEditLocalCopy == true }
+        if isKoofrAPILocation { return currentKoofrAPITab?.canEditLocalCopy == true }
         if isRemoteLocation { return ApplicationRemoteTextEditors.shared.canOpen(from: self) }
         guard LocalTextEditorFeature.ordinaryEnabled, !isBrowserSuspended, !isReadOnlyFileSession,
               !metadataSearch.showsChosenCloudResults,
@@ -60,6 +63,9 @@ extension BrowserViewController {
         if isOneDriveLocation { currentOneDriveTab?.editLocalCopy(); return }
         if isSeafileLocation { currentSeafileTab?.editLocalCopy(); return }
         if isS3BucketLocation { currentS3BucketTab?.editLocalCopy(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.editLocalCopy(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.editLocalCopy(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.editLocalCopy(); return }
         if isRemoteLocation { ApplicationRemoteTextEditors.shared.open(from: self); return }
         guard canEditTextInTraverse else { return }
         if let entry = selectedCloudTextForPreview { showCloudTextPreview(entry, editing: true); return }

@@ -1,9 +1,11 @@
 #if DEBUG
 import AppKit
+import ArchiveStorage
 import CryptoKit
 import Darwin
 @_spi(Qualification) import FileOperations
 import LocalStorage
+import NetworkStorage
 
 @MainActor enum ArchivePromiseExportVerification {
     private static var openedSession: Catalog?

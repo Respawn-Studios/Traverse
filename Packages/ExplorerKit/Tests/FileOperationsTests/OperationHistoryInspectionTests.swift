@@ -64,6 +64,58 @@ private struct HistoryFixture {
     #expect(try FileManager().contentsOfDirectory(atPath: fixture.root.path).isEmpty)
 }
 
+@Test func localUndoBoundaryRetainsEachNewRecordWithoutRearmingEarlierHistory() async throws {
+    let fixture = try HistoryFixture()
+    defer { fixture.remove() }
+    let source = fixture.root.appendingPathComponent("source", isDirectory: true)
+    let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+    for folder in [source, destination] { try FileManager().createDirectory(at: folder, withIntermediateDirectories: false) }
+    let engine = RecoverableFileOperations(journalDirectory: fixture.journal)
+    func copy(_ name: String) async throws -> UUID {
+        let input = source.appendingPathComponent(name)
+        try Data(name.utf8).write(to: input, options: .withoutOverwriting)
+        let result = await engine.perform(.copy(sources: [input], destinationDirectory: destination))
+        try #require(result.result.disposition == .succeeded)
+        return try #require(result.recordID)
+    }
+
+    let earlier = try await copy("Earlier.txt")
+    let boundary = LocalFileUndoBoundary(engine: engine)
+    let first = try await copy("First.txt")
+    let laterBoundary = LocalFileUndoBoundary(engine: engine)
+    let second = try await copy("Second.txt")
+    let page = try await engine.inspectExistingHistory()
+    let before = try #require(page.records.first { $0.id == earlier })
+    let one = try #require(page.records.first { $0.id == first })
+    let two = try #require(page.records.first { $0.id == second })
+    #expect(!boundary.permits(before, using: engine) && boundary.permits(one, using: engine) && boundary.permits(two, using: engine))
+    #expect(!laterBoundary.permits(one, using: engine) && laterBoundary.permits(two, using: engine))
+    #expect(!boundary.permits(two, using: RecoverableFileOperations(journalDirectory: fixture.journal)))
+
+    let original = fixture.root.appendingPathComponent("previous-journal", isDirectory: true)
+    let replacementURL = fixture.root.appendingPathComponent("replacement-journal", isDirectory: true)
+    try FileManager().moveItem(at: fixture.journal, to: original)
+    try FileManager().copyItem(at: original, to: fixture.journal)
+    let replacement = try await engine.inspectExistingHistory()
+    let copied = try #require(replacement.records.first { $0.id == second })
+    #expect(!boundary.permits(copied, using: engine))
+    let refused = await engine.undo(checked: two)
+    #expect(refused.transferIsSettled && refused.recordID == nil)
+    #expect(refused.result.items.contains { $0.status == .failed(.sourceChanged) })
+    #expect(try Data(contentsOf: destination.appendingPathComponent("Second.txt")) == Data("Second.txt".utf8))
+    try FileManager().moveItem(at: fixture.journal, to: replacementURL)
+    try FileManager().moveItem(at: original, to: fixture.journal)
+
+    #expect(await engine.undo(checked: two).result.disposition == .succeeded)
+    let afterSecond = try await engine.inspectExistingHistory()
+    let next = try #require(afterSecond.records.first { $0.canUndo })
+    #expect(next.id == first && boundary.permits(next, using: engine))
+    #expect(await engine.undo(checked: next).result.disposition == .succeeded)
+    let afterBoth = try await engine.inspectExistingHistory()
+    let older = try #require(afterBoth.records.first { $0.canUndo })
+    #expect(older.id == earlier && !boundary.permits(older, using: engine))
+}
+
 @Test func dismissalSnapshotIncludesEarlierPagesWithoutChangingTheirRecords() async throws {
     let fixture = try HistoryFixture(); defer { fixture.remove() }
     var unfinished = Set<UUID>()
@@ -84,16 +136,18 @@ private struct HistoryFixture {
     let current = try #require(first.records.first?.acknowledgement)
     let stale = OperationReviewAcknowledgement(recordID: current.recordID, catalogOwner: current.catalogOwner,
         revision: current.revision + 1)
-    let foreign = OperationReviewAcknowledgement(recordID: UUID(), catalogOwner: UUID(), revision: 0)
+    let foreign = OperationReviewAcknowledgement(recordID: current.recordID, catalogOwner: UUID(), revision: 0)
     let report = try await engine.inspectExistingHistory(limit: 1, acknowledging: [current, stale, foreign], page: .dismissibleReminders)
     let batch = try #require(report.reminderBatch)
     #expect(first.nextCursor != nil && report.records.isEmpty && !report.unfinishedCountIsComplete)
     #expect(report.currentAcknowledgements == [current] && batch.obsolete == [stale] && !batch.exceedsCapacity)
+    #expect(batch.matchesCatalog(of: current) && batch.matchesCatalog(of: stale) && !batch.matchesCatalog(of: foreign))
+    #expect(current.recordKey == stale.recordKey && current.recordKey != foreign.recordKey)
     #expect(Set(batch.records.map(\.recordID)) == unfinished.subtracting([current.recordID]))
 
     let saved = Set((0..<190).map { _ in OperationReviewAcknowledgement(recordID: UUID(), catalogOwner: foreign.catalogOwner, revision: 0) })
-    let full = try await engine.inspectExistingHistory(acknowledging: saved, page: .dismissibleReminders)
-    #expect(full.reminderBatch?.exceedsCapacity == true && full.reminderBatch?.records.isEmpty == true)
+    let concurrent = try await engine.inspectExistingHistory(acknowledging: saved, page: .dismissibleReminders)
+    #expect(concurrent.reminderBatch?.exceedsCapacity == false && concurrent.reminderBatch?.records.count == 70)
     let after = try await engine.inspectExistingHistory(acknowledging: batch.records.union([current]), page: .attention)
     #expect(after.records.isEmpty && after.currentAcknowledgements.count == 70 && after.unfinishedCount == 70)
     #expect(try fixture.observe() == before)

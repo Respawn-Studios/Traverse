@@ -7,6 +7,7 @@ enum EditorMarkdownSyntax {
         let marker: UInt16
         let start: Int
         let end: Int
+        let lineEnd: Int
         let length: Int
 
         init?(_ units: [UInt16], start: Int, end: Int, poll: () throws -> Void) rethrows {
@@ -15,7 +16,11 @@ enum EditorMarkdownSyntax {
             var next = start
             while next < end, units[next] == marker { next += 1; try poll() }
             guard next - start >= 3 else { return nil }
-            self.marker = marker; self.start = start; self.end = next; self.length = next - start
+            self.marker = marker
+            self.start = start
+            self.end = next
+            self.lineEnd = end
+            self.length = next - start
         }
 
         func closes(_ open: Self, in units: [UInt16], before end: Int) -> Bool {
@@ -106,29 +111,59 @@ enum EditorMarkdownSyntax {
 
     static func prepare(_ text: String, cancelled: @Sendable () -> Bool) -> (TextSyntaxResult, [Range<Int>]) {
         var blocks: [Range<Int>] = []
-        let syntax = color(Array(text.utf16), cancelled: cancelled) { block in
+        let syntax = color(Array(text.utf16), cancelled: cancelled, closedBlock: { block, _ in
             if blocks.count < EditorDocumentOutline.maximumEntries { blocks.append(block) }
-        }
+        })
         guard case .tokens = syntax else { return (syntax, []) }
         return (syntax, blocks)
     }
 
+    /// Inspect only the caller's bounded opening sample. Keep line breaks so
+    /// language declarations can still be recognized outside code examples.
+    static func contentTypeSample(_ text: String, cancelled: @Sendable () -> Bool)
+        -> (exterior: String, hasLabelledFence: Bool)? {
+        let units = Array(text.utf16)
+        var exterior = units
+        var hasLabelledFence = false
+        func hide(_ block: Range<Int>) {
+            for index in block where exterior[index] != 10 && exterior[index] != 13 { exterior[index] = 32 }
+        }
+        let syntax = color(units, cancelled: cancelled, closedBlock: { block, information in
+            // Indented examples can also be part of a configuration value.
+            if block.lowerBound == 0 || [10, 13].contains(units[block.lowerBound - 1]) {
+                let label = units[information].drop(while: EditorLexicalCursor.horizontal)
+                    .prefix { !EditorLexicalCursor.horizontal($0) }
+                if (1...32).contains(label.count), let first = label.first,
+                   (65...90).contains(first) || (97...122).contains(first),
+                   label.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0)
+                       || [35, 43, 45, 46, 95].contains($0) }) {
+                    hasLabelledFence = true
+                }
+            }
+            hide(block)
+        }, openBlock: hide)
+        guard case .tokens = syntax, !cancelled() else { return nil }
+        return (String(decoding: exterior, as: UTF16.self), hasLabelledFence)
+    }
+
     static func color(_ units: [UInt16], cancelled: @Sendable () -> Bool,
-                      closedBlock: (Range<Int>) -> Void = { _ in }) -> TextSyntaxResult {
+                      closedBlock: (Range<Int>, Range<Int>) -> Void = { _, _ in },
+                      openBlock: (Range<Int>) -> Void = { _ in }) -> TextSyntaxResult {
         withoutActuallyEscaping(cancelled) { cancellation in
             var c = EditorLexicalCursor(units, cancelled: cancellation)
-            do { return try scan(&c, closedBlock: closedBlock) }
+            do { return try scan(&c, closedBlock: closedBlock, openBlock: openBlock) }
             catch let stop as EditorLexicalStop { return stop.result }
             catch { return .plain(.cancelled) }
         }
     }
-    private static func scan(_ c: inout EditorLexicalCursor, closedBlock: (Range<Int>) -> Void) throws -> TextSyntaxResult {
+    private static func scan(_ c: inout EditorLexicalCursor, closedBlock: (Range<Int>, Range<Int>) -> Void,
+                             openBlock: (Range<Int>) -> Void) throws -> TextSyntaxResult {
         if c.cancelled() { throw EditorLexicalStop.cancelled }
         var fence: Fence?
         while c.index < c.units.count {
             let line = c.index
             var end = line
-            while end < c.units.count && c.units[end] != 10 { end += 1; try c.poll() }
+            while end < c.units.count && c.units[end] != 10 && c.units[end] != 13 { end += 1; try c.poll() }
             let units = c.units
             let content = contentStart(line: line, end: end) { units[$0] }
             let candidate = try Fence(units, start: content, end: end, poll: { try c.poll() })
@@ -136,7 +171,7 @@ enum EditorMarkdownSyntax {
                 let closing = candidate?.closes(active, in: units, before: end) == true
                 try c.advance(end - line); try c.emit(line, closing ? .punctuation : .string)
                 if closing {
-                    closedBlock(active.start..<line)
+                    closedBlock(active.start..<line, active.end..<active.lineEnd)
                     fence = nil
                 }
             } else if let candidate, candidate.canOpen(in: units, before: end) {
@@ -151,8 +186,13 @@ enum EditorMarkdownSyntax {
                     try inline(until: end, cursor: &c)
                 }
             }
-            if c.index < c.units.count { try c.advance() } // LF
+            if c.index < c.units.count {
+                let carriageReturn = c.units[c.index] == 13
+                try c.advance()
+                if carriageReturn, c.index < c.units.count, c.units[c.index] == 10 { try c.advance() }
+            }
         }
+        if let fence { openBlock(fence.start..<c.units.count) }
         return c.finish()
     }
     private static func inline(until end: Int, cursor c: inout EditorLexicalCursor) throws {

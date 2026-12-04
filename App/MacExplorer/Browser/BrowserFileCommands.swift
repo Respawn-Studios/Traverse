@@ -1,7 +1,9 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 import ExplorerCore
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 /// Only the exact, fully consumed move clipboard may be cleared on completion.
 struct MoveClipboardContext {
@@ -182,6 +184,9 @@ extension BrowserViewController {
         if isGoogleDriveLocation { currentGoogleDriveTab?.pasteLocalCopies(); return }
         if isDropboxLocation { currentDropboxTab?.pasteLocalCopy(); return }
         if isOneDriveLocation { currentOneDriveTab?.pasteLocalCopy(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.pasteLocalCopy(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.pasteLocalCopy(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.pasteLocalFile(); return }
         if isSeafileLocation { currentSeafileTab?.pasteLocalCopy(); return }
         if isS3BucketLocation { currentS3BucketTab?.pasteLocalCopies(); return }
         if isWebDAVLocation { currentWebDAVTab?.pasteLocalCopy(); return }
@@ -374,6 +379,9 @@ extension BrowserViewController {
         if isWebDAVLocation { return currentWebDAVTab?.canCreateEmptyTextFile == true }
         if isSeafileLocation { return currentSeafileTab?.canCreateTextFile == true }
         if isS3BucketLocation { return currentS3BucketTab?.canCreateTextFile == true }
+        if isPCloudAPILocation { return currentPCloudAPITab?.canUploadFile == true }
+        if isKoofrAPILocation { return currentKoofrAPITab?.canCreateEmptyFile == true }
+        if isKDriveAPILocation { return currentKDriveAPITab?.canCreateFiles == true }
         if chosenICloudTextFolder != nil { return canRunICloudFolderAction(.createItem) }
         return LocalTextEditorFeature.ordinaryEnabled && canModifyCurrentFolder && recoverableFileOperations != nil
             && ApplicationLocalTextEditors.shared.documentReservationCount
@@ -388,6 +396,9 @@ extension BrowserViewController {
         if isSeafileLocation { currentSeafileTab?.createTextFile(); return }
         if isWebDAVLocation { currentWebDAVTab?.createTextFile(); return }
         if isS3BucketLocation { currentS3BucketTab?.createTextFile(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.createTextFile(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.createEmptyFile(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.createEmptyFile(); return }
         if isSFTPLocation, let owner = sftpTabs[activeID] { sftpNewFile.request(from: owner); return }
         if isSMBLocation, let owner = smbTabs[activeID] { smbNewItems.request(.textFile, from: owner); return }
         if let cloud = chosenICloudTextFolder { ApplicationLocalTextEditors.shared.createICloudItem(in: cloud, from: self, asFolder: false); return }
@@ -403,6 +414,9 @@ extension BrowserViewController {
         if isOneDriveLocation { currentOneDriveTab?.createFolder(); return }
         if isSeafileLocation { currentSeafileTab?.createFolder(); return }
         if isS3BucketLocation { currentS3BucketTab?.createFolder(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.createFolder(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.createFolder(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.createFolder(); return }
         if isSFTPLocation, let owner = sftpTabs[activeID] { sftpFileActions.request(.newFolder, from: owner); return }
         if isSMBLocation, let owner = smbTabs[activeID] { smbNewItems.request(.folder, from: owner); return }
         if let cloud = chosenICloudTextFolder { ApplicationLocalTextEditors.shared.createICloudItem(in: cloud, from: self, asFolder: true); return }
@@ -446,6 +460,9 @@ extension BrowserViewController {
         if isGoogleDriveLocation { currentGoogleDriveTab?.renameSelectedItem(); return }
         if isDropboxLocation { currentDropboxTab?.renameSelectedItem(); return }
         if isOneDriveLocation { currentOneDriveTab?.renameSelectedItem(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.renameFolder(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.renameSelectedFile(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.renameSelectedItem(); return }
         if isWebDAVLocation { currentWebDAVTab?.renameSelection(); return }
         if isSMBLocation, let owner = smbTabs[activeID] { smbFileActions.request(.rename, from: owner); return }
         if isArchiveLocation { currentArchive?.renameSelection(); return }
@@ -482,6 +499,8 @@ extension BrowserViewController {
         if isGoogleDriveLocation { return "Move to Google Drive Trash…" }
         if isDropboxLocation { return "Move to Dropbox Deleted Files…" }
         if isOneDriveLocation { return "Move to OneDrive Recycle Bin…" }
+        if isPCloudAPILocation { return "Move to pCloud Trash…" }
+        if isKDriveAPILocation { return "Move to kDrive Trash…" }
         if isArchiveLocation && ZIPOriginalUpdateFeature.available { return "Remove from ZIP…" }
         if isArchiveLocation || isRemoteLocation { return "Move to Trash…" }
         return settings.asksBeforeMovingToTrash ? "Move to Trash…" : "Move to Trash"
@@ -491,6 +510,8 @@ extension BrowserViewController {
         if isGoogleDriveLocation { currentGoogleDriveTab?.moveSelectedItemToTrash(); return }
         if isDropboxLocation { currentDropboxTab?.moveSelectedFileToTrash(); return }
         if isOneDriveLocation { currentOneDriveTab?.moveSelectedItemToTrash(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.moveSelectedFileToTrash(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.moveSelectedFileToTrash(); return }
         if isArchiveLocation {
             if canTrashCurrentSelection { currentArchive?.removeSelection() }
             return
@@ -585,7 +606,9 @@ extension BrowserViewController {
                 guard !Task.isCancelled, !self.isBrowserSuspended, self.activeID == tab, self.sessionID == visit else { return }
                 await action(self, observation, lifetime)
             } catch {
-                if !Task.isCancelled { self.showOperationError(error) }
+                guard !Task.isCancelled, !(error is CancellationError), !self.isBrowserSuspended,
+                      self.activeID == tab, self.sessionID == visit else { return }
+                self.showOperationError(error, beforeFileChanges: true)
             }
         }
     }
@@ -766,16 +789,27 @@ extension BrowserViewController {
         showOperationResultSheet(result, recoveryAction: recoveryAction, transferIsSettled: transferIsSettled)
     }
 
-    func showOperationError(_ error: Error) {
+    func showOperationError(_ error: Error, beforeFileChanges: Bool = false) {
         ApplicationDiagnostics.shared.recordOperationError(error)
-        let message = (error as? FileOperationFailure)?.userMessage
+        let failure = error as? FileOperationFailure
+        if beforeFileChanges, let failure, failure.isTransferInputRefusal, failure != .accessDenied {
+            status.stringValue = switch failure {
+            case .notFound: "The selected item is unavailable. Refresh the folder and try again."
+            case .sourceChanged: "The selected item changed. Refresh and try again."
+            case .destinationChanged: "The destination changed. Choose it again."
+            case .conflict: "An item already uses that name. Choose another name."
+            default: failure.userMessage
+            }
+            return
+        }
+        let message = failure?.userMessage
             ?? (error as? StateDirectoryPreparationError)?.errorDescription ?? "The request could not be completed."
         if let presenter = operationErrorPresenter { presenter(message); return }
         guard let window = view.window else { return }
         let alert = NSAlert()
         alert.messageText = "The operation could not start"
         alert.informativeText = message
-        if (error as? FileOperationFailure) == .accessDenied {
+        if failure == .accessDenied {
             alert.informativeText += "\n\n" + OperationResultDescription.folderAccessExplanation
             alert.addButton(withTitle: "Close")
             alert.addButton(withTitle: "Choose Folder Access…")

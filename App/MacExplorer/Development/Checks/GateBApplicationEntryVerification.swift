@@ -1,5 +1,6 @@
 #if DEBUG && TRAVERSE_GATEB_NATIVE_QUALIFICATION && !MAC_EXPLORER_DISTRIBUTION
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import CoreFoundation
 import CryptoKit
 import Darwin

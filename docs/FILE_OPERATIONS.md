@@ -75,6 +75,11 @@ intent and confirmed outcomes. Intent precedes a mutation; durable confirmation
 follows the required file/directory synchronization and readback. A database
 transaction cannot atomically commit an arbitrary filesystem operation.
 
+An eligible same-volume APFS Move can commit a verified, synchronized result
+with the next item's intent. The next rename waits for that transaction to
+succeed. The last result is committed when the transfer finishes or stops.
+Known native metadata changes still get their own confirmation transaction.
+
 Only the active writer owns mutation bookkeeping. Lost acknowledgement or changed
 store identity invalidates warm authority. Cold records, legacy imports and
 incomplete stores require their existing validation; never fall back to an old

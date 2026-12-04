@@ -1,6 +1,6 @@
 import AppKit
 import Combine
-import FileOperations
+@_spi(ApplicationOwnership) import FileOperations
 import ExplorerCore
 import LocalStorage
 import SwiftUI
@@ -254,8 +254,8 @@ final class BrowserSettings: ObservableObject {
     }
     func setOperationReviewsAcknowledged(_ acknowledgements: Set<OperationReviewAcknowledgement>, acknowledged: Bool,
                                          discarding obsolete: Set<OperationReviewAcknowledgement> = []) -> Bool {
-        let ids = Set(acknowledgements.map(\.recordID))
-        var next = operationReviewAcknowledgements.filter { !ids.contains($0.recordID) && !obsolete.contains($0) }
+        let records = Set(acknowledgements.map(\.recordKey))
+        var next = operationReviewAcknowledgements.filter { !records.contains($0.recordKey) && !obsolete.contains($0) }
         if acknowledged { next.append(contentsOf: acknowledgements.sorted { $0.recordID.uuidString < $1.recordID.uuidString }) }
         guard next.count <= OperationReviewAcknowledgement.limit else { return false }
         operationReviewAcknowledgements = next
@@ -652,16 +652,15 @@ final class BrowserSettings: ObservableObject {
         }
     }
 
-    /// Portable startup supplies an already bounded background snapshot. The
-    /// explicit skip also distinguishes a missing snapshot from a read request.
-    init(persist: Bool, restoredData: Data? = nil, persistenceFile: URL? = nil, skipDiskRead: Bool = false) {
+    /// Startup supplies an already bounded background snapshot. Construction itself never reads preferences.
+    init(persist: Bool, restoredData: Data? = nil, persistenceFile: URL? = nil) {
         if let persistenceFile { file = persistenceFile }
         else if persist, let root = AppStorageLocations.stateDirectory {
             file = root.appendingPathComponent("preferences.json")
         } else {
             file = nil
         }
-        if let data = restoredData ?? (skipDiskRead ? nil : file.flatMap({ try? Data(contentsOf: $0) })) {
+        if let data = restoredData {
             guard data.count <= CopyPreviewPreferencePersistence.maximumEncodedBytes,
                   let value = try? JSONDecoder().decode(Saved.self, from: data) else {
                 persistenceBlocked = true
@@ -766,23 +765,24 @@ final class BrowserSettings: ObservableObject {
         }
     }
 
-    static func loadPortable(reader: PortablePreferencesReader = .init()) async -> BrowserSettings {
-        guard let root = AppStorageLocations.stateDirectory, AppStorageLocations.isPortable else {
+    static func loadStored(
+        from file: URL? = AppStorageLocations.stateDirectory?.appendingPathComponent("preferences.json"),
+        requiringPrivateDurability: Bool = AppStorageLocations.isPortable,
+        reader: PreferencesSnapshotReader = .init()
+    ) async -> BrowserSettings {
+        guard let file else {
             let settings = BrowserSettings(persist: false)
             settings.persistenceBlocked = true
             settings.preferencesPersistenceStatus = "Private app storage is unavailable. Changes apply only for this session."
             return settings
         }
-        let file = root.appendingPathComponent("preferences.json")
         do {
             let lease = try ApplicationFileActivity.gate.begin()
-            let data: Data?
-            do { data = try await reader.read(file) }
-            catch { withExtendedLifetime(lease) {}; throw error }
-            withExtendedLifetime(lease) {}
-            return BrowserSettings(persist: true, restoredData: data, persistenceFile: file, skipDiskRead: true)
+            defer { withExtendedLifetime(lease) {} }
+            let data = try await reader.read(file, requiringPrivateDurability: requiringPrivateDurability)
+            return BrowserSettings(persist: true, restoredData: data, persistenceFile: file)
         } catch {
-            let settings = BrowserSettings(persist: false, persistenceFile: file, skipDiskRead: true)
+            let settings = BrowserSettings(persist: false, persistenceFile: file)
             settings.persistenceBlocked = true
             settings.preferencesPersistenceStatus = "Saved settings could not be read safely. They were preserved; changes apply only for this session."
             return settings

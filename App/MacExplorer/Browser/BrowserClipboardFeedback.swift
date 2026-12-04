@@ -161,13 +161,15 @@ extension BrowserViewController {
             && transferPasteboard.availableType(from: [.fileURL]) != nil
     }
 
-    func captureLocalCopyOffer(upTo maximum: Int) -> BrowserLocalCopyOffer? {
+    func captureLocalCopyOffer(upTo maximum: Int, allowingSingleFolder: Bool = false) -> BrowserLocalCopyOffer? {
         guard canPasteLocalCopies else { return nil }
         let state = clipboardState, board = transferPasteboard, revision = state.revision
         guard let captured = state.readFiles(allowOwnedCopy: false),
               !state.copyRequiresFinder(changeCount: captured.changeCount),
               (1...maximum).contains(captured.urls.count), Set(captured.urls).count == captured.urls.count,
-              captured.urls.allSatisfy({ $0.isFileURL && !$0.hasDirectoryPath }) else { return nil }
+              captured.urls.allSatisfy(\.isFileURL),
+              captured.urls.allSatisfy({ !$0.hasDirectoryPath }) || (allowingSingleFolder && captured.urls.count == 1)
+        else { return nil }
         let offer = BrowserLocalCopyOffer(urls: captured.urls) { [weak self] in
             guard let self, clipboardState === state else { return false }
             @MainActor func currentIntent() -> Bool {

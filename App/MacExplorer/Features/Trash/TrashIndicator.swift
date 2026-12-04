@@ -100,6 +100,7 @@ final class TrashIndicator: ObservableObject {
     private var monitorDrain: Task<Void, Never>?
     private var pendingChange: Task<Void, Never>?
     private var pendingWatchRestart: Task<Void, Never>?
+    private var restartAfterInvalidation = false
     private var nextWatch = ContinuousClock.now
     private var closing = false
 
@@ -163,8 +164,17 @@ final class TrashIndicator: ObservableObject {
             retireMonitor()
             return
         }
-        guard observation == nil, monitorDrain == nil,
-              ContinuousClock.now >= nextWatch else { return }
+        guard observation == nil, monitorDrain == nil else { return }
+        guard ContinuousClock.now >= nextWatch else {
+            if restartAfterInvalidation { scheduleWatchRestart() }
+            return
+        }
+        if restartAfterInvalidation {
+            // Refresh when a replacement watch starts, even if the old one
+            // took longer than the backoff to drain.
+            restartAfterInvalidation = false
+            scheduleContentsChanged()
+        }
         let id = UUID()
         let receive: @Sendable (DirectoryMonitorEvent) -> Void = { [weak self] event in
             Task { @MainActor [weak self] in self?.receive(event, from: id) }
@@ -187,10 +197,13 @@ final class TrashIndicator: ObservableObject {
             nextWatch = .now + .seconds(4)
             retireMonitor()
             if case .invalidated = event {
+                // Keep the restart request if the last listing closes in the backoff.
+                restartAfterInvalidation = true
                 scheduleContentsChanged()
-                // A moved or replaced Trash directory needs a fresh descriptor.
-                // An unavailable directory instead waits for explicit activity.
                 scheduleWatchRestart()
+            } else {
+                // An unavailable directory waits for explicit activity.
+                restartAfterInvalidation = false
             }
         }
     }
@@ -204,7 +217,6 @@ final class TrashIndicator: ObservableObject {
             guard let self, !Task.isCancelled, !closing else { return }
             pendingWatchRestart = nil
             updateMonitor()
-            if observation != nil { scheduleContentsChanged() }
         }
     }
 

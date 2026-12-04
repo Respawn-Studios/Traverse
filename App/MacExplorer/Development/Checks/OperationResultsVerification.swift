@@ -4,6 +4,7 @@ import FileOperations
 #if DEBUG
 extension UIVerification {
     static func verifyOperationResults(_ browser: BrowserViewController, fixture: URL, output: URL) async throws -> [String] {
+        try await verifyQuietPreparationRefusals(browser, fixture: fixture)
         func button(_ title: String, in root: NSView) -> NSButton? {
             if let found = root as? NSButton, found.title == title { return found }
             return root.subviews.lazy.compactMap { button(title, in: $0) }.first
@@ -21,6 +22,22 @@ extension UIVerification {
             && !OperationResultDescription(result: report).offersFolderAccess
             && !OperationResultDescription.folderAccessExplanation.contains("sandbox"),
             "Folder access advice must follow an actual denial and stay user-facing")
+        let ioRefusal = FileOperationOutcome(source: parent.appendingPathComponent("Read error.txt"),
+            destination: fixture.appendingPathComponent("Read error.txt"), status: .failed(.ioFailure), recoveryURLs: [])
+        let refusedTransfer = FileOperationResult(items: [moved, ioRefusal], cancellationRequested: false)
+        let recordedFailure = FileOperationOutcome(source: ioRefusal.source, destination: ioRefusal.destination,
+            status: .failed(.ioFailure), recoveryURLs: [fixture.appendingPathComponent("Owned stage")])
+        let known = OperationResultDescription(result: refusedTransfer, transferIsSettled: true)
+        let unresolved = OperationResultDescription(result: refusedTransfer)
+        let recorded = OperationResultDescription(result: .init(items: [moved, recordedFailure], cancellationRequested: false),
+                                                   transferIsSettled: true)
+        try require(known.canStayInFooter && known.summary == "1 of 2 items completed · Filesystem error."
+            && known.itemTitle(ioRefusal) == "Filesystem error"
+            && !known.itemDetails(ioRefusal).contains("recovery locations")
+            && unresolved.summary.contains("needs review") && !unresolved.canStayInFooter
+            && recorded.summary.contains("needs review") && !recorded.canStayInFooter
+            && recorded.itemDetails(recordedFailure).contains("Owned stage"),
+            "A settled item still demanded Recovery, or a retained stage lost its review")
         let fatFailure = FileOperationOutcome(source: nil, destination: fixture,
             status: .failed(.fatTransferDestinationUnsupported), recoveryURLs: [], role: .job)
         let fatReport = FileOperationResult(items: [pending, fatFailure], cancellationRequested: false)
@@ -228,12 +245,59 @@ extension UIVerification {
         window.contentView = changedContainer
         pin(changedView, inside: changedContainer, inset: 16)
         try await snapshot(window, to: output.appendingPathComponent("everyday-operation-results-uncertain.png"))
-        return ["Partial-merge result roles count transfer units separately and describe retained containers honestly",
+        return ["Missing inputs and occupied names report in the originating footer without an alert. A retired visit receives no preparation error.",
+                "Partial-merge result roles count transfer units separately and describe retained containers honestly",
+                "A settled filesystem failure stays in Results, while an uncertain failure or a retained stage keeps its review details",
                 "Uncertain job results count only selected transfer items and keep changed-but-unconfirmed rows visible without claiming completion",
                 "Explicit recovery action context describes existing-copy/Undo evidence and completion honestly, preserves failed review details, and resets on newer queue or ordinary results",
                 "Native result table filters attention/all outcomes, copies selected untruncated details and reveals captured locations with honest missing-parent fallback",
                 "Changing the results filter retains the exact selected item while it remains visible and clears its actions if it disappears. Completed-only results hide the unused filter.",
                 "Bounded result-location lookup rechecks live-host authority after controlled access and lookup suspension and rejects stale reveal delivery"]
+    }
+
+    private static func verifyQuietPreparationRefusals(_ browser: BrowserViewController, fixture: URL) async throws {
+        let priorTab = browser.activeID
+        let previousPresenter = browser.operationErrorPresenter
+        var alertCount = 0
+        browser.operationErrorPresenter = { _ in alertCount += 1 }
+        browser.openNewTab(at: .directory(fixture))
+        let generatedTab = browser.activeID
+        defer {
+            browser.operationErrorPresenter = previousPresenter
+            if generatedTab != priorTab, browser.tabs.contains(where: { $0.id == generatedTab }) { browser.closeTab(id: generatedTab) }
+        }
+        try require(priorTab != generatedTab, "The generated preparation tab did not open")
+        try await settled(browser)
+        let unavailable = fixture.appendingPathComponent("Absent operation input " + UUID().uuidString)
+        var attempted = false
+        func prepareMissingItem() throws {
+            browser.prepareOperation(observing: [unavailable], preventingMaterialization: true) { _, _, _ in attempted = true }
+            try require(browser.operationPreparationTask != nil, "The generated missing item never entered file preparation")
+        }
+        let quietMessage = "The selected item is unavailable. Refresh the folder and try again."
+        try prepareMissingItem()
+        try await waitUntil("The missing original file observation drained") { browser.operationPreparationTask == nil }
+        try require(browser.status.stringValue == quietMessage && alertCount == 0 && !attempted,
+            "A missing item opened an alert or reached a file action")
+
+        let history = fixture.appendingPathComponent("Unused operation history " + UUID().uuidString, isDirectory: true)
+        let engine = RecoverableFileOperations(journalDirectory: history)
+        browser.beginRecoverableOperation(.createFolder(parent: fixture, name: "Folder A"),
+            title: "Creating Folder A…", roots: [fixture], observing: nil, engine: engine)
+        try require(browser.operationTask != nil, "The checked occupied folder request did not start")
+        try await waitUntil("Check the occupied folder name without starting Recovery") { browser.operationTask == nil }
+        try require(alertCount == 0 && browser.status.stringValue == "An item already uses that name. Choose another name."
+            && !FileManager.default.fileExists(atPath: history.path),
+            "The occupied folder name opened an alert or allocated Recovery")
+
+        try prepareMissingItem()
+        browser.navigate(to: .computer)
+        try await waitUntil("Drain the retired missing file lookup") { browser.operationPreparationTask == nil }
+        try require(browser.location == .computer && browser.status.stringValue != quietMessage
+            && alertCount == 0 && !attempted && browser.view.window?.attachedSheet == nil,
+            "The retired missing item interrupted the new browser visit")
+        browser.closeTab(id: generatedTab)
+        try await settled(browser)
     }
 }
 

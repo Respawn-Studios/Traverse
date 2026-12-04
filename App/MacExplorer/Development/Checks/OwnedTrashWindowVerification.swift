@@ -1,12 +1,111 @@
 #if DEBUG
 import AppKit
 import Combine
+@testable import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-/// One UI flow in the existing native runner; callbacks only, no Trash or file
-/// action. The engine's generated protocol/native acceptance stays separate.
+/// Trash UI checks in the existing native runner. Filesystem actions use
+/// only their generated fixture and local adapter.
 @MainActor
 enum OwnedTrashWindowVerification {
+    static func verifyRestoreCheckAfterReopen(in browser: BrowserViewController, fixture root: URL) async throws {
+        let state = root.appendingPathComponent("trash-restore-check-state", isDirectory: true)
+        let returned = root.appendingPathComponent("trash-restore-check-returned", isDirectory: true)
+        let source = root.appendingPathComponent("source/Restore Check.txt")
+        let other = root.appendingPathComponent("source/Still Retained.txt")
+        let payload = Data("Generated restore outcome.\n".utf8)
+        try await Task.detached {
+            for folder in [state, returned] {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                    attributes: [.posixPermissions: 0o700])
+            }
+            for item in [source, other] { try payload.write(to: item, options: .withoutOverwriting) }
+        }.value
+        let journal = state.appendingPathComponent("operation-recovery", isDirectory: true)
+        let adapter = LocalFileOperations(trash: { input in
+            guard input == source || input == other else { throw FileOperationFailure.invalidRequest }
+            let output = returned.appendingPathComponent(input.lastPathComponent)
+            try FileManager().moveItem(at: input, to: output)
+            return output
+        })
+        let noTrash = LocalFileOperations(trash: { _ in throw FileOperationFailure.invalidRequest })
+        let policy = NativeTrashMutationPolicy.regularFilesOnly
+        let writer = RecoverableFileOperations(journalDirectory: journal, hooks: RecoveryHooks(), legacy: adapter,
+            nativeTrashPolicy: policy)
+        let moved = await writer.perform(.trash(sources: [source, other]))
+        let seeded = try await writer.inspectOwnedTrash()
+        guard moved.result.disposition == .succeeded, let id = moved.recordID,
+              let entry = seeded.groups.first(where: { $0.id == id })?.entries.first(where: { $0.originalURL == source }) else {
+            throw UIVerification.Failure(message: "The generated Trash group could not be seeded.")
+        }
+        let interrupted = RecoverableFileOperations(journalDirectory: journal,
+            hooks: RecoveryHooks(beforeSync: { _ in throw FileOperationFailure.ioFailure }), legacy: noTrash,
+            nativeTrashPolicy: policy)
+        let plan = try await interrupted.prepareOwnedTrashRestore(recordID: id, entryID: entry.id)
+        let uncertain = await interrupted.restoreOwnedTrashEntry(plan)
+        let pending = try await interrupted.inspectOwnedTrash()
+        try UIVerification.require(uncertain.result.items.first?.status == .failed(.recoveryUncertain)
+            && pending.groups.first(where: { $0.id == id })?.canCheckRestoreOutcome == true,
+            "The generated restore must be visible with an unresolved outcome.")
+
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        var hooks = RecoveryHooks()
+        hooks.journalHooks.beforeSaveCommit = {
+            entered.signal()
+            guard release.wait(timeout: .now() + 15) == .success else { throw FileOperationFailure.ioFailure }
+        }
+        let checker = RecoverableFileOperations(journalDirectory: journal, hooks: hooks, legacy: noTrash,
+            activity: ApplicationFileActivity.beginOperation, nativeTrashPolicy: policy)
+        let originalEngine = browser.recoverableFileOperations
+        browser.recoverableFileOperations = checker
+        defer {
+            release.signal()
+            browser.ownedTrash.close()
+            browser.recoverableFileOperations = originalEngine
+        }
+        browser.ownedTrash.show(visible: false)
+        func shownGroup() -> OwnedTrashWindow? {
+            NSApp.windows.compactMap { $0.windowController as? OwnedTrashWindow }
+                .first { $0.isOpen && !$0.isBusy && $0.selectedGroupID == id }
+        }
+        try await UIVerification.waitUntil("Recorded Trash lists the pending restore") { shownGroup() != nil }
+        guard let tool = shownGroup(), let content = tool.window?.contentView,
+              let check = button("owned-trash-check-restore", in: content), let action = check.action,
+              let status = descendants(content).compactMap({ $0 as? NSTextField }).first(where: {
+                  $0.accessibilityIdentifier() == "owned-trash-status"
+              }) else { throw UIVerification.Failure(message: "The selected Trash group did not offer Check Restore Outcome.") }
+        try UIVerification.require(check.isEnabled && NSApp.sendAction(action, to: check.target, from: check),
+            "The Check Restore Outcome button did not dispatch.")
+        try await UIVerification.waitUntil("Hold the real restore check at the private journal write") {
+            entered.wait(timeout: .now()) == .success
+        }
+        try UIVerification.require(tool.isBusy && browser.operationCoordinator.inspectionCount > 0,
+            "The worker did not retain the check while its result was pending.")
+        browser.ownedTrash.close()
+        try await UIVerification.waitUntil("Close the Recorded Trash list") { !tool.isOpen }
+        browser.ownedTrash.show(visible: false)
+        try UIVerification.require(tool.isOpen && tool.isBusy && status.stringValue.contains("still finishing"),
+            "The reopened Trash list did not wait for the original check.")
+        release.signal()
+        try await UIVerification.waitUntil("The reopened Trash list reads fresh history after the held result drains") {
+            tool.isOpen && !tool.isBusy && tool.selectedGroupID == id
+                && browser.operationCoordinator.inspectionCount == 0
+        }
+        try UIVerification.require(status.stringValue.contains("Sizes and names were recorded")
+            && !status.stringValue.contains("The recorded item is in its original folder."),
+            "The original restore result was shown on the reopened presentation.")
+        let fresh = try await checker.inspectOwnedTrash()
+        let group = fresh.groups.first(where: { $0.id == id })
+        try UIVerification.require(group?.canCheckRestoreOutcome == false
+            && group?.entries.first(where: { $0.id == entry.id })?.state == .restored,
+            "The private check did not verify the exact recorded entry.")
+        let bytesKept = try await Task.detached {
+            try Data(contentsOf: source) == payload
+                && Data(contentsOf: returned.appendingPathComponent(other.lastPathComponent)) == payload
+        }.value
+        try UIVerification.require(bytesKept, "The check touched a generated restored or retained file.")
+    }
+
     static func verifyIndicatorChangeDelivery() async throws {
         let older = Data(#"{"metric":"File size","items":[2,20,200],"megabytes":[4,40,400]}"#.utf8)
         var preferences = try JSONDecoder().decode(TrashIndicatorPreferences.self, from: older)
@@ -66,25 +165,49 @@ enum OwnedTrashWindowVerification {
             }.value
             try await UIVerification.waitUntil("Deliver a generated trash directory change") { events > 0 }
 
-            let displaced = fixture.deletingLastPathComponent().appendingPathComponent("prior-home-trash-watch", isDirectory: true)
-            try await Task.detached {
-                try FileManager.default.moveItem(at: fixture, to: displaced)
-                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
-            }.value
-            try await UIVerification.waitUntil("Replace an invalidated observation with a watch on the new directory") {
-                guard let current = indicator.homeObservationForVerification else { return false }
-                return current !== watcher
+            var activeWatcher = watcher
+            for reopenDuringBackoff in [false, true] {
+                let name = reopenDuringBackoff ? "closed-home-trash-watch" : "prior-home-trash-watch"
+                let displaced = fixture.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+                let beforeReplacement = events
+                let restartLimit = ContinuousClock.now + .seconds(9)
+                try await Task.detached {
+                    try FileManager.default.moveItem(at: fixture, to: displaced)
+                    try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+                }.value
+                if reopenDuringBackoff {
+                    try await UIVerification.waitUntil("Retire the invalidated Home Trash watch") {
+                        indicator.homeObservationForVerification == nil || ContinuousClock.now >= restartLimit
+                    }
+                    try UIVerification.require(indicator.homeObservationForVerification == nil,
+                        "The monitor did not enter backoff before the last listing closed.")
+                    indicator.setHomeListingVisible(false, owner: second)
+                    indicator.setHomeListingVisible(true, owner: first)
+                    try UIVerification.require(indicator.homeObservationForVerification == nil && indicator.status == .off,
+                        "Reopening the list escaped the watch backoff or activated the fill indicator.")
+                }
+                try await UIVerification.waitUntil("Watch the recreated Home Trash after invalidation") {
+                    if ContinuousClock.now >= restartLimit { return true }
+                    guard let current = indicator.homeObservationForVerification else { return false }
+                    return current !== activeWatcher
+                }
+                guard let replacement = indicator.homeObservationForVerification, replacement !== activeWatcher,
+                      await replacement.waitUntilStarted() else {
+                    throw UIVerification.Failure(message: "The replacement watch did not start for the open listing.")
+                }
+                activeWatcher = replacement
+                try await UIVerification.waitUntil("Deliver invalidation and the replacement watch refresh") {
+                    events >= beforeReplacement + 2 || ContinuousClock.now >= restartLimit
+                }
+                try UIVerification.require(events >= beforeReplacement + 2, "The new watch did not refresh its open listing.")
+                let beforeWrite = events
+                try await Task.detached {
+                    try Data().write(to: fixture.appendingPathComponent("After Replacement.txt"), options: .withoutOverwriting)
+                }.value
+                try await UIVerification.waitUntil("Deliver a change from the replacement watch") { events > beforeWrite }
             }
-            guard let replacement = indicator.homeObservationForVerification, await replacement.waitUntilStarted() else {
-                throw UIVerification.Failure(message: "The new generated Trash directory did not begin observation.")
-            }
-            let previousEvents = events
-            try await Task.detached {
-                try Data().write(to: fixture.appendingPathComponent("After Replacement.txt"), options: .withoutOverwriting)
-            }.value
-            try await UIVerification.waitUntil("Deliver a change from the new directory") { events > previousEvents }
-            indicator.setHomeListingVisible(false, owner: second)
-            await replacement.waitUntilStopped()
+            indicator.setHomeListingVisible(false, owner: first)
+            await activeWatcher.waitUntilStopped()
             try UIVerification.require(indicator.homeObservationForVerification == nil && indicator.status == .off,
                 "The final close retained an observation or enabled the disabled fill indicator.")
             await indicator.closeAndDrain()

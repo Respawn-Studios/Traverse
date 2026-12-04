@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ArchiveProduction) import ArchiveStorage
 import Combine
 import ExplorerCore
 import FileOperations

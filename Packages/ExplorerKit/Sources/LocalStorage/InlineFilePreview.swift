@@ -1,4 +1,5 @@
 import CoreGraphics
+@_spi(ApplicationOwnership) @_spi(ArchiveProduction) import ArchiveStorage
 import Darwin
 import ExplorerCore
 import FileOperations

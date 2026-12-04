@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@_spi(Qualification) @testable import NetworkStorage
 @_spi(Qualification) @testable import LocalStorage
 
 /// Real native fields/pages on generated challenges only; no worker/credential

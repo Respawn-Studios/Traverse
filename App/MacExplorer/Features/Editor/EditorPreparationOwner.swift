@@ -213,7 +213,14 @@ final class EditorPreparationOwner {
                                     _ cancellation: EditorPreparationCancellation) -> EditorPreparationResult {
         guard !cancellation.isCancelled else { return .cancelled }
         let value: TextDocumentValue
-        do { value = try .edited(input.text, format: input.format) }
+        do {
+            switch input {
+            case .presentation(let request) where request.ticket == nil:
+                value = try .edited(input.text, format: input.format)
+            default:
+                value = try .editedForSave(input.text, format: input.format)
+            }
+        }
         catch let failure as TextDocumentFailure { return .invalid(failure) }
         catch { return .invalid(.invalidReceipt) }
         guard !cancellation.isCancelled else { return .cancelled }

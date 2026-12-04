@@ -17,6 +17,8 @@ internal struct GroupedCopyRecoveryCheckpoint: Sendable {
 }
 internal struct GroupedCopyRecoveryHooks: Sendable {
     var checkpoint: (@Sendable (GroupedCopyRecoveryCheckpoint, OperationCancellation) throws -> Void)? = nil
+    var inventoryLanes: Int? = nil
+    var beforeInventoryLaneRead: (@Sendable (Int) throws -> Void)? = nil
 }
 
 extension RecoverableFileOperations {
@@ -29,7 +31,7 @@ extension RecoverableFileOperations {
                 guard case .groupedCopyV1(let record) = try OperationHistoryInspector.record(self.directory, id: recordID, cancellation: cancellation) else {
                     throw FileOperationFailure.unsupported
                 }
-                let observed = try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: self.directory, cancellation: cancellation)
+                let observed = try self.inspectGroupedCopy(record, cancellation: cancellation)
                 let classified = try GroupedCopyRecoveryClassifier.classify(record, observed: observed)
                 var actions: [CopyRecoveryAction] = []
                 if !classified.confirmPublicationMembers.isEmpty { actions.append(.confirmCopies) }
@@ -42,7 +44,7 @@ extension RecoverableFileOperations {
                 }
                 let result = GroupedCopyRecoveryReview(recordID: recordID, revision: record.head.revision,
                     state: record.head.state.rawValue, items: items, availableActions: actions, canUndo: classified.canUndo,
-                    owner: record.head.owner, session: self.continuationSession, inventoryDigest: observed.inventoryDigest,
+                    owner: record.head.owner, session: self.continuationSession, inventoryDigest: try observed.inventoryDigest(),
                     publicationMembers: classified.confirmPublicationMembers, reversalMembers: classified.confirmReversalMembers,
                     use: ContinuationUse())
                 try self.groupedRecoveryCheckpoint(.reviewPrepared, record: record, action: nil, cancellation: cancellation)
@@ -64,8 +66,9 @@ extension RecoverableFileOperations {
                 let journal = try OperationJournal(self.directory, hooks: self.hooks.journalHooks, cancellation: cancellation)
                 guard let edit = try journal.openGroupedEdit(review.recordID), edit.snapshot.head.owner == review.owner,
                       edit.revision == review.revision else { throw FileOperationFailure.recoveryUncertain }
-                let before = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-                guard before.inventoryDigest == review.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
+                let before = try self.inspectGroupedCopy(edit.snapshot, cancellation: cancellation)
+                let inventoryDigest = try before.inventoryDigest()
+                guard inventoryDigest == review.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
                 let classified = try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: before)
                 let members: [Int]
                 let kind: GroupedCopyReviewKind
@@ -81,25 +84,25 @@ extension RecoverableFileOperations {
                     guard classified.canFinishReview else { throw FileOperationFailure.recoveryUncertain }
                 }
                 let intent = GroupedCopyReviewIntent(id: UUID(), kind: kind, preparedRevision: edit.revision,
-                    members: members, inventoryDigest: before.inventoryDigest)
+                    members: members, inventoryDigest: inventoryDigest)
                 try self.groupedRecoveryCheckpoint(.reviewIntentWillCommit, record: edit.snapshot, action: action, cancellation: cancellation)
                 try cancellation.check()
                 try edit.beginReview(intent); try journal.save(edit)
                 try self.groupedRecoveryCheckpoint(.reviewIntentCommitted, record: edit.snapshot, action: action, cancellation: cancellation)
-                let intended = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-                guard intended.inventoryDigest == before.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
+                let intended = try self.inspectGroupedCopy(edit.snapshot, cancellation: cancellation)
+                guard try intended.inventoryDigest() == inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
                 try self.groupedRecoveryCheckpoint(.reviewWillSync, record: edit.snapshot, action: action, cancellation: cancellation)
                 reporter.begin(.syncing)
                 try self.syncGroupedEvidence(edit.snapshot, observed: intended, cancellation: cancellation)
                 try self.groupedRecoveryCheckpoint(.reviewSynced, record: edit.snapshot, action: action, cancellation: cancellation)
-                let after = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-                guard after.inventoryDigest == before.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
+                let after = try self.inspectGroupedCopy(edit.snapshot, cancellation: cancellation)
+                guard try after.inventoryDigest() == inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
                 _ = try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: after)
                 try self.groupedRecoveryCheckpoint(.reviewWillRecordOutcomes, record: edit.snapshot, action: action, cancellation: cancellation)
                 // Fault observers may change inventory: the final scan is after the
                 // last pre-commit hook, before any outcome is accepted in memory.
-                let final = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-                guard final.inventoryDigest == before.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
+                let final = try self.inspectGroupedCopy(edit.snapshot, cancellation: cancellation)
+                guard try final.inventoryDigest() == inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
                 for ordinal in members {
                     switch action {
                     case .confirmCopies:
@@ -136,16 +139,19 @@ extension RecoverableFileOperations {
     }
 
     internal func reverseGroupedCopy(_ edit: GroupedCopyEditSession, journal: OperationJournal,
-                                     cancellation: OperationCancellation) -> RecoverableOperationResult {
+                                     cancellation: OperationCancellation, cloud: OrdinaryCloudAccess? = nil) -> RecoverableOperationResult {
         var outcomes: [FileOperationOutcome] = []
         var acknowledged = Set<Int>()
         var reversed = Set<Int>()
         var selected: [Int] = []
         var active: Int?
         var began = false
+        var settledStop = false
+        var unsubmitted: (attempt: GroupedCopyEditSession.FreshReverse, before: GroupedCopyFilesystemSnapshot)?
         do {
-            let initial = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-            let classification = try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: initial)
+            let initialRecord = try GroupedCopyRecord.Checked(edit.snapshot)
+            let initial = try self.inspectGroupedCopy(initialRecord, cancellation: cancellation)
+            let classification = try GroupedCopyRecoveryClassifier.classify(initialRecord, observed: initial)
             guard classification.canUndo else { throw FileOperationFailure.recoveryUncertain }
             selected = classification.members.filter { [.confirmedPublication, .pendingReversal].contains($0.state) }.map(\.ordinal)
             // An interrupted reverse intent is resolved first; never create a second
@@ -155,14 +161,17 @@ extension RecoverableFileOperations {
                 let pendingB = classification.members[b].state == .pendingReversal
                 return pendingA != pendingB ? pendingA : a > b
             }
-            for ordinal in selected {
+            for (index, ordinal) in selected.enumerated() {
                 active = ordinal
                 try cancellation.check()
-                let before = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-                let checked = try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: before)
+                let member = edit.snapshot.members[ordinal]
+                cancellation.progress?.begin(.verifying, source: member.manifest.destination.url,
+                                             index: index + 1, count: selected.count)
+                let beforeRecord = try GroupedCopyRecord.Checked(edit.snapshot)
+                let before = try self.inspectGroupedCopy(beforeRecord, cancellation: cancellation)
+                let checked = try GroupedCopyRecoveryClassifier.classify(beforeRecord, observed: before)
                 guard checked.fullyAccounted || checked.canUndo else { throw FileOperationFailure.recoveryUncertain }
                 guard [.confirmedPublication, .pendingReversal].contains(checked.members[ordinal].state) else { throw FileOperationFailure.recoveryUncertain }
-                let member = edit.snapshot.members[ordinal]
                 guard let declaration = member.progress.declaration, let seal = member.progress.seal else { throw FileOperationFailure.recoveryUncertain }
                 let intent = UUID()
                 try groupedRecoveryCheckpoint(.reverseIntentWillCommit, record: edit.snapshot, member: ordinal, cancellation: cancellation)
@@ -170,21 +179,27 @@ extension RecoverableFileOperations {
                 if case .reverseIntent(_, _, _, let prior) = member.progress {
                     try edit.beginReverseRetry(member: ordinal, priorIntent: prior, intent: intent,
                         preparedRevision: edit.revision, priorReviewID: edit.snapshot.head.reviewIntent?.id)
-                } else { try edit.beginReverse(member: ordinal, intent: intent) }
+                } else {
+                    let attempt = try edit.beginReverse(member: ordinal, intent: intent)
+                    unsubmitted = (attempt, before)
+                }
                 began = true
                 try journal.save(edit)
                 try groupedRecoveryCheckpoint(.reverseIntentCommitted, record: edit.snapshot, member: ordinal, cancellation: cancellation)
                 try groupedRecoveryCheckpoint(.reverseWillRename, record: edit.snapshot, member: ordinal, cancellation: cancellation)
                 hooks.beforeRename?()
                 try hooks.beforeExclusiveRename?(member.manifest.destination.url, declaration.areaURL.appendingPathComponent("payload"))
-                let intended = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation)
-                guard intended.inventoryDigest == before.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
-                let namespace = try GroupedCopyFilesystemEvidence.recoveryNamespace(edit.snapshot, journalDirectory: self.directory)
+                let intentRecord = try GroupedCopyRecord.Checked(edit.snapshot)
+                let intended = try self.inspectGroupedCopy(intentRecord, cancellation: cancellation)
+                guard intended.hasSameInventory(as: before) else { throw FileOperationFailure.recoveryUncertain }
+                let namespace = try GroupedCopyFilesystemEvidence.recoveryNamespace(edit.snapshot, journalDirectory: self.directory, protecting: protectedLocations)
                 guard namespace.liveVolume == intended.liveVolume else { throw FileOperationFailure.destinationChanged }
                 let source = namespace.destination, stagingParent = namespace.stagingParent
                 let target = try stagingParent.openDescendant(declaration.areaURL, requiringResident: true)
                 let name = member.manifest.destination.name
-                let publicTree = try verifiedTree(parent: source.fd, name: name, cancellation: cancellation)
+                let ordinarySource = cloud.map { OrdinaryCloudSource(root: member.manifest.destination.url, access: $0) }
+                let publicTree = try verifiedTree(parent: source.fd, name: name, cancellation: cancellation,
+                                                  ordinarySource: ordinarySource)
                 let entry = try NativeRenameEntry.observe(parent: source, name: name)
                 guard namespace.matches(target.identity, recorded: seal.areaIdentity),
                       seal.proof.payload.matches(try namespace.recordedTree(publicTree)),
@@ -195,9 +210,12 @@ extension RecoverableFileOperations {
                 let pinned = try pinEntry(parent: source.fd, name: name, matching: publicTree.identity)
                 defer { Darwin.close(pinned) }
                 try namespace.validate(); try target.validate()
+                try cloud?.requireDirectory(target)
+                try cloud?.requireItem(in: source, name: name, matching: publicTree.identity)
                 guard try EntrySnapshot(parent: source.fd, name: name) == publicTree.identity else { throw FileOperationFailure.sourceChanged }
                 let segment = cancellation.segment(); try segment.beginMutation()
-                cancellation.progress?.begin(.publishing, source: member.manifest.destination.url, destination: declaration.areaURL.appendingPathComponent("payload"))
+                cancellation.progress?.transition(.publishing)
+                unsubmitted = nil
                 try exclusiveRename(from: source.fd, name: name, to: target.fd, name: "payload")
                 reversed.insert(ordinal)
                 hooks.afterRename?()
@@ -206,16 +224,42 @@ extension RecoverableFileOperations {
                 try hooks.beforeSync?(declaration.areaURL.appendingPathComponent("payload"))
                 try syncDirectory(source); try syncDirectory(target)
                 try namespace.validate(); try target.validate()
-                let after = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: draining)
-                let afterClassification = try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: after)
-                guard afterClassification.members[ordinal].state == .unconfirmedReversal,
-                      afterClassification.members.allSatisfy({ $0.ordinal == ordinal || [.neverDeclared, .neverStaged, .sealedUnpublished, .confirmedPublication, .confirmedUndone].contains($0.state) }),
-                      case .verified(let restored, _)? = after.members[ordinal].privateSlot,
-                      namespace.matches(try EntrySnapshot(fd: pinned), recorded: restored.identity) else { throw FileOperationFailure.recoveryUncertain }
+                let afterDestination = try namespace.recordedIdentity(EntrySnapshot(fd: source.fd))
+                let after = try GroupedCopyFilesystemEvidence.observeReversedMember(member,
+                    in: edit.snapshot.groups[declaration.groupOrdinal], namespace: namespace, cancellation: draining)
+                guard case .absent = after.publicSlot, case .present(let area, let children)? = after.area,
+                      children == [declaration.payloadName],
+                      let afterPayload = after.privateSlot?.verifiedTree(matching: seal),
+                      try namespace.recordedIdentity(EntrySnapshot(fd: target.fd)) == area,
+                      try namespace.recordedIdentity(EntrySnapshot(fd: pinned)) == afterPayload.identity else {
+                    throw FileOperationFailure.recoveryUncertain
+                }
                 try groupedRecoveryCheckpoint(.reverseSynced, record: edit.snapshot, member: ordinal, cancellation: cancellation)
                 try groupedRecoveryCheckpoint(.reverseWillRecordOutcome, record: edit.snapshot, member: ordinal, cancellation: cancellation)
-                let final = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: draining)
-                guard final.inventoryDigest == after.inventoryDigest else { throw FileOperationFailure.recoveryUncertain }
+                let final = try self.inspectGroupedCopy(intentRecord, cancellation: draining)
+                let classified = try GroupedCopyRecoveryClassifier.classify(intentRecord, observed: final)
+                // Only this member and its two immediate parents can change during its inverse.
+                guard final.liveVolume == namespace.liveVolume,
+                      final.destinationParent == .matched(afterDestination, member.manifest.destination.volume),
+                      final.groups == intended.groups,
+                      zip(final.members, intended.members).allSatisfy({ current, previous in
+                          current == (current.ordinal == ordinal ? after : previous)
+                      }),
+                      classified.members[ordinal].state == .unconfirmedReversal,
+                      classified.members.allSatisfy({ $0.ordinal == ordinal || [.neverDeclared, .neverStaged, .sealedUnpublished, .confirmedPublication, .confirmedUndone].contains($0.state) }),
+                      let restored = final.members[ordinal].privateSlot?.verifiedTree(matching: seal) else {
+                    throw FileOperationFailure.recoveryUncertain
+                }
+                try namespace.validate(); try target.validate()
+                let retained = try NativeRenameEntry.observe(parent: target, name: "payload")
+                guard retained.nameBytes == declaration.payloadName,
+                      try namespace.recordedIdentity(retained.identity) == restored.identity,
+                      try namespace.recordedIdentity(EntrySnapshot(fd: pinned)) == restored.identity,
+                      try namespace.recordedIdentity(EntrySnapshot(fd: target.fd)) == area,
+                      try namespace.recordedIdentity(EntrySnapshot(fd: source.fd)) == afterDestination else {
+                    throw FileOperationFailure.recoveryUncertain
+                }
+                try requireAbsent(name, in: source.fd)
                 try edit.recordReversal(restored, member: ordinal); try journal.save(edit)
                 acknowledged.insert(ordinal)
                 outcomes.append(FileOperationOutcome(source: member.manifest.destination.url,
@@ -224,35 +268,72 @@ extension RecoverableFileOperations {
             }
             active = nil
             try groupedRecoveryCheckpoint(.reverseTerminalWillCommit, record: edit.snapshot, cancellation: cancellation)
-            let final = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation.draining())
-            guard try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: final).fullyAccounted else { throw FileOperationFailure.recoveryUncertain }
+            let closedRecord = try GroupedCopyRecord.Checked(edit.snapshot)
+            let final = try self.inspectGroupedCopy(closedRecord, cancellation: cancellation.draining())
+            guard try GroupedCopyRecoveryClassifier.classify(closedRecord, observed: final).fullyAccounted else { throw FileOperationFailure.recoveryUncertain }
             try edit.close(); try journal.save(edit)
             try groupedRecoveryCheckpoint(.reverseTerminalCommitted, record: edit.snapshot, cancellation: cancellation)
         } catch {
-            if edit.valid, began {
+            var status = operationStatus(error)
+            if !began, error is CancellationError {
+                settledStop = [.completed, .stoppedSettled].contains(edit.snapshot.head.state)
+            } else if edit.valid, began {
                 do {
                     if error is CancellationError {
-                        let actual = try GroupedCopyFilesystemEvidence.inspect(edit.snapshot, journalDirectory: self.directory, cancellation: cancellation.draining())
-                        let checked = try GroupedCopyRecoveryClassifier.classify(edit.snapshot, observed: actual)
-                        if checked.fullyAccounted { try edit.close() } else { try edit.markNeedsReview() }
-                    } else { try edit.markNeedsReview() }
-                    try journal.save(edit)
-                } catch { /* No cold retry or inferred outcome. */ }
+                        let stopped = try GroupedCopyRecord.Checked(edit.snapshot)
+                        let actual = try self.inspectGroupedCopy(stopped, cancellation: cancellation.draining())
+                        let checked = try GroupedCopyRecoveryClassifier.classify(stopped, observed: actual)
+                        if let unsubmitted, checked.members[unsubmitted.attempt.member].state == .pendingReversal,
+                           actual.hasSameInventory(as: unsubmitted.before) {
+                            try edit.settleUnsubmittedReverse(unsubmitted.attempt)
+                            try journal.save(edit)
+                            settledStop = true
+                        } else if checked.fullyAccounted {
+                            try edit.close()
+                            try journal.save(edit)
+                            settledStop = true
+                        }
+                    }
+                    if !settledStop {
+                        try edit.markNeedsReview()
+                        try journal.save(edit)
+                    }
+                } catch {
+                    if status == .cancelled { status = .failed(.recoveryUncertain) }
+                }
             }
+            let recovery = settledStop ? [] : edit.snapshot.groups.map(\.areaURL)
             let remaining = selected.filter { !acknowledged.contains($0) }
             for ordinal in remaining {
                 let member = edit.snapshot.members[ordinal]
                 outcomes.append(FileOperationOutcome(source: member.manifest.destination.url,
                     destination: member.progress.declaration?.areaURL.appendingPathComponent("payload"),
-                    status: reversed.contains(ordinal) ? .failed(.recoveryUncertain) : (ordinal == active ? operationStatus(error) : .notStarted), recoveryURLs: edit.snapshot.groups.map(\.areaURL)))
+                    status: reversed.contains(ordinal) ? .failed(.recoveryUncertain) : (ordinal == active ? status : .notStarted),
+                    recoveryURLs: recovery))
             }
             if active.map({ !remaining.contains($0) }) ?? true {
-                outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: operationStatus(error),
-                    recoveryURLs: edit.snapshot.groups.map(\.areaURL), role: .job))
+                outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: status,
+                    recoveryURLs: recovery, role: .job))
             }
         }
         return RecoverableOperationResult(result: FileOperationResult(items: outcomes,
-            cancellationRequested: cancellation.isCancelled), recordID: edit.id)
+            cancellationRequested: cancellation.isCancelled), recordID: edit.id, transferIsSettled: settledStop)
+    }
+
+    internal func inspectGroupedCopy(_ record: GroupedCopyRecord,
+                                     cancellation: OperationCancellation) throws -> GroupedCopyFilesystemSnapshot {
+        try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: directory, protecting: protectedLocations,
+                                                   cancellation: cancellation)
+    }
+
+    private func inspectGroupedCopy(_ checked: GroupedCopyRecord.Checked,
+                                    cancellation: OperationCancellation) throws -> GroupedCopyFilesystemSnapshot {
+        let lanes = hooks.groupedRecovery.inventoryLanes ?? (automaticallyGroupsPrivateCopies
+            ? GroupedCopyFilesystemEvidence.privateInventoryLanes(groupCount: checked.record.groups.count,
+                availableProcessors: ProcessInfo.processInfo.activeProcessorCount)
+            : 0)
+        return try GroupedCopyFilesystemEvidence.inspect(checked, journalDirectory: directory, protecting: protectedLocations,
+            cancellation: cancellation, inventoryLanes: lanes, beforeLaneRead: hooks.groupedRecovery.beforeInventoryLaneRead)
     }
 
     internal func groupedRecoveryCheckpoint(_ stage: GroupedCopyRecoveryCheckpointStage, record: GroupedCopyRecord,
@@ -263,7 +344,7 @@ extension RecoverableFileOperations {
 
     private func syncGroupedEvidence(_ record: GroupedCopyRecord, observed: GroupedCopyFilesystemSnapshot,
                                      cancellation: OperationCancellation) throws {
-        let namespace = try GroupedCopyFilesystemEvidence.recoveryNamespace(record, journalDirectory: self.directory)
+        let namespace = try GroupedCopyFilesystemEvidence.recoveryNamespace(record, journalDirectory: self.directory, protecting: protectedLocations)
         guard namespace.liveVolume == observed.liveVolume else { throw FileOperationFailure.destinationChanged }
         let target = namespace.destination, stagingParent = namespace.stagingParent
         func sync(_ tree: VerifiedTree, in parent: DirectoryAnchor, name: String, url: URL) throws {

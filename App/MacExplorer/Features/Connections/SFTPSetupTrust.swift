@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 /// Own the actual native review through cancellation, a late save and uncertain

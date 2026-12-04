@@ -629,8 +629,9 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
                                        or operation_case not in NATIVE_OPERATION_CASES):
         raise ValueError("Select a supported operation-access journey")
     foreground_operation = operation_case in ("folder-comparison-editor", "disk-image-move-vhd-partition",
-                                               "synced-drive-pane-copy", "icloud-drive-pane-copy")
-    if foreground_operation and offscreen:
+                                               "synced-drive-pane-copy", "icloud-drive-pane-copy", "koofr-original-save",
+                                               "koofr-folder-original-save", "koofr-file-rename", "koofr-pane-copy", "pcloud-group-upload")
+    if foreground_operation and offscreen and operation_case not in ("koofr-original-save", "koofr-folder-original-save"):
         raise ValueError("This operation check requires its foreground fixture window")
     offscreen = offscreen or operation_case is not None and not foreground_operation
     if feature == "storage-chart-integration" and offscreen:
@@ -890,10 +891,11 @@ def native_check(feature: str, *, skip_build: bool, interactive: bool, motion: b
         (case / "source/Destination").mkdir(mode=0o700)
         (case / "source/Generated.txt").write_bytes(b"Generated access UI fixture.\n")
         four_kib_fat = operation_case == "disk-image-add-fat32-4kn"
-        four_kib_gap = four_kib_fat or operation_case in ("disk-image-add-4kn", "disk-image-add-exfat-4kn", "disk-image-add-apfs-4kn")
+        four_kib_efi = operation_case == "disk-image-add-efi-4kn"
+        four_kib_gap = four_kib_fat or four_kib_efi or operation_case in ("disk-image-add-4kn", "disk-image-add-exfat-4kn", "disk-image-add-apfs-4kn")
         if four_kib_gap or operation_case == "disk-image-add-gap":
             write_gpt_gap_fixture(case / "source/Original.img", sector=4096 if four_kib_gap else 512,
-                                  middle_mib=264 if four_kib_fat else 80)
+                                  middle_mib=320 if four_kib_efi else 264 if four_kib_fat else 80)
         if operation_case == "disk-image-rebuild-apfs":
             marker["apfsRecoveredSHA256"] = write_apfs_recovery_fixture(case / "source/Original.apfs")
         if operation_case == "disk-image-convert-vhdx":

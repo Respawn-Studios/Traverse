@@ -2,19 +2,20 @@ import Foundation
 
 /// Local publication metadata only. Remote source authority stays in the
 /// concrete prepared SFTP/SMB value, never in these relative components.
-struct DownloadTreeManifest: Sendable, Equatable {
-    struct Node: Sendable, Equatable, Codable {
-        let components: [Data]
-        let size: UInt64?
-        var directory: Bool { size == nil }
-        var relative: String { components.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "/") }
+package struct DownloadTreeManifest: Sendable, Equatable {
+    package struct Node: Sendable, Equatable, Codable {
+        package let components: [Data]
+        package let size: UInt64?
+        package var directory: Bool { size == nil }
+        package var relative: String { components.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "/") }
+        package init(components: [Data], size: UInt64?) { self.components = components; self.size = size }
     }
-    struct SealedNode: Sendable, Codable { let node: Node, offset: UInt64, sha256: Data? }
-    struct Sealed: Sendable, Codable { let version: Int, nodes: [SealedNode] }
-    let nodes: [Node]
-    let files: Int, folders: Int, logicalBytes: UInt64, longestPathBytes: Int
+    package struct SealedNode: Sendable, Codable { package let node: Node, offset: UInt64, sha256: Data? }
+    package struct Sealed: Sendable, Codable { package let version: Int, nodes: [SealedNode] }
+    package let nodes: [Node]
+    package let files: Int, folders: Int, logicalBytes: UInt64, longestPathBytes: Int
 
-    init(nodes: [Node]) throws {
+    package init(nodes: [Node]) throws {
         guard !nodes.isEmpty, nodes.count <= 2_048 else { throw RemoteDownloadStorageFailure.changed }
         var parents = Set<Data>(), paths = Set<Data>(), folded = Set<Data>()
         var files = 0, folders = 0, total: UInt64 = 0, components = 0, longest = 0
@@ -45,13 +46,8 @@ struct DownloadTreeManifest: Sendable, Equatable {
         }
         self.nodes = nodes; self.files = files; self.folders = folders; logicalBytes = total; longestPathBytes = longest
     }
-    init(_ value: SFTPFolderManifest) throws {
-        try self.init(nodes: value.nodes.map { .init(components: $0.components, size: $0.directory ? nil : $0.size) })
-        guard files == value.files, folders == value.folders, logicalBytes == value.logicalBytes,
-              longestPathBytes == value.longestPathBytes else { throw RemoteDownloadStorageFailure.changed }
-    }
-    static func pathKey(_ parts: [Data]) -> Data { parts.reduce(into: Data()) { $0.append($1); $0.append(0) } }
-    static func localName(_ bytes: Data) -> String? {
+    package static func pathKey(_ parts: [Data]) -> Data { parts.reduce(into: Data()) { $0.append($1); $0.append(0) } }
+    package static func localName(_ bytes: Data) -> String? {
         guard !bytes.isEmpty, bytes.count <= 255, let name = String(data: bytes, encoding: .utf8), Data(name.utf8) == bytes,
               name != ".", name != "..", !bytes.contains(47), !bytes.contains(58),
               name.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0)
@@ -59,7 +55,7 @@ struct DownloadTreeManifest: Sendable, Equatable {
                 && !(0x202a...0x202e).contains($0.value) && !(0x2066...0x2069).contains($0.value) }) else { return nil }
         return name
     }
-    func sealed(hashes: [Data?]) throws -> (Sealed, Data) {
+    package func sealed(hashes: [Data?]) throws -> (Sealed, Data) {
         guard hashes.count == nodes.count else { throw RemoteDownloadStorageFailure.incomplete }
         var offset: UInt64 = 0, result: [SealedNode] = []
         for (node, hash) in zip(nodes, hashes) {
@@ -75,20 +71,3 @@ struct DownloadTreeManifest: Sendable, Equatable {
     }
 }
 
-/// Closed source association; no provider abstraction or caller path authority.
-enum DownloadTreeSource: Sendable {
-    case sftp(SFTPPreparedFolderDownload)
-    case smb(SMBPreparedFolderDownload)
-    var request: UUID { switch self { case .sftp(let p): p.selection.request; case .smb(let p): p.selection.request } }
-    func matches(_ value: SFTPPreparedFolderDownload) -> Bool {
-        guard case .sftp(let original) = self else { return false }
-        return value.selection == original.selection && value.manifest == original.manifest
-    }
-    func matches(_ value: SMBPreparedFolderDownload) -> Bool {
-        guard case .smb(let original) = self else { return false }
-        return value.selection == original.selection && value.manifest == original.manifest
-    }
-    func localManifest() throws -> DownloadTreeManifest {
-        switch self { case .sftp(let p): try .init(p.manifest); case .smb(let p): p.manifest.local }
-    }
-}

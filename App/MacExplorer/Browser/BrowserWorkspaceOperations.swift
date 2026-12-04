@@ -10,8 +10,23 @@ final class BrowserOperationHistory {
         didSet {
             recoveryAction = nil; selectionGroup = nil; downloadBatch = nil; diagnosticTrace = nil
             transferIsSettled = false
+            queuedResultID = nil
         }
     }
+    private(set) var queuedResultID: UUID?
+
+    func setQueuedResult(_ result: FileOperationResult, id: UUID) {
+        lastResult = result
+        queuedResultID = id
+    }
+
+    func clearQueuedResults(_ ids: Set<UUID>) {
+        guard let queuedResultID, ids.contains(queuedResultID) else { return }
+        // The footer snapshot is separate from the durable record and the
+        // recoveryRecordID used by the server Undo barriers.
+        lastResult = nil
+    }
+
     var transferIsSettled = false
     var diagnosticTrace: UUID?
     var selectionGroup: SelectionGroupPresentation?
@@ -141,15 +156,17 @@ extension BrowserWorkspaceController {
         }
     }
 
-    func renderQueuedPresentation() {
+    func renderQueuedPresentation(refreshingStructure: Bool) {
         guard !isClosing else { return }
         let current = layout.paneIDs.compactMap { browsers[$0] }
         for pane in current {
             guard !isClosing else { return }
             guard browsers[pane.paneID] === pane, !pane.isBrowserSuspended else { continue }
-            pane.updateOperationProgressControls(updatesWorkspace: false)
-            pane.validateNavigationButtons()
-            pane.consumePendingDirectoryRefresh()
+            pane.updateOperationProgressControls(updatesWorkspace: false, updatesQueueInspection: refreshingStructure)
+            if refreshingStructure {
+                pane.validateNavigationButtons()
+                pane.consumePendingDirectoryRefresh()
+            }
         }
         guard !isClosing else { return }
         updateOperationProgress(from: operationBrowser ?? activeBrowser)

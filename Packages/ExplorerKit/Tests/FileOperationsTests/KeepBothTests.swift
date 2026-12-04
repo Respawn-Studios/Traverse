@@ -134,6 +134,50 @@ func keepBothFolderTreeCopyOrMoveAndUndo(_ move: Bool) async throws {
     #expect(try Data(contentsOf: source) == Data("incoming".utf8))
 }
 
+@Test(arguments: [0, 1], [true, false])
+func keepBothPrivateBatchPreservesLateOccupantAndColdUndo(_ occupiedIndex: Int, bothNamesOccupied: Bool) async throws {
+    let f = try KeepBothFixture(); defer { f.remove() }
+    let inputs = try [f.file("first.txt", text: "incoming first"), f.file("second.txt", text: "incoming second")]
+    var occupants = [try f.file("first.txt", in: f.destination, text: "old first")]
+    if bothNamesOccupied { occupants.append(try f.file("second.txt", in: f.destination, text: "old second")) }
+    let occupantsBefore = try occupants.map { try verifiedTree($0, cancellation: .init()) }
+    let outputs = ["first (1).txt", bothNamesOccupied ? "second (1).txt" : "second.txt"]
+        .map { f.destination.appendingPathComponent($0) }
+    let occupied = outputs[occupiedIndex], copiedIndex = 1 - occupiedIndex
+    let generated = Data("late occupant".utf8)
+    let state = f.root.appendingPathComponent("state", isDirectory: true)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let journal = state.appendingPathComponent("journal", isDirectory: true)
+    let hooks = RecoveryHooks(beforeExclusiveRename: { _, destination in
+        if destination == occupied { try generated.write(to: occupied, options: .withoutOverwriting) }
+    })
+    let service = RecoverableFileOperations(journalDirectory: journal, hooks: hooks,
+        protecting: [state], prefersPrivateTransferStorage: true)
+    let plan = try await service.prepareTransfer(sources: inputs, destinationDirectory: f.destination, move: false)
+    try #require(plan.conflicts.count == occupants.count)
+    let choices = Dictionary(uniqueKeysWithValues: plan.conflicts.map { ($0.id, TransferConflictResolution.keepBoth) })
+    let result = await service.perform(plan, resolutions: choices)
+    #expect(result.transferIsSettled && result.result.disposition == .partial)
+    let statuses: [FileOperationStatus] = occupiedIndex == 0 ? [.failed(.conflict), .succeeded] : [.succeeded, .failed(.conflict)]
+    #expect(result.result.items.map(\.status) == statuses)
+    #expect(result.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+    #expect(try Data(contentsOf: occupied) == generated)
+    #expect(try Data(contentsOf: outputs[copiedIndex]) == Data(contentsOf: inputs[copiedIndex]))
+
+    let cold = RecoverableFileOperations(journalDirectory: journal)
+    let history = try await cold.inspectExistingHistory()
+    let id = try #require(result.recordID)
+    #expect(history.unfinishedCount == 0 && history.records.first?.canUndo == true)
+    #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+    #expect(!FileManager.default.fileExists(atPath: outputs[copiedIndex].path))
+    #expect(try Data(contentsOf: occupied) == generated)
+    #expect(try Data(contentsOf: inputs[0]) == Data("incoming first".utf8))
+    #expect(try Data(contentsOf: inputs[1]) == Data("incoming second".utf8))
+    for (occupant, before) in zip(occupants, occupantsBefore) {
+        #expect(before.matches(try verifiedTree(occupant, cancellation: .init())))
+    }
+}
+
 @Test func keepBothContinuesPreviouslySkippedFolder() async throws {
     let f = try KeepBothFixture(); defer { f.remove() }
     let source = f.source.appendingPathComponent("Photos"), existing = f.destination.appendingPathComponent("Photos")

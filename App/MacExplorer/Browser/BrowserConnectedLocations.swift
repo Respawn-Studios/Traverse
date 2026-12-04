@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
 
@@ -25,6 +27,9 @@ struct BrowserCloudConnectionTile: Equatable {
         case savedWebDAV(WebDAVSavedConnections.SavedShortcut)
         case savedSeafile(SeafileSavedConnection.SavedShortcut)
         case savedS3(S3SavedConnection.SavedShortcut)
+        case savedKDriveAPI(KDriveSavedConnection.SavedShortcut)
+        case savedPCloudAPI(PCloudRESTSavedConnection.SavedShortcut)
+        case savedKoofrAPI(KoofrRESTSavedConnection.SavedShortcut)
     }
     let target: Target
     let name: String
@@ -41,6 +46,9 @@ struct BrowserCloudConnectionTile: Equatable {
         case .savedWebDAV(let shortcut): .webDAV(shortcut.provider)
         case .savedSeafile: .seafile
         case .savedS3(let shortcut): .objectStorage(shortcut.provider.service)
+        case .savedKDriveAPI: .webDAV(.kDrive)
+        case .savedPCloudAPI: .webDAV(.pCloud)
+        case .savedKoofrAPI: .webDAV(.koofr)
         }
     }
 }
@@ -297,6 +305,9 @@ struct BrowserCloudConnectionTile: Equatable {
         case savedWebDAV(UUID)
         case savedSeafile(UUID)
         case savedS3(UUID)
+        case savedKDriveAPI(UUID)
+        case savedPCloudAPI(UUID)
+        case savedKoofrAPI(UUID)
     }
     private struct Entry {
         let id: TileID, source: ServerLocationTile.Source
@@ -471,6 +482,9 @@ struct BrowserCloudConnectionTile: Equatable {
             case .savedWebDAV(let shortcut): .savedWebDAV(shortcut.id)
             case .savedSeafile(let shortcut): .savedSeafile(shortcut.id)
             case .savedS3(let shortcut): .savedS3(shortcut.id)
+            case .savedKDriveAPI(let shortcut): .savedKDriveAPI(shortcut.id)
+            case .savedPCloudAPI(let shortcut): .savedPCloudAPI(shortcut.id)
+            case .savedKoofrAPI(let shortcut): .savedKoofrAPI(shortcut.id)
             }
             if used.insert(id).inserted { proposed.append(.init(id: id, source: .cloud(value))) }
         }

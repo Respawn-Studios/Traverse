@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
+@_spi(ApplicationOwnership) import CloudStorage
 import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -86,6 +88,9 @@ import ExplorerCore
             case .savedWebDAV(let shortcut): "Open \(shortcut.provider.name) with its saved sign-in."
             case .savedSeafile: "Open Seafile with its saved sign-in."
             case .savedS3: "Open this saved Amazon S3 bucket and prefix."
+            case .savedKDriveAPI: "Open kDrive with its saved sign-in."
+            case .savedPCloudAPI: "Open pCloud with its saved sign-in."
+            case .savedKoofrAPI: "Open Koofr with its saved sign-in."
             }
         }
         name.stringValue = title; detail.stringValue = detailText

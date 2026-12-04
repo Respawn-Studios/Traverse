@@ -43,7 +43,7 @@ jobs:
           test "${version%%.*}" = 15
           xcodebuild -version
           env -u DEVELOPER_DIR /usr/bin/git --version
-          python3 -B tools/dev.py test --serial --filter "$TRAVERSE_TEST_NAME"
+          exec python3 -B tools/dev.py test --serial --filter "$TRAVERSE_TEST_NAME"
       - name: Capture the selected error or unexpected signal
         if: ${{ failure() && steps.test.conclusion == 'failure' }}
         timeout-minutes: 5

@@ -55,7 +55,7 @@ def native(args):
         selectedSHA256=selected_hash,selectedPath='Folder/Entry 017.txt'))
     names=['App/MacExplorer/Features/Archives/ArchiveBrowser.swift','App/MacExplorer/Features/Archives/ArchiveRowsView.swift','App/MacExplorer/Development/Checks/ArchiveSortingVerification.swift',
         'App/MacExplorer/Features/Archives/ArchiveExtractionWindow.swift','App/MacExplorer/Development/Checks/NativeMotionRecorder.swift','App/MacExplorer/App.swift',
-        'Packages/ExplorerKit/Sources/LocalStorage/ZIPArchiveModels.swift','Packages/ExplorerKit/Sources/LocalStorage/ZIPArchiveSorting.swift',str(Path(__file__).resolve().relative_to(REPO))]
+        'Packages/ExplorerKit/Sources/ArchiveStorage/ZIPArchiveModels.swift','Packages/ExplorerKit/Sources/ArchiveStorage/ZIPArchiveSorting.swift',str(Path(__file__).resolve().relative_to(REPO))]
     hashes={n:digest(REPO/n)for n in names};binary=dev.APP/'Contents/MacOS/Mac Explorer';binary_hash=digest(binary)
     subprocess.run(['codesign','--verify','--strict','--deep',str(dev.APP)],check=True,capture_output=True,timeout=30)
     if measure(root/'source')['bytes']>32*MIB:raise RuntimeError('Generated source allowance reached before native launch')
@@ -113,9 +113,9 @@ def main():
     if args.record_motion and not args.native:parser.error('Recording requires the native generated packet')
     if args.native:return native(args)
     root=reserve('traverse-archive-sorting')
-    sources=['Packages/ExplorerKit/Sources/LocalStorage/ZIPArchiveModels.swift',
-        'Packages/ExplorerKit/Tests/LocalStorageTests/ZIPSortLegacyDiagnostic.swift',str(Path(__file__).resolve().relative_to(REPO))]
-    if not args.baseline:sources+=['Packages/ExplorerKit/Sources/LocalStorage/ZIPArchiveSorting.swift','Packages/ExplorerKit/Tests/LocalStorageTests/ZIPArchiveSortingTests.swift']
+    sources=['Packages/ExplorerKit/Sources/ArchiveStorage/ZIPArchiveModels.swift',
+        'Packages/ExplorerKit/Tests/ArchiveStorageTests/ZIPSortLegacyDiagnostic.swift',str(Path(__file__).resolve().relative_to(REPO))]
+    if not args.baseline:sources+=['Packages/ExplorerKit/Sources/ArchiveStorage/ZIPArchiveSorting.swift','Packages/ExplorerKit/Tests/ArchiveStorageTests/ZIPArchiveSortingTests.swift']
     hashes={n:hashlib.sha256((REPO/n).read_bytes()).hexdigest()for n in sources}
     put(root/'inputs.json',dict(sourceSHA256=hashes,baseline=args.baseline,configuration=args.configuration,generatedOnly=True,
         maximumCaseBytes=96*MIB,maximumCaseEntries=2048,maximumSourceBytes=32*MIB,maximumEvidenceBytes=16*MIB,network=0,personalArchives=0))

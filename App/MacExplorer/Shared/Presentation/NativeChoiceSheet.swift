@@ -89,12 +89,12 @@ import SwiftUI
     }
 
     convenience init(title: String, heading: String, rows: [Row], primary: Button, alternate: Button? = nil, additional: Button? = nil,
-                     option: Option? = nil, note: String? = nil, initialSelection: Int = 0,
+                     option: Option? = nil, note: String? = nil, selectionAction: Button? = nil, initialSelection: Int = 0,
                      preview: SelectionPreview? = nil, filterPrompt: String? = nil, initialFilter: String = "",
                      sectionFilter: SectionFilter? = nil, size: NSSize, fitsShortList: Bool = false) {
         self.init(title: title, size: size)
         let list = NativeChoiceList(heading: heading, rows: rows, primary: primary, alternate: alternate, additional: additional,
-            option: option, note: note, initialSelection: initialSelection, preview: preview,
+            option: option, note: note, selectionAction: selectionAction, initialSelection: initialSelection, preview: preview,
             filterPrompt: filterPrompt, initialFilter: initialFilter, sectionFilter: sectionFilter, fitsShortList: fitsShortList) {
                 [weak self] in self?.finish($0)
             }
@@ -204,6 +204,8 @@ import SwiftUI
     private let primary: Button
     private let alternate: Button?
     private let additional: Button?
+    private let selectionAction: Button?
+    private let selectionActionButton = BrowserKeyboardButton(frame: .zero)
     private let confirmButton = BrowserKeyboardButton(frame: .zero)
     private let alternateButton = BrowserKeyboardButton(frame: .zero)
     private let additionalButton = BrowserKeyboardButton(frame: .zero)
@@ -213,7 +215,8 @@ import SwiftUI
     private let previewHost: NSView?
     private var previewedRow: Int?
 
-    init(heading: String, rows: [Row], primary: Button, alternate: Button?, additional: Button?, option: Option?, note: String?, initialSelection: Int,
+    init(heading: String, rows: [Row], primary: Button, alternate: Button?, additional: Button?, option: Option?, note: String?,
+         selectionAction: Button?, initialSelection: Int,
          preview: Preview?, filterPrompt: String?, initialFilter: String, sectionFilter: SectionFilter?, fitsShortList: Bool,
          finish: @escaping (Value?) -> Void) {
         let choices = ChoiceTable()
@@ -226,6 +229,7 @@ import SwiftUI
         self.primary = primary
         self.alternate = alternate
         self.additional = additional
+        self.selectionAction = selectionAction
         self.preview = preview
         previewHost = preview.map { _ in NSView() }
         super.init(nibName: nil, bundle: nil)
@@ -320,6 +324,10 @@ import SwiftUI
             detail.maximumNumberOfLines = 3
             contents.append(detail)
         }
+        if let selectionAction {
+            configure(selectionActionButton, for: selectionAction, selector: #selector(acceptSelectionAction(_:)))
+            contents.append(NSStackView(views: [selectionActionButton, NSView()]))
+        }
         contents.append(footer)
         let stack = NSStackView(views: contents)
         stack.orientation = .vertical
@@ -355,7 +363,8 @@ import SwiftUI
     func moveFocus(in window: NSWindow, backwards: Bool) -> Bool {
         // An interactive preview retains the window's native key-view loop.
         guard previewHost == nil else { return false }
-        let candidates: [NSView?] = [filterField, sectionMenu, table, optionButton, cancelButton, additional == nil ? nil : additionalButton,
+        let candidates: [NSView?] = [filterField, sectionMenu, table, optionButton,
+            selectionAction == nil ? nil : selectionActionButton, cancelButton, additional == nil ? nil : additionalButton,
             alternate == nil ? nil : alternateButton, confirmButton]
         let controls = candidates.compactMap { $0 }.filter(\.acceptsFirstResponder)
         guard !controls.isEmpty else { return false }
@@ -446,6 +455,7 @@ import SwiftUI
         confirmButton.isEnabled = primary.choice(for: row?.value) != nil
         alternateButton.isEnabled = alternate?.choice(for: row?.value) != nil
         additionalButton.isEnabled = additional?.choice(for: row?.value) != nil
+        selectionActionButton.isEnabled = selectionAction?.choice(for: row?.value) != nil
         optionButton?.isEnabled = row != nil
         if let preview, let previewHost, previewedRow != table.selectedRow {
             previewedRow = table.selectedRow
@@ -458,6 +468,7 @@ import SwiftUI
     @objc private func accept(_ sender: Any?) { chooseSelection(with: primary) }
     @objc private func acceptAlternate(_ sender: Any?) { if let alternate { chooseSelection(with: alternate) } }
     @objc private func acceptAdditional(_ sender: Any?) { if let additional { chooseSelection(with: additional) } }
+    @objc private func acceptSelectionAction(_ sender: Any?) { if let selectionAction { chooseSelection(with: selectionAction) } }
     @objc private func activateClickedRow(_ sender: Any?) {
         if table.clickedRow == table.selectedRow { chooseSelection(with: primary) }
     }

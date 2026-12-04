@@ -203,14 +203,41 @@ struct AnalysisRefreshComparison: Equatable {
         }
     }
 
+    struct NestedBranch: Equatable, Sendable {
+        let branch: Data
+        let currentFolder: UInt64
+        let changes: BranchChanges
+    }
+
     struct BranchSnapshot: Sendable {
         let priorCatalog: UUID
         let current: TopLevelSizes
         let branches: [Data: BranchChanges]
+        var nestedBranch: NestedBranch? = nil
+
+        private struct NestedPair: Sendable {
+            let branch: Data
+            let previous: UInt64
+            let current: UInt64
+
+            init?(in branch: Data, before: TopLevelSizes, changes: BranchChanges) {
+                for ranks in [changes.logical, changes.allocated] {
+                    guard let entry = ranks?.rows(for: .all).entries.first(where: {
+                        $0.previous != nil && $0.currentFolder != nil
+                    }), let previous = before.sizes[entry.id.name]?.id, let current = entry.currentFolder else { continue }
+                    self.branch = branch
+                    self.previous = previous
+                    self.current = current
+                    return
+                }
+                return nil
+            }
+        }
 
         private enum Read: Sendable {
             case current(TopLevelSizes?)
-            case branch(BranchChanges?)
+            case branch(BranchChanges?, NestedPair?)
+            case nested(BranchChanges?)
             case deadline
         }
 
@@ -258,20 +285,37 @@ struct AnalysisRefreshComparison: Equatable {
                     return $0.size == $1.size ? $0.name.lexicographicallyPrecedes($1.name) : $0.size > $1.size
                 }
                 var branches: [Data: BranchChanges] = [:]
+                var nestedPair: NestedPair?
                 for candidate in Array(changed.prefix(2)) + sameSize.prefix(2) {
                     guard !Task.isCancelled, ContinuousClock.now < deadline else { break }
                     group.addTask {
                         guard let before = try? await previous(candidate.old), before.catalog == prior.catalog,
                               !Task.isCancelled,
-                              let after = try? await updated(candidate.new), after.catalog == currentCatalog else { return .branch(nil) }
-                        return .branch(.init(from: before, to: after))
+                              let after = try? await updated(candidate.new), after.catalog == currentCatalog else { return .branch(nil, nil) }
+                        let changes = BranchChanges(from: before, to: after)
+                        return .branch(changes, NestedPair(in: candidate.name, before: before, changes: changes))
                     }
                     // Keep the complete root and earlier branches if a later
                     // query misses the budget. The task group still drains it.
-                    guard case .branch(let comparison) = await group.next() else { break }
+                    guard case .branch(let comparison, let child) = await group.next() else { break }
                     branches[candidate.name] = comparison
+                    nestedPair = nestedPair ?? child
                 }
-                return .init(priorCatalog: prior.catalog, current: current, branches: branches)
+                var snapshot = Self(priorCatalog: prior.catalog, current: current, branches: branches)
+                // Adoption retires the prior catalog. Prepare at most one deeper
+                // pair here, using the same deadline and bounded page reader.
+                if let nestedPair, !Task.isCancelled, ContinuousClock.now < deadline {
+                    group.addTask {
+                        guard let before = try? await previous(nestedPair.previous), before.catalog == prior.catalog,
+                              !Task.isCancelled,
+                              let after = try? await updated(nestedPair.current), after.catalog == currentCatalog else { return .nested(nil) }
+                        return .nested(.init(from: before, to: after))
+                    }
+                    if case .nested(let changes?) = await group.next(), ContinuousClock.now < deadline {
+                        snapshot.nestedBranch = .init(branch: nestedPair.branch, currentFolder: nestedPair.current, changes: changes)
+                    }
+                }
+                return snapshot
             }
             return Task.isCancelled ? nil : snapshot
         }
@@ -283,6 +327,7 @@ struct AnalysisRefreshComparison: Equatable {
     private(set) var allocated: SizeChanges?
     private(set) var currentCatalog: UUID?
     private(set) var branches: [Data: BranchChanges] = [:]
+    private var nestedBranch: NestedBranch?
     var totalSize: Change { logical.total }
     var fileTypes: [FileTypeChange] { logical.fileTypes }
     var folderChanges: FolderChanges? { logical.folders }
@@ -290,8 +335,21 @@ struct AnalysisRefreshComparison: Equatable {
 
     func sizes(for metric: AnalysisLargestFileMetric) -> SizeChanges? { metric == .logical ? logical : allocated }
 
+    func nestedRows(for folder: BranchEntry, in branch: Data, metric: AnalysisLargestFileMetric,
+                    direction: Direction) -> BranchChanges.Rows? {
+        guard let nestedBranch, nestedBranch.branch == branch, nestedBranch.currentFolder == folder.currentFolder,
+              branches[branch]?.ranks(for: metric)?.contains(folder) == true,
+              let rows = nestedBranch.changes.rows(for: metric, direction: direction), !rows.entries.isEmpty else { return nil }
+        return rows
+    }
+
+    func containsBranchItem(_ item: BranchEntry, in branch: Data, metric: AnalysisLargestFileMetric) -> Bool {
+        if branches[branch]?.ranks(for: metric)?.contains(item) == true { return true }
+        return nestedBranch?.branch == branch && nestedBranch?.changes.ranks(for: metric)?.contains(item) == true
+    }
+
     func reportText(metric: AnalysisLargestFileMetric, direction: Direction,
-                    expandedBranch: Data? = nil, showsMore: Bool = false) -> String? {
+                    expandedBranch: Data? = nil, showsMore: Bool = false, showsNested: Bool = false) -> String? {
         guard let sizes = sizes(for: metric) else { return nil }
         func exactBytes(_ count: UInt64) -> String { count == 1 ? "1 byte" : "\(count) bytes" }
         func bytes(_ value: Change) -> String {
@@ -325,14 +383,23 @@ struct AnalysisRefreshComparison: Equatable {
            let branch = branches[expandedBranch]?.rows(for: metric, direction: direction), !branch.entries.isEmpty {
             let title = StorageScanPresentation.reportName(String(decoding: expandedBranch, as: UTF8.self))
             let limit = showsMore ? BranchChanges.maximumCount : BranchChanges.initialCount
-            let entries = branch.entries.prefix(limit)
-            lines += ["", "Changes inside \(title) · \(entries.count) of \(branch.total)"]
-            for entry in entries {
-                let label = StorageScanPresentation.reportName(entry.title)
-                let before = entry.previous.map(exactBytes) ?? "Absent"
-                let after = entry.current.map(exactBytes) ?? "Absent"
-                let change = entry.previous == nil ? "Added" : entry.current == nil ? "Removed" : bytes(entry.size)
-                lines.append("• \(label) · \(before) → \(after) · \(change)")
+            func addBranch(_ rows: BranchChanges.Rows, titled title: String, limit: Int) {
+                let entries = rows.entries.prefix(limit)
+                lines += ["", "Changes inside \(title) · \(entries.count) of \(rows.total)"]
+                for entry in entries {
+                    let label = StorageScanPresentation.reportName(entry.title)
+                    let before = entry.previous.map(exactBytes) ?? "Absent"
+                    let after = entry.current.map(exactBytes) ?? "Absent"
+                    let change = entry.previous == nil ? "Added" : entry.current == nil ? "Removed" : bytes(entry.size)
+                    lines.append("• \(label) · \(before) → \(after) · \(change)")
+                }
+            }
+            addBranch(branch, titled: title, limit: limit)
+            if showsNested, let nestedBranch,
+               let folder = branch.entries.prefix(limit).first(where: { $0.currentFolder == nestedBranch.currentFolder }),
+               let rows = nestedRows(for: folder, in: expandedBranch, metric: metric, direction: direction) {
+                let folderName = StorageScanPresentation.reportName(folder.title)
+                addBranch(rows, titled: "\(title)/\(folderName)", limit: BranchChanges.initialCount)
             }
         }
         return lines.joined(separator: "\n")
@@ -372,9 +439,11 @@ struct AnalysisRefreshComparison: Equatable {
                                        branchSnapshot: BranchSnapshot? = nil) {
         guard prior.catalog != current.catalog else { return }
         currentCatalog = current.catalog
-        branches = branchSnapshot.flatMap {
-            $0.priorCatalog == prior.catalog && $0.current.catalog == current.catalog ? $0.branches : nil
-        } ?? [:]
+        let matchedSnapshot = branchSnapshot.flatMap {
+            $0.priorCatalog == prior.catalog && $0.current.catalog == current.catalog ? $0 : nil
+        }
+        branches = matchedSnapshot?.branches ?? [:]
+        nestedBranch = matchedSnapshot?.nestedBranch
         func folders(for metric: AnalysisLargestFileMetric, size: (TopLevelSizes.Folder) -> UInt64?) -> FolderChanges? {
             guard prior.sizes.values.allSatisfy({ size($0) != nil }),
                   current.sizes.values.allSatisfy({ size($0) != nil }) else { return nil }
@@ -452,6 +521,7 @@ struct StorageRefreshComparisonView: View {
     @State private var direction = AnalysisRefreshComparison.Direction.all
     @State private var expandedBranch: Data?
     @State private var showsMoreChanges = false
+    @State private var showsNestedChanges = false
     @State private var copyFeedback: String?
     private var disclosureAnimation: Animation? { reduceMotion || !allowsMotion() ? nil : .easeInOut(duration: 0.17) }
 
@@ -469,7 +539,7 @@ struct StorageRefreshComparisonView: View {
                 Text("Change Since Previous Scan").interfaceFont(.headline)
                 Button("Copy Changes") {
                     guard let onCopy, let text = comparison.reportText(metric: visibleMetric, direction: direction,
-                        expandedBranch: expandedBranch, showsMore: showsMoreChanges) else { return }
+                        expandedBranch: expandedBranch, showsMore: showsMoreChanges, showsNested: showsNestedChanges) else { return }
                     copyFeedback = onCopy(text) ? "Copied" : "Clipboard unavailable"
                 }.buttonStyle(.link).disabled(onCopy == nil)
                     .accessibilityIdentifier("analysis-copy-changes")
@@ -528,14 +598,15 @@ struct StorageRefreshComparisonView: View {
                 showsMoreChanges = false
                 copyFeedback = nil
             }
-            .onChange(of: visibleMetric) { _, _ in showsMoreChanges = false; copyFeedback = nil }
+            .onChange(of: visibleMetric) { _, _ in showsMoreChanges = false; showsNestedChanges = false; copyFeedback = nil }
             .onChange(of: direction) { _, _ in
                 expandedBranch = nil
                 showsMoreChanges = false
                 copyFeedback = nil
             }
-            .onChange(of: expandedBranch) { _, _ in copyFeedback = nil }
-            .onChange(of: showsMoreChanges) { _, _ in copyFeedback = nil }
+            .onChange(of: expandedBranch) { _, _ in showsNestedChanges = false; copyFeedback = nil }
+            .onChange(of: showsMoreChanges) { _, _ in showsNestedChanges = false; copyFeedback = nil }
+            .onChange(of: showsNestedChanges) { _, _ in copyFeedback = nil }
     }
 
     private func folderRows(_ folders: [AnalysisRefreshComparison.FolderChange], metric: AnalysisLargestFileMetric) -> some View {
@@ -597,34 +668,25 @@ struct StorageRefreshComparisonView: View {
         return VStack(alignment: .leading, spacing: 6) {
             Text("Changes inside \(name)").fontWeight(.semibold).lineLimit(1).help(name)
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
-                GridRow {
-                    Text("Item")
-                    Text("Previous").gridColumnAlignment(.trailing)
-                    Text("Current").gridColumnAlignment(.trailing)
-                    Text("Change").gridColumnAlignment(.trailing)
-                }.foregroundStyle(.secondary)
+                changeHeader
                 ForEach(visible) { entry in
-                    GridRow {
-                        let actions = onOpenBranchItem.map { open in
-                            { (action: StoredLocationAction) in open(branch, entry, metric, action) }
-                        }
-                        let icon = entry.id.isFolder ? "folder" : "doc"
-                        if entry.currentFolder != nil, let onRankBranchFolder {
-                            Button { onRankBranchFolder(branch, entry, metric) } label: {
-                                Label(entry.title, systemImage: icon).lineLimit(1)
-                            }.buttonStyle(.link).help("Show largest files in \(entry.title)")
-                                .accessibilityLabel("Largest Files in \(entry.title)")
-                                .contextMenu { locationCommands(actions) }
-                        } else if entry.currentNode != nil, let actions {
-                            locationLink(entry.title, kind: entry.id.isFolder ? "folder" : "file", perform: actions) {
-                                Label(entry.title, systemImage: icon)
+                    let nested = comparison.nestedRows(for: entry, in: branch, metric: metric, direction: direction)
+                    changeRow(entry) {
+                        HStack(spacing: 9) {
+                            changeItem(entry, in: branch, metric: metric, canRankFolder: true)
+                            if nested != nil {
+                                Button(showsNestedChanges ? "Hide Changes" : "Show Changes") {
+                                    withAnimation(disclosureAnimation) { showsNestedChanges.toggle() }
+                                }.buttonStyle(.link)
+                                    .accessibilityLabel(showsNestedChanges ? "Hide Changes in \(entry.title)" : "Show Changes in \(entry.title)")
                             }
-                        } else {
-                            Label(entry.title, systemImage: icon).lineLimit(1).help(entry.title)
                         }
-                        Text(entry.previous.map(FileSizeText.unsigned) ?? "—").monospacedDigit()
-                        Text(entry.current.map(FileSizeText.unsigned) ?? "—").monospacedDigit()
-                        Text(entry.previous == nil ? "Added" : entry.current == nil ? "Removed" : entry.size.sizeText).monospacedDigit()
+                    }
+                    if showsNestedChanges, let nested {
+                        GridRow {
+                            nestedChanges(nested, titled: "\(name)/\(entry.title)", in: branch, metric: metric)
+                                .gridCellColumns(4)
+                        }
                     }
                 }
             }
@@ -637,6 +699,62 @@ struct StorageRefreshComparisonView: View {
                 Text("Showing \(visible.count) of \(rows.total) changes").foregroundStyle(.secondary)
             }
         }.padding(.vertical, 5)
+    }
+
+    private func nestedChanges(_ rows: AnalysisRefreshComparison.BranchChanges.Rows, titled title: String,
+                               in branch: Data, metric: AnalysisLargestFileMetric) -> some View {
+        let visible = rows.entries.prefix(AnalysisRefreshComparison.BranchChanges.initialCount)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Changes inside \(title)").fontWeight(.semibold).lineLimit(1).help(title)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                changeHeader
+                ForEach(visible) { entry in
+                    changeRow(entry) { changeItem(entry, in: branch, metric: metric, canRankFolder: false) }
+                }
+            }
+            if rows.total > visible.count {
+                Text("Showing \(visible.count) of \(rows.total) changes").foregroundStyle(.secondary)
+            }
+        }.padding(.leading, 14).padding(.vertical, 4)
+    }
+
+    private var changeHeader: some View {
+        GridRow {
+            Text("Item")
+            Text("Previous").gridColumnAlignment(.trailing)
+            Text("Current").gridColumnAlignment(.trailing)
+            Text("Change").gridColumnAlignment(.trailing)
+        }.foregroundStyle(.secondary)
+    }
+
+    private func changeRow<Item: View>(_ entry: AnalysisRefreshComparison.BranchEntry, @ViewBuilder item: () -> Item) -> some View {
+        GridRow {
+            item()
+            Text(entry.previous.map(FileSizeText.unsigned) ?? "—").monospacedDigit()
+            Text(entry.current.map(FileSizeText.unsigned) ?? "—").monospacedDigit()
+            Text(entry.previous == nil ? "Added" : entry.current == nil ? "Removed" : entry.size.sizeText).monospacedDigit()
+        }
+    }
+
+    @ViewBuilder private func changeItem(_ entry: AnalysisRefreshComparison.BranchEntry, in branch: Data,
+                                         metric: AnalysisLargestFileMetric, canRankFolder: Bool) -> some View {
+        let actions = onOpenBranchItem.map { open in
+            { (action: StoredLocationAction) in open(branch, entry, metric, action) }
+        }
+        let icon = entry.id.isFolder ? "folder" : "doc"
+        if canRankFolder, entry.currentFolder != nil, let onRankBranchFolder {
+            Button { onRankBranchFolder(branch, entry, metric) } label: {
+                Label(entry.title, systemImage: icon).lineLimit(1)
+            }.buttonStyle(.link).help("Show largest files in \(entry.title)")
+                .accessibilityLabel("Largest Files in \(entry.title)")
+                .contextMenu { locationCommands(actions) }
+        } else if entry.currentNode != nil, let actions {
+            locationLink(entry.title, kind: entry.id.isFolder ? "folder" : "file", perform: actions) {
+                Label(entry.title, systemImage: icon).lineLimit(1)
+            }
+        } else {
+            Label(entry.title, systemImage: icon).lineLimit(1).help(entry.title)
+        }
     }
 }
 

@@ -395,7 +395,7 @@ impl Scanner {
                 header.push(("largest_folder_files_revision","1".into()));
                 #[cfg(b06_classification_v4)]
                 {
-                    header.push(("largest_file_extension_revision","1".into()));
+                    header.push(("largest_file_extension_revision","2".into()));
                     header.push(("largest_combined_filters_revision","1".into()));
                     header.push(("extension_breakdown_revision","1".into()));
                     header.push(("largest_direct_folders_revision","3".into()));

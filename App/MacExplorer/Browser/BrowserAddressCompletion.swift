@@ -1,4 +1,5 @@
 import AppKit
+import NetworkStorage
 import ExplorerCore
 import LocalStorage
 import Search
@@ -69,7 +70,8 @@ final class BrowserAddressCompletionController: NSObject {
         switch browser.location {
         case .computer: return true
         case .directory(let url): return url.isFileURL
-        case .sftp, .smb, .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .archive: return false
+        case .sftp, .smb, .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .kDriveAPI, .pCloudAPI, .koofrAPI, .archive:
+            return false
         }
     }
     private func liveContext() -> Context? {

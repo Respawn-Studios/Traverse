@@ -1,4 +1,5 @@
 import AppKit
+import GitStorage
 import Carbon
 import Combine
 import ExplorerCore

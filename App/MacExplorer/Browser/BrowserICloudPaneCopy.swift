@@ -22,6 +22,7 @@ struct ICloudPaneCopyDestination {
         if let currentGoogleDriveTab, isGoogleDriveLocation { return currentGoogleDriveTab.moveToOtherPaneTitle }
         if isDropboxLocation { return "Move to Dropbox Pane…" }
         if isOneDriveLocation { return currentOneDriveTab?.moveToOneDrivePaneTitle ?? "Move to OneDrive Pane…" }
+        if isKDriveAPILocation { return "Move to kDrive Pane…" }
         if let provider = currentWebDAVTab?.root.provider, provider.usesClassicFileAPIs { return "Move to \(provider.name) Pane…" }
         if chosenICloudTextFolder != nil { return "Move iCloud File to Other Pane…" }
         return "Move to Other Pane"

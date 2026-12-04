@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -78,7 +79,7 @@ extension MacSyncedCloudDrive {
 @MainActor final class CloudConnectionChooser {
     enum Route: Equatable, Sendable {
         case connected(BrowserLocation), reconnect(BrowserLocation), syncedDrive(MacSyncedCloudDrive), syncedFolder
-        case googleDrive, webDAV(WebDAVProvider), dropbox(DropboxAccess), oneDrive, seafile, s3Bucket
+        case googleDrive, webDAV(WebDAVProvider), dropbox(DropboxAccess), oneDrive, seafile, s3Bucket, kDriveAPI, pCloudAPI, koofrAPI
 
         var title: String {
             switch self {
@@ -100,6 +101,9 @@ extension MacSyncedCloudDrive {
             case .oneDrive: "OneDrive Personal"
             case .seafile: "Seafile"
             case .s3Bucket: "S3-compatible Storage"
+            case .kDriveAPI: "Infomaniak kDrive API"
+            case .pCloudAPI: "pCloud"
+            case .koofrAPI: "Koofr API"
             }
         }
 
@@ -140,6 +144,9 @@ extension MacSyncedCloudDrive {
             case .oneDrive: "Sign in with a personal Microsoft account."
             case .seafile: "Connect to your Seafile server."
             case .s3Bucket: "Browse Amazon S3, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spaces or a compatible server."
+            case .kDriveAPI: "Open a kDrive directly using an Infomaniak API token."
+            case .pCloudAPI: "Sign in to pCloud to open your own folders directly in Traverse."
+            case .koofrAPI: "Browse your primary Koofr storage and download files using an app password."
             }
         }
 
@@ -153,6 +160,9 @@ extension MacSyncedCloudDrive {
             case .webDAV(let value): .webDAV(value)
             case .seafile: .seafile
             case .s3Bucket: .s3Storage
+            case .kDriveAPI: .webDAV(.kDrive)
+            case .pCloudAPI: .webDAV(.pCloud)
+            case .koofrAPI: .webDAV(.koofr)
             default: nil
             }
             if let provider { return provider.image(maximumSize: maximumSize) }
@@ -186,6 +196,9 @@ extension MacSyncedCloudDrive {
             case .oneDrive: browser.connectOneDrive(nil)
             case .seafile: browser.connectSeafile(nil)
             case .s3Bucket: browser.connectS3Bucket(nil)
+            case .kDriveAPI: ApplicationKDriveAPI.shared.show(from: browser)
+            case .pCloudAPI: ApplicationPCloudAPI.shared.show(from: browser)
+            case .koofrAPI: return ApplicationKoofrAPI.shared.show(from: browser)
             }
             return true
         }
@@ -235,6 +248,9 @@ extension MacSyncedCloudDrive {
         }
         if ApplicationSeafile.available { connections.append(.seafile) }
         if ApplicationS3Bucket.available { connections.append(.s3Bucket) }
+        if ApplicationKDriveAPI.available { connections.append(.kDriveAPI) }
+        if ApplicationPCloudAPI.available { connections.append(.pCloudAPI) }
+        if ApplicationKoofrAPI.available { connections.append(.koofrAPI) }
         return connections
     }
 

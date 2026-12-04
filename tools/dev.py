@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import suppress
 import ctypes
 from datetime import datetime, timezone
 import fcntl
@@ -15,12 +16,13 @@ import re
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import time
-from typing import NamedTuple
+from typing import BinaryIO, NamedTuple
 import uuid
 import zipfile
 
@@ -37,7 +39,8 @@ BUILD = ROOT / ".build"
 APP = BUILD / "xcode/Build/Products/Debug/Mac Explorer.app"
 NATIVE_OPERATION_CASES = (
     "drive-browser", "drive-version-download", "drive-version-retention", "drive-version-copy", "drive-workspace-history", "drive-workspace-pdf", "drive-folder-color", "drive-sharing-details", "drive-comments", "drive-media-properties", "drive-file-shortcut", "shared-drives", "shared-drive-trash", "drive-trash", "drive-folder-trash", "drive-pane-move",
-    "drive-folder-download", "drive-folder-pane-copy", "drive-child-folder-drop", "drive-nextcloud-folder-copy", "nextcloud-drive-folder-copy",
+    "drive-folder-download", "drive-folder-pane-copy", "drive-cross-account-folder-copy", "drive-child-folder-drop",
+    "drive-nextcloud-folder-copy", "nextcloud-drive-folder-copy",
     "drive-onedrive-pane-copy", "drive-onedrive-nested-pane-copy", "onedrive-drive-pane-copy", "onedrive-drive-nested-pane-copy",
     "disk-image-create", "disk-image-create-mbr", "disk-image-create-4kn", "disk-image-create-files",
     "disk-image-create-fat32-4kn", "disk-image-create-fat16-files", "disk-image-create-exfat-files",
@@ -81,7 +84,7 @@ NATIVE_OPERATION_CASES = (
     "disk-image-qcow2-round-trip", "disk-image-write-vhdx", "disk-image-write-vhdx-512", "disk-image-wrap-volume",
     "disk-image-wrap-fat32", "disk-image-wrap-fat32-4kn", "disk-image-wrap-exfat", "disk-image-wrap-exfat-4kn",
     "disk-image-add-exfat", "disk-image-add-fat32", "disk-image-add-ext4", "disk-image-add-apfs", "disk-image-add-apfs-from-dmg",
-    "disk-image-add-apfs-4kn", "disk-image-add-gap", "disk-image-add-4kn", "disk-image-add-exfat-4kn", "disk-image-add-efi",
+    "disk-image-add-apfs-4kn", "disk-image-add-gap", "disk-image-add-4kn", "disk-image-add-exfat-4kn", "disk-image-add-efi", "disk-image-add-efi-4kn",
     "disk-image-add-efi-vhdx",
     "disk-image-add-fat32-4kn", "disk-image-add-mbr", "disk-image-format-partition",
     "disk-image-initialize-vhd-partition", "disk-image-initialize-vhdx-partition",
@@ -104,7 +107,7 @@ NATIVE_OPERATION_CASES = (
     "nextcloud-original-save", "nextcloud-version-restore", "owncloud-original-save", "opencloud-original-save", "drive-sign-in",
     "drive-starred", "nextcloud-browser", "nextcloud-recent-files", "nextcloud-incoming-shares",
     "nextcloud-public-links", "nextcloud-comments", "nextcloud-comment-post", "nextcloud-item-activity", "owncloud-public-links", "owncloud-incoming-shares", "nextcloud-read-only",
-    "nextcloud-preview-folders", "owncloud-browser", "owncloud-version", "owncloud-trash", "owncloud-rename",
+    "nextcloud-preview-folders", "owncloud-browser", "owncloud-version", "owncloud-trash", "owncloud-trash-with-different-name", "owncloud-rename",
     "owncloud-duplicate", "owncloud-chunked-upload", "owncloud-large-upload", "owncloud-folder-upload",
     "owncloud-name-search", "owncloud-empty-file", "owncloud-pane-copy", "owncloud-pane-move",
     "owncloud-preview-folders", "infinite-scale-browser", "infinite-scale-trash", "infinite-scale-name-search",
@@ -115,14 +118,14 @@ NATIVE_OPERATION_CASES = (
     "opencloud-project-name-search", "opencloud-trash", "opencloud-folder-create", "opencloud-large-download",
     "opencloud-large-folder", "opencloud-project-download", "opencloud-project-folder-tab",
     "opencloud-large-version", "owncloud-large-download", "nextcloud-large-folder", "owncloud-large-folder",
-    "webdav-browser", "webdav-folder-tab", "webdav-folder-pane-copy", "webdav-large-download",
+    "webdav-browser", "webdav-root-folder-create", "webdav-root-file-create", "webdav-folder-tab", "webdav-folder-pane-copy", "webdav-large-download",
     "webdav-large-folder", "pydio-cells-browser", "dropbox-browser", "dropbox-file-lock", "dropbox-checksum", "dropbox-deleted-entries",
     "dropbox-deleted-copy", "dropbox-large-upload", "dropbox-personal", "dropbox-personal-folder",
     "dropbox-personal-file", "dropbox-personal-save", "dropbox-personal-folder-save", "dropbox-version-copy", "dropbox-stored-version-restore",
     "dropbox-folder-upload", "dropbox-folder-row-upload", "dropbox-folder-download",
     "dropbox-folder-pane-copy", "dropbox-duplicate-folder", "dropbox-nested-save", "dropbox-nested-rename", "dropbox-pane-move",
-    "dropbox-pane-move-activity", "dropbox-folder-pane-move", "dropbox-folder-rename", "onedrive-browser",
-    "onedrive-large-upload", "onedrive-large-download", "onedrive-thumbnail", "onedrive-large-version", "onedrive-stored-version-restore",
+    "dropbox-pane-move-activity", "dropbox-folder-pane-move", "dropbox-folder-rename", "onedrive-browser", "onedrive-draft-replacement",
+    "onedrive-draft-finish", "onedrive-large-upload", "onedrive-large-download", "onedrive-thumbnail", "onedrive-large-version", "onedrive-stored-version-restore",
     "onedrive-sharing", "onedrive-media-details", "onedrive-checksum", "onedrive-folder-rename", "onedrive-folder-trash", "onedrive-create-text",
     "onedrive-folder-upload", "onedrive-folder-download", "onedrive-folder-pane-copy", "onedrive-sibling-copy",
     "onedrive-sibling-move", "onedrive-sibling-folder-move", "onedrive-sibling-folder-copy", "onedrive-duplicate-folder",
@@ -133,25 +136,35 @@ NATIVE_OPERATION_CASES = (
     "seafile-trash-former-folder", "seafile-trash-comparison", "seafile-library-history", "seafile-trash-copy",
     "seafile-refresh-folder", "seafile-subfolder-upload", "seafile-subfolder-creation",
     "seafile-subfolder-duplicate", "seafile-folder-upload", "seafile-folder-download", "seafile-large-download",
-    "seafile-large-version", "seafile-folder-pane-copy", "seafile-folder-tab", "seafile-pane-copy",
+    "seafile-large-version", "seafile-folder-pane-copy", "seafile-folder-tab", "seafile-pane-copy", "seafile-cross-account-pane-copy",
     "seafile-library-folder-copy", "seafile-version-copy", "seafile-version-draft", "s3-browser", "s3-versions",
+    "wasabi-bucket-compliance", "wasabi-version-history", "backblaze-version-history", "backblaze-bucket-lifecycle", "scaleway-bucket-versioning",
     "s3-deleted-objects", "s3-deleted-large", "s3-bucket-versioning", "s3-version-copy", "s3-large-upload",
-    "cloudflare-single-upload", "cloudflare-local-import", "s3-large-download", "s3-large-selection",
+    "s3-original-text-save",
+    "drive-version-draft",
+    "s3-earlier-text-promotion",
+    "cloudflare-single-upload", "cloudflare-local-import", "cloudflare-original-save", "scaleway-single-upload", "scaleway-group-upload", "scaleway-editor-copy",
+    "s3-large-download", "s3-large-selection",
     "s3-name-search", "s3-new-items", "s3-folder-upload", "s3-folder-download", "s3-folder-pane-copy",
     "s3-archive-availability", "s3-archive-restore", "cloud-copy-review", "cloud-pane-copy", "nextcloud-pane-copy",
     "nextcloud-sibling-copy", "nextcloud-folder-pane-copy", "nextcloud-onedrive-folder-copy",
     "nextcloud-dropbox-folder-copy", "nextcloud-to-dropbox-folder-copy", "onedrive-nextcloud-folder-copy",
     "nextcloud-pane-move", "nextcloud-large-sibling-copy", "nextcloud-s3-copy", "s3-nextcloud-copy",
     "s3-nextcloud-large-copy", "s3-sibling-copy", "s3-checksummed-duplicate", "s3-checksummed-pane-copy",
-    "nextcloud-dropbox-copy", "cloud-local-pane-upload", "nextcloud-version-copy", "owncloud-version-copy",
+    "nextcloud-dropbox-copy", "drive-dropbox-pane-copy", "drive-office-dropbox-pane-copy", "kdrive-api-browser",
+    "pcloud-api-browser", "pcloud-group-upload", "pcloud-cold-activity", "pcloud-nextcloud-pane-copy",
+    "koofr-api-browser", "koofr-original-save", "koofr-folder-original-save",
+    "koofr-file-rename", "koofr-folder-file-rename", "koofr-pane-copy", "koofr-pane-move", "koofr-cold-activity",
+    "drive-nextcloud-pane-copy", "drive-office-nextcloud-pane-copy",
+    "cloud-local-pane-upload", "nextcloud-version-copy", "owncloud-version-copy",
     "nextcloud-version-label", "nextcloud-version-draft", "owncloud-version-draft", "nextcloud-folder-upload",
     "nextcloud-large-download", "nextcloud-large-selection", "nextcloud-chunked-upload", "nextcloud-large-version",
     "nextcloud-edit-tags", "nextcloud-folder-tab", "nextcloud-trash-copy", "nextcloud-trash-large-copy",
     "nextcloud-trash-former-folder", "nextcloud-trash-folder-copy", "nextcloud-trash-pane-copy", "cloud-sorting",
-    "recovery-location-check", "recovery-folder-link", "trash-sidebar-drop",
+    "recovery-location-check", "recovery-folder-link", "trash-sidebar-drop", "trash-restore-check-reopen",
 )
 
-HEADLESS_EDITOR_CASES = frozenset({"yaml-reference-model", "yaml-block-keys-model", "bazel-target-model", "swift-call-parameters-model", "go-call-parameters-model", "ninja-syntax-model", "windows-batch-syntax-model", "webassembly-text-model", "wgsl-syntax-model", "tcl-syntax-model", "system-verilog-syntax-model", "vhdl-syntax-model", "pkl-syntax-model", "fortran-syntax-model", "prisma-syntax-model", "prisma-type-reference-model",
+HEADLESS_EDITOR_CASES = frozenset({"yaml-reference-model", "yaml-local-reference-model", "yaml-block-keys-model", "bazel-target-model", "swift-call-parameters-model", "go-call-parameters-model", "go-build-constraint-model", "go-embed-model", "ninja-syntax-model", "windows-batch-syntax-model", "webassembly-text-model", "wgsl-syntax-model", "tcl-syntax-model", "system-verilog-syntax-model", "vhdl-syntax-model", "pkl-syntax-model", "fortran-syntax-model", "prisma-syntax-model", "prisma-type-reference-model",
                                    "go-manifest-model", "visual-studio-solution-model", "xcode-project-source-model", "cargo-feature-reference-model", "opening-choice-storage-model",
                                    "fortran-project-declarations",
                                    "indentation-conversion-model", "toolchain-syntax-model", "zsh-draft-syntax-model", "python-receiver-declaration-model",
@@ -159,6 +172,7 @@ HEADLESS_EDITOR_CASES = frozenset({"yaml-reference-model", "yaml-block-keys-mode
                                    "rust-call-parameters-model", "java-call-parameters-model", "kotlin-argument-template-model", "dart-call-arguments-model",
                                    "csharp-call-parameters-model",
                                    "c-family-call-parameters-model", "code-name-search-model", "markdown-heading-link-model",
+                                   "markdown-fenced-content-detection-model",
                                    "delimited-column-move-model", "delimited-column-edit-model", "delimited-heading-model",
                                    "delimited-cell-matches-model", "delimited-row-edit-model",
                                    "json-repeated-property-model", "json5-syntax-model", "json-pointer-references-model", "swift-argument-template-model",
@@ -168,7 +182,7 @@ HEADLESS_EDITOR_CASES = frozenset({"yaml-reference-model", "yaml-block-keys-mode
                                    "hcl-reference-model",
                                    "component-syntax-model", "zig-syntax-model", "editorconfig-model", "ruby-syntax-model", "gdscript-model",
                                    "dart-syntax-model", "lua-syntax-model", "lua-call-parameters", "dart-lua-code-names-model",
-                                   "elixir-syntax-model", "csharp-syntax-model",
+                                   "elixir-syntax-model", "elixir-call-parameters", "csharp-syntax-model",
                                    "powershell-syntax-model", "fsharp-syntax-model", "haskell-syntax-model", "ocaml-syntax-model",
                                    "latex-syntax-model", "bibtex-syntax-model", "prose-markup-model", "gettext-syntax-model",
                                    "php-syntax-model", "ssh-config-model", "systemd-unit-model", "desktop-entry-model", "git-config-model", "java-properties-model",
@@ -176,7 +190,7 @@ HEADLESS_EDITOR_CASES = frozenset({"yaml-reference-model", "yaml-block-keys-mode
                                    "notebook-source-model", "typst-syntax-model", "fish-syntax-model", "cue-syntax-model", "subtitle-syntax-model", "calendar-syntax-model", "contact-card-syntax-model",
                                    "deduplicate-lines-model", "draft-change-origins-model", "docker-stage-model", "sql-cte-model",
                                    "graphql-fragments-model", "string-catalog-variants-model", "justfile-syntax-model",
-                                   "taskfile-navigation-model", "cmake-command-model", "meson-syntax-model", "kdl-syntax-model",
+                                   "taskfile-navigation-model", "workflow-job-navigation-model", "compose-service-navigation-model", "cmake-command-model", "meson-syntax-model", "kdl-syntax-model",
                                    "dotenv-reference-model", "makefile-navigation-model", "gherkin-syntax-model", "protobuf-reference-model",
                                    "nushell-syntax-model", "groovy-syntax-model", "scala-syntax-model", "clojure-syntax-model", "starlark-syntax-model"})
 MARKER = ".mac-explorer-fixture.json"
@@ -262,8 +276,74 @@ def environment(*, tooling: bool = True) -> dict[str, str]:
     return env
 
 
+HOSTED_PACKAGE_HEARTBEAT = 60.0
+HOSTED_PACKAGE_WAIT = 1.0
+
+
+def run_hosted_package_phase(arguments: list[str], label: str, timeout: float,
+                             env: dict[str, str], output: BinaryIO) -> int:
+    interrupted = None
+
+    def request_stop(signum: int, _frame) -> None:
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+
+    # Let a timed wait establish the unreaped child before handling a signal.
+    # The session leader reserves its group's ID until this process reaps it.
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        for sig, handler in handlers.items():
+            if handler not in (None, signal.SIG_IGN):
+                signal.signal(sig, request_stop)
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted)
+        with subprocess.Popen(arguments, cwd=ROOT, env=env, stdout=output,
+                              stderr=subprocess.STDOUT, start_new_session=True) as child:
+            started = time.monotonic()
+            deadline = started + timeout
+            next_heartbeat = started + HOSTED_PACKAGE_HEARTBEAT
+            last_activity = started
+            last_size = 0  # execute just created this log exclusively.
+            while True:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    status = child.wait(timeout=min(HOSTED_PACKAGE_WAIT, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    if interrupted is not None:
+                        raise SystemExit(128 + interrupted)
+                    return status
+                now = time.monotonic()
+                if interrupted is not None or now >= deadline:
+                    # wait timed out. This is the sole waiter, and SIGCHLD is the
+                    # default. Signal only the owned group before any further wait.
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.wait()
+                    if interrupted is not None:
+                        raise SystemExit(128 + interrupted)
+                    raise subprocess.TimeoutExpired(arguments, timeout)
+                with suppress(OSError):
+                    size = os.fstat(output.fileno()).st_size
+                    if size != last_size:
+                        last_activity, last_size = now, size
+                    if now >= next_heartbeat:
+                        next_heartbeat = now + HOSTED_PACKAGE_HEARTBEAT
+                        print(f"{label}: still running after {now - started:.0f}s; "
+                              f"last observed log activity {now - last_activity:.0f}s ago", flush=True)
+    finally:
+        for sig, handler in handlers.items():
+            if handler not in (None, signal.SIG_IGN):
+                signal.signal(sig, handler)
+
+
 def execute(arguments: list[str], label: str, timeout: int | None = None,
-            *, tooling: bool = True, awaits_report: bool = False, fixture_root: Path | None = None) -> Path:
+            *, tooling: bool = True, awaits_report: bool = False, fixture_root: Path | None = None,
+            hosted_package: bool = False) -> Path:
     env = environment(tooling=tooling)
     if fixture_root is not None:
         fixture_root = fixture_root.absolute()
@@ -279,10 +359,13 @@ def execute(arguments: list[str], label: str, timeout: int | None = None,
     failure = None
     with log.open("xb") as output:
         try:
-            result = subprocess.run(arguments, cwd=ROOT, env=env, stdout=output,
-                                    stderr=subprocess.STDOUT, timeout=timeout, check=False)
-            if result.returncode:
-                failure = f"failed ({result.returncode})"
+            if hosted_package and timeout is not None and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL:
+                status = run_hosted_package_phase(arguments, label, timeout, env, output)
+            else:
+                status = subprocess.run(arguments, cwd=ROOT, env=env, stdout=output,
+                                        stderr=subprocess.STDOUT, timeout=timeout, check=False).returncode
+            if status:
+                failure = f"failed ({status})"
         except subprocess.TimeoutExpired:
             failure = "timed out"
     if failure is not None:
@@ -340,17 +423,20 @@ def build(*, preserve_project: bool = True, configuration: str = "debug", archit
     # each worker's local ad-hoc signature and manifest.
     signing = ["CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "EXPANDED_CODE_SIGN_IDENTITY=-"] \
         if unsigned else ["CODE_SIGN_STYLE=Manual"]
+    # Small Debug batches keep the generated UI journeys from accumulating in one Swift frontend.
+    swift_flags = ("-j4 -driver-batch-size-limit 10 -driver-batch-seed 6" if configuration == "debug"
+                   else "-j4 -driver-batch-count 4")
     build_log = execute([
         "xcodebuild", "-project", str(ROOT / "MacExplorer.xcodeproj"),
         "-scheme", "MacExplorer", "-configuration", configuration.title(), "-destination", f"platform=macOS,arch={target.name}",
         "-derivedDataPath", str(derived), "-clonedSourcePackagesDirPath", str(packages),
         "-resultBundlePath", str(result), "-skipPackageUpdates", "-disableAutomaticPackageResolution",
         "-disablePackageRepositoryCache", "-packageCachePath", str(local_directory("package-cache")),
-        "-packageAuthorizationProvider", "netrc", "-jobs", "4",
+        "-packageAuthorizationProvider", "netrc", "-jobs", "2" if configuration == "debug" else "4",
         *signing,
         "COMPILER_INDEX_STORE_ENABLE=NO",
         "ONLY_ACTIVE_ARCH=YES", f"ARCHS={target.name}", f"TRAVERSE_BUILD_ARCH={target.name}",
-        "OTHER_SWIFT_FLAGS=$(inherited) -j4 -driver-batch-count 4",
+        f"OTHER_SWIFT_FLAGS=$(inherited) {swift_flags}",
         f"CLANG_MODULE_CACHE_PATH={local_directory('compiler-cache/xcode')}",
         f"SWIFT_MODULE_CACHE_PATH={local_directory('compiler-cache/xcode-swift')}",
         "build",
@@ -457,9 +543,12 @@ def generated_test_fixture_roots() -> set[Path]:
     return roots
 
 
-def test(filter_expression: str | None, configuration: str = "debug", *, serial: bool = False, fixture_root: Path | None = None) -> Path:
+def test(filter_expression: str | None, configuration: str = "debug", *, serial: bool = False,
+         fixture_root: Path | None = None, test_product: str | None = None) -> Path:
     if configuration not in ("debug", "release"):
         raise ValueError("Unknown SwiftPM build configuration")
+    if test_product is not None and not test_product.strip():
+        raise ValueError("Choose a nonempty Swift test product name")
     scratch = "swift-tests" if configuration == "debug" else "swift-tests-release"
     results = local_directory("results") / f"tests-{configuration}-{stamp()}.xml"
     options = [
@@ -480,6 +569,8 @@ def test(filter_expression: str | None, configuration: str = "debug", *, serial:
         "-Xswiftc", "-module-cache-path", "-Xswiftc", str(local_directory("compiler-cache/swift")),
     ]
     command = ["xcrun", "swift", "test", *options, "--xunit-output", str(results)]
+    if test_product:
+        command.extend(["--test-product", test_product])
     if filter_expression:
         command.extend(["--filter", filter_expression])
     # The whole baseline includes process-global diagnostics and fixture
@@ -502,24 +593,26 @@ def test(filter_expression: str | None, configuration: str = "debug", *, serial:
             fcntl.flock(lock, fcntl.LOCK_EX)
         prior_fixtures = generated_test_fixture_roots()
         hosted = os.environ.get("GITHUB_ACTIONS") == "true"
-        if hosted:
+        watch_hosted = hosted and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        if hosted and not test_product:
             # A cold compiler and a slow test each have their own deadline.
             execute(["xcrun", "swift", "build", *options, "--build-tests"], "build-tests",
-                    timeout=3600, fixture_root=fixture_root)
+                    timeout=3600, fixture_root=fixture_root, hosted_package=watch_hosted)
             command.append("--skip-build")
         timeout = 5400 if hosted else (300 if filter_expression else 1800)
-        log = execute(command, "test", timeout=timeout, fixture_root=fixture_root)
+        log = execute(command, "test", timeout=timeout, fixture_root=fixture_root, hosted_package=watch_hosted)
         transcript = log.read_text()
         if "error: unable to attach DB:" in transcript:
             raise RuntimeError(f"Shared build-database collision; test result is not accepted: {log}")
-        if filter_expression:
+        if filter_expression or test_product:
             evidence = (results, results.with_stem(results.stem + "-swift-testing"))
             # SwiftPM supplies XML for Swift Testing. XCTest still reports its
             # executed cases to the terminal, even when its XML is absent.
             swift_cases = any(path.is_file() and re.search(r"<testcase\b", path.read_text()) for path in evidence)
             xctest_cases = re.search(r"^Test Case '-\[[^\]\n]+\]' passed[ .(]", transcript, re.MULTILINE)
             if not swift_cases and not xctest_cases:
-                raise RuntimeError(f"No package tests selected by {filter_expression!r}; see {log}")
+                selection = filter_expression or "all tests"
+                raise RuntimeError(f"No package tests selected by {selection!r} in {test_product or 'the package'}; see {log}")
         # Failed runs retain their fixtures. Only the completed, exclusive run
         # can dispose its new generated roots; never touch real Trash.
         completed_fixtures = generated_test_fixture_roots() - prior_fixtures
@@ -1070,6 +1163,7 @@ def main() -> int:
     native_build.set_defaults(preserve_project=True)
     tests = subcommands.add_parser("test", help="Run reusable package tests with repo-local fixtures/caches.")
     tests.add_argument("--filter", help="Swift test filter expression.")
+    tests.add_argument("--test-product", help="Run a single Swift test product, such as FileOperationsTests.")
     tests.add_argument("--serial", action="store_true", help="Serialize a focused selection; the complete baseline is always serial.")
     tests.add_argument("--configuration", choices=("debug", "release"), default="debug",
                        help="SwiftPM optimization configuration; Release uses a separate scratch directory.")
@@ -1247,7 +1341,7 @@ never enables ordinary grouped-copy routing, and retains all fixture data.
             build(preserve_project=args.preserve_project, configuration=args.configuration, architecture=args.arch,
                   unsigned=args.unsigned)
         elif args.command == "test":
-            test(args.filter, args.configuration, serial=args.serial)
+            test(args.filter, args.configuration, serial=args.serial, test_product=args.test_product)
         elif args.command == "check":
             validate(args.tier, sections=tuple(args.sections), filter_expression=args.filter_expression, plan_only=args.plan)
         elif args.command == "native-check":

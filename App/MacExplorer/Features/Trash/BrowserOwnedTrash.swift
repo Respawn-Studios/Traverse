@@ -28,7 +28,7 @@ final class BrowserOwnedTrash {
 
     init(browser: BrowserViewController) { self.browser = browser }
 
-    func show() {
+    func show(visible: Bool = true) {
         guard OwnedTrashFeature.browseReady, let browser, !browser.isBrowserSuspended, !browser.isReadOnlyFileSession,
               browser.recoverableFileOperations != nil else { return }
         if tool == nil {
@@ -69,7 +69,7 @@ final class BrowserOwnedTrash {
         }
         browser.refreshTrashIndicator()
         updateHomeTrashStatus()
-        tool?.present(relativeTo: browser.view.window)
+        tool?.present(relativeTo: browser.view.window, visible: visible)
         if tool?.isShowingHome == true { refreshHome(); return }
         if deletionPreparation != nil { return }
         if actionPending {
@@ -507,7 +507,11 @@ final class BrowserOwnedTrash {
             self.actionPending = false
             guard let browser, !browser.isBrowserSuspended, browser.recoverableFileOperations === engine else { return }
             if didSettle && self.failedGroupID == record.id { self.failedGroupID = nil }
-            if self.current(expected, engine: engine) { self.refresh(resultMessage: message) }
+            if self.tool?.isOpen == true, self.tool?.isShowingHome == false {
+                // The reopened list waited for this check. Read it afresh and reserve
+                // the result message for the presentation that started the check.
+                self.refresh(resultMessage: self.current(expected, engine: engine) ? message : nil)
+            }
             if recovery?.selectedRecordID == record.id { recovery?.showTrashRestoreCheck(message) }
             browser.inspectOperationRecovery()
         }

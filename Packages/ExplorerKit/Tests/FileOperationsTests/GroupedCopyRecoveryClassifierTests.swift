@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 @testable import FileOperations
@@ -115,7 +116,7 @@ private struct GroupedClassifierFixture {
         let target = record.members[0].manifest.destination
         return .init(owner: record.head.owner, job: record.head.id, revision: record.head.revision,
             destinationParent: .matched(target.parentIdentity, target.volume), groups: groups,
-            members: members, inventoryDigest: String(repeating: "a", count: 64))
+            members: members, recordedVolume: target.volume, liveVolume: target.volume)
     }
 
     func published(_ record: GroupedCopyRecord, member: Int) -> GroupedCopyRecord {
@@ -144,10 +145,12 @@ private struct GroupedClassifierFixture {
 private func groupedClassifierSnapshot(_ original: GroupedCopyFilesystemSnapshot,
     owner: UUID? = nil, job: UUID? = nil, revision: Int? = nil,
     parent: GroupedCopyObservedParent? = nil, groups: [GroupedCopyGroupObservation]? = nil,
-    members: [GroupedCopyMemberObservation]? = nil, digest: String? = nil) -> GroupedCopyFilesystemSnapshot {
+    members: [GroupedCopyMemberObservation]? = nil, recordedVolume: NativeRenameVolume? = nil,
+    liveVolume: NativeRenameVolume? = nil) -> GroupedCopyFilesystemSnapshot {
     .init(owner: owner ?? original.owner, job: job ?? original.job, revision: revision ?? original.revision,
         destinationParent: parent ?? original.destinationParent, groups: groups ?? original.groups,
-        members: members ?? original.members, inventoryDigest: digest ?? original.inventoryDigest)
+        members: members ?? original.members, recordedVolume: recordedVolume ?? original.recordedVolume,
+        liveVolume: liveVolume ?? original.liveVolume)
 }
 
 @Test func groupedClassifierRequiresDurableSealAndSeparateOutcome() throws {
@@ -312,17 +315,72 @@ func groupedClassifierDurableUnfinishedUndoCanRetryExactPublicObject(state: Grou
 @Test func groupedClassifierRejectsCrossLinkedIncompleteAndStaleObservation() throws {
     let fixture = try GroupedClassifierFixture(); defer { fixture.remove() }
     let original = fixture.observed(fixture.record)
+    let volume = original.recordedVolume
+    let wrongVolume = NativeRenameVolume(device: volume.device, mountID: Data(volume.mountID.map { $0 ^ 1 }), uuid: volume.uuid)
     let invalid = [groupedClassifierSnapshot(original, owner: UUID()),
         groupedClassifierSnapshot(original, job: UUID()),
         groupedClassifierSnapshot(original, revision: original.revision + 1),
         groupedClassifierSnapshot(original, groups: []),
         groupedClassifierSnapshot(original, members: Array(original.members.dropLast())),
         groupedClassifierSnapshot(original, members: [original.members[0], original.members[0], original.members[2]]),
-        groupedClassifierSnapshot(original, digest: "not-a-digest")]
+        groupedClassifierSnapshot(original, recordedVolume: wrongVolume)]
     for snapshot in invalid {
         #expect(throws: FileOperationFailure.recoveryUncertain) {
             _ = try GroupedCopyRecoveryClassifier.classify(fixture.record, observed: snapshot)
         }
+    }
+}
+
+@Test func groupedUndoInventoryEqualityMatchesCanonicalReviewDigest() throws {
+    let fixture = try GroupedClassifierFixture(); defer { fixture.remove() }
+    let original = fixture.observed(fixture.record)
+    // The prior wire fields and encoding remain available to durable Review.
+    struct ReviewInventory: Encodable {
+        let owner: UUID
+        let job: UUID
+        let parent: GroupedCopyObservedParent
+        let reboundVolume: NativeRenameVolume?
+        let groups: [GroupedCopyGroupObservation]
+        let members: [GroupedCopyMemberObservation]
+    }
+    let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+    func originalDigest(_ snapshot: GroupedCopyFilesystemSnapshot) throws -> String {
+        let bytes = try encoder.encode(ReviewInventory(owner: snapshot.owner, job: snapshot.job,
+            parent: snapshot.destinationParent,
+            reboundVolume: snapshot.liveVolume == snapshot.recordedVolume ? nil : snapshot.liveVolume,
+            groups: snapshot.groups, members: snapshot.members))
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+    let expected = try originalDigest(original)
+    #expect(try original.inventoryDigest() == expected)
+    let newRevision = groupedClassifierSnapshot(original, revision: original.revision + 1)
+    #expect(newRevision.hasSameInventory(as: original))
+    #expect(try newRevision.inventoryDigest() == expected)
+
+    let group = try #require(original.groups.first)
+    let markerChanged = GroupedCopyGroupObservation(ordinal: group.ordinal, area: group.area, marker: .changed)
+    let member = try #require(original.members.first)
+    guard case .verified(let tree, _)? = member.privateSlot else {
+        throw FileOperationFailure.recoveryUncertain
+    }
+    let changedSeal = GroupedCopyMemberObservation(ordinal: member.ordinal, area: member.area,
+        privateSlot: .verified(tree, identityDigest: String(repeating: "0", count: 64)), publicSlot: member.publicSlot)
+    let volume = original.recordedVolume
+    let remounted = NativeRenameVolume(device: volume.device, mountID: Data(volume.mountID.map { $0 ^ 1 }), uuid: volume.uuid)
+    let changes = [
+        groupedClassifierSnapshot(original, owner: UUID()),
+        groupedClassifierSnapshot(original, job: UUID()),
+        groupedClassifierSnapshot(original, parent: .unavailable(.changed)),
+        groupedClassifierSnapshot(original, groups: [markerChanged]),
+        groupedClassifierSnapshot(original, members: [changedSeal] + Array(original.members.dropFirst())),
+        groupedClassifierSnapshot(original, members: Array(original.members.reversed())),
+        groupedClassifierSnapshot(original, liveVolume: remounted)
+    ]
+    for changed in changes {
+        #expect(!changed.hasSameInventory(as: original))
+        let digest = try changed.inventoryDigest()
+        #expect(try digest == originalDigest(changed))
+        #expect(digest != expected)
     }
 }
 

@@ -136,7 +136,7 @@ def main():
     if args.audit: print(json.dumps(before,indent=2)); return
     configuration=args.configuration.title()
     scratch='swift-tests' if args.configuration=='debug' else 'swift-tests-release'
-    binary=ROOT/f'.build/{scratch}/out/Products/{configuration}/LocalStorageTests.xctest/Contents/MacOS/LocalStorageTests'
+    binary=ROOT/f'.build/{scratch}/out/Products/{configuration}/NetworkStorageTests.xctest/Contents/MacOS/NetworkStorageTests'
     if args.signed_app:
         if args.configuration!='debug': raise RuntimeError('The controlled signed-app entry is Debug only')
         binary=ROOT/'.build/xcode/Build/Products/Debug/Mac Explorer.app/Contents/MacOS/Mac Explorer'
@@ -148,7 +148,7 @@ def main():
     if args.soft_mount and (not args.lifecycle or
             (case/'soft-mount-approved').read_bytes()!=('One explicit soft B10 session\n'+case.name+'\n').encode()):
         raise RuntimeError('Explicit soft-mount follow-up is not admitted')
-    sources=[Path(__file__).resolve(),binary,ROOT/'Packages/ExplorerKit/Tests/LocalStorageTests/SMBNativeQualificationTests.swift']
+    sources=[Path(__file__).resolve(),binary,ROOT/'Packages/ExplorerKit/Tests/NetworkStorageTests/SMBNativeQualificationTests.swift']
     sources.extend(sorted((ROOT/'Packages/ExplorerKit/Sources/LocalStorage').glob('*.swift')))
     sources.extend(sorted((ROOT/'Packages/ExplorerKit/Sources/ExplorerCore').glob('SMB*.swift')))
     sources.append(ROOT/'Packages/ExplorerKit/Sources/ExplorerCore/FileActivityGate.swift')

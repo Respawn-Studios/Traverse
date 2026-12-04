@@ -1,6 +1,6 @@
 import AppKit
 import ExplorerCore
-import FileOperations
+@_spi(ApplicationOwnership) import FileOperations
 import LocalStorage
 
 /// Grouping remains a development Preview. A qualification flag grants only
@@ -275,7 +275,7 @@ extension BrowserViewController {
 
     /// Cmd-Z is explicit intent for this exact job. Fresh public review grants
     /// only the Undo it currently offers; ambiguous jobs open their typed review.
-    func beginSelectionGroupUndo(recordID: UUID) {
+    func beginSelectionGroupUndo(recordID: UUID, checkingCatalogOf candidate: OperationRecoveryRecord? = nil) {
         guard !isBrowserSuspended, !isReadOnlyFileSession, isActiveCommandPane,
               operationTask == nil, operationPreparationTask == nil,
               canRunExclusiveFileCommand, let host = view.window, host.attachedSheet == nil,
@@ -308,7 +308,11 @@ extension BrowserViewController {
             }
             do {
                 guard selectionGroupUndoIsCurrent(engine: engine, host: host, writer: writer) else { throw CancellationError() }
-                let fresh = try await engine.inspectSelectionGroup(recordID: recordID, progress: operationProgressSink)
+                let fresh = if let candidate {
+                    try await engine.inspectSelectionGroup(checked: candidate, progress: operationProgressSink)
+                } else {
+                    try await engine.inspectSelectionGroup(recordID: recordID, progress: operationProgressSink)
+                }
                 guard selectionGroupUndoIsCurrent(engine: engine, host: host, writer: writer) else { throw CancellationError() }
                 let itemAccess = await accessLifetime(for: fresh.requiredAccessRoots)
                 defer { withExtendedLifetime(itemAccess) {} }

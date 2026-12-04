@@ -182,6 +182,10 @@ public struct BlankDiskImageOptions: Sendable {
     public static let maximumIncludedFiles = DiskImageInput.maximumFiles
     public static let maximumIncludedFileBytes = DiskImageInput.maximumTotalBytes
     public static let efiSystemPartitionMiB = 260
+    package static func efiSystemPartitionSizeMiB(for sectorSize: LogicalSectorSize) -> Int {
+        // The 4 KiB size accommodates current Windows GPT deployment guidance.
+        sectorSize == .fourKiB ? 300 : efiSystemPartitionMiB
+    }
     package static var efiSystemPartitionGUIDType: [UInt8] { BlankDiskImageProducer.GUIDVolume.Kind.efi.bytes }
     fileprivate static let volumeAlignmentSectors: UInt32 = 2_048
     fileprivate static let guidTableSectors: UInt64 = 32
@@ -825,7 +829,7 @@ internal struct BlankDiskImageProducer: DiskImageFileProducer {
         let fourKiB = sectorSize == .fourKiB
         let reserved: UInt32 = 32
         guard start.isMultiple(of: unitsPerSector), total.isMultiple(of: unitsPerSector),
-              total / unitsPerSector > reserved, !fourKiB || !includesEFIDirectory else {
+              total / unitsPerSector > reserved else {
             throw FileOperationFailure.invalidRequest
         }
         let logicalSectors = total / unitsPerSector
@@ -1399,8 +1403,8 @@ extension DiskImageCopyLayout {
             throw FileOperationFailure.invalidRequest
         }
         if includesEFIDirectory {
-            guard format == .fat32, sectorSize == .bytes512, extent.lowerBound.isMultiple(of: 1 << 20),
-                  length == UInt64(BlankDiskImageOptions.efiSystemPartitionMiB) << 20
+            guard format == .fat32, extent.lowerBound.isMultiple(of: 1 << 20),
+                  length == UInt64(BlankDiskImageOptions.efiSystemPartitionSizeMiB(for: sectorSize)) << 20
             else { throw FileOperationFailure.invalidRequest }
         }
         let start = UInt32(extent.lowerBound / 512), total = UInt32(length / 512)

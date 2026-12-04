@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@_spi(ArchiveProduction) @_spi(Qualification) @testable import NetworkStorage
 import CryptoKit
 import ExplorerCore
 @_spi(ArchiveProduction) @_spi(Qualification) import FileOperations

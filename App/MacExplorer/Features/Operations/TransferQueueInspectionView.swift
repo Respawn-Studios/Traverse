@@ -8,12 +8,14 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     var motion = BrowserMotionPreferences()
     var onClose: (() -> Void)?
     var onProgress: (() -> Void)?
+    var onShowChoice: ((QueuedTransferChoice) -> Bool)?
     var onCancel: ((UUID) -> Void)?
-    var onPauseOrResume: ((_ resume: Bool, _ reviewResultID: UUID?) -> Void)?
+    var onCancelSelectedWaiting: (([UUID]) -> Bool)?
+    var onPauseOrResume: ((_ resume: Bool, _ pauseID: UUID?) -> Void)?
     var onStop: ((UUID) -> Void)?
-    var onMoveWaiting: ((UUID, Int, [UUID]) -> Bool)?
+    var onMoveWaiting: (([UUID], Int, [UUID]) -> Bool)?
     var onResult: ((UUID) -> Void)?
-    var onClearFinished: (() -> Void)?
+    var onClearFinished: ((Set<UUID>) -> Void)?
     private let titleField = label("Transfer queue", size: 13, weight: .semibold)
     private let summary = label("", size: 11, color: .secondaryLabelColor)
     private let pauseButton = NSButton(title: "Pause Queue", target: nil, action: nil)
@@ -27,15 +29,18 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     private var rows: [Row] = []
     private var permitsResultInspection = false
     private var displayedResumeIntent = false
-    private var displayedReviewResultID: UUID?
+    private var displayedPauseID: UUID?
     private var displayedActiveID: UUID?
+    private var displayedChoice: QueuedTransferChoice?
     private var displayedWaitingOrder: [UUID] = []
+    private var displayedFinishedIDs: Set<UUID> = []
     #if DEBUG
     private(set) var fullReloadsForVerification = 0
     private(set) var movedRowsForVerification = 0
     var tableForVerification: NSTableView { table }
     var rowIDsForVerification: [UUID] { rows.map(\.id) }
-    func menuForVerification(row: Int) -> NSMenu? { movementMenu(row: row) }
+    var summaryForVerification: String { summary.stringValue }
+    func menuForVerification(row: Int) -> NSMenu? { queueMenu(row: row) }
     #endif
 
     private struct Row: Equatable {
@@ -45,7 +50,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         let waiting: Bool
         let review: Bool
     }
-    private struct PriorityIntent { let id: UUID; let offset: Int; let order: [UUID] }
+    private struct PriorityIntent { let ids: [UUID]; let offset: Int; let order: [UUID] }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -57,11 +62,11 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         stopButton.target = self; stopButton.action = #selector(stop(_:))
         progressButton.target = self; progressButton.action = #selector(progress(_:))
         clearFinishedButton.target = self; clearFinishedButton.action = #selector(clearFinished(_:))
-        clearFinishedButton.toolTip = "Remove finished results from this list. File history and Undo remain available."
+        clearFinishedButton.toolTip = "Dismiss finished transfer results. File history and Undo remain available."
         clearFinishedButton.isHidden = true
         for (button, image, name, selector) in [
-            (earlierButton, "arrow.up", "Move waiting transfer earlier", #selector(earlier(_:))),
-            (laterButton, "arrow.down", "Move waiting transfer later", #selector(later(_:)))
+            (earlierButton, "arrow.up", "Move waiting transfers earlier", #selector(earlier(_:))),
+            (laterButton, "arrow.down", "Move waiting transfers later", #selector(later(_:)))
         ] {
             button.image = NSImage(systemSymbolName: image, accessibilityDescription: name)
             button.imagePosition = .imageOnly; button.setAccessibilityLabel(name)
@@ -83,10 +88,11 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         table.backgroundColor = .clear
         table.intercellSpacing = NSSize(width: 4, height: 2)
         table.dataSource = self; table.delegate = self
+        table.allowsMultipleSelection = true
         table.setAccessibilityLabel("Waiting transfers and recent results")
-        table.setAccessibilityHelp("Select a waiting transfer. Option-Up or Option-Down changes its priority. Running work stays in place.")
+        table.setAccessibilityHelp("Select waiting transfers and use Option-Up or Option-Down to change priority. Use the context menu to cancel waiting transfers or dismiss finished results.")
         table.onMoveKey = { [weak self] in self?.moveSelection(offset: $0) ?? false }
-        table.onRowMenu = { [weak self] in self?.movementMenu(row: $0) }
+        table.onRowMenu = { [weak self] in self?.queueMenu(row: $0) }
         let scroll = NSScrollView()
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.drawsBackground = false
         sessionNote.lineBreakMode = .byTruncatingTail
@@ -112,8 +118,9 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     func update(_ queue: ApplicationTransferQueue) {
         let state = queue.state
         displayedResumeIntent = state.isPaused
-        displayedReviewResultID = queue.reviewResultID
+        displayedPauseID = queue.pauseID
         displayedActiveID = state.active?.id; displayedWaitingOrder = state.waiting.map(\.id)
+        displayedChoice = queue.pendingChoice
         titleField.stringValue = if queue.reviewResult != nil { "Needs attention" }
             else if queue.activeQueueHold != nil { "Pausing after current" }
             else if state.active?.stopRequested == true { "Stopping" }
@@ -121,9 +128,12 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
             else { "Transfer queue" }
         if let active = state.active, let job = queue.waitingDescription(active.id) {
             let hold = queue.activeQueueHold ?? (queue.reviewResult != nil ? "Needs attention" : nil)
-            summary.stringValue = "\(active.stopRequested ? "Stopping" : "Running"): \(job.title) · \(state.waiting.count) waiting"
+            let stateTitle = if active.stopRequested { "Stopping" }
+                else if displayedChoice != nil { "Waiting for choices" }
+                else { "Running" }
+            summary.stringValue = "\(stateTitle): \(job.title) · \(state.waiting.count) waiting"
                 + (hold.map { " · " + $0 } ?? "")
-            summary.toolTip = job.detail
+            summary.toolTip = displayedChoice?.kind.prompt ?? job.detail
         } else {
             summary.stringValue = state.isPaused ? queue.pausedSummary
                 : (state.waiting.isEmpty ? "No waiting transfers. Recent results are below."
@@ -139,8 +149,17 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         stopButton.isEnabled = state.active?.stopRequested == false
         let actionsChanged = permitsResultInspection != queue.canInspectResults
         permitsResultInspection = queue.canInspectResults
-        progressButton.isEnabled = queue.presentation != nil
-        clearFinishedButton.isHidden = onClearFinished == nil || !queue.hasFinishedResultsToClear
+        if let displayedChoice {
+            progressButton.title = "Show Choices"
+            progressButton.toolTip = displayedChoice.kind.prompt
+            progressButton.isEnabled = queue.canShowChoice(displayedChoice) && onShowChoice != nil
+        } else {
+            progressButton.title = "Progress"
+            progressButton.toolTip = nil
+            progressButton.isEnabled = queue.presentation != nil
+        }
+        displayedFinishedIDs = queue.finishedResultIDs
+        clearFinishedButton.isHidden = onClearFinished == nil || displayedFinishedIDs.isEmpty
         sessionNote.stringValue = if queue.reviewResult != nil && !queue.canInspectResults { "Review actions wait for the current operation." }
             else if queue.activeQueueHold != nil { "The current transfer is still running." }
             else if state.isPaused { "Resume starts waiting jobs in queue order." }
@@ -157,7 +176,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         func resultRow(_ result: QueuedTransferResult) -> Row {
             let review = result.id == queue.reviewResultID
             return Row(id: result.id,
-                title: (review ? "Review: " : "") + result.title + " · " + result.resultDescription.summary,
+                title: (review ? "Review: " : "") + result.title + " · " + result.summary,
                 detail: "From \(result.originDescription) → \(result.destination.path)", waiting: false, review: review)
         }
         let next = recent.filter { $0.id == queue.reviewResultID }.map(resultRow)
@@ -168,9 +187,10 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
 
     private func apply(_ next: [Row], actionsChanged: Bool) {
         let previous = rows
-        let selected = previous.indices.contains(table.selectedRow) ? previous[table.selectedRow].id : nil
+        let selectedIDs = selectedRowIDs
         let oldIDs = previous.map(\.id), newIDs = next.map(\.id)
         rows = next
+        var replacedRows = false
         if oldIDs != newIDs {
             let animates = motion.allows(.pages) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             if animates && oldIDs.count == newIDs.count && Set(oldIDs) == Set(newIDs) {
@@ -198,53 +218,107 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
                     context.duration = 0; context.allowsImplicitAnimation = false
                     table.reloadData()
                 }
+                replacedRows = true
                 #if DEBUG
                 fullReloadsForVerification += 1
                 #endif
             }
-            if let selected, let row = next.firstIndex(where: { $0.id == selected }) {
-                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            } else { table.deselectAll(nil) }
+            let selection = IndexSet(next.indices.filter { selectedIDs.contains(next[$0].id) })
+            if selection.isEmpty { table.deselectAll(nil) }
+            else { table.selectRowIndexes(selection, byExtendingSelection: false) }
         }
+        guard !replacedRows else { return }
         let byID = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
         let changed = IndexSet(next.indices.filter { byID[next[$0].id] != next[$0] || (actionsChanged && !next[$0].waiting) })
         if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns)) }
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateMovementControls() }
-    private var selectedWaiting: UUID? {
-        guard rows.indices.contains(table.selectedRow), rows[table.selectedRow].waiting else { return nil }
-        return rows[table.selectedRow].id
+    private var selectedWaitingIDs: [UUID]? {
+        let selection = table.selectedRowIndexes
+        guard !selection.isEmpty, selection.allSatisfy({ rows.indices.contains($0) && rows[$0].waiting }) else { return nil }
+        return selection.map { rows[$0].id }
     }
     private func updateMovementControls() {
-        let index = selectedWaiting.flatMap { displayedWaitingOrder.firstIndex(of: $0) }
-        earlierButton.isEnabled = index.map { $0 > 0 } ?? false
-        laterButton.isEnabled = index.map { $0 + 1 < displayedWaitingOrder.count } ?? false
+        let ids = selectedWaitingIDs ?? []
+        earlierButton.isEnabled = canMove(ids, offset: -1)
+        laterButton.isEnabled = canMove(ids, offset: 1)
+    }
+    private func canMove(_ ids: [UUID], offset: Int) -> Bool {
+        guard onMoveWaiting != nil, !ids.isEmpty else { return false }
+        let selected = Set(ids)
+        return displayedWaitingOrder.indices.contains { index in
+            let neighbor = index + offset
+            return displayedWaitingOrder.indices.contains(neighbor) && selected.contains(displayedWaitingOrder[index])
+                && !selected.contains(displayedWaitingOrder[neighbor])
+        }
     }
     @discardableResult private func moveSelection(offset: Int) -> Bool {
-        guard let id = selectedWaiting, let index = displayedWaitingOrder.firstIndex(of: id),
-              displayedWaitingOrder.indices.contains(index + offset) else { return false }
-        return move(.init(id: id, offset: offset, order: displayedWaitingOrder))
+        guard let ids = selectedWaitingIDs, canMove(ids, offset: offset) else { return false }
+        return move(.init(ids: ids, offset: offset, order: displayedWaitingOrder))
     }
     private func move(_ intent: PriorityIntent) -> Bool {
-        guard onMoveWaiting?(intent.id, intent.offset, intent.order) == true else {
-            sessionNote.stringValue = "Queue changed. Select the transfer again."; return false
+        guard onMoveWaiting?(intent.ids, intent.offset, intent.order) == true else {
+            sessionNote.stringValue = "Queue changed. Select the waiting transfers again."; return false
         }
         return true
     }
-    private func movementMenu(row: Int) -> NSMenu? {
-        guard rows.indices.contains(row), rows[row].waiting,
-              let index = displayedWaitingOrder.firstIndex(of: rows[row].id) else { return nil }
-        let menu = NSMenu(title: "Waiting transfer priority"); menu.autoenablesItems = false
+    private var selectedRowIDs: Set<UUID> {
+        Set(table.selectedRowIndexes.compactMap { rows.indices.contains($0) ? rows[$0].id : nil })
+    }
+    private func queueMenu(row: Int) -> NSMenu? {
+        guard rows.indices.contains(row) else { return nil }
+        if rows[row].waiting { return waitingMenu(row: row) }
+        guard onClearFinished != nil else { return nil }
+        let ids = table.selectedRowIndexes.contains(row) ? selectedRowIDs : [rows[row].id]
+        guard !ids.isEmpty, ids.isSubset(of: displayedFinishedIDs) else { return nil }
+        let menu = NSMenu(title: "Finished transfers")
+        let item = menu.addItem(withTitle: ids.count == 1 ? "Dismiss Result" : "Dismiss \(ids.count) Results",
+            action: #selector(dismissFinished(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = ids
+        return menu
+    }
+    @objc private func dismissFinished(_ item: NSMenuItem) {
+        guard item.isEnabled, let ids = item.representedObject as? Set<UUID>, ids.isSubset(of: displayedFinishedIDs),
+              ids.count == 1 || ids == selectedRowIDs,
+              let window, window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor else { return }
+        onClearFinished?(ids)
+    }
+    private func waitingMenu(row: Int) -> NSMenu? {
+        let ids: [UUID]
+        if table.selectedRowIndexes.count > 1 {
+            guard table.selectedRowIndexes.contains(row), let selection = selectedWaitingIDs else { return nil }
+            ids = selection
+        } else { ids = [rows[row].id] }
+        let menu = NSMenu(title: "Waiting transfers"); menu.autoenablesItems = false
         for (title, offset) in [("Move Earlier", -1), ("Move Later", 1)] {
             let item = menu.addItem(withTitle: title, action: #selector(performPriority(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = PriorityIntent(id: rows[row].id, offset: offset, order: displayedWaitingOrder)
-            item.isEnabled = displayedWaitingOrder.indices.contains(index + offset)
+            item.target = self; item.representedObject = PriorityIntent(ids: ids, offset: offset, order: displayedWaitingOrder)
+            item.isEnabled = canMove(ids, offset: offset)
+        }
+        if ids.count > 1, onCancelSelectedWaiting != nil {
+            menu.addItem(.separator())
+            let item = menu.addItem(withTitle: "Cancel \(ids.count) Waiting Transfers",
+                action: #selector(cancelSelectedWaiting(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ids
         }
         return menu
     }
+    @objc private func cancelSelectedWaiting(_ item: NSMenuItem) {
+        guard item.isEnabled, let ids = item.representedObject as? [UUID],
+              let window, window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor else { return }
+        guard let selectedWaitingIDs, Set(selectedWaitingIDs) == Set(ids),
+              onCancelSelectedWaiting?(ids) == true else {
+            sessionNote.stringValue = "The selected transfers changed. Select the waiting transfers again."
+            return
+        }
+    }
+
     @objc private func performPriority(_ item: NSMenuItem) {
-        guard item.isEnabled, let intent = item.representedObject as? PriorityIntent else { return }; _ = move(intent)
+        guard item.isEnabled, let intent = item.representedObject as? PriorityIntent, selectedWaitingIDs == intent.ids else { return }
+        _ = move(intent)
     }
     @objc private func earlier(_ sender: Any?) { _ = moveSelection(offset: -1) }
     @objc private func later(_ sender: Any?) { _ = moveSelection(offset: 1) }
@@ -271,10 +345,16 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
         return content
     }
 
-    @objc private func pauseOrResume(_ sender: Any?) { onPauseOrResume?(displayedResumeIntent, displayedReviewResultID) }
+    @objc private func pauseOrResume(_ sender: Any?) { onPauseOrResume?(displayedResumeIntent, displayedPauseID) }
     @objc private func stop(_ sender: Any?) { if let displayedActiveID, stopButton.isEnabled { onStop?(displayedActiveID) } }
-    @objc private func progress(_ sender: Any?) { onProgress?() }
-    @objc private func clearFinished(_ sender: Any?) { if !clearFinishedButton.isHidden { onClearFinished?() } }
+    @objc private func progress(_ sender: Any?) {
+        if let displayedChoice {
+            if onShowChoice?(displayedChoice) != true { sessionNote.stringValue = "The transfer choice is no longer available." }
+        } else { onProgress?() }
+    }
+    @objc private func clearFinished(_ sender: Any?) {
+        if !clearFinishedButton.isHidden { onClearFinished?(displayedFinishedIDs) }
+    }
 }
 
 @MainActor private final class QueueInspectionTableView: NSTableView {
@@ -290,7 +370,9 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     override func menu(for event: NSEvent) -> NSMenu? {
         let row = row(at: convert(event.locationInWindow, from: nil))
         guard row >= 0 else { return nil }
-        selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        if !selectedRowIndexes.contains(row) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
         return onRowMenu?(row)
     }
 }

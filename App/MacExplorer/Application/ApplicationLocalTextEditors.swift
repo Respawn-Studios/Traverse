@@ -1,8 +1,12 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
+@_spi(ApplicationOwnership) import ArchiveStorage
+import GitStorage
 import Combine
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 import UniformTypeIdentifiers
 
 /// The ordinary editor uses the same guarded Save/recovery owner in both
@@ -555,6 +559,9 @@ final class ApplicationLocalTextEditors {
             }
 
             var result = ICloudCopyGroupResult()
+            let canRecordProgress = choice.folder.url.path.utf8.elementsEqual(choice.folder.rootURL.path.utf8)
+            var recording: ICloudFolderCopyProgressRecording?
+            var progressUnavailable = false
             do {
                 guard canContinue() else { throw CancellationError() }
                 let child = try await engine.bindPublishedICloudFolder(publication, in: choice.folder, retaining: access)
@@ -567,22 +574,41 @@ final class ApplicationLocalTextEditors {
                     beforeEach: { copies in
                         try await engine.validateICloudLocalFolderCopySource(source, excluding: roots(), checkingContents: false, retaining: access)
                         try await engine.validateICloudFolderCopyProgress(copies, in: child, retaining: access)
+                    }, afterEach: { copy in
+                        guard canRecordProgress, !progressUnavailable else { return }
+                        do {
+                            if let recording {
+                                try await engine.checkpointICloudFolderCopyProgress(recording, publication: copy)
+                            } else {
+                                recording = try await engine.beginICloudFolderCopyProgress(in: choice.folder, publication: publication,
+                                    names: source.files.map(\.name), first: copy, retaining: access)
+                            }
+                        } catch { progressUnavailable = true }
                     })
                 if result.outcome == .completed {
                     try await engine.validateICloudFolderCopyProgress(result.copies, in: child, retaining: access)
+                    if let recording, !progressUnavailable {
+                        do { try await engine.finishICloudFolderCopyProgress(recording) }
+                        catch { progressUnavailable = true }
+                    }
                 }
             } catch {
                 result.interrupt(error, changedSelection: nil)
             }
             guard command.ownsVisit() else { return }
-            command.show(.folderCopyFinished(completed: result.copies.count, total: source.files.count, outcome: result.outcome),
+            let savedProgress = recording != nil && (result.outcome != .completed || progressUnavailable)
+            recording = nil
+            command.show(.folderCopyFinished(completed: result.copies.count, total: source.files.count,
+                         outcome: result.outcome, savedProgress: savedProgress),
                          publication: publication)
             if canContinue() {
                 browser.revealICloudPublicationOnRefresh(publication, ifStillSelecting: command.initialSelection)
             }
             browser.refreshAfterDirectoryOperation()
-            browser.status.stringValue = result.reason ?? (result.outcome == .needsReview
+            let message = result.reason ?? (result.outcome == .needsReview
                 ? "Choose Review iCloud Copies to check the recorded file." : "Created \(name) on this Mac. macOS manages iCloud sync.")
+            browser.status.stringValue = message + (progressUnavailable ? " Some folder copy progress could not be saved or cleared."
+                : savedProgress && result.outcome != .needsReview ? " Review iCloud Copies shows the saved local progress." : "")
         }
     }
 
@@ -630,7 +656,8 @@ final class ApplicationLocalTextEditors {
     private func publishICloudGroup(_ plans: [ICloudTextCopyPlan], for command: ICloudFolderCommand,
         retaining access: FileAccessLifetimes, isCurrent: @MainActor (Int) -> Bool,
         changedSelection: @MainActor () -> String? = { nil },
-        beforeEach: @MainActor ([ICloudTextCopyPublication]) async throws -> Void = { _ in }) async -> ICloudCopyGroupResult {
+        beforeEach: @MainActor ([ICloudTextCopyPublication]) async throws -> Void = { _ in },
+        afterEach: @MainActor (ICloudTextCopyPublication) async -> Void = { _ in }) async -> ICloudCopyGroupResult {
         var group = ICloudCopyGroupResult()
         for (index, plan) in plans.enumerated() {
             do {
@@ -641,6 +668,7 @@ final class ApplicationLocalTextEditors {
                 switch result {
                 case .createdLocally(let publication, let privateReviewPending):
                     group.copies.append(publication)
+                    await afterEach(publication)
                     if privateReviewPending { group.outcome = .needsReview }
                 case .notCreatedNeedsReview, .needsReview: group.outcome = .needsReview
                 }
@@ -701,24 +729,39 @@ final class ApplicationLocalTextEditors {
         fromICloudFolder(choice, browser: browser, action: .copyActivity) { command in
             let browser = command.browser, window = command.window, engine = command.engine
             command.show(.checkingCopies)
-            let records = try await engine.pendingICloudTextCopies(in: choice.folder, includingSubfolders: true)
+            let copies = try? await engine.pendingICloudTextCopies(in: choice.folder, includingSubfolders: true)
+            guard !Task.isCancelled else { return }
+            let progress: [ICloudFolderCopyProgressReview]? = if Self.iCloudCopiesAvailable {
+                try? await engine.pendingICloudFolderCopyProgress(in: choice.folder)
+            } else { [] }
+            let records = (copies ?? []).map(ICloudCopyReviewChoice.copy) + (progress ?? []).map(ICloudCopyReviewChoice.folder)
+            let unavailable = copies == nil || progress == nil
             guard command.isCurrent, window.isKeyWindow, window.attachedSheet == nil else { return }
             guard !records.isEmpty else {
                 command.clear()
-                browser.status.stringValue = "No iCloud copies in this folder or its subfolders need review."
+                browser.status.stringValue = unavailable ? "Traverse could not read all local iCloud copy records."
+                    : "No iCloud copies in this folder or its subfolders need review."
                 browser.restoreICloudFolderReview()
                 return
             }
-            guard let record = await Self.chooseICloudCopyReview(records, in: window, relativeTo: choice.folder.url),
+            guard let selected = await Self.chooseICloudCopyActivity(records, in: window,
+                relativeTo: choice.folder.url, unavailable: unavailable),
                   command.isCurrent, window.isKeyWindow, window.attachedSheet == nil else { return }
+            let record: ICloudTextCopyReview
+            switch selected {
+            case .copy(let copy): record = copy
+            case .folder(let progress):
+                try await Self.reviewICloudFolderCopyProgress(progress, in: choice, for: command)
+                return
+            }
             if record.canClearPrivateRecord {
                 try await engine.clearICloudTextCopyRecord(record)
-                if records.count == 1 { command.clear(); browser.restoreICloudFolderReview() }
+                if records.count == 1 || unavailable { command.clear(); browser.restoreICloudFolderReview() }
                 else { command.show(.needsReview) }
                 if command.isCurrent { browser.status.stringValue = "Cleared the local iCloud copy record." }
             } else {
                 let url = try await engine.verifyICloudTextCopy(record, in: choice.folder, retaining: choice.access)
-                if records.count == 1 { command.clear(); browser.restoreICloudFolderReview() }
+                if records.count == 1 || unavailable { command.clear(); browser.restoreICloudFolderReview() }
                 else { command.show(.needsReview) }
                 if command.ownsVisit() {
                     browser.status.stringValue = "Verified \(url.lastPathComponent) on this Mac. macOS manages iCloud sync."
@@ -726,6 +769,36 @@ final class ApplicationLocalTextEditors {
                 }
             }
         }
+    }
+
+    private static func reviewICloudFolderCopyProgress(_ record: ICloudFolderCopyProgressReview,
+        in choice: BrowserICloudTextFolder, for command: ICloudFolderCommand) async throws {
+        let window = command.window, engine = command.engine
+        let verified: Int?
+        do { verified = try await engine.checkICloudFolderCopyProgress(record, in: choice.folder, retaining: choice.access) }
+        catch is CancellationError { return }
+        catch { verified = nil }
+        guard command.isCurrent, window.isKeyWindow, window.attachedSheet == nil else { return }
+        var detail = "Traverse saved local verification for \(record.recordedCount) of \(record.plannedCount) planned files."
+        if let verified {
+            if verified == 0 {
+                detail += "\n\nThe first saved file could not be verified on this Mac."
+            } else if verified == record.recordedCount {
+                detail += "\n\nAll saved files still match on this Mac."
+            } else {
+                detail += "\n\nThe first \(verified) saved files still match on this Mac."
+            }
+        } else {
+            detail += "\n\nTraverse could not check the saved files on this Mac."
+        }
+        detail += "\n\nmacOS manages iCloud sync. Clearing this record removes only the saved folder progress from Traverse."
+        guard await confirm(in: window, title: record.destination.lastPathComponent, message: detail, action: "Clear Local Record"),
+              command.isCurrent, window.isKeyWindow, window.attachedSheet == nil else { return }
+        try await engine.clearICloudFolderCopyProgress(record, in: choice.folder)
+        guard command.ownsVisit() else { return }
+        command.clear()
+        command.browser.restoreICloudFolderReview()
+        if command.isCurrent { command.browser.status.stringValue = "Cleared the local folder copy progress record." }
     }
 
     func renameICloudItem(_ row: FileEntry, in choice: BrowserICloudTextFolder, from browser: BrowserViewController) {
@@ -775,6 +848,36 @@ final class ApplicationLocalTextEditors {
                 command.show(.renameNeedsReview)
             }
             if command.ownsVisit() { browser.refreshAfterDirectoryOperation() }
+        }
+    }
+
+    func duplicateICloudFile(_ row: FileEntry, in choice: BrowserICloudTextFolder, from browser: BrowserViewController) {
+        let presentation = browser.filePresentationID
+        fromICloudFolder(choice, browser: browser) { [self] command in
+            let window = command.window, engine = command.engine
+            @MainActor func canSubmit(returningFromSheet: Bool = false) -> Bool {
+                let returningFocus = returningFromSheet && NSApp.isActive && NSApp.keyWindow == nil
+                guard command.isCurrent, window.isKeyWindow || returningFocus, window.attachedSheet == nil,
+                      browser.filePresentationID == presentation, browser.selectedURLs == [row.url],
+                      let index = browser.rowsByURL[row.url], browser.displayedEntries.indices.contains(index)
+                else { return false }
+                return browser.displayedEntries[index] == row
+            }
+            command.show(.preparing)
+            let selection = try await engine.observeICloudResidentCopy(row, in: choice.folder, retaining: choice.access)
+            guard canSubmit() else { return }
+            let filename = selection.name as NSString
+            let suffix = filename.pathExtension.isEmpty ? "" : "." + filename.pathExtension
+            let suggested = filename.deletingPathExtension + " Copy" + suffix
+            let initial = selection.duplicateNameIssue(suggested) == nil ? suggested : "Text Copy" + suffix
+            let nameSheet = NativeTextInputSheet(title: "Duplicate iCloud File", confirmTitle: "Duplicate",
+                message: "Create a new copy in this folder and keep the original. macOS may download the source while it reads the file.",
+                initial: initial, fieldLabel: "File name", validate: selection.duplicateNameIssue)
+            guard let name = await nameSheet.choose(in: window), canSubmit(returningFromSheet: true) else { return }
+            let plan = try await engine.prepareICloudResidentDuplicate(selection, named: name, retaining: choice.access)
+            let result = try await submitICloudTextCopy(plan, using: engine, retaining: choice.access,
+                isCurrent: { canSubmit() }, onSubmit: { command.show(.creating) })
+            Self.recordICloudFolderPublication(result, for: command)
         }
     }
 
@@ -1532,7 +1635,7 @@ final class ApplicationLocalTextEditors {
         case .saved(let receipt) where receipt.generation == generation && receipt.document.contents.encoded == contents.encoded:
             coordinator.reloadLocalDirectory(parent)
             var notice = "Saved a local copy."
-            if isCurrent(), window.isKeyWindow, window.attachedSheet == nil {
+            if isCurrent(), window.isKeyWindow || hasGeneratedChooser, window.attachedSheet == nil {
                 let selection = receipt.openingSelection
                 let lease = (target.access as? FileAccessLifetimes)?.leaseCovering(selection.url)
                 let hasOriginal = connectedDraft != nil || driveOrigin != nil || dropboxOrigin != nil
@@ -1644,11 +1747,11 @@ final class ApplicationLocalTextEditors {
         let draftCopyAdmission = ICloudDraftCopyAdmission.select(inDevelopment: Self.iCloudCopiesAvailable,
             inPreview: PreviewCloudConnections.available, fromCheckedFolder: cloudDraftFolder != nil && localDraftURL != nil)
         if let draftCopyAdmission {
-            decisions.publishICloudCopy = { [weak self] native, source, contents, suffix in
+            decisions.publishICloudCopy = { [weak self] native, source, contents, suffix, current in
                 guard let self else { throw FileOperationFailure.unavailable }
                 if draftCopyAdmission == .checkedOriginalFolder, source != localDraftURL { throw FileOperationFailure.sourceChanged }
                 return try await self.publishICloudCopy(contents, from: native, source: source, context: context,
-                    preferredFolder: cloudDraftFolder, admission: draftCopyAdmission, suggestedExtension: suffix)
+                    preferredFolder: cloudDraftFolder, admission: draftCopyAdmission, suggestedExtension: suffix, whileCurrent: current)
             }
             if let cloudDraftFolder {
                 decisions.iCloudDraftFolder = cloudDraftFolder.url.lastPathComponent
@@ -1682,9 +1785,9 @@ final class ApplicationLocalTextEditors {
                 let verified = try await context.engine.verifyICloudTextCopy(selection.id, in: observed, retaining: access)
                 return "Verified \(verified.lastPathComponent) on this Mac. macOS handles iCloud sync."
             }
-            decisions.publishGoogleDriveCopy = { native, source, contents, suffix in
+            decisions.publishGoogleDriveCopy = { native, source, contents, suffix, current in
                 try await ApplicationGoogleDrive.shared.publishDraft(contents, from: native, source: source,
-                    settings: context.settings, origin: context.browser, driveOrigin: driveOrigin, suggestedExtension: suffix)
+                    settings: context.settings, origin: context.browser, driveOrigin: driveOrigin, suggestedExtension: suffix, whileCurrent: current)
             }
             decisions.googleDriveDraftFolder = driveOrigin?.folder.name
             decisions.reviewGoogleDriveCopies = { native in
@@ -1709,18 +1812,18 @@ final class ApplicationLocalTextEditors {
         if let connectedDraft, let publication = connectedDraft.publication, let localDraftURL {
             decisions.connectedDraftCopy = .init(provider: publication.provider, folderName: publication.folderName,
                 isAvailable: { $0 == localDraftURL && publication.isAvailable() },
-                publish: { native, source, contents, suffix in
-                    guard source == localDraftURL else { throw FileOperationFailure.sourceChanged }
-                    return try await publication.publish(contents, native, suffix)
+                publish: { native, source, contents, suffix, current in
+                    guard source == localDraftURL, current() else { throw FileOperationFailure.sourceChanged }
+                    return try await publication.publish(contents, native, suffix, current)
                 })
         }
         if let connectedDraft, let original = connectedDraft.originalSave, let localDraftURL {
-            decisions.connectedDraftOriginalSave = (connectedDraft.providerName,
+            decisions.connectedDraftOriginalSave = (connectedDraft.providerName, original.title,
                 { $0 == localDraftURL && original.isAvailable() },
                 { native, source, contents, current in
                     guard source == localDraftURL, current() else { throw FileOperationFailure.sourceChanged }
                     return try await original.save(contents, native, current)
-                })
+                }, original.resetConfirmation)
         }
         return decisions
     }
@@ -1789,8 +1892,9 @@ final class ApplicationLocalTextEditors {
 
     private func publishICloudCopy(_ contents: TextDocumentValue, from window: NSWindow, source: URL,
                                    context: Context, preferredFolder: ICloudDraftFolder?,
-                                   admission: ICloudDraftCopyAdmission, suggestedExtension: String?) async throws -> String? {
-        guard window.isVisible, window.isKeyWindow, window.attachedSheet == nil else { return nil }
+                                   admission: ICloudDraftCopyAdmission, suggestedExtension: String?,
+                                   whileCurrent draftIsCurrent: @MainActor @Sendable () -> Bool) async throws -> String? {
+        guard draftIsCurrent(), window.isVisible, window.isKeyWindow, window.attachedSheet == nil else { return nil }
         if admission == .checkedOriginalFolder, preferredFolder == nil { throw FileOperationFailure.sourceChanged }
         let ext = source.pathExtension.isEmpty ? suggestedExtension ?? "" : source.pathExtension
         let suggested = source.deletingPathExtension().lastPathComponent + " copy" + (ext.isEmpty ? "" : "." + ext)
@@ -1809,7 +1913,7 @@ final class ApplicationLocalTextEditors {
                         && browser.recoverableFileOperations === context.engine
                 }
                 let message = try await publishICloudCopy(contents, name: name, in: current.folder, access: current.access,
-                    from: window, context: context, isCurrent: isCurrent)
+                    from: window, context: context, isCurrent: { draftIsCurrent() && isCurrent() })
                 if isCurrent() {
                     browser.refreshAfterDirectoryOperation()
                     browser.restoreICloudFolderReview()
@@ -1820,17 +1924,17 @@ final class ApplicationLocalTextEditors {
             }
         }
         guard admission == .chooseFolder else { return "Keep the original iCloud folder open in Traverse to publish a new copy." }
-        guard window.isVisible, window.isKeyWindow, window.attachedSheet == nil,
+        guard draftIsCurrent(), window.isVisible, window.isKeyWindow, window.attachedSheet == nil,
               let choice = await context.access.chooseFolder(in: window, initialDirectory: preferredFolder?.url,
                   remember: false, purpose: .iCloudCopy),
               window.isVisible, !Task.isCancelled else { return nil }
         let access = FileAccessLifetimes(leases: [choice.lease])
         let folder = try await context.engine.observeICloudTextCopyFolder(choice.selection.url, retaining: access)
-        guard window.isVisible, window.isKeyWindow, !Task.isCancelled,
+        guard draftIsCurrent(), window.isVisible, window.isKeyWindow, !Task.isCancelled,
               let name = await EditorCopyNameChooser.choose(in: window, title: "Publish a New iCloud Copy",
                 detail: Self.iCloudDraftDetails(folder), name: suggested, label: "iCloud copy name", action: "Publish Copy") else { return nil }
         return try await publishICloudCopy(contents, name: name, in: folder, access: access, from: window,
-            context: context, isCurrent: { true })
+            context: context, isCurrent: draftIsCurrent)
     }
 
     private static func iCloudDraftDetails(_ folder: ICloudTextCopyFolder) -> String {
@@ -1952,13 +2056,48 @@ final class ApplicationLocalTextEditors {
     }
     #endif
 
+    private enum ICloudCopyReviewChoice {
+        case copy(ICloudTextCopyReview)
+        case folder(ICloudFolderCopyProgressReview)
+
+        var destination: URL? {
+            switch self {
+            case .copy(let record): return record.intendedDestination
+            case .folder(let record): return record.destination
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .copy(let record):
+                switch record.state {
+                case .interruptedPreparation: return "Preparation interrupted"
+                case .notCreated: return "Copy was not created"
+                case .locallyVerified: return "Local creation verified"
+                case .needsVerification: return "Local file needs verification"
+                case .retired: return "Private record needs cleanup"
+                }
+            case .folder(let record):
+                return "Folder copy progress · \(record.recordedCount) of \(record.plannedCount) files recorded"
+            }
+        }
+    }
+
     private static func chooseICloudCopyReview(_ reviews: [ICloudTextCopyReview], in window: NSWindow,
-                                             relativeTo folder: URL? = nil) async -> ICloudTextCopyReview? {
+                                              relativeTo folder: URL? = nil) async -> ICloudTextCopyReview? {
+        guard let choice = await chooseICloudCopyActivity(reviews.map(ICloudCopyReviewChoice.copy), in: window, relativeTo: folder),
+              case .copy(let selected) = choice else { return nil }
+        return selected
+    }
+
+    private static func chooseICloudCopyActivity(_ reviews: [ICloudCopyReviewChoice], in window: NSWindow,
+        relativeTo folder: URL? = nil, unavailable: Bool = false) async -> ICloudCopyReviewChoice? {
         guard window.isVisible, window.isKeyWindow, window.attachedSheet == nil else { return nil }
         let alert = NSAlert()
         alert.messageText = "iCloud Copies"
         alert.informativeText = reviews.isEmpty ? "No iCloud copies need review."
-            : "Select a record to verify its local file or clear a completed record from Traverse."
+            : "Select a record to check locally or clear from Traverse."
+        if unavailable { alert.informativeText += "\n\nTraverse could not read all local copy records." }
         let choices = NSPopUpButton(frame: .zero)
         if !reviews.isEmpty {
             let scope = folder?.pathComponents.map { Data($0.utf8) }
@@ -1976,19 +2115,9 @@ final class ApplicationLocalTextEditors {
             text.textContainer?.widthTracksTextView = true
             text.font = .systemFont(ofSize: 12)
             text.textContainerInset = .init(width: 8, height: 7)
-            func summary(_ review: ICloudTextCopyReview) -> String {
-                switch review.state {
-                case .interruptedPreparation: "Preparation interrupted"
-                case .notCreated: "Copy was not created"
-                case .locallyVerified: "Local creation verified"
-                case .needsVerification: "Local file needs verification"
-                case .retired: "Private record needs cleanup"
-                }
-            }
             text.string = reviews.map { review in
-                let label = summary(review)
-                guard let destination = review.intendedDestination else { return label }
-                return "\(label)\n\(displayPath(destination))"
+                guard let destination = review.destination else { return review.summary }
+                return "\(review.summary)\n\(displayPath(destination))"
             }.joined(separator: "\n\n")
             let scroll = NSScrollView(frame: .init(x: 0, y: 0, width: 410, height: 140))
             scroll.hasVerticalScroller = true
@@ -1996,8 +2125,10 @@ final class ApplicationLocalTextEditors {
             text.autoresizingMask = [.width]
             scroll.documentView = text
             for (index, review) in reviews.enumerated() {
-                choices.addItem(withTitle: review.intendedDestination.map(displayPath)
-                    ?? "\(summary(review)) · \(index + 1)")
+                let path = review.destination.map(displayPath)
+                let label = if case .folder = review, let path { "Folder progress · " + path }
+                    else { path ?? "\(review.summary) · \(index + 1)" }
+                choices.addItem(withTitle: label)
             }
             choices.setAccessibilityLabel("iCloud copy record")
             let content = stack([scroll, choices], orientation: .vertical, spacing: 8)
@@ -2020,7 +2151,7 @@ final class ApplicationLocalTextEditors {
         let index = choices.indexOfSelectedItem
         guard response == .alertSecondButtonReturn, !Task.isCancelled, reviews.indices.contains(index) else { return nil }
         let selected = reviews[index]
-        if selected.canClearPrivateRecord {
+        if case .copy(let record) = selected, record.canClearPrivateRecord {
             guard await Self.confirm(in: window, title: "Clear this local record?",
                 message: "Traverse removes the private review record from this Mac.", action: "Clear Record") else { return nil }
         }

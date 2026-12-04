@@ -21,6 +21,7 @@
     ".gitignore",
     ".github/FUNDING.yml",
     ".github/pull_request_template.md",
+    ".github/workflows/focused-package-test.yml",
     ".github/workflows/pull-request.yml",
     ".github/workflows/release-installers.yml",
     "CONTRIBUTING.md",

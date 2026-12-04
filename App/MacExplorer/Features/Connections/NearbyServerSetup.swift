@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
 @_spi(ApplicationOwnership) import LocalStorage
 
 @MainActor enum NearbyServerSetup {

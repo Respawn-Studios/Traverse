@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 import Darwin
 import ExplorerCore
 @_spi(ArchiveProduction) import FileOperations

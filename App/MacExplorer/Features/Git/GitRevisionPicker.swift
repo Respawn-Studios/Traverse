@@ -1,4 +1,5 @@
 import AppKit
+import GitStorage
 import LocalStorage
 import SwiftUI
 
@@ -45,18 +46,20 @@ struct GitRevisionOption: Identifiable, Hashable, Sendable {
             result.append(.init(id: Data("HEAD".utf8), title: catalog.headName.map { "HEAD · " + $0 } ?? "HEAD",
                                 detail: head.short, revision: .object(head)))
         }
-        result += catalog.references.map { reference in
-            let kind: String
-            switch reference.kind {
-            case .branch: kind = "Local branch"
-            case .remoteTracking: kind = "Remote-tracking branch"
-            case .tag: kind = "Tag"
-            }
-            return .init(id: reference.id, title: reference.name,
-                         detail: kind + " · " + reference.object.short, revision: .object(reference.object))
-        }
+        result += catalog.references.map(reference)
         result += catalog.recentCommits.map(commit)
         return result
+    }
+
+    static func reference(_ reference: GitRevisionReference) -> Self {
+        let kind: String
+        switch reference.kind {
+        case .branch: kind = "Local branch"
+        case .remoteTracking: kind = "Remote-tracking branch"
+        case .tag: kind = "Tag"
+        }
+        return .init(id: reference.id, title: reference.name,
+                     detail: kind + " · " + reference.object.short, revision: .object(reference.object))
     }
 
     static func commit(_ commit: GitCommitSummary) -> Self {

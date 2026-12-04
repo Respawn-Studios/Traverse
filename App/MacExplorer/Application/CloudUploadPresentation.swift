@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -78,6 +79,9 @@ import FileOperations
             return (count + " “\(name)” could not be \(copying ? "copied" : "uploaded"). " + reason, false)
         case .unconfirmed(let name): return (count + " Check “\(name)” in \(reviewName) before trying again.", true)
         case .localRecord(let name): return (count + " A local record for “\(name)” remains in \(reviewName).", true)
+        case .savedUnderDifferentName(let requested, let actual, let retained):
+            let message = count + " The server used “\(actual)” for “\(requested)”."
+            return retained ? (message + " Check \(reviewName) for the local record.", true) : (message, false)
         }
     }
 }

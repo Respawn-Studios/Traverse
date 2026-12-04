@@ -1,9 +1,9 @@
 /// Mutually exclusive Developer ID updater modes. Presence matters: an empty
 /// or null competing marker is invalid rather than silently ignored.
-internal enum DirectUpdaterMarker: Equatable {
+package enum DirectUpdaterMarker: Equatable {
     case absent, privateBeta, publicRelease, directPublic
 
-    static func resolve(info: [String: Any]) -> Self? {
+    package static func resolve(info: [String: Any]) -> Self? {
         let privateKey = "TraversePrivateUpdaterVersion"
         let publicKey = "TraversePublicUpdaterVersion"
         let directKey = "TraverseDirectPublicUpdaterVersion"

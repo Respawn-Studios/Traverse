@@ -314,6 +314,44 @@ private final class HeldProgressConsumer: @unchecked Sendable {
         #expect(record.locations.contains { FileManager().fileExists(atPath: $0.appendingPathComponent("payload").path) })
     }
 
+    @Test(arguments: [false, true])
+    func stopDuringInitialTransferHistoryReadIsSettled(move: Bool) async throws {
+        let fixture = try MaturityFixture(); defer { fixture.remove() }
+        let source = try fixture.file("stop-before-history")
+        let destination = fixture.destination.appendingPathComponent(source.lastPathComponent)
+        let original = try verifiedTree(source, cancellation: .init())
+        let preparing = OnceGate()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let service = RecoverableFileOperations(journalDirectory: fixture.journal, activity: {
+            if !preparing.take() {
+                entered.signal()
+                guard release.wait(timeout: .now() + 15) == .success else { throw FileOperationFailure.ioFailure }
+            }
+            return true
+        })
+        let plan = try await service.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: move)
+        let operation = Task { await service.perform(plan) }
+        // Activity follows the worker's first cancellation check and precedes execute.
+        let atActivity = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: entered.wait(timeout: .now() + 10) == .success) }
+        }
+        operation.cancel()
+        release.signal()
+        let stopped = await operation.value
+        try #require(atActivity)
+
+        #expect(stopped.transferIsSettled && stopped.result.cancellationRequested)
+        #expect(stopped.result.items.map(\.status) == [.cancelled, .notStarted])
+        #expect(stopped.recordID == nil && stopped.continuation == nil)
+        #expect(stopped.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+        #expect(original.matches(try verifiedTree(source, cancellation: .init())))
+        #expect(!FileManager().fileExists(atPath: destination.path))
+        let cold = try await fixture.service().inspectExistingHistory()
+        #expect(cold.records.isEmpty && cold.unfinishedCount == 0)
+        #expect(!FileManager().fileExists(atPath: fixture.journal.path))
+    }
+
     @Test func stopDuringKnownTrashDrainsResultAndKeepsCompletedItemUndoable() async throws {
         let fixture = try MaturityFixture(); defer { fixture.remove() }
         let first = try fixture.file("first"), second = try fixture.file("second")
@@ -334,6 +372,50 @@ private final class HeldProgressConsumer: @unchecked Sendable {
         #expect(try await service.recoveryRecords().records.first?.canUndo == true)
         #expect(await service.undo(recordID: try #require(result.recordID)).result.disposition == .succeeded)
         #expect(FileManager().fileExists(atPath: first.path)); #expect(FileManager().fileExists(atPath: second.path))
+    }
+
+    @Test(arguments: [false, true])
+    func cancelledPreparedTransferWaitingForWorkerIsSettled(move: Bool) async throws {
+        let fixture = try MaturityFixture(); defer { fixture.remove() }
+        let service = fixture.service()
+        let source = try fixture.file("waiting")
+        let destination = fixture.destination.appendingPathComponent(source.lastPathComponent)
+        let original = try verifiedTree(source, cancellation: .init())
+        let plan = try await service.prepareTransfer(sources: [source], destinationDirectory: fixture.destination, move: move)
+
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        let blocker = Task {
+            try await service.worker { _ in
+                entered.signal()
+                return release.wait(timeout: .now() + 15) == .success
+            }
+        }
+        let blocking = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(returning: entered.wait(timeout: .now() + 10) == .success) }
+        }
+        try #require(blocking)
+        let waiting = Task { await service.perform(plan) }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while service.pendingWorkerCount < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let admitted = service.pendingWorkerCount == 2
+        waiting.cancel()
+        release.signal()
+        #expect(try await blocker.value)
+        let stopped = await waiting.value
+        try #require(admitted)
+
+        #expect(stopped.transferIsSettled && stopped.result.cancellationRequested)
+        #expect(stopped.result.items.map(\.status) == [.cancelled, .notStarted])
+        #expect(stopped.recordID == nil && stopped.continuation == nil)
+        #expect(stopped.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+        #expect(original.matches(try verifiedTree(source, cancellation: .init())))
+        #expect(!FileManager().fileExists(atPath: destination.path))
+        let cold = try await fixture.service().inspectExistingHistory()
+        #expect(cold.records.isEmpty && cold.unfinishedCount == 0)
+        #expect(!FileManager().fileExists(atPath: fixture.journal.path))
     }
 
     @Test func boundedWorkerAdmissionRejectsSeventeenthAndCancelledWaiterNeverRuns() async throws {

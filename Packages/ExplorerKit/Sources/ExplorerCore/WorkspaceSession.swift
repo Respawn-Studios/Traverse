@@ -149,7 +149,8 @@ public struct WorkspaceSession: Codable, Equatable, Sendable {
                 guard let saved = source.connectionBookmark, saved.matches(source.location) else { throw ValidationFailure.invalidLocation }
                 try saved.validate()
                 return Tab(location: Location(kind: .connection, connection: saved))
-            case .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket: throw ValidationFailure.invalidLocation
+            case .googleDrive, .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .kDriveAPI, .pCloudAPI, .koofrAPI:
+                throw ValidationFailure.invalidLocation
             }
             // Selection may include items removed during a listing. Keep only
             // meaningful direct children; restoration never probes them here.

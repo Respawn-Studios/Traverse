@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -22,6 +23,11 @@ import FileOperations
         let outcome: DropboxTextUpdateOutcome
         let refreshed: DropboxPage?
     }
+    struct DraftSaveVisit: Equatable {
+        fileprivate let location: UUID
+        fileprivate let stopRevision: UUID
+    }
+    private var draftStopRevision = UUID()
     private var draftRequest: (id: UUID, task: Task<DraftResponse, Error>)? {
         didSet { if draftRequest != nil { activityRead?.task.cancel() } }
     }
@@ -35,6 +41,7 @@ import FileOperations
         let item: UUID
     }
     private var checkedChildDrop: ChildDrop?
+    private var checkedRemoteDrop: (token: UUID, page: UUID)?
     private(set) var page: DropboxPage?
     private(set) var failure: String?
     private(set) var actionStatus: String?
@@ -147,8 +154,8 @@ import FileOperations
               !browser.isReadOnlyFileSession, browser.recoverableFileOperations != nil,
               let window = browser.viewIfLoaded?.window, window.attachedSheet == nil,
               !(window.firstResponder is NSTextView), let selected else { return false }
-        return LocalTextEditorFeature.ordinaryEnabled && selected.canReadText
-            && EditorOpeningSupport.key(forFilename: selected.name).map(EditorOpeningSupport.extensions.contains) == true
+        return LocalTextEditorFeature.ordinaryEnabled && selected.canReadDraftText
+            && EditorOpeningSupport.supportsExplicitTextDraft(forFilename: selected.name)
     }
     var canCreateItems: Bool { canReviewActivity && page?.canCreateItems == true && failure == nil }
     var canCreateFolder: Bool {
@@ -178,7 +185,11 @@ import FileOperations
         return canPresent(in: window)
     }
     var canReceivePaneCopy: Bool {
-        canCreateFiles && isConnected && request == nil && draftRequest == nil && currentBrowser?.isReadOnlyFileSession == false
+        canReceivePaneCopy(includingPersonalFiles: false)
+    }
+    private func canReceivePaneCopy(includingPersonalFiles: Bool) -> Bool {
+        (includingPersonalFiles ? canAddFiles : canCreateFiles)
+            && isConnected && request == nil && draftRequest == nil && currentBrowser?.isReadOnlyFileSession == false
     }
     var canMoveSelectedFileToTrash: Bool {
         canCreateItems && canRenameSelectedItem && selected?.isFolder == false && currentBrowser?.isActiveCommandPane == true
@@ -204,6 +215,10 @@ import FileOperations
     func canSaveDraft(_ origin: DropboxTextEditOrigin) -> Bool {
         canReviewActivity && failure == nil && page.map(origin.matchesDisplayedRevision) == true && request == nil && draftRequest == nil && isConnected
             && currentBrowser?.isReadOnlyFileSession == false
+    }
+
+    var draftSaveVisit: DraftSaveVisit? {
+        currentBrowser.map { .init(location: $0.locationVisitID, stopRevision: draftStopRevision) }
     }
 
     func canReviewDraft(in window: NSWindow) -> Bool {
@@ -269,7 +284,7 @@ import FileOperations
         table.onNameClickRename = { [weak self] in self?.renameSelectedItem() }
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFile == true }
         table.onPaste = { [weak self] in self?.pasteLocalCopy() }
-        table.registerForDraggedTypes([.fileURL])
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
         listing.targetedFileDrop = (validate: { [weak self] info, index in self?.validateDrop(info, into: index) == true },
             accept: { [weak self] info, index in self?.acceptDrop(info, into: index) == true })
         table.onFocus = { [weak self] in
@@ -346,6 +361,7 @@ import FileOperations
 
     func leaveVisit() {
         checkedChildDrop = nil
+        checkedRemoteDrop = nil
         localFileDrag.retire()
         request?.task.cancel()
         draftRequest?.task.cancel()
@@ -659,12 +675,13 @@ import FileOperations
                         && self.canPresent(in: window)
                 }
                 guard admit() else { throw DropboxFailure.changed }
-                let rows = report.versions.filter(\.canRestore).map {
+                let rows = report.versions.filter { page.canRestoreEarlierVersion($0) }.map {
                     NativeChoiceSheet<UUID>.Row(title: $0.timestamp.formatted(date: .abbreviated, time: .shortened),
                         detail: $0.byteCount.map(FileSizeText.string) ?? "", value: $0.id)
                 }
                 guard !rows.isEmpty else { return .empty }
                 let note = "Make the selected contents current as a new Dropbox revision. Dropbox checks the current revision before writing."
+                    + (page.reconnectIdentity.access == .personalDropbox ? " Both versions must be UTF-8 text up to 64 KiB." : "")
                 let sheet = NativeChoiceSheet(title: "Restore Earlier Dropbox Version", heading: selected.name,
                     confirm: "Restore Version", rows: rows,
                     note: report.isIncomplete ? note + " Some versions could not be shown." : note)
@@ -693,7 +710,9 @@ import FileOperations
                 guard let self, let result else { return }
                 switch result {
                 case .empty:
-                    actionStatus = "There are no eligible earlier versions up to 4 MiB in this history."
+                    actionStatus = page.reconnectIdentity.access == .personalDropbox
+                        ? "There are no eligible earlier text versions up to 64 KiB in this history."
+                        : "There are no eligible earlier versions up to 4 MiB in this history."
                 case .settled(let outcome, let refreshed):
                     if let refreshed { apply(refreshed) }
                     switch outcome {
@@ -1022,7 +1041,7 @@ import FileOperations
                 return self.currentBrowser === browser && self.isConnected && self.page?.id == page.id && browser.locationVisitID == visit
             }
             guard let self, let browser, ownsPage(), request == nil, draftRequest == nil else { throw DropboxFailure.changed }
-            let reading = CloudDraftRead { try await session.readText(item, in: page) }
+            let reading = CloudDraftRead { try await session.readTextForDraftComparison(item, in: page) }
             request = (reading.id, reading.drain)
             let message = "Checking the Dropbox original…"
             actionStatus = message
@@ -1441,6 +1460,12 @@ import FileOperations
 
     private func validateDrop(_ info: NSDraggingInfo, into index: Int?) -> Bool {
         checkedChildDrop = nil
+        checkedRemoteDrop = nil
+        if let remote = RemoteDownloadDrag.capture(info) {
+            guard index == nil, allowsRemoteCopyDrop(info), let page, remote.allowsDropboxCopy(to: self) else { return false }
+            checkedRemoteDrop = (remote.token, page.id)
+            return true
+        }
         guard let source = checkedDrop(info) else { return false }
         guard let index else { return true }
         guard source.urls.count == 1, source.urls.first?.hasDirectoryPath == false,
@@ -1452,7 +1477,15 @@ import FileOperations
 
     private func acceptDrop(_ info: NSDraggingInfo, into index: Int?) -> Bool {
         let proposal = checkedChildDrop
+        let remoteProposal = checkedRemoteDrop
         checkedChildDrop = nil
+        checkedRemoteDrop = nil
+        if let remoteProposal {
+            guard index == nil, allowsRemoteCopyDrop(info), let remote = RemoteDownloadDrag.capture(info),
+                  remote.token == remoteProposal.token, page?.id == remoteProposal.page else { return false }
+            return remote.admitDropboxCopy(to: self)
+        }
+        guard RemoteDownloadDrag.capture(info) == nil else { return false }
         guard let source = checkedDrop(info), let browser = currentBrowser else { return false }
         let child: DropboxItem?
         if let index {
@@ -1472,6 +1505,11 @@ import FileOperations
         acceptedDrops.append(source.key)
         if acceptedDrops.count > 64 { acceptedDrops.removeFirst() }
         return true
+    }
+
+    private func allowsRemoteCopyDrop(_ info: NSDraggingInfo) -> Bool {
+        BrowserDragDropController.operation(internalSource: false, sameFileSystem: false, modifiers: NSEvent.modifierFlags,
+            allowed: info.draggingSourceOperationMask, controlAliases: table.behavior.controlAliasesEnabled) == .copy
     }
 
     @discardableResult private func requestUpload(offer: BrowserLocalCopyOffer? = nil, into child: DropboxItem? = nil) -> Bool {
@@ -1611,14 +1649,15 @@ import FileOperations
             guard let self, let browser, let window, current(), self.canPresent(in: window),
                   browser.isActiveCommandPane else { throw DropboxFailure.changed }
             if activity.isEmpty { return (false, "There are no locally recorded Dropbox requests.") }
-            let selected = await CloudActivitySheet.choose(title: "Dropbox Activity", names: activity.map(\.title), in: window)
+            let selected = await CloudActivitySheet.choose(title: "Dropbox Activity", names: activity.map(\.title),
+                message: "Check the recorded item or clear its local record. For a save or restore, checking can include recent versions.", in: window)
             guard let selected, current(), self.canPresent(in: window), browser.isActiveCommandPane else { return (true, "") }
             let record = activity[selected.index]
             if selected.action == .clear {
                 try await session.clearPublication(record, in: page, history: history)
                 return (activity.count > 1, "Local record cleared.")
             }
-            let state = try await session.checkPublication(record, in: page, history: history)
+            let state = try await session.checkPublication(record, in: page, history: history, checkingEarlierRevisions: true)
             let observed: String = switch state {
             case .requestedShapeVisible: "An item with the requested details currently uses this name."
             case .differentItemVisible: "A different item currently uses this name."
@@ -1633,6 +1672,7 @@ import FileOperations
             case .locationUnconfirmed: "The item’s location or version couldn’t be confirmed."
             case .updatedRevisionVisible: "Dropbox currently reports a new revision with the recorded checksum."
             case .originalRevisionStillVisible: "Dropbox still reports the starting revision."
+            case .matchingEarlierRevision: "Dropbox reports an earlier revision with the recorded checksum and size."
             case .folderUnconfirmed: "The recorded destination folder couldn’t be confirmed."
             case .trashSourceAbsent: "The recorded file is no longer visible. Check Deleted Files in Dropbox."
             }
@@ -1786,18 +1826,22 @@ import FileOperations
     typealias CopyDestination = CloudPaneCopyDestination<DropboxPage>
 
     static func copyDestinations(from browser: BrowserViewController, in window: NSWindow,
+                                 includingPersonalFiles: Bool = false,
                                  accepting: (DropboxPage) -> Bool = { _ in true }) -> [CopyDestination] {
         CopyDestination.available(from: browser, in: window) { peer in
-            guard let owner = peer.currentDropboxTab, owner.canReceivePaneCopy, let page = owner.page, accepting(page)
+            guard let owner = peer.currentDropboxTab, owner.canReceivePaneCopy(includingPersonalFiles: includingPersonalFiles),
+                  let page = owner.page, accepting(page)
             else { return nil }
             return (page, page.path.map(\.name))
         }
     }
 
-    static func copyReceiver(_ destination: CopyDestination, from browser: BrowserViewController, in window: NSWindow)
+    static func copyReceiver(_ destination: CopyDestination, from browser: BrowserViewController, in window: NSWindow,
+                             includingPersonalFiles: Bool = false)
         -> DropboxTabController? {
         guard let owner = destination.currentBrowser(from: browser, in: window)?.currentDropboxTab,
-              owner.page?.id == destination.page.id, owner.canReceivePaneCopy else { return nil }
+              owner.page?.id == destination.page.id, owner.canReceivePaneCopy(includingPersonalFiles: includingPersonalFiles)
+        else { return nil }
         return owner
     }
 
@@ -1807,6 +1851,14 @@ import FileOperations
             session, history, current in
             try await session.copyFromOneDrive(source, named: name, in: expected, history: history, confirming: current)
         }
+    }
+
+    func receiveGoogleDriveCopy(_ source: GoogleDriveDropboxFileCopy, named name: String, in expected: DropboxPage,
+        whileSourceIsCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> DropboxPublicationOutcome {
+        try await receiveSinglePaneCopy(from: "Google Drive", in: expected, includingPersonalFiles: true,
+            whileSourceIsCurrent: whileSourceIsCurrent) { session, history, current in
+                try await session.copyFromGoogleDrive(source, named: name, in: expected, history: history, confirming: current)
+            }
     }
 
     func receiveNextcloudCopy(_ source: WebDAVCopySource, named name: String, in expected: DropboxPage,
@@ -1836,24 +1888,26 @@ import FileOperations
             })
     }
 
-    private func receiveSinglePaneCopy(from provider: String, in expected: DropboxPage,
+    private func receiveSinglePaneCopy(from provider: String, in expected: DropboxPage, includingPersonalFiles: Bool = false,
         whileSourceIsCurrent: @escaping @MainActor @Sendable () -> Bool,
         publishing copy: @escaping (DropboxSession, DropboxPublicationHistory, @escaping @MainActor @Sendable () -> Bool)
             async throws -> DropboxPublicationOutcome) async throws -> DropboxPublicationOutcome {
-        try await receivePaneCopy(from: provider, in: expected, whileSourceIsCurrent: whileSourceIsCurrent,
+        try await receivePaneCopy(from: provider, in: expected, includingPersonalFiles: includingPersonalFiles,
+            whileSourceIsCurrent: whileSourceIsCurrent,
             verified: { $0 == .created || $0 == .createdWithLocalRecord }, publishing: copy,
             delivering: { owner, outcome, refreshed in
                 owner.showPublication(outcome, refreshed: refreshed, success: "Copied from \(provider).")
             })
     }
 
-    private func receivePaneCopy<Report: Sendable>(from provider: String, in expected: DropboxPage,
+    private func receivePaneCopy<Report: Sendable>(from provider: String, in expected: DropboxPage, includingPersonalFiles: Bool = false,
         whileSourceIsCurrent: @escaping @MainActor @Sendable () -> Bool,
         verified: @escaping (Report) -> Bool,
         publishing copy: @escaping (DropboxSession, DropboxPublicationHistory, @escaping @MainActor @Sendable () -> Bool)
             async throws -> Report,
         delivering deliver: @escaping (DropboxTabController, Report, DropboxPage?) -> Void) async throws -> Report {
-        guard canReceivePaneCopy, let history = publicationHistory, let browser = currentBrowser,
+        guard canReceivePaneCopy(includingPersonalFiles: includingPersonalFiles), let history = publicationHistory,
+              let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window, canPresent(in: window), page?.id == expected.id,
               whileSourceIsCurrent() else { throw DropboxFailure.changed }
         let id = UUID(), tab = browser.activeID, visit = browser.locationVisitID
@@ -1885,6 +1939,7 @@ import FileOperations
                 actionStatus = if error is CancellationError { "Copy stopped. Review any unconfirmed request in Dropbox Activity." }
                     else if let issue = error as? OneDriveFailure { issue.userMessage }
                     else if let issue = error as? WebDAVFailure { issue.userMessage }
+                    else if let issue = error as? GoogleDriveFailure { issue.userMessage }
                     else { (error as? DropboxFailure ?? .unavailable).userMessage }
             }
             browser.renderDropboxStatus()
@@ -2021,6 +2076,7 @@ import FileOperations
 
     func stop() {
         if request != nil || draftRequest != nil {
+            draftStopRevision = UUID()
             request?.task.cancel()
             draftRequest?.task.cancel()
             actionStatus = "Dropbox request stopped."
@@ -2271,21 +2327,9 @@ struct DropboxReconnectVisit: Equatable {
     }
 
     func loadDropboxLocation(_ folder: DropboxFolderLocation) {
-        isLoading = false
-        folderLoadingFeedbackTask?.cancel()
-        folderLoadingFeedbackTask = nil
-        overlay.isHidden = true
-        guard let owner = currentDropboxTab, owner.root.connectionID == folder.connectionID else {
-            dropboxHost.subviews.forEach { $0.removeFromSuperview() }
-            renderDropboxStatus()
-            return
-        }
-        if owner.superview !== dropboxHost {
-            dropboxHost.subviews.forEach { $0.removeFromSuperview() }
-            owner.removeFromSuperview()
-            pin(owner, inside: dropboxHost)
-        }
-        owner.attach(to: self, location: folder)
+        let owner = currentDropboxTab.flatMap { $0.root.connectionID == folder.connectionID ? $0 : nil }
+        mountCloudTabView(owner, in: dropboxHost) { renderDropboxStatus() }
+        owner?.attach(to: self, location: folder)
     }
 
     func renderDropboxStatus() {

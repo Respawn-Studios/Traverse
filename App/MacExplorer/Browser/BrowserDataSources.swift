@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -137,14 +138,22 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         let webDAVApp = ApplicationWebDAV.shared
         let seafileApp = ApplicationSeafile.shared
         let s3App = ApplicationS3Bucket.shared
+        let kDriveApp = ApplicationKDriveAPI.shared
+        let pCloudApp = ApplicationPCloudAPI.shared
+        let koofrApp = ApplicationKoofrAPI.shared
         if !isControlledVerification {
             driveApp.loadSavedShortcutIfNeeded()
             oneDriveApp.loadSavedShortcutIfNeeded()
             dropboxApp.loadSavedShortcutsIfNeeded()
             webDAVApp.loadSavedShortcutsIfNeeded()
             seafileApp.loadSavedShortcutIfNeeded()
+            kDriveApp.loadSavedShortcutsIfNeeded()
         }
-        if !isVerificationSession { s3App.loadSavedShortcutsIfNeeded() }
+        if !isVerificationSession {
+            s3App.loadSavedShortcutsIfNeeded()
+            pCloudApp.loadSavedShortcutsIfNeeded()
+            koofrApp.loadSavedShortcutsIfNeeded()
+        }
         let savedDriveRows = driveApp.savedShortcuts.map { shortcut in
             SidebarNode(shortcut.nickname ?? "Google Drive", icon: "cloud", children: [],
                 detail: "Google Drive · Saved sign-in", action: .openSavedGoogleDrive(shortcut))
@@ -172,11 +181,27 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             return SidebarNode(shortcut.nickname ?? provider, icon: "externaldrive", children: [],
                 detail: provider + " · Saved connection", action: .openSavedS3(shortcut))
         }
+        let savedKDriveRows = kDriveApp.savedShortcuts.map { shortcut in
+            SidebarNode(shortcut.nickname ?? "kDrive API", icon: "cloud", children: [], detail: "kDrive · Saved sign-in",
+                action: .openSavedKDriveAPI(shortcut))
+        }
+        let savedPCloud = pCloudApp.shortcuts(in: self)
+        let savedPCloudRows = savedPCloud.map { shortcut in
+            SidebarNode(shortcut.nickname ?? "pCloud API", icon: "cloud", children: [], detail: "pCloud API · Saved sign-in",
+                action: .openSavedPCloudAPI(shortcut))
+        }
+        let savedKoofr = koofrApp.shortcuts(in: self)
+        let savedKoofrRows = savedKoofr.map { shortcut in
+            SidebarNode(shortcut.nickname ?? "Koofr API", icon: "cloud", children: [], detail: "Koofr API · Saved sign-in",
+                action: .openSavedKoofrAPI(shortcut))
+        }
         let driveRows = googleDriveLocationRows(hidingSaved: Set(driveApp.savedShortcuts.map(\.id)))
         let cloudRows = savedDriveRows + savedOneDriveRows + savedDropboxRows + savedWebDAVRows + savedSeafileRows + savedS3Rows + driveRows
+            + savedKDriveRows + savedPCloudRows + savedKoofrRows
             + cloudStorageLocationRows(hidingSavedOneDrive: Set(oneDriveApp.savedShortcuts.map(\.id)),
                 hidingSavedDropbox: dropboxApp.savedShortcuts, hidingSavedWebDAV: webDAVApp.savedShortcuts,
-                hidingSavedSeafile: seafileApp.savedShortcuts, hidingSavedS3: s3App.savedShortcuts)
+                hidingSavedSeafile: seafileApp.savedShortcuts, hidingSavedS3: s3App.savedShortcuts,
+                hidingSavedKDrive: kDriveApp.savedShortcuts, hidingSavedPCloud: savedPCloud, hidingSavedKoofr: savedKoofr)
         volumeBrowser.updateCloudConnections(cloudRows.compactMap { row in
             let target: BrowserCloudConnectionTile.Target?
             switch row.action {
@@ -186,6 +211,9 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             case .openSavedWebDAV(let shortcut): target = .savedWebDAV(shortcut)
             case .openSavedSeafile(let shortcut): target = .savedSeafile(shortcut)
             case .openSavedS3(let shortcut): target = .savedS3(shortcut)
+            case .openSavedKDriveAPI(let shortcut): target = .savedKDriveAPI(shortcut)
+            case .openSavedPCloudAPI(let shortcut): target = .savedPCloudAPI(shortcut)
+            case .openSavedKoofrAPI(let shortcut): target = .savedKoofrAPI(shortcut)
             default: target = row.location.map(BrowserCloudConnectionTile.Target.live)
             }
             return target.map { BrowserCloudConnectionTile(target: $0, name: row.title,
@@ -243,6 +271,7 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         case .openSavedWebDAV: return canConnectWebDAV
         case .openSavedSeafile: return canConnectSeafile
         case .openSavedS3: return canConnectS3Bucket
+        case .openSavedKDriveAPI, .openSavedPCloudAPI, .openSavedKoofrAPI: return canAddNetworkConnection
         case nil: break
         }
         return node.location != nil || node.connectionTarget != nil || node.serverBookmark != nil
@@ -279,6 +308,9 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         case .openSavedWebDAV(let shortcut): .webDAV(shortcut.provider)
         case .openSavedSeafile: .seafile
         case .openSavedS3(let shortcut): .objectStorage(shortcut.provider.service)
+        case .openSavedKDriveAPI: .webDAV(.kDrive)
+        case .openSavedPCloudAPI: .webDAV(.pCloud)
+        case .openSavedKoofrAPI: .webDAV(.koofr)
         default: node.syncedDrive.map(BrowserProviderMark.synced) ?? node.location.flatMap(BrowserProviderMark.forLocation)
         }
         cell.imageView?.image = node.action == .openTrash ? TrashIndicator.images[trashStatus.level]
@@ -312,6 +344,9 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             case .openSavedWebDAV(let shortcut): ApplicationWebDAV.shared.openSaved(shortcut, from: self)
             case .openSavedSeafile(let shortcut): ApplicationSeafile.shared.openSaved(shortcut, from: self)
             case .openSavedS3(let shortcut): ApplicationS3Bucket.shared.openSaved(shortcut, from: self)
+            case .openSavedKDriveAPI(let shortcut): ApplicationKDriveAPI.shared.openSaved(shortcut, from: self)
+            case .openSavedPCloudAPI(let shortcut): ApplicationPCloudAPI.shared.openSaved(shortcut, from: self)
+            case .openSavedKoofrAPI(let shortcut): ApplicationKoofrAPI.shared.openSaved(shortcut, from: self)
             }
             syncSidebarSelection()
             return
@@ -355,6 +390,15 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
                 return tab.savedShortcut == shortcut
             }
             if case .openSavedS3(let shortcut) = node.action, let tab = currentS3BucketTab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
+            if case .openSavedKDriveAPI(let shortcut) = node.action, let tab = currentKDriveAPITab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
+            if case .openSavedPCloudAPI(let shortcut) = node.action, let tab = currentPCloudAPITab, tab.isConnected {
+                return tab.savedShortcut == shortcut
+            }
+            if case .openSavedKoofrAPI(let shortcut) = node.action, let tab = currentKoofrAPITab, tab.isConnected {
                 return tab.savedShortcut == shortcut
             }
             if let id = node.remotePin, let pin = remotePins.collection.pins.first(where: { $0.id == id }), let target = currentRemoteBookmark {

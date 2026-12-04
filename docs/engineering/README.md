@@ -80,6 +80,9 @@ suites and native journeys in one build. For example, `git-index` and
 `editor-comparison` cover Stage, Unstage and text diffs in one pass.
 **Candidate** runs the complete serial package baseline and generated app
 workflows on one build before packaging.
+For an iteration in one known test product, `python3 -B tools/dev.py test
+--test-product FileOperationsTests --filter SerialTransferQueueTests` builds
+and runs that product with the existing repo-local caches and fixture ownership.
 Use `--plan` at any level to see the exact commands. Sections are listed by
 `check section --help`.
 

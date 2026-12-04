@@ -75,10 +75,10 @@ def main() -> int:
             '--swift-sdks-path',str(local_directory('swift-sdks')),'--disable-keychain','--disable-netrc','--disable-dependency-cache',
             '--manifest-cache','local','--disable-automatic-resolution','--jobs','4','--skip-build','--no-parallel',
             '--filter','ZIPCreationProcessTests/child']
-        binary=ROOT/'.build/swift-tests/out/Products/Debug/LocalStorageTests.xctest/Contents/MacOS/LocalStorageTests'
+        binary=ROOT/'.build/swift-tests/out/Products/Debug/ArchiveStorageTests.xctest/Contents/MacOS/ArchiveStorageTests'
         inputs=[binary,Path(__file__).resolve(),*sorted((ROOT/'Packages/ExplorerKit/Sources/FileOperations').glob('*.swift')),
             *sorted((ROOT/'Packages/ExplorerKit/Sources/LocalStorage').glob('ZIP*.swift')),
-            ROOT/'Packages/ExplorerKit/Tests/LocalStorageTests/ZIPCreationProcessTests.swift',ROOT/'Packages/ExplorerKit/Tests/LocalStorageTests/ZIPArchiveTests.swift']
+            ROOT/'Packages/ExplorerKit/Tests/ArchiveStorageTests/ZIPCreationProcessTests.swift',ROOT/'Packages/ExplorerKit/Tests/ArchiveStorageTests/ZIPArchiveTests.swift']
         hashes={str(path.relative_to(ROOT)):hashlib.sha256(path.read_bytes()).hexdigest() for path in inputs}
         cases=[]
         for boundary in ('payloadCreated','produced','synced','intent','rename','committed','reverse-before','reverse-rename'):

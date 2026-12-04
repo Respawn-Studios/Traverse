@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 /// Private app intent only. The pasteboard contains an opaque identifier, never

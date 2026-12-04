@@ -15,6 +15,7 @@ import Foundation
     var supportsLargestFiles: Bool { get }
     var supportsFolderLargestFiles: Bool { get }
     var supportsLargestFilesByExtension: Bool { get }
+    var supportsFilesWithoutSupportedExtension: Bool { get }
     var supportsLargestFilesByName: Bool { get }
     var supportsLargestFilesByMinimumSize: Bool { get }
     var supportsCombinedLargestFilters: Bool { get }
@@ -85,6 +86,7 @@ import Foundation
 @_spi(ApplicationOwnership) public extension AnalysisStoredReadView {
     var supportsFolderLargestFiles: Bool { false }
     var supportsLargestFilesByExtension: Bool { false }
+    var supportsFilesWithoutSupportedExtension: Bool { false }
     var supportsLargestFilesByName: Bool { false }
     var supportsLargestFilesByMinimumSize: Bool { false }
     var supportsCombinedLargestFilters: Bool { false }

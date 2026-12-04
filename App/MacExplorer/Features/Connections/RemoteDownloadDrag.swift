@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import LocalStorage
 @_spi(Qualification) import LocalStorage
 
@@ -166,6 +168,32 @@ import AppKit
         guard allowsOneDriveCopy(to: receiver, into: child), case .googleDrive(let source) = selection, let driveOwner else { return false }
         admitted = true
         let accepted = driveOwner.copyDraggedItem(source, to: receiver, into: child)
+        if !accepted { admitted = false }
+        return accepted
+    }
+
+    func allowsDropboxCopy(to receiver: DropboxTabController) -> Bool {
+        guard isCurrent(), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        return driveOwner.allowsDraggedCopy(source, to: receiver)
+    }
+
+    func admitDropboxCopy(to receiver: DropboxTabController) -> Bool {
+        guard allowsDropboxCopy(to: receiver), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        admitted = true
+        let accepted = driveOwner.copyDraggedItem(source, to: receiver)
+        if !accepted { admitted = false }
+        return accepted
+    }
+
+    func allowsNextcloudCopy(to receiver: WebDAVTabController) -> Bool {
+        guard isCurrent(), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        return driveOwner.allowsDraggedCopy(source, to: receiver)
+    }
+
+    func admitNextcloudCopy(to receiver: WebDAVTabController) -> Bool {
+        guard allowsNextcloudCopy(to: receiver), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        admitted = true
+        let accepted = driveOwner.copyDraggedItem(source, to: receiver)
         if !accepted { admitted = false }
         return accepted
     }

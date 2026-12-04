@@ -44,6 +44,29 @@ private final class IntegrityFaultGate: @unchecked Sendable {
 private func storageError(_ code: Int32) -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
 
 @Suite(.serialized) struct IntegrityFaultTests {
+    #if DEBUG
+    @Test func verifiedTreeRefusesRootSubstitutionBeforeTraversal() throws {
+        let fixture = try IntegrityFixture(); defer { fixture.remove() }
+        let source = try fixture.file()
+        let replacement = try fixture.file("replacement")
+        let retainedOriginal = fixture.destination.appendingPathComponent("retained original")
+        let primary = try DirectoryAnchor(fixture.source)
+        let original = try verifiedTree(source, cancellation: .init())
+        let substitute = try verifiedTree(replacement, cancellation: .init())
+        #expect(!original.identity.sameObject(as: substitute.identity))
+
+        #expect(throws: FileOperationFailure.sourceChanged) {
+            _ = try verifiedTree(parent: primary.fd, name: source.lastPathComponent, cancellation: .init(),
+                beforeRootVisitForVerification: {
+                    try FileManager().moveItem(at: source, to: retainedOriginal)
+                    try FileManager().moveItem(at: replacement, to: source)
+                })
+        }
+        #expect(try verifiedTree(retainedOriginal, cancellation: .init()).identity.sameObject(as: original.identity))
+        #expect(try verifiedTree(source, cancellation: .init()).identity.sameObject(as: substitute.identity))
+    }
+    #endif
+
     @Test func storageErrorClassificationKeepsQuotaFullAndUnavailableDistinct() {
         #expect(posixFailure(ENOSPC) == .outOfSpace)
         #expect(posixFailure(EDQUOT) == .quotaExceeded)
@@ -104,6 +127,67 @@ private func storageError(_ code: Int32) -> NSError { NSError(domain: NSPOSIXErr
         #expect(try Data(contentsOf: area.url.appendingPathComponent("payload")) == Data("partial".utf8))
         let inspection = try await fixture.service().retentionInspection()
         #expect(inspection.records.first { $0.id == id }?.canCleanup != true)
+    }
+
+    private enum IncompletePrivateStage: CaseIterable, Sendable { case stop, space, quota, replacedStage }
+
+    @Test(arguments: IncompletePrivateStage.allCases)
+    private func ordinaryPrivateCopyDiscardsOnlyItsIncompleteStage(_ fault: IncompletePrivateStage) async throws {
+        let fixture = try IntegrityFixture(); defer { fixture.remove() }
+        let state = fixture.root.appendingPathComponent("private-app-state", isDirectory: true)
+        try FileManager().createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let journal = state.appendingPathComponent("journal", isDirectory: true)
+        let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+        try #require(PersistentVolumeBinding.qualified(in: parent) != nil)
+        let source = try fixture.file()
+        let original = try verifiedTree(source, cancellation: .init())
+        let retainedPartial = fixture.root.appendingPathComponent("Retained generated partial")
+        let partial = Data("part".utf8), stranger = Data("Generated replacement".utf8)
+        let hooks = RecoveryHooks(copyFaults: CopyFaultHooks(beforeNativeCopy: { _, descriptor in
+            guard partial.withUnsafeBytes({ write(descriptor, $0.baseAddress, $0.count) }) == partial.count else {
+                throw storageError(errno)
+            }
+            if fault == .replacedStage {
+                let stage = try EntrySnapshot(fd: descriptor)
+                let current = try #require(entryURL(for: descriptor, matching: stage))
+                try FileManager().moveItem(at: current, to: retainedPartial)
+                try stranger.write(to: current, options: .withoutOverwriting)
+            }
+            switch fault {
+            case .stop: throw CancellationError()
+            case .space, .replacedStage: throw storageError(ENOSPC)
+            case .quota: throw storageError(EDQUOT)
+            }
+        }))
+        let operations = RecoverableFileOperations(journalDirectory: journal, hooks: hooks, protecting: [state],
+            prefersPrivateTransferStorage: true)
+        let outcome = await operations.perform(.copy(sources: [source], destinationDirectory: fixture.destination))
+        let id = try #require(outcome.recordID)
+        let record = try #require(try OperationJournal(journal).inspectRecord(id))
+        let area = try #require(record.areas.first)
+        let stage = try DirectoryAnchor(area.url, resolve: false)
+        let cold = RecoverableFileOperations(journalDirectory: journal, protecting: [state], prefersPrivateTransferStorage: true)
+        let inspection = try await cold.inspectExistingHistory()
+        let result = try #require(inspection.records.first(where: { $0.id == id }))
+        #expect(area.url.deletingLastPathComponent() == PrivateTransferStorage.url(for: journal))
+        #expect(record.version == 3 && record.steps.isEmpty && area.stagingProof == nil)
+        #expect(original.matches(try verifiedTree(source, cancellation: .init())))
+        #expect(!FileManager.default.fileExists(atPath: fixture.destination.appendingPathComponent(source.lastPathComponent).path))
+        let status: FileOperationStatus = switch fault {
+        case .space, .replacedStage: .failed(.outOfSpace)
+        case .quota: .failed(.quotaExceeded)
+        case .stop: .cancelled
+        }
+        #expect(outcome.result.items.map(\.status) == [status])
+        if fault == .replacedStage {
+            #expect(!outcome.transferIsSettled && record.state == "needsReview")
+            #expect(try Data(contentsOf: area.url.appendingPathComponent("payload")) == stranger)
+            #expect(try Data(contentsOf: retainedPartial) == partial)
+        } else {
+            #expect(outcome.transferIsSettled && outcome.result.items.allSatisfy { $0.recoveryURLs.isEmpty })
+            #expect(record.state == "committed" && !result.canRecover && !result.canUndo)
+            #expect(try OperationJournal.privateDirectoryEntries(in: stage, limit: 1) == [recoveryMarkerName])
+        }
     }
 
     @Test func unavailableBeforeRenameLeavesDurableUnexecutedIntentAndOriginal() async throws {

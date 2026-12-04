@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
@@ -32,16 +34,25 @@ enum PaneTransferFeature {
         if isSeafileLocation, let owner = currentSeafileTab, owner.canCopyToSeafilePane { return owner.copyToSeafilePaneTitle }
         if isS3BucketLocation, currentS3BucketTab?.canCopyToS3Pane == true { return "Copy to Amazon S3 Pane…" }
         if isS3BucketLocation, currentS3BucketTab?.canCopyToNextcloudPane == true { return "Copy to Nextcloud Pane…" }
+        if isKDriveAPILocation {
+            if currentKDriveAPITab?.canCopyToKDrivePane == true { return "Copy to kDrive Pane…" }
+            return currentKDriveAPITab?.localPaneCopyTitle ?? "Copy to Local Pane…"
+        }
         if isDropboxLocation, let owner = currentDropboxTab { return owner.localPaneCopyTitle }
         if isWebDAVLocation, let owner = currentWebDAVTab { return owner.localPaneCopyTitle }
         if isOneDriveLocation, let owner = currentOneDriveTab { return owner.localPaneCopyTitle }
         if isSeafileLocation, let owner = currentSeafileTab { return owner.localPaneCopyTitle }
         if isS3BucketLocation, let owner = currentS3BucketTab { return owner.localPaneCopyTitle }
+        if isPCloudAPILocation, let owner = currentPCloudAPITab { return owner.localPaneCopyTitle }
+        if isKoofrAPILocation, let owner = currentKoofrAPITab { return owner.localPaneCopyTitle }
         if isGoogleDriveLocation, let owner = currentGoogleDriveTab, owner.canCopyToOneDrivePane { return owner.copyToOneDrivePaneTitle }
+        if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyToDropboxPane == true { return "Copy to Dropbox Pane…" }
+        if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyToNextcloudPane == true { return "Copy to Nextcloud Pane…" }
         if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyFolderToNextcloudPane == true { return "Copy Folder to Nextcloud Pane…" }
         if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyFolderToLocalPane == true { return "Copy Folder to Local Pane…" }
         if isGoogleDriveLocation, currentGoogleDriveTab?.canCopyFilesToLocalPane == true { return "Copy to Local Pane…" }
-        if isDropboxLocation || isWebDAVLocation || isOneDriveLocation || isSeafileLocation || isS3BucketLocation { return "Copy to Local Pane…" }
+        if isDropboxLocation || isWebDAVLocation || isOneDriveLocation || isSeafileLocation || isS3BucketLocation
+            || isPCloudAPILocation || isKoofrAPILocation { return "Copy to Local Pane…" }
         if offersSyncedFileCopy { return syncedFileCopyTitle }
         if chosenICloudTextFolder != nil { return "Copy iCloud File to Other Pane…" }
         return "Copy to Other Pane"
@@ -60,7 +71,8 @@ enum PaneTransferFeature {
         }
         if isGoogleDriveLocation {
             return currentGoogleDriveTab?.canCopyToOneDrivePane == true || currentGoogleDriveTab?.canCopyFolderToNextcloudPane == true
-                || currentGoogleDriveTab?.canCopyFolderToLocalPane == true || currentGoogleDriveTab?.canCopyFilesToLocalPane == true
+                || currentGoogleDriveTab?.canCopyToDropboxPane == true || currentGoogleDriveTab?.canCopyFolderToLocalPane == true
+                || currentGoogleDriveTab?.canCopyFilesToLocalPane == true || currentGoogleDriveTab?.canCopyToNextcloudPane == true
         }
         if isDropboxLocation {
             return currentDropboxTab?.canCopyToOneDrivePane == true || currentDropboxTab?.canCopyToNextcloudPane == true
@@ -85,6 +97,11 @@ enum PaneTransferFeature {
             return currentS3BucketTab?.canCopyToS3Pane == true || currentS3BucketTab?.canCopyToNextcloudPane == true
                 || currentS3BucketTab?.canCopyToLocalPane == true
         }
+        if isPCloudAPILocation { return currentPCloudAPITab?.canCopyToLocalPane == true }
+        if isKoofrAPILocation { return currentKoofrAPITab?.canCopyToLocalPane == true }
+        if isKDriveAPILocation {
+            return currentKDriveAPITab?.canCopyToKDrivePane == true || currentKDriveAPITab?.canCopyToLocalPane == true
+        }
         if offersSyncedFileCopy { return !syncedFileCopyPeers.isEmpty }
         if chosenICloudTextFolder != nil { return !iCloudCopyPeers.isEmpty }
         if currentSyncedDrive != nil { return false }
@@ -98,6 +115,8 @@ enum PaneTransferFeature {
         else if isSMBLocation { smbTabs[activeID]?.rows.onDownloadToPane?() }
         else if let owner = currentGoogleDriveTab, isGoogleDriveLocation {
             if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
+            else if owner.canCopyToDropboxPane { owner.copyToDropboxPane() }
+            else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
             else if owner.canCopyFolderToNextcloudPane { owner.copyFolderToNextcloudPane() }
             else if owner.canCopyFolderToLocalPane { owner.copyFolderToLocalPane() }
             else { owner.downloadToPane() }
@@ -132,6 +151,12 @@ enum PaneTransferFeature {
             else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
             else { owner.copyToLocalPane() }
         }
+        else if isPCloudAPILocation { currentPCloudAPITab?.copyToLocalPane() }
+        else if isKoofrAPILocation { currentKoofrAPITab?.copyToLocalPane() }
+        else if let owner = currentKDriveAPITab, isKDriveAPILocation {
+            if owner.canCopyToKDrivePane { owner.copyToKDrivePane() }
+            else { owner.copyToLocalPane() }
+        }
         else if offersSyncedFileCopy { copySyncedFileToLocalPane() }
         else if chosenICloudTextFolder != nil { copyICloudFileToLocalPane() }
         else { paneTransfers.requestCopy() }
@@ -140,6 +165,7 @@ enum PaneTransferFeature {
         if isGoogleDriveLocation { currentGoogleDriveTab?.moveSelectedItemToOtherPane(); return }
         if isDropboxLocation { currentDropboxTab?.moveToDropboxPane(); return }
         if isOneDriveLocation { currentOneDriveTab?.moveToOneDrivePane(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.moveToKDrivePane(); return }
         if isWebDAVLocation { currentWebDAVTab?.moveToWebDAVPane(); return }
         if chosenICloudTextFolder != nil { moveICloudFileToPane(); return }
         paneTransfers.request(move: true)
@@ -198,8 +224,8 @@ enum PaneTransferFeature {
 
     var canUploadFilesToCloudPane: Bool {
         guard menu == nil, let browser, let window = browser.viewIfLoaded?.window,
-              !CloudLocalPaneUpload.available(from: browser, in: window).isEmpty else { return false }
-        return browser.captureLocalFilesForPaneCopy(upTo: CloudUploadGroupReport.maximumFiles) != nil
+              let offer = browser.captureLocalFilesForPaneCopy(upTo: CloudUploadGroupReport.maximumFiles) else { return false }
+        return !CloudLocalPaneUpload.available(from: browser, in: window, itemCount: offer.urls.count).isEmpty
     }
 
     private func selectedSMBSource(_ browser: BrowserViewController) -> LocalPaneUploadSelection? {
@@ -247,8 +273,8 @@ enum PaneTransferFeature {
         let iCloudOffer = browser.captureLocalFilesForICloudPaneCopy()
         let iCloud = iCloudOffer == nil ? [] : browser.iCloudPaneCopyDestinations
         let cloudOffer = browser.captureLocalFilesForPaneCopy(upTo: CloudUploadGroupReport.maximumFiles)
-        let cloud = if let window = browser.viewIfLoaded?.window, cloudOffer != nil {
-            CloudLocalPaneUpload.available(from: browser, in: window)
+        let cloud = if let window = browser.viewIfLoaded?.window, let cloudOffer {
+            CloudLocalPaneUpload.available(from: browser, in: window, itemCount: cloudOffer.urls.count)
         } else { [CloudLocalPaneUpload]() }
         if remote.isEmpty && smb.isEmpty && iCloud.isEmpty && cloud.isEmpty { request(move: false); return }
         let local = eligiblePeers()

@@ -30,7 +30,7 @@
                 !manager.fileExists(atPath: layout.stateDirectory.path)
                     && !manager.fileExists(atPath: layout.cacheDirectory.path),
                 "Passive native startup created private state")
-            let empty = await BrowserSettings.loadPortable()
+            let empty = await BrowserSettings.loadStored()
             try check(
                 empty.storageStateDirectory?.path == layout.stateDirectory.path
                     && empty.preferencesPersistenceStatus.isEmpty
@@ -40,14 +40,33 @@
             empty.motion.mode = .reduced
             empty.folderSummariesEnabled = false
             await empty.drainPreferencesForVerification()
-            let reopened = await BrowserSettings.loadPortable()
+            let reopened = await BrowserSettings.loadStored()
             try check(
                 reopened.motion.mode == .reduced && !reopened.folderSummariesEnabled
                     && reopened.preferencesPersistenceStatus.isEmpty,
                 "Portable save/reopen lost settings")
             checks.append("ordered preferences prepare the finite namespace and reopen")
-            let original = try await PortablePreferencesReader().read(file)
-            try check(original != nil, "Portable preference snapshot missing")
+            let reader = PreferencesSnapshotReader()
+            guard let original = try await reader.read(file, requiringPrivateDurability: true) else {
+                throw UIVerification.Failure(message: "Portable preference snapshot missing")
+            }
+
+            let ordinaryFile = root.appendingPathComponent("source/Ordinary Preferences/preferences.json")
+            let ordinaryMissing = await BrowserSettings.loadStored(from: ordinaryFile, requiringPrivateDurability: false)
+            try check(ordinaryMissing.canPersistCopyPreview && ordinaryMissing.preferencesPersistenceStatus.isEmpty
+                && !manager.fileExists(atPath: ordinaryFile.deletingLastPathComponent().path),
+                "Absent ordinary preferences created storage or lost the write location")
+            try await Task.detached {
+                let manager = FileManager()
+                try manager.createDirectory(at: ordinaryFile.deletingLastPathComponent(), withIntermediateDirectories: false)
+                try original.write(to: ordinaryFile, options: .withoutOverwriting)
+                try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: ordinaryFile.path)
+            }.value
+            let ordinary = await BrowserSettings.loadStored(from: ordinaryFile, requiringPrivateDurability: false)
+            try check(ordinary.motion.mode == .reduced && !ordinary.folderSummariesEnabled
+                && ordinary.canPersistCopyPreview && ordinary.preferencesPersistenceStatus.isEmpty,
+                "Bounded ordinary load lost a valid legacy preference file")
+            checks.append("ordinary bounded load preserves valid legacy modes and leaves absent storage inert")
 
             // Existing operation and Undo formats use the selected state namespace.
             let coordinator = browser.operationCoordinator
@@ -89,24 +108,29 @@
 
             let network = ApplicationSMBConnections.shared
             network.present(in: browser, offscreen: true)
+            let protectedRoots = coordinator.protectedStorageLocations.map { $0.standardizedFileURL.pathComponents }
             try check(
-                ApplicationSMBConnections.protectedStorageLocations.contains { $0.path == layout.smbDirectory.path },
-                "Portable connection cache was not registered for removal protection")
+                [layout.smbDirectory, layout.persistentConnectionWorkspaceDirectory].allSatisfy { storage in
+                    protectedRoots.contains { storage.standardizedFileURL.pathComponents.starts(with: $0) }
+                }, "Portable connection storage is outside the removal guard")
             await network.closeAndDrain()
             try check(
                 !manager.fileExists(atPath: layout.smbDirectory.path), "Passive Connect setup created a network catalog"
             )
-            checks.append("Connect registers the cache root without network or credential access")
+            checks.append("Connect roots are removal-protected without network or credential access")
 
             let hold = PortableReadHold()
-            let reader = PortablePreferencesReader(beforeRead: { hold.pause() })
+            defer { hold.release() }
+            let heldReader = PreferencesSnapshotReader(beforeRead: { hold.pause() })
             var completed = false
             var cancelled = false
             let reading = Task {
-                do { _ = try await reader.read(file) } catch is CancellationError { cancelled = true } catch {}
+                do { _ = try await heldReader.read(ordinaryFile, requiringPrivateDurability: false) }
+                catch is CancellationError { cancelled = true } catch {}
                 completed = true
             }
-            try await wait("Controlled portable read did not enter") { hold.entered }
+            try await wait("Controlled ordinary preference read did not enter") { hold.entered }
+            try check(hold.workerWasOffMainThread, "Preferences read blocked the main thread")
             reading.cancel()
             try await Task.sleep(for: .milliseconds(30))
             try check(!completed, "Cancellation abandoned a still-running preferences read")
@@ -124,10 +148,13 @@
             }.value
             for candidate in [oversized, link] {
                 var refused = false
-                do { _ = try await PortablePreferencesReader().read(candidate) } catch { refused = true }
+                do { _ = try await reader.read(candidate, requiringPrivateDurability: true) } catch { refused = true }
                 try check(refused, "Unsafe/oversized portable preferences were admitted")
+                let ordinaryRefusal = await BrowserSettings.loadStored(from: candidate, requiringPrivateDurability: false)
+                try check(!ordinaryRefusal.canPersistCopyPreview && !ordinaryRefusal.preferencesPersistenceStatus.isEmpty,
+                    "Unsafe/oversized ordinary preferences acquired a writer")
             }
-            checks.append("oversized and symlink snapshots refuse without repair")
+            checks.append("oversized and symlink snapshots refuse without repair in both layouts")
 
             // A newer on-disk preference document is preserved and cannot be saved
             // through the session-only model created for that failed read.
@@ -135,13 +162,13 @@
                 try Data("{\"version\":999}".utf8).write(to: file, options: .atomic)
                 try FileManager().setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             }.value
-            let newer = await BrowserSettings.loadPortable()
+            let newer = await BrowserSettings.loadStored()
             try check(
                 !newer.canPersistCopyPreview && !newer.preferencesPersistenceStatus.isEmpty,
                 "Newer portable preferences were writable")
             newer.motion.mode = .off
             await newer.drainPreferencesForVerification()
-            let retained = try await PortablePreferencesReader().read(file)
+            let retained = try await reader.read(file, requiringPrivateDurability: true)
             try check(
                 retained == Data("{\"version\":999}".utf8), "Session-only change overwrote a newer preference document")
             checks.append("newer settings preserved with session-only edits")
@@ -170,14 +197,21 @@
     private final class PortableReadHold: @unchecked Sendable {
         private let condition = NSCondition()
         private var started = false, released = false
+        private var offMainThread = false
         var entered: Bool {
             condition.lock()
             defer { condition.unlock() }
             return started
         }
+        var workerWasOffMainThread: Bool {
+            condition.lock()
+            defer { condition.unlock() }
+            return offMainThread
+        }
         func pause() {
             condition.lock()
             defer { condition.unlock() }
+            offMainThread = !Thread.isMainThread
             started = true
             while !released { if !condition.wait(until: Date().addingTimeInterval(3)) { return } }
         }

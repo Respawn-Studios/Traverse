@@ -47,7 +47,7 @@ def generate(*, destination: Path | None = None, traverse: bool = False, direct:
         raise ValueError("Traverse project must stay under the isolated build root")
     ids = {name: identifier(name) for name in (
         "project", "main", "products", "app", "sources", "frameworks", "resources",
-        "target", "package", "core", "storage", "operations", "search", "analysis", "memory", "core-build", "storage-build", "operations-build", "search-build", "analysis-build", "memory-build", "storage-worker", "signing-config",
+        "target", "package", "core", "archive-storage", "storage", "disk-images", "git-storage", "cloud-storage", "network-storage", "operations", "search", "analysis", "memory", "core-build", "archive-storage-build", "storage-build", "disk-images-build", "git-storage-build", "cloud-storage-build", "network-storage-build", "operations-build", "search-build", "analysis-build", "memory-build", "storage-worker", "signing-config",
         "project-configs", "target-configs", "project-debug", "project-release",
         "target-debug", "target-release", "source-exceptions", "sparkle", "sparkle-build", "sparkle-embed", "updates", "updates-build",
         "crash-reporter", "crash-reporter-build", "crash-reporter-embed",
@@ -58,7 +58,12 @@ def generate(*, destination: Path | None = None, traverse: bool = False, direct:
         objects.append(f"\t\t{ids[name]} = {{ {body} }};")
 
     add("core-build", f"isa = PBXBuildFile; productRef = {ids['core']};")
+    add("archive-storage-build", f"isa = PBXBuildFile; productRef = {ids['archive-storage']};")
     add("storage-build", f"isa = PBXBuildFile; productRef = {ids['storage']};")
+    add("disk-images-build", f"isa = PBXBuildFile; productRef = {ids['disk-images']};")
+    add("git-storage-build", f"isa = PBXBuildFile; productRef = {ids['git-storage']};")
+    add("cloud-storage-build", f"isa = PBXBuildFile; productRef = {ids['cloud-storage']};")
+    add("network-storage-build", f"isa = PBXBuildFile; productRef = {ids['network-storage']};")
     add("operations-build", f"isa = PBXBuildFile; productRef = {ids['operations']};")
     add("search-build", f"isa = PBXBuildFile; productRef = {ids['search']};")
     add("analysis-build", f"isa = PBXBuildFile; productRef = {ids['analysis']};")
@@ -91,7 +96,7 @@ def generate(*, destination: Path | None = None, traverse: bool = False, direct:
     add("main", f'isa = PBXGroup; children = ({ids["sources"]}, {ids["signing-config"]}, {ids["products"]}, {ids["crash-reporter"]}, {sparkle_ref}); sourceTree = "<group>";')
     add("products", f'isa = PBXGroup; children = ({ids["app"]},); name = Products; sourceTree = "<group>";')
     sparkle_build = ids['sparkle-build'] + ',' + ids['updates-build'] + ',' if updater else ''
-    add("frameworks", f'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ({ids["core-build"]}, {ids["storage-build"]}, {ids["operations-build"]}, {ids["search-build"]}, {ids["analysis-build"]}, {ids["memory-build"]}, {ids["crash-reporter-build"]}, {sparkle_build}); runOnlyForDeploymentPostprocessing = 0;')
+    add("frameworks", f'isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ({ids["core-build"]}, {ids["archive-storage-build"]}, {ids["storage-build"]}, {ids["disk-images-build"]}, {ids["git-storage-build"]}, {ids["cloud-storage-build"]}, {ids["network-storage-build"]}, {ids["operations-build"]}, {ids["search-build"]}, {ids["analysis-build"]}, {ids["memory-build"]}, {ids["crash-reporter-build"]}, {sparkle_build}); runOnlyForDeploymentPostprocessing = 0;')
     add("resources", 'isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0;')
     source_phase = identifier("source-phase")
     objects.append(f"\t\t{source_phase} = {{ isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; }};")
@@ -99,10 +104,15 @@ def generate(*, destination: Path | None = None, traverse: bool = False, direct:
     add("storage-worker", f'isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); inputPaths = (); name = "Bundle Storage Scanner"; outputFileListPaths = ({json.dumps(helper_outputs)},); outputPaths = (); runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/sh; shellScript = "/usr/bin/python3 \\"$SRCROOT/tools/build_storage_worker.py\\" --embed";')
     sparkle_phase = ids['sparkle-embed'] + ',' if updater else ''
     updates_product = ids['updates'] + ',' if updater else ''
-    add("target", f'isa = PBXNativeTarget; buildConfigurationList = {ids["target-configs"]}; buildPhases = ({source_phase}, {ids["frameworks"]}, {ids["resources"]}, {ids["storage-worker"]}, {ids["crash-reporter-embed"]}, {sparkle_phase}); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = ({ids["sources"]},); name = {target_name}; packageProductDependencies = ({ids["core"]}, {ids["storage"]}, {ids["operations"]}, {ids["search"]}, {ids["analysis"]}, {ids["memory"]}, {updates_product}); productName = "{product}"; productReference = {ids["app"]}; productType = "com.apple.product-type.application";')
+    add("target", f'isa = PBXNativeTarget; buildConfigurationList = {ids["target-configs"]}; buildPhases = ({source_phase}, {ids["frameworks"]}, {ids["resources"]}, {ids["storage-worker"]}, {ids["crash-reporter-embed"]}, {sparkle_phase}); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = ({ids["sources"]},); name = {target_name}; packageProductDependencies = ({ids["core"]}, {ids["archive-storage"]}, {ids["storage"]}, {ids["disk-images"]}, {ids["git-storage"]}, {ids["cloud-storage"]}, {ids["network-storage"]}, {ids["operations"]}, {ids["search"]}, {ids["analysis"]}, {ids["memory"]}, {updates_product}); productName = "{product}"; productReference = {ids["app"]}; productType = "com.apple.product-type.application";')
     add("package", 'isa = XCLocalSwiftPackageReference; relativePath = Packages/ExplorerKit;')
     add("core", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = ExplorerCore;')
+    add("archive-storage", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = ArchiveStorage;')
     add("storage", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = LocalStorage;')
+    add("disk-images", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = DiskImages;')
+    add("git-storage", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = GitStorage;')
+    add("cloud-storage", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = CloudStorage;')
+    add("network-storage", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = NetworkStorage;')
     add("operations", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = FileOperations;')
     add("search", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = Search;')
     add("analysis", f'isa = XCSwiftPackageProductDependency; package = {ids["package"]}; productName = StorageAnalysis;')
@@ -122,7 +132,7 @@ def generate(*, destination: Path | None = None, traverse: bool = False, direct:
         common_target += ' INFOPLIST_FILE = ' + json.dumps(str(updater_info)) + ';'
     for scope, settings in (("project", common_project), ("target", common_target)):
         for mode in ("debug", "release"):
-            extra = 'DEBUG_INFORMATION_FORMAT = dwarf; ONLY_ACTIVE_ARCH = YES; OTHER_SWIFT_FLAGS = "$(inherited) -j4 -driver-batch-count 4"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";' if mode == "debug" else 'DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; SWIFT_COMPILATION_MODE = wholemodule;'
+            extra = 'DEBUG_INFORMATION_FORMAT = dwarf; ONLY_ACTIVE_ARCH = YES; OTHER_SWIFT_FLAGS = "$(inherited) -j4 -driver-batch-size-limit 10 -driver-batch-seed 6"; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG";' if mode == "debug" else 'DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; SWIFT_COMPILATION_MODE = wholemodule;'
             base = f'baseConfigurationReference = {ids["signing-config"]};' if scope == "target" and (mode == "debug" or traverse) else ""
             if scope == "target" and mode == "release" and not traverse:
                 extra += ' CODE_SIGN_IDENTITY = "-"; DEVELOPMENT_TEAM = "";'

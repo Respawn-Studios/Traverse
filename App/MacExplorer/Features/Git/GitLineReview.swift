@@ -1,4 +1,5 @@
 import AppKit
+import GitStorage
 import LocalStorage
 
 /// One deliberate lookup from an exact editor and line. Both the checked-out

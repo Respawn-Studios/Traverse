@@ -1,4 +1,5 @@
 import AppKit
+import ArchiveStorage
 import ExplorerCore
 @_spi(ArchiveProduction) import FileOperations
 import LocalStorage
@@ -84,8 +85,8 @@ import LocalStorage
             catch { messageText = "This change could not be validated. Keep the editor open." }
             refresh()
         }
-        window.surface.onRejectedEdit = { [weak self] _ in
-            self?.messageText = "This text exceeds the editor limit. Your current text is kept."; self?.refresh()
+        window.surface.onRejectedEdit = { [weak self] failure in
+            self?.messageText = Self.message(failure); self?.refresh()
         }
         window.shouldClose = { [weak self] in self?.requestClose(); return false }
         window.didClose = { [weak self] in self?.nativeDidClose = true }
@@ -138,7 +139,7 @@ import LocalStorage
                 }
             case .invalid(let failure):
                 if let ticket, ticket == state.pendingEdit { try? state.rejectEdit(ticket, failure: failure) }
-                messageText = "This text could not be validated. Your visible text is kept."
+                messageText = Self.message(failure)
             default: break
             }
         case .save(let capture, _):
@@ -327,7 +328,9 @@ import LocalStorage
             var permit: UUID?
             defer { if let permit { interactions.finishMutation(permit) }; work = nil; choosing = false; refresh() }
             do {
-                let value = try await Task.detached(priority: .userInitiated) { try TextDocumentValue.edited(text, format: format) }.value
+                let value = try await Task.detached(priority: .userInitiated) {
+                    try TextDocumentValue.editedForSave(text, format: format)
+                }.value
                 try Task.checkCancellation()
                 guard let destination = await interactions.chooseTextCopy(native, name) else { return }
                 permit = try await interactions.acquireMutation(); try Task.checkCancellation()

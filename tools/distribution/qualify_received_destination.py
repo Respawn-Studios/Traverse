@@ -22,10 +22,10 @@ def main():
     args = parser.parse_args()
     root = reserve('traverse-received-destination')
     sources = ['Packages/ExplorerKit/Sources/FileOperations/ReceivedFileProduction.swift',
-        'Packages/ExplorerKit/Sources/LocalStorage/DownloadedFilePublication.swift',
-        'Packages/ExplorerKit/Sources/LocalStorage/SFTPRequestedDownload.swift',
-        'Packages/ExplorerKit/Tests/LocalStorageTests/DownloadedFilePublicationTests.swift',
-        'Packages/ExplorerKit/Tests/LocalStorageTests/ReceivedDestinationIdentityTests.swift']
+        'Packages/ExplorerKit/Sources/NetworkStorage/DownloadedFilePublication.swift',
+        'Packages/ExplorerKit/Sources/NetworkStorage/SFTPRequestedDownload.swift',
+        'Packages/ExplorerKit/Tests/NetworkStorageTests/DownloadedFilePublicationTests.swift',
+        'Packages/ExplorerKit/Tests/NetworkStorageTests/ReceivedDestinationIdentityTests.swift']
     copies = directory(root/'evidence/input-sources')
     hashes = {}
     for name in sources:

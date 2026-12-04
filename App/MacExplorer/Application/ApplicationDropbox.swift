@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -23,13 +24,13 @@ import AppKit
 
     private var windowController: DropboxConnectionWindow?
     private var tabs: [UUID: DropboxTabController] = [:]
-    private var drains: [UUID: Task<Void, Never>] = [:]
+    private var drains = CloudDrainCoordinator()
     private var shortcutObservation: Task<Void, Never>?
     private var openingShortcut: Task<Void, Never>?
     private var checkedShortcuts = false
     private(set) var savedShortcuts: [DropboxSavedConnection.SavedShortcut] = []
     var hasManagedSession: Bool {
-        windowController != nil || shortcutObservation != nil || openingShortcut != nil || !tabs.isEmpty || !drains.isEmpty
+        windowController != nil || shortcutObservation != nil || openingShortcut != nil || !tabs.isEmpty || drains.hasPendingDrains
     }
 
     func loadSavedShortcutsIfNeeded() {
@@ -59,9 +60,7 @@ import AppKit
     private func presentSavedShortcuts(_ shortcuts: [DropboxSavedConnection.SavedShortcut]) {
         guard savedShortcuts != shortcuts else { return }
         savedShortcuts = shortcuts
-        for browser in ApplicationOperationCoordinator.shared.liveBrowsers where browser.isViewLoaded && !browser.isBrowserSuspended {
-            browser.updateSidebarVolumes()
-        }
+        BrowserVisitGuard.refreshLiveBrowserSidebars()
     }
 
     func manage(_ shortcut: DropboxSavedConnection.SavedShortcut, from browser: BrowserViewController) {
@@ -282,21 +281,15 @@ import AppKit
     }
 
     private func retainDrain(_ drain: Task<Void, Never>) {
-        let id = UUID()
-        drains[id] = Task { [weak self] in
-            await drain.value
-            self?.drains.removeValue(forKey: id)
-        }
+        drains.retain(drain)
     }
 
     func closeAndDrain() async {
         windowController?.window?.close()
-        openingShortcut?.cancel()
-        shortcutObservation?.cancel()
-        await openingShortcut?.value
-        await shortcutObservation?.value
-        for tab in Array(tabs.values) { disconnect(tab) }
-        for drain in Array(drains.values) { await drain.value }
+        await drains.drainAll(
+            cancelActive: { [openingShortcut, shortcutObservation].compactMap { $0 } },
+            disconnectTabs: { for tab in Array(tabs.values) { disconnect(tab) } }
+        )
     }
 }
 
@@ -625,7 +618,7 @@ import AppKit
         personalFiles.toolTip = "Add an empty text file or one local file up to 4 MiB in an eligible personal folder."
         personalText.isHidden = personalFiles.isHidden
         personalText.isEnabled = primary.isEnabled && !personalText.isHidden
-        personalText.toolTip = "Save changes from a local draft to an eligible text file in your account or a direct personal folder. Saved sign-in does not retain this permission."
+        personalText.toolTip = "Save changes from a local draft to an eligible text file in your Dropbox home or a checked unshared folder. Saved sign-in does not retain this permission."
         remember.isHidden = forThisSession || !isNew || savedState != .absent
         remember.isEnabled = primary.isEnabled && !remember.isHidden
         savedActions.isHidden = ready != nil || savedState != .available

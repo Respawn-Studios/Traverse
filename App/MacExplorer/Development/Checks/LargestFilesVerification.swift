@@ -437,10 +437,18 @@ import ExplorerCore
     }
     private static func verifyExpandedRanking(_ controller: StorageAnalysisWindowController, result: StorageAnalysisResult,
         source: URL, settings: BrowserSettings, checks: inout [String]) async throws {
-        controller.selectLargestForVerification()
+        controller.selectFoldersForVerification()
         guard let model = controller.pagedModelForVerification, result.supportsExpandedLargestFiles else {
             throw UIVerification.Failure(message: "The bundled worker did not offer the expanded ranking")
         }
+        try await settled(model)
+        let browseRows = model.rows.map(\.id)
+        try UIVerification.require(model.mode == .browse && model.rows.contains { $0.kind == .directory },
+            "The generated Browse page did not contain its recorded folder")
+        controller.selectLargestForVerification()
+        try UIVerification.require(model.mode == .largest && model.loading && model.rows.isEmpty
+            && model.tableAccessibilityLabel == "Loading recorded observations.",
+            "The pending Largest Files table exposed rows from Browse")
         try await settled(model)
         let initial = model.rows.map(\.id)
         try UIVerification.require(initial.count == 32 && model.offersExpandedRanking && model.rows.first?.title == "Generated outside.txt",
@@ -449,6 +457,8 @@ import ExplorerCore
         try UIVerification.require(standard.rankableFileNames == 133,
             "The metadata scan ranked the private staging namespace or lost an ordinary file")
         checks.append("The native scanner excludes a generated private staging folder before ranking")
+        try await verifyBusyPages(model, result: result, initial: initial, checks: &checks)
+        try await verifyBusyReports(model, result: result, checks: &checks)
         guard let folder = model.rows.first(where: { $0.title == "Generated 132.txt" }),
               let parent = model.containingFolderForRanking(folder.id), let query = AnalysisFilenameQuery("Generated") else {
             throw UIVerification.Failure(message: "The largest file’s recorded parent is missing")
@@ -560,7 +570,8 @@ import ExplorerCore
         model.changeLargestMetric(.allocated)
         try UIVerification.require(model.loading && model.displayedLargestMetric == .logical
             && model.largestMapRows.first?.id == previousFile.id && model.largestMapShare?.shown == previousMap?.shown
-            && model.largestMapShare?.total == previousMap?.total && model.message.contains("Previous ranking shown"),
+            && model.largestMapShare?.total == previousMap?.total && model.message.contains("Previous ranking shown")
+            && model.tableAccessibilityLabel.hasPrefix("Previous Largest Files ranking"),
             "Switching metrics cleared the previous map or applied the new unit to the old result")
         model.selectFromLargestMap(previousFile.id, presentation: previousPresentation)
         try UIVerification.require(model.selectedID == nil && table.contextMenu?(0) == nil,
@@ -730,6 +741,183 @@ import ExplorerCore
             && model.largestFilenameQuery == query && model.largestFileExtension == suffix,
             "Clearing the band lost another active filter")
         checks.append("Saved size bands use the active extension, name and minimum, preserve direct scope and open the same subset of Largest Files.")
+
+        guard let outside = model.rows.first(where: { $0.title == "Generated outside.txt" }),
+              let recordedFolder = model.containingFolderForRanking(outside.id) else {
+            throw UIVerification.Failure(message: "The generated nested file is missing from the whole-scan ranking")
+        }
+        model.select(outside.id)
+        model.rankSelectedContainingFolder(outside.id, presentation: model.pagePresentation)
+        try UIVerification.require(model.loading && model.title == recordedFolder.title && model.rows.isEmpty
+            && model.largestMapRows.isEmpty && model.largestMeasuredShare == nil && model.largestMapShare == nil,
+            "The nested folder showed rows or measured totals from the whole scan while loading")
+        try await settled(model)
+        try UIVerification.require(model.rows.map(\.id) == [outside.id] && model.largestMeasuredShare?.total == 512
+            && model.largestFilenameQuery == query && model.largestFileExtension == suffix && model.largestMinimumBytes == 132,
+            "Changing folder did not retain its exact recorded rank and filters")
+
+        controller.selectFoldersForVerification()
+        try UIVerification.require(model.mode == .browse && model.loading && model.rows.isEmpty
+            && model.tableAccessibilityLabel == "Loading recorded observations.",
+            "The pending Browse table exposed rows from Largest Files")
+        try await settled(model)
+        try UIVerification.require(model.rows.map(\.id) == browseRows, "Returning to Browse changed its recorded page")
+        try await wait("The native table did not install the returned Browse page") {
+            StoredAnalysisTableProbe.latest?.installedRowIDsForQualification == browseRows
+        }
+        guard let folder = model.rows.first(where: { $0.id == parent.id && $0.kind == .directory }) else {
+            throw UIVerification.Failure(message: "The generated parent is missing from Folder Tree")
+        }
+        model.open(folder)
+        try UIVerification.require(model.loading && model.title == folder.title && model.rows.isEmpty,
+            "The child folder displayed the previous folder's observations")
+        try await settled(model)
+        try UIVerification.require(model.rows.contains(where: { $0.id == recordedFolder.id }),
+            "The child folder omitted the recorded nested folder")
+        model.up()
+        try UIVerification.require(model.loading && model.rows.isEmpty,
+            "The parent folder displayed the child folder's observations")
+        try await settled(model)
+        try UIVerification.require(model.rows.map(\.id) == browseRows,
+            "Returning from the child folder changed the recorded root page")
+        checks.append("Folder Tree and Largest Files clear the previous scope before showing a new folder.")
+    }
+
+    private static func verifyBusyPages(_ model: PagedAnalysisBrowserModel, result: StorageAnalysisResult,
+                                        initial: [UInt64], checks: inout [String]) async throws {
+        guard let wanted = AnalysisFilenameQuery("Generated 132"), let superseded = AnalysisFilenameQuery("Generated 131"),
+              let newest = AnalysisFilenameQuery("Generated 001") else {
+            throw UIVerification.Failure(message: "Invalid generated ranking filters")
+        }
+        defer { model.beforeBusyReadRetryForVerification = nil }
+        let brief = try await result.suspendReaders()
+        defer { brief.release() }
+        var attempts = 0
+        model.beforeBusyReadRetryForVerification = { attempts += 1; brief.release() }
+        model.changeLargestMetric(.allocated)
+        try await settled(model)
+        let expected = try await result.largestFiles(metric: .allocated)
+        try UIVerification.require(attempts == 1 && !model.canRetryPage && model.largestMetric == .allocated
+            && model.rows.map(\.id) == expected.files.map(\.id), "A brief stored-reader hold did not resume its same ranking")
+
+        let held = try await result.suspendReaders()
+        defer { held.release() }
+        attempts = 0
+        let before = result.queryWorkerLaunchCountForQualification
+        model.beforeBusyReadRetryForVerification = { attempts += 1 }
+        model.changeLargestFilenameQuery(wanted)
+        try await settled(model)
+        try UIVerification.require(attempts == 3 && model.canRetryPage && model.rows.isEmpty
+            && model.largestFilenameQuery == wanted && result.queryWorkerLaunchCountForQualification == before,
+            "A busy saved page should offer a bounded retry of the same filter without launching a reader")
+        held.release()
+        model.retryPage()
+        try await settled(model)
+        try UIVerification.require(!model.canRetryPage && model.rows.map(\.title) == ["Generated 132.txt"]
+            && model.largestMetric == .allocated && model.largestFilenameQuery == wanted, "Retry changed the checked page")
+
+        let obsolete = try await result.suspendReaders()
+        defer { obsolete.release() }
+        let beforeChange = result.queryWorkerLaunchCountForQualification
+        attempts = 0
+        model.beforeBusyReadRetryForVerification = {
+            attempts += 1
+            model.changeLargestFilenameQuery(newest)
+            obsolete.release()
+        }
+        model.changeLargestFilenameQuery(superseded)
+        try await settled(model)
+        try UIVerification.require(attempts == 1 && model.largestFilenameQuery == newest
+            && model.rows.map(\.title) == ["Generated 001.txt"]
+            && result.queryWorkerLaunchCountForQualification == beforeChange + 1, "A superseded page retry still ran")
+        model.changeLargestFilenameQuery(nil)
+        model.changeLargestMetric(.logical)
+        try await settled(model)
+        try UIVerification.require(model.rows.map(\.id) == initial, "Clearing the generated filters changed the original rank")
+        checks.append("Busy stored pages retry within their existing scope, stay retryable after the limit and retire superseded reads")
+    }
+
+    private static func verifyBusyReports(_ model: PagedAnalysisBrowserModel, result: StorageAnalysisResult,
+                                          checks: inout [String]) async throws {
+        guard let query = AnalysisFilenameQuery("Generated 132") else {
+            throw UIVerification.Failure(message: "Invalid generated breakdown filter")
+        }
+        defer { model.beforeBusyReadRetryForVerification = nil }
+        let brief = try await result.suspendReaders()
+        defer { brief.release() }
+        var attempts = 0
+        model.beforeBusyReadRetryForVerification = { attempts += 1; brief.release() }
+        model.setFolderRankingVisible(true)
+        try await wait("A briefly busy folder ranking did not recover") {
+            if case .topLevel = model.folderRankingPanel { return !model.hasWork }
+            return false
+        }
+        try UIVerification.require(attempts == 1 && model.folderRankingScope == .topLevel,
+            "The automatic retry changed the selected folder ranking")
+
+        let heldFolders = try await result.suspendReaders()
+        defer { heldFolders.release() }
+        let before = result.queryWorkerLaunchCountForQualification
+        let oldRanking = model.folderRankingPresentation
+        attempts = 0
+        model.beforeBusyReadRetryForVerification = { attempts += 1 }
+        model.changeFolderRankingScope(.directFiles)
+        model.changeFolderRankingMetric(.allocated)
+        try await wait("The folder ranking did not expose its bounded busy state") {
+            if case .busy = model.folderRankingPanel { return !model.hasWork }
+            return false
+        }
+        heldFolders.release()
+        model.retryFolderRanking(presentation: oldRanking)
+        try UIVerification.require(attempts == 3 && !model.hasWork && result.queryWorkerLaunchCountForQualification == before,
+            "A held folder ranking launched readers or an obsolete Retry action was accepted")
+        model.retryFolderRanking(presentation: model.folderRankingPresentation)
+        try await wait("Retry did not restore the exact direct-files ranking") {
+            if case .directFiles = model.folderRankingPanel { return !model.hasWork }
+            return false
+        }
+        try UIVerification.require(model.folderRankingScope == .directFiles && model.displayedFolderRankingMetric == .allocated,
+            "Retry changed the selected folder scope or byte metric")
+        model.changeFolderRankingMetric(.logical)
+        model.changeFolderRankingScope(.topLevel)
+        model.setFolderRankingVisible(false)
+
+        model.changeLargestFilenameQuery(query)
+        try await settled(model)
+        try await wait("Cancelled folder ranking did not drain") { !model.hasWork }
+        let heldBreakdown = try await result.suspendReaders()
+        defer { heldBreakdown.release() }
+        attempts = 0
+        model.showFileBreakdown(.sizes)
+        try await wait("Bounded read contention did not leave a retryable size breakdown") {
+            if case .busy(.sizes) = model.fileBreakdownPanel { return !model.hasWork }
+            return false
+        }
+        try UIVerification.require(attempts == 3 && !model.canCopyFileBreakdown, "A busy breakdown offered stale data")
+        heldBreakdown.release()
+        model.retryFileBreakdown(presentation: model.fileBreakdownPresentation)
+        try await wait("Retry did not restore the checked size breakdown") {
+            if case .sizes = model.fileBreakdownPanel { return !model.hasWork }
+            return false
+        }
+        guard case .sizes(let report) = model.fileBreakdownPanel else {
+            throw UIVerification.Failure(message: "The retried size breakdown disappeared")
+        }
+        try UIVerification.require(report.usesFilters && report.total.names == 1 && report.total.knownBytes == 132,
+            "The retried breakdown changed its filename filter or measured contents")
+        model.dismissFileBreakdown()
+
+        let obsolete = try await result.suspendReaders()
+        defer { obsolete.release() }
+        let beforeDismissal = result.queryWorkerLaunchCountForQualification
+        model.beforeBusyReadRetryForVerification = { model.dismissFileBreakdown(); obsolete.release() }
+        model.showFileBreakdown(.fileTypes)
+        try await wait("The dismissed breakdown did not drain") { !model.hasWork }
+        try UIVerification.require(model.fileBreakdownPanel == nil && result.queryWorkerLaunchCountForQualification == beforeDismissal,
+            "A dismissed breakdown was reopened by its pending read")
+        model.changeLargestFilenameQuery(nil)
+        try await settled(model)
+        checks.append("Busy stored folder rankings and breakdowns retry their own scope, reject stale actions and drain on dismissal")
     }
 
     private static func verifyRetainedBranchComparison(checks: inout [String]) async throws {
@@ -937,11 +1125,16 @@ import ExplorerCore
         try await Task.detached {
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             for size in 1...52 {
-                let folder = source.appendingPathComponent("Folder \(size)", isDirectory: true)
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+                let parent = source.appendingPathComponent("Folder \(size)", isDirectory: true)
+                let folder = size >= 51 ? parent.appendingPathComponent("Cache", isDirectory: true) : parent
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 try Data(repeating: 65, count: size).write(to: folder.appendingPathComponent("Draft.txt"), options: .withoutOverwriting)
             }
             try Data(repeating: 66, count: 128).write(to: source.appendingPathComponent("Picture.png"), options: .withoutOverwriting)
+            for (name, size) in [("Generated Notes", 12), (".generated-note", 13), ("Readme.unsupported suffix", 14),
+                                 ("Folder 52/Cache/Generated Nested", 18)] {
+                try Data(repeating: 65, count: size).write(to: source.appendingPathComponent(name), options: .withoutOverwriting)
+            }
         }.value
         let storage = try AnalysisResultStorage(directory: root.appendingPathComponent("expanded-folder-catalog"),
             sessionByteLimit: 8 << 20, poolByteLimit: 8 << 20)
@@ -964,6 +1157,12 @@ import ExplorerCore
             "Direct-folder ranking did not initially offer up to 12 folders")
         model.changeFolderRankingType(.textAndSource)
         try await wait("Rank text folders in the compact view") { currentReport()?.rankableFolders == 52 }
+        let repeated = model.folderRankingTiles.prefix(2)
+        let expectedTargets = currentReport()?.folders.prefix(2).map { PagedAnalysisBrowserModel.RankedFolderTile.Target.folder($0.id) }
+        try UIVerification.require(repeated.map(\.slice.title) == ["Folder 52/Cache", "Folder 51/Cache"]
+            && repeated.compactMap(\.target) == expectedTargets,
+            "The map did not distinguish same-named ranked folders using their recorded paths")
+        checks.append("The Direct Files map distinguishes same-named folders by their recorded paths.")
         let compact = currentReport()?.folders.map(\.id)
         let before = result.queryWorkerLaunchCountForQualification
         model.toggleExpandedDirectFolders()
@@ -1003,6 +1202,68 @@ import ExplorerCore
         try await wait("Remove the extension filter") { currentReport()?.rankableFolders == 53 }
         try UIVerification.require(currentReport()?.fileExtension == nil && currentReport()?.fileType == nil,
             "Removing the extension retained a filter in the unfiltered report")
+        model.setFolderRankingVisible(false)
+        model.changeMode(.largest)
+        try await settled(model)
+        model.showFileBreakdown(.extensions)
+        try await wait("Read the exact unsupported extension group") {
+            if case .report(.exact) = model.fileBreakdownPanel { return true }
+            return false
+        }
+        guard case .report(.exact(let breakdown)) = model.fileBreakdownPanel else {
+            throw UIVerification.Failure(message: "Missing extension breakdown")
+        }
+        try UIVerification.require(model.canFilterWithoutSupportedExtension && breakdown.withoutExtension.names == 4
+            && breakdown.withoutExtension.knownBytes == 57, "The group omitted an unsupported suffix or counted a regular extension")
+        let withoutSuffix = AnalysisFileExtension.withoutSupportedSuffix
+        model.limitLargestFiles(to: withoutSuffix)
+        try await settled(model)
+        try UIVerification.require(model.largestFileExtension == withoutSuffix && model.fileBreakdownPanel == nil
+            && model.rows.map(\.title) == ["Generated Nested", "Readme.unsupported suffix", ".generated-note", "Generated Notes"]
+            && model.largestMeasuredShare?.total == 57, "The group did not rank the same names and bytes as its breakdown")
+        let direct = try await result.largestDirectFiles(in: 0, metric: .logical, filter: .suffix(withoutSuffix))
+        try UIVerification.require(direct.files.map(\.row.title) == ["Readme.unsupported suffix", ".generated-note", "Generated Notes"]
+            && direct.measuredBytes == 39, "The immediate-scope rank included a nested file")
+        let nameFilter = AnalysisFilenameQuery("generated")!
+        let size = try await result.sizeBreakdown(in: 0, metric: .logical,
+            fileExtension: withoutSuffix, matching: nameFilter, minimumBytes: 13)
+        try UIVerification.require(size.total.names == 2 && size.total.knownBytes == 31,
+            "The size breakdown lost the filter for names without a supported extension")
+        checks.append("Extension Breakdown opens the exact names without supported suffixes and retains direct folder, filename and size filters.")
+
+        model.setFolderRankingVisible(true)
+        model.changeFolderRankingScope(.directFiles)
+        try UIVerification.require(model.canFilterFolderRankingWithoutSupportedExtension,
+            "Folder ranking withheld its supported extensionless filter")
+        let previous = model.folderRankingPresentation
+        model.changeFolderRankingExtension(withoutSuffix, presentation: previous)
+        model.changeFolderRankingExtension(AnalysisFileExtension("txt")!, presentation: previous)
+        try await wait("Rank the direct folders containing names without a supported extension") {
+            guard case .directFiles(let current) = model.folderRankingPanel else { return false }
+            return current.fileExtension == withoutSuffix
+        }
+        guard case .directFiles(let directFolders) = model.folderRankingPanel else {
+            throw UIVerification.Failure(message: "Missing the direct extensionless folder ranking")
+        }
+        try UIVerification.require(directFolders.folders.map { $0.recordedLocationLabel }
+            == ["Scan Root", "Folder 52/Cache"] && directFolders.folders.map { $0.value.bytes.dataLogical.knownBytes } == [39, 18]
+            && directFolders.total.counts.regularFiles == 4, "The filter lost its direct folder scope or included a supported suffix")
+        model.changeFolderRankingScope(.topLevel)
+        try await wait("Keep the same extension filter in Top Level") {
+            guard case .topLevel(let current) = model.folderRankingPanel else { return false }
+            return current.fileExtension == withoutSuffix
+        }
+        guard case .topLevel(let groupedFolders) = model.folderRankingPanel else {
+            throw UIVerification.Failure(message: "Missing the top-level extensionless folder ranking")
+        }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        model.copyFolderRanking(presentation: model.folderRankingPresentation, to: board)
+        try UIVerification.require(groupedFolders.value.bytes.dataLogical.knownBytes == 57
+            && groupedFolders.value.counts.regularFiles == 4
+            && board.string(forType: .string)?.contains("Entire scan · No supported extension") == true,
+            "The inclusive ranking or report lost its exact filter")
+        checks.append("Largest Folders ranks names without supported extensions in Direct Files and Top Level without another filesystem scan.")
         model.close()
         await model.waitUntilQueriesDrained()
         checks.append("Direct Files expands from 12 to 48 checked folders and caches each exact type or extension and limit independently.")
@@ -1327,6 +1588,25 @@ import ExplorerCore
         try UIVerification.require(model.folderRankingRoot == nil && result.queryWorkerLaunchCountForQualification == launchesAfterNestedScope,
             "All Folders rescanned instead of restoring the checked ranking")
         checks.append("Largest Folders can rank a narrower branch and return to the previous scope or entire catalog without rescanning")
+        model.rankFoldersInside(movies.id, presentation: model.folderRankingPresentation)
+        try await wait("Jump from all folders directly into the nested ranking") {
+            if case .directFiles(let current) = model.folderRankingPanel { return current.folders.map(\.id) == [movies.id] }
+            return false
+        }
+        model.copyFolderRanking(presentation: model.folderRankingPresentation, to: clipboard)
+        let nestedCopy = clipboard.string(forType: .string)
+        try UIVerification.require(model.folderRankingScopeLabel == "Archive/Movies"
+            && nestedCopy?.contains("Within Archive/Movies · All File Types") == true
+            && nestedCopy?.contains(source.path) == false,
+            "The direct jump omitted a checked ancestor or exposed an absolute path")
+        model.rankFoldersEverywhere()
+        try await wait("Restore the same ranking after a direct jump") {
+            if case .directFiles(let current) = model.folderRankingPanel { return current.folders.map(\.id) == report.folders.map(\.id) }
+            return false
+        }
+        try UIVerification.require(result.queryWorkerLaunchCountForQualification == launchesAfterNestedScope,
+            "The relative scope label started another recorded query")
+        checks.append("A direct jump into a nested ranked folder preserves its recorded path in the heading and copy.")
         let suffixPresentation = model.folderRankingPresentation
         model.changeFolderRankingExtension(suffix, presentation: suffixPresentation)
         model.changeFolderRankingExtension(AnalysisFileExtension("txt")!, presentation: suffixPresentation)
@@ -1343,6 +1623,8 @@ import ExplorerCore
             && clipboard.string(forType: .string)?.contains("Entire scan · Extension .bin") == true,
             "The .bin folder report included sibling types or lost the extension title")
         model.changeFolderRankingScope(.topLevel)
+        try UIVerification.require(!model.showsPreviousFolderRanking && model.folderRankingTiles.isEmpty,
+            "Top Level displayed Direct Files totals while the new ranking loaded")
         try await wait("Retain the extension in Top Level") {
             if case .topLevel(let current) = model.folderRankingPanel { return current.fileExtension == suffix }
             return false
@@ -1363,6 +1645,8 @@ import ExplorerCore
             "A matching file at the scan root disappeared from the Top Level report")
         checks.append("Top Level includes recorded subtree bytes for the same extension and keeps its scope in the report.")
         model.changeFolderRankingScope(.directFiles)
+        try UIVerification.require(!model.showsPreviousFolderRanking && model.folderRankingTiles.isEmpty,
+            "Direct Files displayed Top Level totals while the new ranking loaded")
         try await wait("Reuse the direct extension ranking") {
             if case .directFiles(let current) = model.folderRankingPanel { return current.fileExtension == suffix }
             return false
@@ -1400,6 +1684,26 @@ import ExplorerCore
             return false
         }
         checks.append("Top Level and Direct Files keep the same selected branch and extension until All Folders.")
+
+        let noUnsupportedFiles = "No files without a supported extension were recorded here."
+        let unclassified = AnalysisFileExtension.withoutSupportedSuffix
+        model.changeFolderRankingExtension(unclassified, presentation: model.folderRankingPresentation)
+        try await wait("Explain the absent unsupported extensions in Direct Files") {
+            guard case .directFiles(let current) = model.folderRankingPanel, current.fileExtension == unclassified else { return false }
+            return UIVerification.ownedAccessibilityTexts(in: content).contains(noUnsupportedFiles)
+        }
+        model.changeFolderRankingScope(.topLevel)
+        try await wait("Explain the same empty extension filter in Top Level") {
+            guard case .topLevel(let current) = model.folderRankingPanel, current.fileExtension == unclassified else { return false }
+            return UIVerification.ownedAccessibilityTexts(in: content).contains(noUnsupportedFiles)
+        }
+        model.changeFolderRankingScope(.directFiles)
+        model.changeFolderRankingExtension(suffix, presentation: model.folderRankingPresentation)
+        try await wait("Restore the filtered folder ranking before opening it") {
+            if case .directFiles(let current) = model.folderRankingPanel { return current.fileExtension == suffix }
+            return false
+        }
+        checks.append("Folder scope changes hide the previous scope’s totals and an empty extensionless filter has an explicit label in both rankings.")
         model.rankFiles(fromFolderRanking: archive, presentation: model.folderRankingPresentation)
         try await settled(model)
         try UIVerification.require(model.folderRankingPanel == nil && !controller.largestFoldersVisibleForVerification
@@ -1515,7 +1819,12 @@ import ExplorerCore
         model.rankDirectFilesFromFolderRanking(presentation: UUID())
         try UIVerification.require(model.folderRankingPresentation == rootReport && model.showsFolderRanking,
             "An earlier presentation opened a newer report")
+        try UIVerification.require(!model.isRankingFolder && model.rows.contains { $0.title == "Clip.bin" },
+            "The preceding whole-scan ranking did not include a nested file")
         model.rankDirectFilesFromFolderRanking(presentation: rootReport)
+        try UIVerification.require(model.loading && model.largestDirectOnly && model.rows.isEmpty
+            && model.largestMapRows.isEmpty && model.largestMeasuredShare == nil,
+            "The direct-root ranking displayed the whole-scan ranking while loading")
         try await settled(model)
         try UIVerification.require(model.largestDirectOnly && model.largestFileType == .textAndSource
             && model.rows.map(\.title) == ["Readme.txt"], "The Top Level bucket opened only matching files in the current root")

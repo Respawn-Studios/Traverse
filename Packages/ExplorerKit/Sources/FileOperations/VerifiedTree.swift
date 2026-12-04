@@ -91,32 +91,47 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
                            nativeRename: NativeRenameSecurityProjection? = nil, nativeTrashFamilyCollector: NativeTrashFamilyCollector? = nil,
                            nativeTrashWalkMeter: NativeTrashWalkMeter? = nil, nativeTrashSyntheticRootMetadata: NativeTrashSyntheticRootMetadata? = nil,
                            osManagedSecurityV1: Bool = false, publicTreeRequiresEveryNode: Bool? = nil,
-                           ordinarySource: OrdinaryCloudSource? = nil) throws -> VerifiedTree {
+                           ordinarySource: OrdinaryCloudSource? = nil,
+                           beforeRootVisitForVerification: (@Sendable () throws -> Void)? = nil,
+                           observedIdentity: ((String, EntrySnapshot) throws -> Void)? = nil,
+                           matchingRootObject: EntrySnapshot? = nil,
+                           prefersSmallAttributeReads: Bool = false) throws -> VerifiedTree {
     guard !osManagedSecurityV1 || expectedQuarantines == nil && copyComparison == nil && guarded == nil && nativeTrashFamilyCollector == nil else {
         throw FileOperationFailure.invalidRequest
     }
     let root = try EntrySnapshot(parent: parent, name: name)
+    if let matchingRootObject, !root.sameObject(as: matchingRootObject) {
+        throw FileOperationFailure.recoveryUncertain
+    }
     guard publicTreeRequiresEveryNode == nil || osManagedSecurityV1 && root.isDirectory && rootURL != nil else {
         throw FileOperationFailure.invalidRequest
     }
     var hasher = SHA256()
-    var nativeTrashHasher = SHA256()
+    var nativeTrashHasher: SHA256?
     var publicPathHasher = SHA256(), publicPresenceBits = Data(), publicNodeCount = 0
     let budget = budget ?? TraversalBudget()
     var hardLinkGroups: [VerifiedTreeLinkIdentity: Int] = [:]
-    // A traversal visits files sequentially. Reuse one lazily allocated buffer
-    // within this call; concurrent traversals retain independent storage.
+    // Reuse the buffer within this traversal. Single-file verification often
+    // handles small files, so reserve the full block only when it is needed.
     var readBuffer: [UInt8] = []
     func append(_ bytes: Data, relative: String, family: NativeTrashInputFamily, nativeRenameIncluded: Bool = true) {
         let length = Data("\(bytes.count):".utf8)
+        let includesNativeTrash = family.nativeFamily != nil
+        // Both digests have seen identical bytes until the first excluded attribute.
+        if !includesNativeTrash, nativeTrashHasher == nil { nativeTrashHasher = hasher }
         hasher.update(data: length); hasher.update(data: bytes)
-        if family.nativeFamily != nil { nativeTrashHasher.update(data: length); nativeTrashHasher.update(data: bytes) }
+        if includesNativeTrash {
+            nativeTrashHasher?.update(data: length)
+            nativeTrashHasher?.update(data: bytes)
+        }
         nativeTrashFamilyCollector?.append(bytes, relative: relative, family: family)
         if nativeRenameIncluded { nativeRename?.append(bytes) }
     }
     func visit(_ parent: Int32, _ name: String, _ relative: String, _ depth: Int) throws {
         try cancellation.check()
         let before = try EntrySnapshot(parent: parent, name: name)
+        // The returned root identity must describe the object this walk hashes.
+        guard !relative.isEmpty || before == root else { throw FileOperationFailure.sourceChanged }
         nativeTrashWalkMeter?.visit()
         if let expectedIdentities {
             let path = relative.hasPrefix("/") ? String(relative.dropFirst()) : relative
@@ -137,7 +152,9 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
         let fd = openat(parent, name, flags | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw posixFailure() }
         defer { close(fd) }
-        guard try EntrySnapshot(fd: fd) == before else { throw FileOperationFailure.sourceChanged }
+        var value = stat()
+        guard fstat(fd, &value) == 0 else { throw posixFailure() }
+        guard EntrySnapshot(value) == before else { throw FileOperationFailure.sourceChanged }
         if let requiresEveryNode = publicTreeRequiresEveryNode, let rootURL {
             guard publicNodeCount < 20_000, [S_IFREG, S_IFDIR].contains(before.type) else {
                 throw FileOperationFailure.unsupported
@@ -158,8 +175,11 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
             publicNodeCount += 1
         }
         nativeTrashFamilyCollector?.observeDescendantIdentity(before, relative: relative)
-        var value = stat()
-        guard fstat(fd, &value) == 0 else { throw posixFailure() }
+        // Ordinary walks use one held-descriptor sample for identity and metadata.
+        // The guarded and public-mark paths retain their separate native observations.
+        if guarded != nil || requiresMaterialized || osManagedSecurityV1 {
+            guard fstat(fd, &value) == 0 else { throw posixFailure() }
+        }
         if guarded != nil || requiresMaterialized { try GuardedTrashPolicy.requireMaterialized(value) }
         copyComparison?.appendContent(Data(relative.utf8))
         copyComparison?.appendContent(Data("\(before.type)".utf8))
@@ -192,6 +212,18 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
         let attributes = actualAttributes
         #endif
         func readAttribute(_ attribute: String) throws -> Data {
+            if prefersSmallAttributeReads, before.type == S_IFREG, attribute != "com.apple.ResourceFork" {
+                // Darwin reports ERANGE for an attribute larger than the buffer.
+                // At the exact boundary, keep the independently sized read too.
+                let small: Data? = try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 256) { buffer in
+                    let count = fgetxattr(fd, attribute, buffer.baseAddress, buffer.count, 0, 0)
+                    if count >= 0 { return count < buffer.count ? Data(buffer.prefix(count)) : nil }
+                    let failure = errno
+                    if failure == ERANGE { return nil }
+                    throw failure == ENOATTR ? FileOperationFailure.sourceChanged : posixFailure(failure)
+                }
+                if let small { return small }
+            }
             let length = fgetxattr(fd, attribute, nil, 0, 0, 0)
             guard length >= 0 else { throw errno == ENOATTR ? FileOperationFailure.sourceChanged : posixFailure() }
             guard length <= 16_777_216 else { throw FileOperationFailure.unsupported }
@@ -276,7 +308,10 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
             copyComparison?.appendContent(linkGroup)
             append(linkGroup, relative: relative, family: .linkStructure)
             var content = SHA256()
-            if readBuffer.isEmpty { readBuffer = [UInt8](repeating: 0, count: 262_144) }
+            let capacity = Int(min(max(before.size, 4_096), 262_144))
+            if readBuffer.count < capacity {
+                readBuffer = [UInt8](repeating: 0, count: capacity)
+            }
             var total: Int64 = 0
             while true {
                 try cancellation.check()
@@ -312,17 +347,25 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
         if relative.isEmpty { beforeRootValidation?() }
         guard try EntrySnapshot(fd: fd) == before,
               try EntrySnapshot(parent: parent, name: name) == before else { throw FileOperationFailure.sourceChanged }
+        if let observedIdentity {
+            let path = relative.hasPrefix("/") ? String(relative.dropFirst()) : relative
+            try observedIdentity(path, before)
+        }
     }
+    #if DEBUG
+    try beforeRootVisitForVerification?()
+    #endif
     try visit(parent, name, "", 0)
     let publicWitness: PublicTreeQuarantineWitnessV16?
     if let requiresEveryNode = publicTreeRequiresEveryNode {
         publicWitness = PublicTreeQuarantineWitnessV16(nodeCount: publicNodeCount,
-            pathSetSHA256: publicPathHasher.finalize().map { String(format: "%02x", $0) }.joined(),
+            pathSetSHA256: publicPathHasher.finalize().lowercaseHex,
             presenceBits: publicPresenceBits, requiresEveryNode: requiresEveryNode)
         try publicWitness?.validateRepresentation()
     } else { publicWitness = nil }
-    let verified = VerifiedTree(identity: root, digest: hasher.finalize().map { String(format: "%02x", $0) }.joined(),
-                                nativeTrashDigest: nativeTrashHasher.finalize().map { String(format: "%02x", $0) }.joined(),
+    let fullDigest = hasher.finalize().lowercaseHex
+    let verified = VerifiedTree(identity: root, digest: fullDigest,
+                                nativeTrashDigest: nativeTrashHasher?.finalize().lowercaseHex ?? fullDigest,
                                 osManagedSecurityV1: osManagedSecurityV1 ? true : nil,
                                 publicTreeQuarantineV16: publicWitness)
     nativeTrashFamilyCollector?.seal(tree: verified)

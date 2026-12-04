@@ -609,27 +609,32 @@ extension RecoverableFileOperations {
         progress: (@Sendable (OperationProgress) -> Void)? = nil) async
         -> (result: RecoverableOperationResult, publication: ArchiveFilePublication?) {
         let reporter = OperationProgressReporter(callback: progress)
+        // The coordinator belongs to this execution attempt, never to the plan.
+        // A rejected or cancelled duplicate cannot cancel an admitted read.
+        let iCloudRead = (plan.producer as? ICloudResidentCopyProducer)?.streamsDocument == true ? ICloudFileCoordination() : nil
         let completion: (RecoverableOperationResult, ArchiveFilePublication?)
         do {
-            completion = try await worker(progress: reporter,
-                archiveAction: plan.publicTARExtractionFile ? .tarForward : .forward,
-                preventingMaterialization: plan.addsSingleXZFile || plan.localDownload != nil
-                    || plan.ordinaryArchiveAccess != nil || plan.receivedOrigin.publishesBoundedLocalFile) { cancellation in
-                if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
-                guard plan.consume(by: self.continuationSession) else { throw FileOperationFailure.invalidRequest }
-                defer { plan.producer.finished() }
-                try self.validateCopyExecutionSession(locations: plan.sources + [plan.destination], directories: [plan.parent] + Array(plan.sourceParents.keys))
-                try self.validateArchiveCreation(plan, cancellation: cancellation)
-                if plan.publicTARExtractionFile { try self.reserveTARFixturePreview(plan.producer.preview) }
-                let execution = self.createArchive(plan, cancellation: cancellation)
-                var publication: ArchiveFilePublication?
-                if let producer = plan.producer as? any TARCreationSourceWitness,
-                   case .singleFileTextReplacement(let source) = producer.xzCreationSource,
-                   let materialization = execution.materialization {
-                    publication = ArchiveFilePublication(materialization, source: source)
+            completion = try await withTaskCancellationHandler {
+                try await worker(progress: reporter,
+                    archiveAction: plan.publicTARExtractionFile ? .tarForward : .forward,
+                    preventingMaterialization: plan.addsSingleXZFile || plan.localDownload != nil
+                        || plan.ordinaryArchiveAccess != nil || plan.receivedOrigin.publishesBoundedLocalFile) { cancellation in
+                    if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
+                    guard plan.consume(by: self.continuationSession) else { throw FileOperationFailure.invalidRequest }
+                    defer { plan.producer.finished() }
+                    try self.validateCopyExecutionSession(locations: plan.sources + [plan.destination], directories: [plan.parent] + Array(plan.sourceParents.keys))
+                    try self.validateArchiveCreation(plan, cancellation: cancellation)
+                    if plan.publicTARExtractionFile { try self.reserveTARFixturePreview(plan.producer.preview) }
+                    let execution = self.createArchive(plan, cancellation: cancellation, iCloudRead: iCloudRead)
+                    var publication: ArchiveFilePublication?
+                    if let producer = plan.producer as? any TARCreationSourceWitness,
+                       case .singleFileTextReplacement(let source) = producer.xzCreationSource,
+                       let materialization = execution.materialization {
+                        publication = ArchiveFilePublication(materialization, source: source)
+                    }
+                    return (execution.result, publication)
                 }
-                return (execution.result, publication)
-            }
+            } onCancel: { iCloudRead?.cancel() }
         } catch { completion = (archiveCreationFailure(error, plan: plan, record: nil), nil) }
         let result = completion.0
         reporter.finish(success: result.result.disposition == .succeeded && result.recordID != nil)
@@ -763,7 +768,8 @@ extension RecoverableFileOperations {
         try plan.producer.validate(check: { try cancellation.check() })
         try target.validate()
     }
-    internal func createArchive(_ plan: ArchiveCreationPlan, cancellation: OperationCancellation) -> OneFileProductionExecution {
+    internal func createArchive(_ plan: ArchiveCreationPlan, cancellation: OperationCancellation,
+                                iCloudRead: ICloudFileCoordination? = nil) -> OneFileProductionExecution {
         var store: OperationJournal?, active: JournalEditSession?
         var publicationMayHaveOccurred = false
         var verifiedPrivateStage: (DirectoryAnchor, VerifiedTree)?
@@ -934,6 +940,7 @@ extension RecoverableFileOperations {
             cancellation.progress?.begin(.copying, destination: plan.destination, bytes: Int64(plan.logicalBytes), items: plan.files + plan.folders)
             let receipt: ArchiveProducedNode
             let producedSecurity: AuthoredZIPSecurityWitness?
+            var iCloudRevision: ICloudResidentCopyRevision?
             if let authoredZIP, let stageSecurity {
                 let produced = try authoredZIP.produceAuthoredZIP(into: descriptor, stageSecurity: stageSecurity,
                     allowSourceMarkInheritance: !nativeCreate,
@@ -942,10 +949,14 @@ extension RecoverableFileOperations {
                 receipt = produced.node; producedSecurity = produced.security
                 try produced.security.requireMatch(descriptor)
             } else if let iCloudCopy {
-                let produced = try iCloudCopy.produceMarkedSnapshot(into: descriptor, at: payload,
+                let (produced, revision) = try iCloudCopy.produceMarkedSnapshot(into: descriptor, in: area,
+                    coordinating: iCloudRead?.native,
                     check: { try cancellation.check() },
+                    afterFirstDocumentChunk: { try hooks.archiveProduction.stage?(.iCloudDocumentFirstChunk, payload) },
                     progress: { bytes, items in cancellation.progress?.advance(bytes: Int64(bytes), items: items) })
+                guard iCloudCopy.streamsDocument == (revision != nil) else { throw FileOperationFailure.invalidRequest }
                 receipt = produced.node; producedSecurity = produced.security
+                iCloudRevision = revision
             } else if plan.publicQuarantineReceivedFile,
                       let producer = plan.producer as? any PublicQuarantineReceivedFileProducer {
                 receipt = try producer.producePublicQuarantined(into: descriptor, at: payload,
@@ -1036,9 +1047,12 @@ extension RecoverableFileOperations {
             failureStage = label + "-publication"
             cancellation.progress?.begin(.publishing, destination: plan.destination)
             let revalidatePublication: (() throws -> Void)?
-            if iCloudCopy != nil, let producedSecurity {
+            if let iCloudCopy, let producedSecurity {
                 revalidatePublication = {
                     try self.validateArchiveCreation(plan, cancellation: cancellation)
+                    if let iCloudRevision {
+                        try iCloudCopy.requireDocumentRevision(iCloudRevision, check: { try cancellation.check() })
+                    }
                     try textRequirePrivateDirectory(area)
                     guard try EntrySnapshot(fd: descriptor) == pinned else { throw FileOperationFailure.copyMetadataMismatch }
                     try requireNoExtendedACL(descriptor, failure: .copyMetadataMismatch)

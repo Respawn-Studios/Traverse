@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 import QuartzCore

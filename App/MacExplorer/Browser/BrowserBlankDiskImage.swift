@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import DiskImages
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -1535,7 +1536,7 @@ extension BrowserViewController {
                             guard let space = currentSpace() else { return "Choose an unallocated range." }
                             if isEFISelected() {
                                 return addition.canAddEFISystemPartition(in: space)
-                                    ? nil : "Choose a range with at least \(BlankDiskImageOptions.efiSystemPartitionMiB) MiB free."
+                                    ? nil : "Choose a range with at least \(addition.efiSystemPartitionMiB) MiB free."
                             }
                             guard choices.indices.contains(popup.indexOfSelectedItem) else { return "Choose a volume format." }
                             let format = choices[popup.indexOfSelectedItem]
@@ -1560,7 +1561,7 @@ extension BrowserViewController {
                         allocationFields.onFormatChange = { [weak chooser, weak label] sender in
                             let efi = sender.indexOfSelectedItem == choices.count
                             label?.isEnabled = !efi
-                            chooser?.setFixedInput(efi ? String(BlankDiskImageOptions.efiSystemPartitionMiB) : nil)
+                            chooser?.setFixedInput(efi ? String(addition.efiSystemPartitionMiB) : nil)
                         }
                     }
                     popup.target = allocationFields
@@ -1572,7 +1573,7 @@ extension BrowserViewController {
                     if isEFISelected() {
                         guard addition.canAddEFISystemPartition(in: space) else { return }
                         suggestedName = "Image with EFI Partition.\(fileExtension)"
-                        message = "Add a \(BlankDiskImageOptions.efiSystemPartitionMiB) MiB FAT32 EFI System Partition to the separate image. It contains an empty EFI directory. The existing partition identifiers stay the same. Use one image at a time."
+                        message = "Add a \(addition.efiSystemPartitionMiB) MiB FAT32 EFI System Partition to the separate image. It contains an empty EFI directory. The existing partition identifiers stay the same. Use one image at a time."
                             + formatNote
                         prepare = { name, roots in
                             try await addition.prepareEFISystemPartitionCopy(of: row, in: space, named: name,

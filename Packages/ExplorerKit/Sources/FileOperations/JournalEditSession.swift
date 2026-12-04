@@ -125,6 +125,13 @@ internal final class JournalEditSession {
 
     func areaIndex(for url: URL) -> Int? { areaIndices[url] }
 
+    func area(at url: URL, matching identity: EntrySnapshot) -> JournalArea? {
+        func matches(_ area: JournalArea) -> Bool { area.url == url && area.identity.sameObject(as: identity) }
+        if let index = areaIndices[url], matches(value.areas[index]) { return value.areas[index] }
+        // An earlier area at this URL can belong to a different native object.
+        return value.areas.first(where: matches)
+    }
+
     func setState(_ state: String) { value.state = state }
     func setFailureStage(_ stage: String?) { value.failureStage = stage }
 

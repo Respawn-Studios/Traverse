@@ -599,6 +599,275 @@ func iCloudResidentCopyKeepsCheckedBytesAndPrivatePermissions(isImage: Bool) asy
     #expect(try Data(contentsOf: file) == expected)
 }
 
+@Test(arguments: [(4 << 20) + 37, ICloudResidentCopySelection.maximumDocumentBytes])
+func iCloudResidentMediaStreamsIntoTheMarkedStageAndUndoesCold(bytes: Int) async throws {
+    let fixture = try TextIdentityFixture()
+    defer { fixture.remove() }
+    let folder = fixture.file.deletingLastPathComponent()
+    let source = folder.appendingPathComponent("Generated.pdf")
+    let target = fixture.root.appendingPathComponent("Received", isDirectory: true)
+    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+    let expected = try writeICloudMediaFixture(source, bytes: bytes)
+    let originalSecurity = try iCloudMediaFixtureSecurity(source)
+    let firstChunks = Mutex<[Int64]>([])
+    var hooks = RecoveryHooks()
+    hooks.archiveProduction.stage = { stage, url in
+        guard stage == .iCloudDocumentFirstChunk else { return }
+        let info = try FileManager.default.attributesOfItem(atPath: url.path)
+        let count = try #require(info[.size] as? NSNumber).int64Value
+        try #require((info[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        try #require(try url.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties?.isEmpty == false)
+        firstChunks.withLock { $0.append(count) }
+    }
+    let engine = RecoverableFileOperations(journalDirectory: fixture.history, hooks: hooks, protecting: [fixture.state],
+        receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+    let admitting = ICloudResidentAdmission(folder: { $0 == folder }, currentFile: { $0 == source })
+    let chosen = try await engine.observeICloudTextCopyFolder(folder, admitting: admitting.folder)
+    let row = try iCloudRenameTestRow(source)
+    let selected = try await engine.observeICloudResidentCopy(row, in: chosen, admission: admitting)
+    let observed = try await LocalFileOperations().observeDirectory(target, preventingMaterialization: true)
+    let plan = try await engine.prepareICloudResidentCopy(selected, into: target, observing: observed,
+        excluding: [], retaining: (), admission: admitting)
+    #expect(plan.logicalBytes == UInt64(bytes))
+    #expect(firstChunks.withLock { $0.isEmpty } && !FileManager.default.fileExists(atPath: plan.destination.path))
+    let result = await engine.performReceivedFile(plan)
+    try #require(result.result.disposition == .succeeded)
+    let record = try #require(result.recordID)
+    let retained = try #require(try OperationJournal(fixture.history).inspectRecord(record))
+    #expect(retained.version == 3)
+    let output = plan.destination
+    #expect(firstChunks.withLock { $0 } == [64 << 10])
+    #expect(try Data(contentsOf: output) == expected)
+    let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
+    #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    #expect(try output.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties?.isEmpty == false)
+    let outputSecurity = try iCloudMediaFixtureSecurity(output)
+    #expect(outputSecurity.quarantine != nil)
+    if originalSecurity.provenance != nil { #expect(outputSecurity.provenance != nil) }
+    #expect((await engine.performReceivedFile(plan)).result.items.first?.status == .failed(.invalidRequest))
+    #expect(firstChunks.withLock { $0 } == [64 << 10])
+
+    let cold = RecoverableFileOperations(journalDirectory: fixture.history, protecting: [fixture.state],
+        receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+    #expect(await cold.undo(recordID: record).result.disposition == .succeeded)
+    #expect(!FileManager.default.fileExists(atPath: output.path))
+    #expect(try Data(contentsOf: source) == expected)
+    #expect(try iCloudMediaFixtureSecurity(source) == originalSecurity)
+}
+
+enum ICloudResidentMediaFault: CaseIterable, Equatable, Sendable {
+    case stopBeforeRead, stopDuringRead, changedSource, replacedDestination, markedSource
+}
+
+@Test(arguments: ICloudResidentMediaFault.allCases)
+func iCloudResidentMediaStreamStopsOrRefusesBeforePublishing(_ fault: ICloudResidentMediaFault) async throws {
+    let fixture = try TextIdentityFixture()
+    defer { fixture.remove() }
+    let folder = fixture.file.deletingLastPathComponent()
+    let source = folder.appendingPathComponent("Generated.pdf")
+    let target = fixture.root.appendingPathComponent("Received", isDirectory: true)
+    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+    let expected = try writeICloudMediaFixture(source, bytes: (4 << 20) + 37)
+    if fault == .markedSource {
+        let mark = Data("0081;5f000000;Traverse generated fixture;".utf8)
+        try #require(mark.withUnsafeBytes {
+            setxattr(source.path, CopySecurity.quarantineName, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        } == 0)
+    }
+    let originalSecurity = try iCloudMediaFixtureSecurity(source)
+
+    let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    let firstChunks = Mutex(0)
+    var hooks = RecoveryHooks()
+    hooks.archiveProduction.stage = { stage, _ in
+        if stage == .iCloudDocumentFirstChunk { firstChunks.withLock { $0 += 1 } }
+        guard (fault == .stopBeforeRead && stage == .payloadCreated)
+                || (fault == .stopDuringRead && stage == .iCloudDocumentFirstChunk) else { return }
+        entered.signal()
+        guard release.wait(timeout: .now() + 5) == .success else { throw FileOperationFailure.ioFailure }
+    }
+    if fault == .changedSource {
+        let lastOffset = off_t(expected.count - 1)
+        hooks.beforeExclusiveRename = { _, _ in
+            let descriptor = open(source.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else { throw posixFailure() }
+            defer { close(descriptor) }
+            var status = stat(), byte: UInt8 = 0x42
+            try #require(fstat(descriptor, &status) == 0)
+            try #require(pwrite(descriptor, &byte, 1, lastOffset) == 1)
+            var times = [status.st_atimespec, status.st_mtimespec]
+            try #require(futimens(descriptor, &times) == 0)
+        }
+    }
+    let engine = RecoverableFileOperations(journalDirectory: fixture.history, hooks: hooks, protecting: [fixture.state],
+        receivedDownloadPublicQuarantinePolicy: .sourceQualification)
+    let admission = ICloudResidentAdmission(folder: { $0 == folder }, currentFile: { $0 == source })
+    let chosen = try await engine.observeICloudTextCopyFolder(folder, admitting: admission.folder)
+    let selected = try await engine.observeICloudResidentCopy(iCloudRenameTestRow(source), in: chosen, admission: admission)
+    let observed = try await LocalFileOperations().observeDirectory(target, preventingMaterialization: true)
+    let plan = try await engine.prepareICloudResidentCopy(selected, into: target, observing: observed,
+        excluding: [], retaining: (), admission: admission)
+    #expect(firstChunks.withLock { $0 } == 0)
+    let occupant = Data("Occupied fixture\n".utf8)
+    if fault == .replacedDestination {
+        let parked = fixture.root.appendingPathComponent("Previous Receiver", isDirectory: true)
+        try FileManager.default.moveItem(at: target, to: parked)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try occupant.write(to: plan.destination, options: .withoutOverwriting)
+    }
+
+    let operation = Task { await engine.performReceivedFile(plan) }
+    if fault == .stopBeforeRead || fault == .stopDuringRead {
+        let reachedStage = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: entered.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        #expect(reachedStage)
+        operation.cancel()
+        release.signal()
+    }
+    let result = await operation.value
+    #expect(engine.isIdleForCopyPreview)
+    #expect(result.result.disposition != .succeeded)
+    #expect(firstChunks.withLock { $0 } == ((fault == .stopDuringRead || fault == .changedSource) ? 1 : 0))
+    if fault == .replacedDestination { #expect(try Data(contentsOf: plan.destination) == occupant) }
+    else { #expect(!FileManager.default.fileExists(atPath: plan.destination.path)) }
+    if fault == .stopBeforeRead || fault == .stopDuringRead {
+        #expect(result.result.cancellationRequested)
+        #expect(result.result.items.first?.status == .cancelled)
+    }
+    if fault == .changedSource {
+        #expect(result.result.items.first?.status == .failed(.sourceChanged))
+        var changed = expected
+        changed[changed.count - 1] = 0x42
+        #expect(try Data(contentsOf: source) == changed)
+    } else { #expect(try Data(contentsOf: source) == expected) }
+    if fault == .markedSource { #expect(result.result.items.first?.status == .failed(.copyMetadataMismatch)) }
+    #expect(try iCloudMediaFixtureSecurity(source) == originalSecurity)
+}
+
+private func writeICloudMediaFixture(_ url: URL, bytes: Int) throws -> Data {
+    var data = Data(repeating: 0x32, count: bytes)
+    for index in [0, (64 << 10) - 1, 64 << 10, 4 << 20, bytes - 1] { data[index] = 0x17 }
+    try data.write(to: url, options: .withoutOverwriting)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    return data
+}
+
+private func iCloudMediaFixtureSecurity(_ url: URL) throws -> CopySecurity {
+    let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    guard descriptor >= 0 else { throw posixFailure() }
+    defer { close(descriptor) }
+    return try CopySecurity.read(descriptor)
+}
+
+enum ICloudResidentDuplicateCase: CaseIterable, Sendable {
+    case verified, coldReview, occupied, lateOccupied, replacedSource, changedBody, notCurrent, protectedSource
+}
+
+@Test(arguments: ICloudResidentDuplicateCase.allCases)
+func iCloudResidentDuplicatePublishesOnlyTheCheckedSibling(_ scenario: ICloudResidentDuplicateCase) async throws {
+    let fixture = try TextIdentityFixture()
+    defer { fixture.remove() }
+    let source = fixture.file, bytes = fixture.original
+    let parent = source.deletingLastPathComponent()
+    let name = "Editor copy.txt", destination = parent.appendingPathComponent(name)
+    let occupant = Data("Another generated file\n".utf8)
+    let changed = Data(repeating: 65, count: bytes.count)
+    if scenario == .occupied { try occupant.write(to: destination, options: .withoutOverwriting) }
+    if scenario == .protectedSource {
+        try #require(occupant.withUnsafeBytes {
+            setxattr(source.path, "com.traverse.generated", $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        } == 0)
+    }
+
+    var hooks = RecoveryHooks()
+    hooks.beforeExclusiveRename = { _, actual in
+        guard actual == destination else { throw FileOperationFailure.destinationChanged }
+        if scenario == .lateOccupied { try occupant.write(to: actual, options: .withoutOverwriting) }
+        if scenario == .replacedSource { try bytes.write(to: source, options: .atomic) }
+        if scenario == .changedBody {
+            let fd = open(source.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw posixFailure() }
+            defer { close(fd) }
+            var status = stat()
+            guard fstat(fd, &status) == 0 else { throw posixFailure() }
+            try writeAllFileBytes(changed, to: fd, check: {})
+            var times = [status.st_atimespec, status.st_mtimespec]
+            guard futimens(fd, &times) == 0 else { throw posixFailure() }
+        }
+    }
+    hooks.textEditor.boundary = { step, _ in
+        if scenario == .coldReview, step == "afterICloudCopyRename" { throw FileOperationFailure.ioFailure }
+    }
+    let warm = RecoverableFileOperations(journalDirectory: fixture.history, hooks: hooks, protecting: [fixture.state])
+    let admission = ICloudResidentAdmission(folder: { $0 == parent }, currentFile: { $0 == source })
+    let folder = try await warm.observeICloudTextCopyFolder(parent, admitting: admission.folder)
+    let row = try iCloudRenameTestRow(source)
+    #expect(ICloudResidentCopySelection.supportsDuplicate(row))
+    let selection = try await warm.observeICloudResidentCopy(row, in: folder, admission: admission)
+    #expect(selection.duplicateNameIssue("eDITOR.txt") != nil && selection.duplicateNameIssue("Editor copy.md") != nil)
+    if scenario == .occupied {
+        await #expect(throws: FileOperationFailure.conflict) {
+            try await warm.prepareICloudResidentDuplicate(selection, named: name, admission: admission)
+        }
+        #expect(try Data(contentsOf: destination) == occupant)
+        #expect(try Data(contentsOf: source) == bytes)
+        return
+    }
+
+    let plan = try await warm.prepareICloudResidentDuplicate(selection, named: name, admission: admission)
+    #expect(plan.destination == destination)
+    func publish() async throws -> ICloudTextCopyOutcome {
+        try await warm.publishICloudTextCopy(plan, admitting: admission.folder,
+            admittingResidentFile: { scenario != .notCurrent && $0 == source })
+    }
+    switch scenario {
+    case .verified:
+        guard case .createdLocally(let publication, false) = try await publish() else {
+            Issue.record("Expected one locally verified duplicate")
+            return
+        }
+        #expect(try publication.matchesListedItem(iCloudRenameTestRow(destination)))
+    case .coldReview:
+        guard case .needsReview(let intendedDestination) = try await publish() else {
+            Issue.record("Expected the submitted copy to need review")
+            return
+        }
+        #expect(intendedDestination == destination)
+        let cold = fixture.engine()
+        let renewed = try await cold.observeICloudTextCopyFolder(parent, admitting: admission.folder)
+        let pending = try await cold.pendingICloudTextCopies(in: renewed)
+        try #require(pending.count == 1 && pending[0].intendedDestination == destination)
+        #expect(try await cold.verifyICloudTextCopy(pending[0].id, in: renewed, admitting: admission.folder) == destination)
+        #expect(try await cold.pendingICloudTextCopies(in: renewed).isEmpty)
+    case .lateOccupied:
+        await #expect(throws: FileOperationFailure.conflict) { try await publish() }
+        #expect(try Data(contentsOf: destination) == occupant)
+    case .replacedSource:
+        await #expect(throws: FileOperationFailure.sourceChanged) { try await publish() }
+        #expect(try !iCloudRenameTestRow(source).identifiesSameListedFile(as: row))
+    case .changedBody:
+        await #expect(throws: FileOperationFailure.sourceChanged) { try await publish() }
+    case .notCurrent, .protectedSource:
+        await #expect(throws: FileOperationFailure.unsupported) { try await publish() }
+    case .occupied:
+        Issue.record("The preflight collision should have returned earlier")
+    }
+    if scenario == .verified || scenario == .coldReview {
+        #expect(try Data(contentsOf: destination) == bytes)
+        let mode = try FileManager.default.attributesOfItem(atPath: destination.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o600)
+    } else if scenario != .lateOccupied {
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+    }
+    #expect(try Data(contentsOf: source) == (scenario == .changedBody ? changed : bytes))
+    if scenario != .replacedSource { #expect(try iCloudRenameTestRow(source).identifiesSameListedFile(as: row)) }
+    #expect(try await warm.pendingICloudTextCopies().isEmpty)
+    await #expect(throws: FileOperationFailure.invalidRequest) { try await publish() }
+}
+
 @Test func iCloudResidentTextRefusesAChangedSourceBeforePublishingFrozenBytes() async throws {
     let fixture = try TextIdentityFixture()
     defer { fixture.remove() }
@@ -979,10 +1248,13 @@ private func listedICloudFixtureFolder(_ url: URL) throws -> FileEntry {
     let second = source.appendingPathComponent("Second.txt")
     let secondBytes = Data("Generated second file\n".utf8)
     try secondBytes.write(to: second, options: .withoutOverwriting)
+    let last = source.appendingPathComponent("Third.txt")
+    let lastBytes = Data("Generated third file\n".utf8)
+    try lastBytes.write(to: last, options: .withoutOverwriting)
     let parent = fixture.root.appendingPathComponent("Chosen", isDirectory: true)
     try manager.createDirectory(at: parent, withIntermediateDirectories: false)
     let destination = parent.appendingPathComponent("Copied Folder", isDirectory: true)
-    let actual = destination.appendingPathComponent(second.lastPathComponent)
+    let actual = destination.appendingPathComponent(last.lastPathComponent)
     let admission: ICloudTextCopyFolder.NativeAdmission = { $0.path == parent.path || $0.path == destination.path }
     var hooks = RecoveryHooks()
     hooks.textEditor.boundary = { step, _ in
@@ -1004,17 +1276,46 @@ private func listedICloudFixtureFolder(_ url: URL) throws -> FileEntry {
     }
     let child = try await engine.bindPublishedICloudFolder(receipt, in: original, admitting: admission)
     let pending = try await engine.prepareICloudLocalCopyGroup(read.files, in: child, excluding: [parent], admitting: admission)
-    guard case .createdLocally(let first, false) = try await engine.publishICloudTextCopy(pending[0], admitting: admission),
-          case .needsReview(let intended) = try await engine.publishICloudTextCopy(pending[1], admitting: admission) else {
-        Issue.record("The generated group did not retain its verified first and unconfirmed second item")
+    guard case .createdLocally(let first, false) = try await engine.publishICloudTextCopy(pending[0], admitting: admission) else {
+        Issue.record("The generated group's first file was not locally verified")
         return
     }
-    #expect(intended == actual)
+    do {
+        let recording = try await engine.beginICloudFolderCopyProgress(in: original, publication: receipt,
+            names: read.files.map(\.name), first: first, admitting: admission)
+        defer { withExtendedLifetime(recording) {} }
+        await #expect(throws: FileOperationFailure.invalidRequest) {
+            try await engine.checkpointICloudFolderCopyProgress(recording, publication: first)
+        }
+        guard case .createdLocally(let next, false) = try await engine.publishICloudTextCopy(pending[1], admitting: admission) else {
+            Issue.record("The generated group's second file was not locally verified")
+            return
+        }
+        try await engine.checkpointICloudFolderCopyProgress(recording, publication: next)
+        let live = try #require(try await engine.pendingICloudFolderCopyProgress(in: original).first)
+        #expect(live.recordedCount == 2 && live.plannedCount == 3)
+        await #expect(throws: FileOperationFailure.unavailable) {
+            try await engine.clearICloudFolderCopyProgress(live, in: original)
+        }
+        await #expect(throws: FileOperationFailure.invalidRequest) {
+            try await engine.finishICloudFolderCopyProgress(recording)
+        }
+        guard case .needsReview(let intended) = try await engine.publishICloudTextCopy(pending[2], admitting: admission) else {
+            Issue.record("The generated group's third file was not left for individual review")
+            return
+        }
+        #expect(intended == actual)
+    }
     #expect(try Data(contentsOf: first.destination) == fixture.original)
+    #expect(try Data(contentsOf: actual) == lastBytes)
     let cold = fixture.engine()
     let coldParent = try await cold.observeICloudTextCopyFolder(parent, admitting: admission)
     let row = try listedICloudFixtureFolder(destination)
     let coldChild = try #require(try await cold.observeNeighboringICloudTextCopyFolder(destination, from: coldParent, matching: row, admitting: admission))
+    let progress = try #require(try await cold.pendingICloudFolderCopyProgress(in: coldParent).first)
+    #expect(progress.destination == destination && progress.recordedCount == 2 && progress.plannedCount == 3)
+    #expect(try await cold.pendingICloudFolderCopyProgress(in: coldChild).isEmpty)
+    #expect(try await cold.checkICloudFolderCopyProgress(progress, in: coldParent, admitting: admission) == 2)
     #expect(try await cold.pendingICloudTextCopies(in: coldParent).isEmpty)
     let review = try #require(try await cold.pendingICloudTextCopies(in: coldChild).first)
     #expect(review.intendedDestination == actual && review.state == .needsVerification)
@@ -1023,6 +1324,10 @@ private func listedICloudFixtureFolder(_ url: URL) throws -> FileEntry {
     let other = fixture.root.appendingPathComponent("Chosen Elsewhere", isDirectory: true)
     try manager.createDirectory(at: other, withIntermediateDirectories: false)
     let otherFolder = try await cold.observeICloudTextCopyFolder(other, admitting: { $0.path == other.path })
+    #expect(try await cold.pendingICloudFolderCopyProgress(in: otherFolder).isEmpty)
+    await #expect(throws: FileOperationFailure.recoveryUncertain) {
+        try await cold.checkICloudFolderCopyProgress(progress, in: otherFolder, admitting: admission)
+    }
     #expect(try await cold.pendingICloudTextCopies(in: otherFolder, includingSubfolders: true).isEmpty)
     await #expect(throws: FileOperationFailure.recoveryUncertain) {
         try await cold.verifyICloudTextCopy(review.id, in: otherFolder, includingSubfolders: true,
@@ -1035,7 +1340,10 @@ private func listedICloudFixtureFolder(_ url: URL) throws -> FileEntry {
     let moved = parent.appendingPathComponent("Original Folder", isDirectory: true)
     try manager.moveItem(at: destination, to: moved)
     try manager.createDirectory(at: destination, withIntermediateDirectories: false)
-    try secondBytes.write(to: actual, options: .withoutOverwriting)
+    try lastBytes.write(to: actual, options: .withoutOverwriting)
+    await #expect(throws: FileOperationFailure.destinationChanged) {
+        try await cold.checkICloudFolderCopyProgress(progress, in: coldParent, admitting: admission)
+    }
     await #expect(throws: FileOperationFailure.destinationChanged) {
         try await cold.verifyICloudTextCopy(review.id, in: coldParent, includingSubfolders: true,
             expectingDestination: actual, admitting: admission)
@@ -1044,9 +1352,17 @@ private func listedICloudFixtureFolder(_ url: URL) throws -> FileEntry {
     try manager.removeItem(at: actual)
     try manager.removeItem(at: destination)
     try manager.moveItem(at: moved, to: destination)
+    let parkedFile = fixture.root.appendingPathComponent("Previous Editor.txt")
+    try manager.moveItem(at: first.destination, to: parkedFile)
+    try fixture.original.write(to: first.destination, options: .withoutOverwriting)
+    #expect(try await cold.checkICloudFolderCopyProgress(progress, in: coldParent, admitting: admission) == 0)
+    try await cold.clearICloudFolderCopyProgress(progress, in: coldParent)
+    #expect(try await cold.pendingICloudFolderCopyProgress(in: coldParent).isEmpty)
+    #expect(try Data(contentsOf: first.destination) == fixture.original && Data(contentsOf: parkedFile) == fixture.original)
+    #expect(try await cold.pendingICloudTextCopies(in: coldParent, includingSubfolders: true).map(\.id) == [review.id])
     #expect(try await cold.verifyICloudTextCopy(review.id, in: coldParent, includingSubfolders: true,
         expectingDestination: actual, admitting: admission) == actual)
-    #expect(try Data(contentsOf: actual) == secondBytes && Data(contentsOf: second) == secondBytes)
+    #expect(try Data(contentsOf: actual) == lastBytes && Data(contentsOf: last) == lastBytes)
     #expect(try await cold.pendingICloudTextCopies().isEmpty)
 }
 
@@ -2032,12 +2348,29 @@ func iCloudTextCopySeparatesPublicationFromPrivateRetirement(atomicRetirementCom
     #expect(!FileManager.default.fileExists(atPath: destination.appendingPathComponent("later-submitted.txt").path))
 }
 
-@Test(arguments: [TextDocumentFormat.Encoding.utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian, .utf32BigEndian])
+@Test(arguments: [TextDocumentFormat.Encoding.utf8, .utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian, .utf32BigEndian])
+func unmarkedTextRefusesLeadingUFEFF(_ encoding: TextDocumentFormat.Encoding) throws {
+    let text = "\u{FEFF}Generated text\n"
+    let format = TextDocumentFormat(bom: false, lineEnding: .lf, encoding: encoding)
+    #expect(try TextDocumentValue.edited(text, format: format).text.utf8.elementsEqual(text.utf8))
+    #expect(throws: TextDocumentFailure.ambiguousLeadingByteOrderMark) {
+        try TextDocumentValue.editedForSave(text, format: format)
+    }
+}
+
+@Test func unmarkedUTF8PreservesInteriorUFEFF() throws {
+    let text = "Generated \u{FEFF}text\n"
+    let value = try TextDocumentValue.editedForSave(text, format: .init(bom: false, lineEnding: .lf))
+    #expect(value.encoded == Data(text.utf8))
+    #expect(try TextDocumentValue.original(value.encoded) == value)
+}
+
+@Test(arguments: [TextDocumentFormat.Encoding.utf8, .utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian, .utf32BigEndian])
 func localBOMTextSavesAndRecoversExactBytes(_ encoding: TextDocumentFormat.Encoding) async throws {
     let fixture = try TextIdentityFixture(); defer { fixture.remove() }
     let (marker, foundation): (Data, String.Encoding)
     switch encoding {
-    case .utf8: throw TextDocumentFailure.invalidUTF8
+    case .utf8: (marker, foundation) = (Data([0xef, 0xbb, 0xbf]), .utf8)
     case .utf16LittleEndian: (marker, foundation) = (Data([0xff, 0xfe]), .utf16LittleEndian)
     case .utf16BigEndian: (marker, foundation) = (Data([0xfe, 0xff]), .utf16BigEndian)
     case .utf32LittleEndian: (marker, foundation) = (Data([0xff, 0xfe, 0, 0]), .utf32LittleEndian)
@@ -2051,8 +2384,12 @@ func localBOMTextSavesAndRecoversExactBytes(_ encoding: TextDocumentFormat.Encod
     let opened = try await engine.readLocalTextDocument(at: fixture.file)
     #expect(opened.contents.encoded == raw && opened.contents.text.utf8.elementsEqual("\u{FEFF}Generated e\u{301} 🧭\n第二行\n".utf8))
     #expect(opened.contents.format == .init(bom: true, lineEnding: .crlf, encoding: encoding))
-    #expect(throws: TextDocumentFailure.invalidUTF8) { try TextDocumentValue.original(raw) }
-    let edited = try TextDocumentValue.edited(opened.contents.text + "Third line\n", format: opened.contents.format)
+    if encoding == .utf8 {
+        #expect(try TextDocumentValue.original(raw) == opened.contents)
+    } else {
+        #expect(throws: TextDocumentFailure.invalidUTF8) { try TextDocumentValue.original(raw) }
+    }
+    let edited = try TextDocumentValue.editedForSave(opened.contents.text + "Third line\n", format: opened.contents.format)
     let expected = marker + (try #require((source + "Third line\r\n").data(using: foundation)))
     #expect(edited.encoded == expected)
 
@@ -2065,8 +2402,9 @@ func localBOMTextSavesAndRecoversExactBytes(_ encoding: TextDocumentFormat.Encod
         return try #require(try journal.textRecordV2(id).project().attempts.last?.preparation.id)
     }()
     let cold = fixture.engine()
-    #expect(try await cold.readLocalTextRevisionVersion(recordID: id, attemptID: attempt, version: .before).encoded == raw)
-    #expect(try await cold.readLocalTextRevisionVersion(recordID: id, attemptID: attempt, version: .submitted).encoded == expected)
+    #expect(try await cold.readLocalTextDocument(at: fixture.file).contents == edited)
+    #expect(try await cold.readLocalTextRevisionVersion(recordID: id, attemptID: attempt, version: .before) == opened.contents)
+    #expect(try await cold.readLocalTextRevisionVersion(recordID: id, attemptID: attempt, version: .submitted) == edited)
 
     let copy = try await engine.prepareLocalTextSaveAs(contents: edited, generation: UUID(),
         destinationDirectory: fixture.file.deletingLastPathComponent(), name: "Copied.txt")

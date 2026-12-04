@@ -83,7 +83,106 @@ enum EditorOutlineScopes {
             }
             guard case .complete = completion else { return [] }
         }
-        return scopes.values.map(\.scope).sorted { $0.entry.offset < $1.entry.offset }
+        let ordered = scopes.values.map(\.scope).sorted { $0.entry.offset < $1.entry.offset }
+        if language == .rust, let preparedPairs {
+            return rustMethodScopes(ordered, entries: entries, in: source, tokens: tokens, pairs: preparedPairs, cancelled: cancelled)
+        }
+        return ordered
+    }
+
+    private static func rustMethodScopes(_ scopes: [Scope], entries: [Entry], in source: NSString,
+        tokens: [TextSyntaxToken], pairs: [EditorDelimiterWalk.Pair], cancelled: () -> Bool) -> [Scope] {
+        let potentialImpls = Dictionary(uniqueKeysWithValues: scopes.compactMap { scope -> (Int, Int)? in
+            guard scope.entry.kind == .type, let opening = scope.openingOffset,
+                  (1...512).contains(opening - scope.entry.offset) else { return nil }
+            let header = source.substring(with: .init(location: scope.entry.offset, length: opening - scope.entry.offset))
+            let words = header.split(whereSeparator: \.isWhitespace)
+            // Rust's outline displays the complete impl heading.
+            guard words.count == 2, words[0] == "impl",
+                  ("impl " + String(words[1])).utf16.elementsEqual(scope.entry.title.utf16),
+                  words[1].utf16.first.map(EditorLexicalCursor.asciiIdentifierStart) == true,
+                  words[1].utf16.allSatisfy(EditorLexicalCursor.asciiIdentifierContinuation) else { return nil }
+            return (scope.entry.offset, opening)
+        })
+        guard !potentialImpls.isEmpty else { return scopes }
+
+        let byOpening = Dictionary(uniqueKeysWithValues: pairs.map { ($0.opening, $0) })
+        let functionEntries = Set(entries.lazy.filter { $0.kind == .function }.map(\.offset))
+        let functionScopes = Dictionary(uniqueKeysWithValues: scopes.filter { $0.entry.kind == .function }.map { ($0.entry.offset, $0) })
+        var stack: [EditorDelimiterWalk.Pair] = []
+        var implementations: Set<Int> = []
+        var functions: [Int: [Int]] = [:]
+        var children: [Int: [EditorDelimiterWalk.Pair]] = [:]
+        var attributed: Set<Int> = []
+        var macroOwners: Set<Int> = []
+        var previous: UInt16?, earlier: UInt16?
+        // Scope indentation alone cannot distinguish a direct method from a
+        // nested item or a method written inside a macro token tree.
+        let result = EditorDelimiterWalk.codeUnits(in: source, tokens: tokens, language: .rust, cancelled: cancelled) { offset, unit in
+            guard !EditorLexicalCursor.white(unit) else { return nil }
+            let parent = stack.last?.opening
+            if let opening = potentialImpls[offset], parent == nil, previous == nil || previous == 59 || previous == 125 {
+                implementations.insert(opening)
+            }
+            if functionEntries.contains(offset), let parent { functions[parent, default: []].append(offset) }
+            if unit == 33, let parent { macroOwners.insert(parent) }
+            switch unit {
+            case 40, 91, 123:
+                guard let pair = byOpening[offset], pair.openingUnit == unit else { return .stopped }
+                if unit == 91, previous == 35 || (previous == 33 && earlier == 35) {
+                    if let parent { attributed.insert(parent) }
+                    else if previous == 33 { return .stopped }
+                }
+                if let parent { children[parent, default: []].append(pair) }
+                stack.append(pair)
+            case 41, 93, 125:
+                guard stack.popLast()?.closing == offset else { return .stopped }
+            default: break
+            }
+            earlier = previous
+            previous = unit
+            return nil
+        }
+        guard case .complete = result, stack.isEmpty, !cancelled() else { return scopes }
+
+        var methods: [Int: Scope.RustMethod] = [:]
+        for implementation in implementations {
+            if cancelled() { return scopes }
+            guard !attributed.contains(implementation), !macroOwners.contains(implementation) else { continue }
+            let declarations = functions[implementation] ?? []
+            let members = declarations.compactMap { functionScopes[$0] }
+            let directBodies = Set((children[implementation] ?? []).lazy.filter { $0.openingUnit == 123 }.map(\.opening))
+            guard members.count == declarations.count,
+                  Set(members.compactMap(\.openingOffset)) == directBodies else { continue }
+            for member in members {
+                guard let body = member.openingOffset else { continue }
+                let parameters = member.entry.parametersOffset.flatMap { byOpening[$0] }
+                let hasReceiver = !attributed.contains(body) && parameters.map {
+                    rustSimpleReceiver(in: source, opening: $0.opening, closing: $0.closing)
+                } == true
+                methods[member.entry.offset] = .init(implementation: implementation, hasReceiver: hasReceiver,
+                    nested: (children[body] ?? []).map { $0.opening..<($0.closing + 1) })
+            }
+        }
+        return scopes.map { scope in
+            var checked = scope
+            checked.rustMethod = methods[scope.entry.offset]
+            return checked
+        }
+    }
+
+    private static func rustSimpleReceiver(in source: NSString, opening: Int, closing: Int) -> Bool {
+        let start = opening + 1, limit = min(start + 128, closing)
+        guard start < limit else { return false }
+        var end = start
+        while end < limit, source.character(at: end) != 44 { end += 1 }
+        guard end < limit || end == closing else { return false }
+        let receiver = source.substring(with: .init(location: start, length: end - start))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if receiver == "self" { return true }
+        guard receiver.first == "&" else { return false }
+        let words = receiver.dropFirst().split(whereSeparator: \.isWhitespace)
+        return words == ["self"] || words == ["mut", "self"]
     }
 
     private static func supportsScriptType(_ header: String, named name: String, language: TextSyntaxLanguage) -> Bool {

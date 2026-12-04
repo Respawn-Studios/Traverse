@@ -62,7 +62,7 @@ def native(args):
     names=['App/MacExplorer/Features/Archives/ArchiveMemberDrag.swift','App/MacExplorer/Development/Checks/ArchiveMemberDragVerification.swift','App/MacExplorer/Features/Archives/ArchiveBrowser.swift',
         'App/MacExplorer/Features/Archives/ArchiveRowsView.swift','App/MacExplorer/Features/Archives/ArchiveExtractionWindow.swift','App/MacExplorer/Browser/BrowserDragDrop.swift',
         'App/MacExplorer/Browser/FileIconBrowserView.swift','App/MacExplorer/Browser/VolumeBrowserView.swift','App/MacExplorer/App.swift','App/MacExplorer/Development/Checks/NativeMotionRecorder.swift',
-        'Packages/ExplorerKit/Sources/FileOperations/ArchiveProduction.swift','Packages/ExplorerKit/Sources/LocalStorage/ZIPExtraction.swift',str(Path(__file__).resolve().relative_to(REPO))]
+        'Packages/ExplorerKit/Sources/FileOperations/ArchiveProduction.swift','Packages/ExplorerKit/Sources/ArchiveStorage/ZIPExtraction.swift',str(Path(__file__).resolve().relative_to(REPO))]
     hashes={n:hashlib.sha256((REPO/n).read_bytes()).hexdigest()for n in names}
     if args.development or args.ordinary_build:hashes.update(current)
     app=development_packet.APP if args.development else dev.APP
@@ -166,8 +166,8 @@ def main():
     if args.native:return native(args)
     if args.record_motion:parser.error('Motion requires the exact native case')
     root=reserve('traverse-archive-member-drag')
-    sources=['Packages/ExplorerKit/Sources/FileOperations/ArchiveProduction.swift','Packages/ExplorerKit/Sources/LocalStorage/ZIPExtraction.swift',
-        'Packages/ExplorerKit/Tests/LocalStorageTests/ArchiveDropDestinationTests.swift','Packages/ExplorerKit/Tests/LocalStorageTests/ArchiveMemberLegacyDiagnostics.swift',str(Path(__file__).resolve().relative_to(REPO))]
+    sources=['Packages/ExplorerKit/Sources/FileOperations/ArchiveProduction.swift','Packages/ExplorerKit/Sources/ArchiveStorage/ZIPExtraction.swift',
+        'Packages/ExplorerKit/Tests/ArchiveStorageTests/ArchiveDropDestinationTests.swift','Packages/ExplorerKit/Tests/ArchiveStorageTests/ArchiveMemberLegacyDiagnostics.swift',str(Path(__file__).resolve().relative_to(REPO))]
     hashes={n:hashlib.sha256((REPO/n).read_bytes()).hexdigest()for n in sources}
     put(root/'inputs.json',dict(sourceSHA256=hashes,scope='legacy-parent-observation-diagnostic'if args.baseline else 'observed-parent-guards',configuration=args.configuration,maximumCaseBytes=96*MIB,
         maximumCaseEntries=2048,maximumSourceBytes=32*MIB,maximumEvidenceBytes=16*MIB,generatedOnly=True,personalArchives=0,network=0))

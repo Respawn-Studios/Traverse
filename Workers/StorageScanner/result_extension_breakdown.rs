@@ -29,11 +29,7 @@ impl FileBreakdownTotals {
 }
 
 fn stored_file_extension(name: &[u8]) -> Option<String> {
-    let dot = name.iter().rposition(|byte| *byte == b'.').filter(|position| *position > 0)?;
-    let suffix = &name[dot + 1..];
-    if !(1..=16).contains(&suffix.len()) || !suffix.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_')) {
-        return None;
-    }
+    let suffix = supported_file_suffix(name)?;
     Some(suffix.iter().map(|byte| char::from(byte.to_ascii_lowercase())).collect())
 }
 

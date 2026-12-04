@@ -2,22 +2,22 @@ import CoreServices
 import Darwin
 import Foundation
 
-enum DownloadQuarantineFailure: Error, Equatable { case unsafe, changed, unavailable }
+package enum DownloadQuarantineFailure: Error, Equatable { case unsafe, changed, unavailable }
 
 /// New empty private APFS output only. Never remove or replace an existing
 /// mark. No source address/account/path is supplied to quarantine.
-enum DownloadedFileQuarantine {
+package enum DownloadedFileQuarantine {
     /// This generated signed-sandbox v7 probe requires the observed native
     /// execution-protecting mark before any publication attempt. No caller
     /// receives the mark bytes or an authority to rewrite them.
-    static func hasExpectedV7NativeMark(_ descriptor: Int32) throws -> Bool {
+    package static func hasExpectedV7NativeMark(_ descriptor: Int32) throws -> Bool {
         guard let bytes = try raw(descriptor) else { throw DownloadQuarantineFailure.changed }
         return bytes.starts(with: Data("0086;".utf8))
     }
 
-    struct Witness: Sendable {
+    package struct Witness: Sendable {
         fileprivate let device: dev_t, inode: ino_t, birth: timespec, bytes: Data
-        func validate(_ descriptor: Int32) throws {
+        package func validate(_ descriptor: Int32) throws {
             var facts = stat()
             guard fstat(descriptor, &facts) == 0, facts.st_dev == device, facts.st_ino == inode,
                   facts.st_birthtimespec.tv_sec == birth.tv_sec, facts.st_birthtimespec.tv_nsec == birth.tv_nsec,
@@ -25,7 +25,7 @@ enum DownloadedFileQuarantine {
                   try DownloadedFileQuarantine.raw(descriptor) == bytes else { throw DownloadQuarantineFailure.changed }
         }
     }
-    static func markEmptyFile(_ descriptor: Int32, at url: URL) throws -> Witness {
+    package static func markEmptyFile(_ descriptor: Int32, at url: URL) throws -> Witness {
         let facts = try inspectEmptyFile(descriptor, at: url)
         try requireLinked(descriptor, url: url)
         guard try raw(descriptor) == nil,
@@ -53,7 +53,7 @@ enum DownloadedFileQuarantine {
     /// Only the spool constructor calls this immediately after exclusive
     /// creation. A sandbox may already have marked that new empty file; accept
     /// only the exact observed native profile without rewriting its bytes.
-    static func markFreshSpoolFile(_ descriptor: Int32, at url: URL) throws -> Witness {
+    package static func markFreshSpoolFile(_ descriptor: Int32, at url: URL) throws -> Witness {
         let facts = try inspectEmptyFile(descriptor, at: url)
         try requireLinked(descriptor, url: url)
         let before = try raw(descriptor)
@@ -75,7 +75,7 @@ enum DownloadedFileQuarantine {
     private static func isOwnedNativeSandboxMark(_ properties: [String: Any]) -> Bool {
         isOwnedNativeSandboxMark(properties, creatorName: creatorName(), executableName: executableName())
     }
-    static func isOwnedNativeSandboxMark(_ properties: [String: Any], creatorName: String?, executableName: String?) -> Bool {
+    package static func isOwnedNativeSandboxMark(_ properties: [String: Any], creatorName: String?, executableName: String?) -> Bool {
         let agent = kLSQuarantineAgentNameKey as String
         let bundle = kLSQuarantineAgentBundleIdentifierKey as String
         let timestamp = kLSQuarantineTimeStampKey as String

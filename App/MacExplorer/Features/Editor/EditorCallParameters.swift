@@ -4,7 +4,7 @@ import Foundation
 /// buffer. The candidates are source declarations, not type resolution.
 struct EditorCallParameterQuery: Sendable {
     static func supports(_ language: TextSyntaxLanguage) -> Bool {
-        [.swift, .python, .ruby, .kotlin, .go, .rust, .zig, .java, .csharp, .dart, .javascript, .typescript, .php, .r, .julia, .lua, .wgsl, .fortran, .powershell, .cmake].contains(language)
+        [.swift, .python, .ruby, .kotlin, .go, .rust, .zig, .java, .csharp, .dart, .javascript, .typescript, .php, .r, .julia, .lua, .elixir, .wgsl, .fortran, .powershell, .cmake].contains(language)
             || isCFamily(language)
     }
 
@@ -79,6 +79,9 @@ struct EditorCallParameterQuery: Sendable {
         let source = text as NSString
         guard Self.supports(language), (0...source.length).contains(caret), source.length <= 131_072,
               outline.availability == .ready else { return nil }
+        if language == .elixir {
+            return includeArgumentTemplates ? nil : EditorElixirSyntax.callParameters(self, in: source, cancelled: cancelled)
+        }
         if language == .fortran {
             guard !tokens.contains(where: { $0.kind == .comment && NSLocationInRange(caret, $0.range) }) else { return nil }
             return EditorFortranSyntax.callParameters(in: text, at: caret,

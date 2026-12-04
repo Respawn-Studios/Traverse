@@ -21,6 +21,10 @@ extension BrowserViewController {
         hasExclusiveBrowserOperation || operationCoordinator.transfers.hasOutstandingWork || operationCoordinator.drives.hasDriveRequest
     }
 
+    var hasPendingFileOperationForTermination: Bool {
+        hasPendingFileOperation || operationCoordinator.transfers.hasUnfinishedWork
+    }
+
     var hasExclusiveBrowserOperation: Bool {
         operationTask != nil || (operationPreparationTask != nil && !inlineRename.isEditing && !selectionGroupDraft.isEditing)
             || operationCoordinator.activeOwner != nil || operationCoordinator.preparationOwner != nil
@@ -52,6 +56,15 @@ extension BrowserViewController {
         let dropbox = dropboxTabs.values
         dropboxTabs = [:]
         dropbox.forEach { ApplicationDropbox.shared.disconnect($0) }
+        let kDriveAPI = kDriveAPITabs.values
+        kDriveAPITabs = [:]
+        kDriveAPI.forEach { ApplicationKDriveAPI.shared.disconnect($0) }
+        let pCloudAPI = pCloudAPITabs.values
+        pCloudAPITabs = [:]
+        pCloudAPI.forEach { ApplicationPCloudAPI.shared.disconnect($0) }
+        let koofrAPI = koofrAPITabs.values
+        koofrAPITabs = [:]
+        koofrAPI.forEach { ApplicationKoofrAPI.shared.disconnect($0) }
         let oneDrive = oneDriveTabs.values
         oneDriveTabs = [:]
         oneDrive.forEach { ApplicationOneDrive.shared.disconnect($0) }
@@ -114,18 +127,24 @@ extension BrowserViewController {
         if ApplicationDriveBenchmark.shared.hasPendingWork { ApplicationDriveBenchmark.shared.reveal(); return }
         guard let window = view.window, window.attachedSheet == nil else { return }
         let alert = NSAlert()
-        let driveOnly = operationCoordinator.drives.hasDriveRequest && !hasExclusiveBrowserOperation && !operationCoordinator.transfers.hasOutstandingWork
-        alert.messageText = driveOnly && operationCoordinator.drives.isFormatting
-            ? "An APFS Format request is still active"
-            : driveOnly ? "A drive request is still pending" : "File work is still pending"
-        alert.informativeText = driveOnly && operationCoordinator.drives.isFormatting
-            ? "Keep this window open while Traverse checks or formats the selected disk image volume. Open Drives to inspect its status. If macOS has received the erase request, wait for the saved result before quitting."
-            : driveOnly
-                ? "Keep this window open until macOS finishes. Open Drives to inspect the request or cancel it before submission. A request already submitted to macOS must finish before quitting."
-                : "Keep this window open until queued work finishes, or inspect the queue to cancel waiting jobs and Stop running work. Stopping finishes the current safe step; completed changes remain. Queued jobs are not restored after quitting."
+        let queue = operationCoordinator.transfers
+        let driveOnly = operationCoordinator.drives.hasDriveRequest && !hasExclusiveBrowserOperation && !queue.hasOutstandingWork
+        if queue.hasUnfinishedWork && !hasPendingFileOperation {
+            alert.messageText = "Finishing transfer preparation"
+            alert.informativeText = "macOS is still closing a file check. Try Quit again when it finishes."
+        } else {
+            alert.messageText = driveOnly && operationCoordinator.drives.isFormatting
+                ? "An APFS Format request is still active"
+                : driveOnly ? "A drive request is still pending" : "File work is still pending"
+            alert.informativeText = driveOnly && operationCoordinator.drives.isFormatting
+                ? "Keep this window open while Traverse checks or formats the selected disk image volume. Open Drives to inspect its status. If macOS has received the erase request, wait for the saved result before quitting."
+                : driveOnly
+                    ? "Keep this window open until macOS finishes. Open Drives to inspect the request or cancel it before submission. A request already submitted to macOS must finish before quitting."
+                    : "Keep this window open until queued work finishes, or inspect the queue to cancel waiting jobs and Stop running work. Stopping finishes the current safe step; completed changes remain. Queued jobs are not restored after quitting."
+        }
         alert.addButton(withTitle: "Keep Working")
         if driveOnly { alert.addButton(withTitle: "Open Drives") }
-        else if operationCoordinator.transfers.hasOutstandingWork { alert.addButton(withTitle: "Inspect Queue") }
+        else if queue.hasOutstandingWork { alert.addButton(withTitle: "Inspect Queue") }
         alert.beginSheetModal(for: window) { [weak self] response in
             if response == .alertSecondButtonReturn {
                 if driveOnly { self?.showDriveControls(nil) } else { self?.showTransferQueue(nil) }

@@ -36,8 +36,8 @@ def main():
     if args.integration:
         from upload_integration_packet import reserve as admission,audit as packet_audit
     else:admission,packet_audit=reserve,audit
-    binary=REPO/'.build/swift-tests-release/out/Products/Release/LocalStorageTests.xctest/Contents/MacOS/LocalStorageTests'
-    sources=[binary,*[REPO/'Packages/ExplorerKit'/p for p in ['Tests/LocalStorageTests/SFTPUploadCrashControlTests.swift','Sources/LocalStorage/SFTPUploadLedger.swift','Sources/LocalStorage/RemoteSettingsFile.swift']]]
+    binary=REPO/'.build/swift-tests-release/out/Products/Release/NetworkStorageTests.xctest/Contents/MacOS/NetworkStorageTests'
+    sources=[binary,*[REPO/'Packages/ExplorerKit'/p for p in ['Tests/NetworkStorageTests/SFTPUploadCrashControlTests.swift','Sources/NetworkStorage/SFTPUploadLedger.swift','Sources/NetworkStorage/RemoteSettingsFile.swift']]]
     hashes={str(p.relative_to(REPO)):hashlib.sha256(p.read_bytes()).hexdigest()for p in sources}
     command=['/usr/bin/xcrun','swift','test','--package-path',str(REPO/'Packages/ExplorerKit'),'--configuration','release',
         '--scratch-path',str(dev.local_directory('swift-tests-release')),'--cache-path',str(dev.local_directory('swift-cache')),

@@ -3,16 +3,18 @@ import Foundation
 
 /// Cancellation owns one exact read-only child until that process is reaped.
 /// This control is never attached to a submitted storage mutation.
-final class ReadOnlyToolChildControl: @unchecked Sendable {
+package final class ReadOnlyToolChildControl: @unchecked Sendable {
     private let lock = NSLock()
     private var child: Process?
     private var requested = false
     private var termTime: TimeInterval?
     private var escalated = false
 
-    var stopRequested: Bool { lock.withLock { requested } }
+    package init() {}
 
-    func attach(_ process: Process) {
+    package var stopRequested: Bool { lock.withLock { requested } }
+
+    package func attach(_ process: Process) {
         lock.withLock {
             precondition(child == nil)
             child = process
@@ -20,7 +22,7 @@ final class ReadOnlyToolChildControl: @unchecked Sendable {
         }
     }
 
-    func requestStop() {
+    package func requestStop() {
         lock.withLock {
             requested = true
             signalLocked()
@@ -34,7 +36,7 @@ final class ReadOnlyToolChildControl: @unchecked Sendable {
         }
     }
 
-    func escalateIfNeeded() {
+    package func escalateIfNeeded() {
         lock.withLock {
             guard let child, child.isRunning, let termTime, !escalated,
                   ProcessInfo.processInfo.systemUptime - termTime >= 2 else { return }
@@ -43,7 +45,7 @@ final class ReadOnlyToolChildControl: @unchecked Sendable {
         }
     }
 
-    func detachAfterReap() {
+    package func detachAfterReap() {
         lock.withLock {
             precondition(child?.isRunning == false)
             child = nil
@@ -54,29 +56,34 @@ final class ReadOnlyToolChildControl: @unchecked Sendable {
 /// Drains a fixed Apple tool or an admitted health worker. Read-only deadlines
 /// and cancellation stay active after EOF. A submitted mutation instead keeps
 /// draining bounded prefixes and waits for its actual exit without signals.
-enum NativeToolPipes {
-    struct Query {
-        let control: ReadOnlyToolChildControl
-        let timeout: TimeInterval?
-        let shouldStop: () -> Bool
+package enum NativeToolPipes {
+    package struct Query {
+        package let control: ReadOnlyToolChildControl
+        package let timeout: TimeInterval?
+        package let shouldStop: () -> Bool
 
-        init(control: ReadOnlyToolChildControl, timeout: TimeInterval?, shouldStop: @escaping () -> Bool = { false }) {
+        package init(control: ReadOnlyToolChildControl, timeout: TimeInterval?, shouldStop: @escaping () -> Bool = { false }) {
             self.control = control
             self.timeout = timeout
             self.shouldStop = shouldStop
         }
     }
 
-    struct Output {
-        let stdout, stderr: Data
-        let stdoutTruncated, stderrTruncated: Bool
-        let complete, stopped: Bool
-        let status: Int32
+    package struct Output {
+        package let stdout, stderr: Data
+        package let stdoutTruncated, stderrTruncated: Bool
+        package let complete, stopped: Bool
+        package let status: Int32
     }
 
-    struct Input {
-        let pipe: Pipe
-        let bytes: Data
+    package struct Input {
+        package let pipe: Pipe
+        package let bytes: Data
+
+        package init(pipe: Pipe, bytes: Data) {
+            self.pipe = pipe
+            self.bytes = bytes
+        }
     }
 
     private struct Stream {
@@ -93,7 +100,7 @@ enum NativeToolPipes {
         }
     }
 
-    static func collect(_ child: Process, output: Pipe?, outputLimit: Int,
+    package static func collect(_ child: Process, output: Pipe?, outputLimit: Int,
                         errors: Pipe? = nil, errorLimit: Int? = nil, query: Query? = nil,
                         input: Input? = nil) -> Output {
         var streams = output.map { [Stream(reader: $0.fileHandleForReading, limit: outputLimit)] } ?? []

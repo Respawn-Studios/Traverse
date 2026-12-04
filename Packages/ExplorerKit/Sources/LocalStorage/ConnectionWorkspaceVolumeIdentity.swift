@@ -1,10 +1,14 @@
 import Darwin
 import Foundation
 
+@_spi(Qualification) public enum ConnectionWorkspaceFailure: Error, Sendable, Equatable {
+    case busy, cancelled, reviewRequired, changed, unsafe, capacity, durabilityUncertain
+}
+
 /// Descriptor-bound APFS volume identity for durable workspace records. The
 /// mount device number is retained only for checks within one live operation.
-enum ConnectionWorkspaceVolumeIdentity {
-    static func read(_ descriptor: Int32) throws -> UUID {
+package enum ConnectionWorkspaceVolumeIdentity {
+    package static func read(_ descriptor: Int32) throws -> UUID {
         var attributes = attrlist()
         attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS)

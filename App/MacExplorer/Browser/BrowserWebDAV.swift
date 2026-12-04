@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -65,6 +66,7 @@ import FileOperations
     private static let stopReadNotice = "Request stopped."
     private static let stopCopyNotice = "Stopping. Copy Activity can check an unconfirmed copy."
     private static let stopOriginalWriteNotice = "Stopping. Original Save Activity can check a submitted update."
+    private var draftStopRevision = UUID()
     private var request: (id: UUID, task: Task<Void, Never>, stopNotice: String)?
     private var activityRead: (id: UUID, task: Task<Void, Never>)?
     private var itemActivitySummary: (selection: UUID, count: Int, partial: Bool)?
@@ -75,6 +77,8 @@ import FileOperations
     private var versionComparison: EditorComparisonWindow?
     private var favoriteAwaitingRefresh: UUID?
     private var acceptedDrops: [LocalFileDropKey] = []
+    private var checkedDriveDrop: (token: UUID, page: UUID)?
+    private var checkedStandardDrop: (source: LocalFileDropKey, page: UUID, visit: UUID)?
     private(set) var page: WebDAVFolderPage?
     private(set) var failure: String?
     private(set) var actionStatus: String?
@@ -110,9 +114,9 @@ import FileOperations
         table.onUp = { [weak self] in self?.browser?.goUp(nil) }
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFile == true }
         table.onPaste = { [weak self] in self?.pasteLocalCopy() }
-        table.registerForDraggedTypes([.fileURL])
-        listing.allowsFileDrop = { [weak self] in self?.checkedLocalDrop($0) != nil }
-        listing.acceptFileDrop = { [weak self] in self?.acceptLocalDrop($0) == true }
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
+        listing.allowsFileDrop = { [weak self] in self?.validateDrop($0) == true }
+        listing.acceptFileDrop = { [weak self] in self?.acceptDrop($0) == true }
         table.onShortcut = { [weak self] event in
             guard event.keyCode == 53, self?.isLoading == true else { return false }
             self?.stop()
@@ -202,6 +206,9 @@ import FileOperations
     var canRestoreOwnCloudSelection: Bool {
         canReviewOwnCloudRestores && canShowProperties && currentBrowser?.isReadOnlyFileSession == false
             && selected.map { page?.canRestoreOwnCloudTrashFile($0) == true } == true
+    }
+    var canRestoreOwnCloudSelectionWithDifferentName: Bool {
+        canRestoreOwnCloudSelection && selected.map { page?.canRestoreOwnCloudTrashFileWithDifferentName($0) == true } == true
     }
     var canReviewOwnCloudRestores: Bool {
         guard isConnected, request == nil, failure == nil, page?.canReviewOwnCloudRestores == true,
@@ -375,14 +382,15 @@ import FileOperations
               !browser.isReadOnlyFileSession, browser.recoverableFileOperations != nil,
               let window = browser.viewIfLoaded?.window, window.attachedSheet == nil,
               !(window.firstResponder is NSTextView), let selected else { return false }
-        return LocalTextEditorFeature.ordinaryEnabled && canOpenText(selected)
+        return LocalTextEditorFeature.ordinaryEnabled && selected.canReadText
+            && EditorOpeningSupport.supportsExplicitTextDraft(forFilename: selected.name)
     }
     var canCheckStorage: Bool { currentBrowser != nil && page?.canCheckStorage == true && !isLoading && failure == nil }
     var canCreateFolder: Bool {
         canReviewFolderActivity && page?.canCreateFolder == true && failure == nil && currentBrowser?.isReadOnlyFileSession == false
     }
     var canReviewFolderActivity: Bool {
-        currentBrowser != nil && page?.allowsFolderChanges == true && page?.folder.isFiles == true
+        currentBrowser != nil && page?.canReviewFolderActivity == true && page?.folder.isFiles == true
             && !isLoading && folderHistory != nil
     }
     var canReviewCopies: Bool {
@@ -398,14 +406,25 @@ import FileOperations
             && currentBrowser?.isReadOnlyFileSession == false && currentBrowser?.isActiveCommandPane == true
     }
     var canUploadLocalFile: Bool {
-        canCreateFileCopy || isConnected && canReviewCopies && page?.canUploadOwnCloudFile == true && failure == nil
+        canCreateFileCopy || canReceiveStandardFile && currentBrowser?.isActiveCommandPane == true
+            || isConnected && canReviewCopies && page?.canUploadOwnCloudFile == true && failure == nil
             && currentBrowser?.isReadOnlyFileSession == false && currentBrowser?.isActiveCommandPane == true
+    }
+    private var canReceiveStandardFile: Bool {
+        isConnected && canReviewCopies && page?.canCreateStandardRootFile == true && failure == nil
+            && currentBrowser?.isReadOnlyFileSession == false
+    }
+    func canReceiveLocalPaneFiles(_ count: Int) -> Bool {
+        (1...CloudUploadGroupReport.maximumFiles).contains(count)
+            && (canReceiveFileCopy || count == 1 && canReceiveStandardFile)
     }
     var canReceiveFileCopy: Bool {
         isConnected && canReviewCopies && page?.canCreateFileCopy == true && failure == nil
             && currentBrowser?.isReadOnlyFileSession == false
     }
-    var canPasteLocalFile: Bool { canCreateFileCopy && currentBrowser?.canPasteLocalCopies == true }
+    var canPasteLocalFile: Bool {
+        canReceiveLocalPaneFiles(1) && currentBrowser?.isActiveCommandPane == true && currentBrowser?.canPasteLocalCopies == true
+    }
     var canUploadLocalFolder: Bool { canReceiveLocalFolder && currentBrowser?.isActiveCommandPane == true }
     private var canReceiveLocalFolder: Bool {
         canCreateFolder && (canReceiveFileCopy || canReceiveOwnCloudCopy && page?.canUploadOwnCloudFolder == true)
@@ -515,7 +534,7 @@ import FileOperations
     }
 
     private var folderHistory: WebDAVFolderHistory? {
-        guard page?.allowsFolderChanges == true else { return nil }
+        guard page?.canReviewFolderActivity == true else { return nil }
         #if DEBUG
         if currentBrowser?.isControlledVerification == true, let folderHistoryForVerification { return folderHistoryForVerification }
         #endif
@@ -531,7 +550,11 @@ import FileOperations
         if currentBrowser?.isControlledVerification == true { return fileCopyHistoryForVerification }
         #endif
         return AppStorageLocations.stateDirectory.map { directory in
-            root.provider == .ownCloudServer ? .ownCloudServer(stateDirectory: directory) : .init(stateDirectory: directory)
+            switch root.provider {
+            case .ownCloudServer: .ownCloudServer(stateDirectory: directory)
+            case .standard: .standardRoot(stateDirectory: directory)
+            default: .init(stateDirectory: directory)
+            }
         }
     }
 
@@ -623,6 +646,8 @@ import FileOperations
         request?.task.cancel()
         activityRead?.task.cancel()
         acceptedDrops.removeAll()
+        checkedDriveDrop = nil
+        checkedStandardDrop = nil
     }
 
     func disconnect(reason: String? = nil) -> Task<Void, Never> {
@@ -812,8 +837,12 @@ import FileOperations
         }) { [weak self] notice, _ in self?.actionStatus = notice }
     }
 
-    @objc func restoreOwnCloudSelection() {
-        guard canRestoreOwnCloudSelection, let page, let item = selected, let destination = item.originalLocation,
+    @objc func restoreOwnCloudSelection() { restoreSelectedOwnCloudFile(changingName: false) }
+    @objc func restoreOwnCloudSelectionWithDifferentName() { restoreSelectedOwnCloudFile(changingName: true) }
+
+    private func restoreSelectedOwnCloudFile(changingName: Bool) {
+        guard (changingName ? canRestoreOwnCloudSelectionWithDifferentName : canRestoreOwnCloudSelection),
+              let page, let item = selected, let destination = item.originalLocation,
               let browser = currentBrowser, let window = browser.viewIfLoaded?.window, let history = ownCloudRestoreHistory else { return }
         let selection = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == item.id
@@ -826,11 +855,32 @@ import FileOperations
                 return current() && selection() && canPresentCopy(in: window) && !browser.isReadOnlyFileSession
             }
             guard admit() else { throw WebDAVFailure.changed }
-            guard await CloudTrashPresentation.confirmRestore(file: item.name, to: destination, from: browser, in: window) else {
-                return nil
+            let outcome: OwnCloudTrashRestoreOutcome
+            if changingName {
+                let offer = try await session.observeOwnCloudTrashRestore(item, in: page, confirming: admit)
+                guard admit() else { throw WebDAVFailure.changed }
+                let title = "Restore With a Different Name"
+                let name: String?
+                if let prompt = browser.operationNamePrompt { name = await prompt(title, item.name) }
+                else {
+                    let sheet = NativeTextInputSheet(title: title, confirmTitle: "Restore File",
+                        message: "Restore “\(item.name)” to \(offer.folderName). If the chosen name is taken, the file stays in Trash.",
+                        initial: item.name, fieldLabel: "New filename") {
+                            WebDAVSession.acceptsUnusedSiblingName($0, differingFrom: item.name) ? nil : "Enter a different filename."
+                        }
+                    name = await sheet.choose(in: window)
+                    if name != nil, current(), sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+                }
+                guard let name else { return nil }
+                guard admit() else { throw WebDAVFailure.changed }
+                outcome = try await session.restoreOwnCloudTrashFile(item, named: name, using: offer, in: page,
+                    history: history, confirming: admit)
+            } else {
+                guard await CloudTrashPresentation.confirmRestore(file: item.name, to: destination, from: browser, in: window)
+                else { return nil }
+                guard admit() else { throw WebDAVFailure.changed }
+                outcome = try await session.restoreOwnCloudTrashFile(item, in: page, history: history, confirming: admit)
             }
-            guard admit() else { throw WebDAVFailure.changed }
-            let outcome = try await session.restoreOwnCloudTrashFile(item, in: page, history: history, confirming: admit)
             switch outcome {
             case .restored, .restoredWithLocalRecord:
                 let refreshed = current() ? try? await session.list(page.folder) : nil
@@ -859,7 +909,7 @@ import FileOperations
             guard let self, let window, current(), canPresentCopy(in: window) else { throw WebDAVFailure.changed }
             guard !records.isEmpty else { return (false, "There are no locally recorded ownCloud restores for this account.") }
             let choice = await CloudActivitySheet.choose(title: "ownCloud Restore Activity", names: records.map(\.displayName),
-                message: "Check the original location and Trash, or clear Traverse’s local record.", checkTitle: "Check Restore", in: window)
+                message: "Check the recorded destination and Trash, or clear Traverse’s local record.", checkTitle: "Check Restore", in: window)
             guard let choice else { return (true, nil) }
             guard current(), canPresentCopy(in: window), records.indices.contains(choice.index) else { throw WebDAVFailure.changed }
             let record = records[choice.index]
@@ -869,9 +919,9 @@ import FileOperations
             }
             let state = try await session.checkOwnCloudTrashRestore(record, in: page, history: history)
             let notice = switch state {
-            case .restored: "The recorded file version is at its original location."
+            case .restored: "The recorded file version is at the destination shown in Restore Activity."
             case .stillInTrash: "The recorded file version is still in Trash."
-            case .changed: "The server no longer shows the recorded file version in either location."
+            case .changed: "Traverse couldn’t verify the recorded file version at either location."
             }
             return (true, notice)
         }) { [weak self] result, _ in
@@ -1252,6 +1302,7 @@ import FileOperations
     }
 
     func stop() {
+        draftStopRevision = UUID()
         request?.task.cancel()
         actionStatus = request?.stopNotice ?? Self.stopReadNotice
         currentBrowser?.renderWebDAVStatus()
@@ -1756,14 +1807,14 @@ import FileOperations
                     guard current(), canPresentVersions(in: window) else { throw WebDAVFailure.changed }
                     let binding = connectedDraft(for: selected, in: page.folder, original: draft.original, allowsOriginalSave: false)
                     let notice = try await ApplicationLocalTextEditors.shared.editLocalCopy(of: draft.contents,
-                        suggestedName: Self.earlierVersionName(for: selected.name), from: browser, in: window, connectedDraft: binding,
+                        suggestedName: CloudDownloadPresentation.earlierVersionName(for: selected.name), from: browser, in: window, connectedDraft: binding,
                         copyMessage: "Save a new local draft of this earlier \(provider) version.", whileCurrent: current)
                     return notice.map(VersionResult.draft)
                 case .compare(let version):
                     return .comparison(version, try await session.compareTextVersion(id: version.id, from: report, in: page))
                 case .download(let version):
                     guard canDownload, !browser.isReadOnlyFileSession else { throw WebDAVFailure.changed }
-                    let name = Self.earlierVersionName(for: selected.name)
+                    let name = CloudDownloadPresentation.earlierVersionName(for: selected.name)
                     let choose: (() -> URL?)?
                     #if DEBUG
                     choose = chooseVersionDestinationForVerification
@@ -1834,7 +1885,7 @@ import FileOperations
             guard let version else { return nil }
             if sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             guard current(), canPresentCopy(in: window) else { throw WebDAVFailure.changed }
-            let proposed = Self.earlierVersionName(for: selected.name)
+            let proposed = CloudDownloadPresentation.earlierVersionName(for: selected.name)
             let initial = WebDAVSession.acceptsUnusedSiblingName(proposed, differingFrom: selected.name) ? proposed : "Earlier Version"
             let name: String?
             if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
@@ -1929,15 +1980,6 @@ import FileOperations
                 actionStatus = "Check Original Save Activity before trying this restore again."
             }
         }
-    }
-
-    private static func earlierVersionName(for name: String) -> String {
-        let file = name as NSString
-        let suffix = file.pathExtension.isEmpty ? "" : "." + file.pathExtension
-        let proposed = file.deletingPathExtension + " (earlier version)" + suffix
-        if CloudDownloadPresentation.validPaneFilename(proposed) { return proposed }
-        let fallback = "Earlier Version" + suffix
-        return CloudDownloadPresentation.validPaneFilename(fallback) ? fallback : "Earlier Version"
     }
 
     private func canPresentVersions(in window: NSWindow) -> Bool {
@@ -2142,6 +2184,8 @@ import FileOperations
         let provider = root.provider.name
         let unavailable = "Open the original folder in the connected \(provider) tab and refresh it."
         var revision = exact
+        var rememberedConfirmation: DraftSaveVisit?
+        var confirmationRevision = UUID()
         let original = EditorDraftOriginal(reference: .connectedOriginal(UUID()), name: item.name, unavailable: unavailable,
             isAvailable: { [weak self] in self?.draftOriginalReader(item, in: folder, original: revision) != nil },
             read: { [weak self] in
@@ -2153,24 +2197,38 @@ import FileOperations
         let publication: EditorConnectedDraft.Publication?
         let publicationProvider: EditorConnectedDraftProvider? = switch root.provider {
         case .nextcloud: .nextcloud
-        case .ownCloudServer: .ownCloudServer
+        case .ownCloudServer where page?.allowsOwnCloudUploads == true: .ownCloudServer
+        case .standard where page?.canCreateStandardRootFile == true: .webDAV
         default: nil
         }
         if let publicationProvider, exact != nil, fileCopyHistory != nil {
             publication = .init(provider: publicationProvider, folderName: folder.name,
                 isAvailable: { [weak self] in revision.map { self?.canPublishDraft($0) == true } == true },
-                publish: { [weak self] contents, window, suffix in
+                publish: { [weak self] contents, window, suffix, current in
                     guard let self, let revision else { throw WebDAVFailure.changed }
-                    return try await publishDraft(contents, of: revision, in: window, suggestedExtension: suffix)
+                    return try await publishDraft(contents, of: revision, in: window, suggestedExtension: suffix, whileCurrent: current)
                 })
         } else { publication = nil }
         let originalSave: EditorConnectedDraft.OriginalSave? = if allowsOriginalSave, exact != nil, originalSaveHistory != nil {
             .init(isAvailable: { [weak self] in revision.map { self?.canSaveDraftOriginal($0) == true } == true },
                 save: { [weak self] contents, window, current in
-                    guard let self, let captured = revision else { throw WebDAVFailure.changed }
-                    guard let result = try await saveDraftOriginal(contents, of: captured, in: window, whileCurrent: current) else { return nil }
+                    let remembered = rememberedConfirmation
+                    rememberedConfirmation = nil
+                    let attempt = UUID()
+                    confirmationRevision = attempt
+                    guard let self, let captured = revision, let visit = draftSaveVisit(in: window) else { throw WebDAVFailure.changed }
+                    let result = try await saveDraftOriginal(contents, of: captured, in: window, skippingConfirmation: remembered == visit,
+                                                             whileCurrent: current)
+                    guard let result else { return nil }
                     if let rebound = result.rebound { revision = rebound }
+                    if result.rememberConfirmation, confirmationRevision == attempt, current(), draftSaveVisit(in: window) == visit,
+                       let revision, canSaveDraftOriginal(revision) {
+                        rememberedConfirmation = visit
+                    }
                     return result.message
+                }, resetConfirmation: {
+                    rememberedConfirmation = nil
+                    confirmationRevision = UUID()
                 })
         } else { nil }
         return .init(providerName: provider, original: original, publication: publication, originalSave: originalSave)
@@ -2211,8 +2269,7 @@ import FileOperations
     }
 
     private func canPublishDraft(_ draft: WebDAVEditorDraft) -> Bool {
-        let canPublish = root.provider == .ownCloudServer ? canUploadLocalFile : canCreateFileCopy
-        return isConnected && canPublish && page.map(draft.showsOriginal) == true
+        isConnected && canUploadLocalFile && page.map(draft.showsOriginal) == true
     }
 
     private func canSaveDraftOriginal(_ draft: WebDAVEditorDraft) -> Bool {
@@ -2221,45 +2278,46 @@ import FileOperations
                 && currentBrowser?.isActiveCommandPane == true && originalSaveHistory != nil
                 && page.map(draft.canReviewOriginalSave) == true
         }
-        let canUseWriter = root.provider == .nextcloud ? canCreateFileCopy : canUploadLocalFile
+        let canUseWriter = root.provider == .ownCloudServer
+            ? canReceiveOwnCloudCopy && currentBrowser?.isActiveCommandPane == true : canCreateFileCopy
         return canUseWriter && originalSaveHistory != nil && page.map(draft.canReviewOriginalSave) == true
     }
 
+    private struct DraftSaveVisit: Equatable {
+        let location: UUID
+        let stopRevision: UUID
+        let window: ObjectIdentifier
+    }
+
+    private func draftSaveVisit(in window: NSWindow) -> DraftSaveVisit? {
+        currentBrowser.map { .init(location: $0.locationVisitID, stopRevision: draftStopRevision, window: ObjectIdentifier(window)) }
+    }
+
     private func saveDraftOriginal(_ contents: TextDocumentValue, of original: WebDAVEditorDraft, in window: NSWindow,
-        whileCurrent current: @escaping @MainActor @Sendable () -> Bool) async throws
-        -> (message: String, rebound: WebDAVEditorDraft?)? {
+        skippingConfirmation: Bool, whileCurrent current: @escaping @MainActor @Sendable () -> Bool) async throws
+        -> (message: String, rebound: WebDAVEditorDraft?, rememberConfirmation: Bool)? {
         guard canSaveDraftOriginal(original), let browser = currentBrowser, let page, let history = originalSaveHistory,
               current(), window.attachedSheet == nil, window.isKeyWindow || browser.isControlledVerification else { throw WebDAVFailure.changed }
         guard contents.encoded.count <= WebDAVSession.maximumTextBytes else { throw WebDAVFailure.unsupportedText }
-        let visit = browser.locationVisitID, id = UUID()
+        let visit = browser.locationVisitID, stopRevision = draftStopRevision, id = UUID()
         let ownsVisit: @MainActor @Sendable () -> Bool = { [weak self, weak browser] in
             guard let self, let browser else { return false }
             return self.isConnected && self.currentBrowser === browser && self.page?.id == page.id
                 && browser.locationVisitID == visit && !browser.isReadOnlyFileSession
         }
         let editorIsCurrent: @MainActor @Sendable () -> Bool = { [weak window, weak browser] in
-            guard let window else { return false }
-            return current() && window.attachedSheet == nil && (window.isKeyWindow || browser?.isControlledVerification == true)
+            guard let window, let browser, browser.isActiveCommandPane else { return false }
+            return current() && window.attachedSheet == nil && (window.isKeyWindow || browser.isControlledVerification)
         }
         let provider = root.provider.name
-        let alert = NSAlert()
-        alert.messageText = "Save to \(provider) Original?"
-        alert.informativeText = "Replace the checked version of “\(original.name)” in “\(page.folder.name)” with this draft. Traverse requests a short server lock. Your local draft stays available."
-        if root.provider == .openCloud {
-            alert.informativeText += " OpenCloud manages access to the updated file."
+        let remember: Bool
+        if skippingConfirmation { remember = true }
+        else {
+            guard let choice = try await confirmDraftOriginalSave(original, in: page.folder, window: window) else { return nil }
+            remember = choice
         }
-        alert.addButton(withTitle: "Save to Original")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        let choice = await withTaskCancellationHandler {
-            await alert.beginSheetModal(for: window)
-        } onCancel: {
-            Task { @MainActor in
-                if window.attachedSheet === alert.window { window.endSheet(alert.window, returnCode: .cancel) }
-            }
-        }
-        guard choice == .alertFirstButtonReturn else { return nil }
         try Task.checkCancellation()
-        guard ownsVisit(), editorIsCurrent(), canSaveDraftOriginal(original) else { throw WebDAVFailure.changed }
+        guard ownsVisit(), editorIsCurrent(), draftStopRevision == stopRevision, canSaveDraftOriginal(original) else { throw WebDAVFailure.changed }
 
         let caption = "Saving the checked \(provider) original…"
         let task = Task { [weak self, session] in
@@ -2289,13 +2347,15 @@ import FileOperations
         }
         let (result, refreshed) = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
         let stillOwnsRequest = ownsVisit() && request?.id == id
-        let rebound: WebDAVEditorDraft? = result.continuingDraft.flatMap { draft in
-            stillOwnsRequest && editorIsCurrent() && !Task.isCancelled && refreshed.map(draft.canReviewOriginalSave) == true ? draft : nil
-        }
+        let rebound: WebDAVEditorDraft? = if result.outcome == .saved, stillOwnsRequest, editorIsCurrent(), !Task.isCancelled,
+                                             let draft = result.continuingDraft, refreshed.map(draft.canReviewOriginalSave) != false {
+            draft
+        } else { nil }
         let message = switch result.outcome {
-        case .saved:
-            rebound == nil ? "Saved and verified “\(original.name)”. Reopen the draft for another original save."
-                : "Saved and verified “\(original.name)” in \(provider)."
+        case .saved where rebound != nil && refreshed == nil:
+            "Saved and verified “\(original.name)”. Refresh its \(provider) folder before saving another edit."
+        case .saved where rebound != nil: "Saved and verified “\(original.name)” in \(provider)."
+        case .saved: "Saved and verified “\(original.name)”. Reopen the draft for another original save."
         case .savedWithLocalRecord: "Saved and verified “\(original.name)”. A local record remains in Original Save Activity."
         case .noChanges: "There are no draft changes to send."
         case .needsReview: "Check Original Save Activity before trying again. Your local draft is still here."
@@ -2305,11 +2365,39 @@ import FileOperations
             hasOriginalSaveActivity = hasOriginalSaveActivity || result.outcome == .savedWithLocalRecord || result.outcome == .needsReview
             actionStatus = message
         }
-        return (message, rebound)
+        let remembersVerifiedSave = result.outcome == .saved && refreshed != nil && rebound != nil && remember
+        let remembersUnchanged = result.outcome == .noChanges && skippingConfirmation
+        return (message, rebound, remembersVerifiedSave || remembersUnchanged)
+    }
+
+    private func confirmDraftOriginalSave(_ original: WebDAVEditorDraft, in folder: WebDAVFolderLocation, window: NSWindow) async throws -> Bool? {
+        let alert = NSAlert()
+        alert.messageText = "Save to \(root.provider.name) Original?"
+        alert.informativeText = "Replace the checked version of “\(original.name)” in “\(folder.name)” with this draft. Traverse requests a short server lock. Your local draft stays available."
+        if root.provider == .openCloud {
+            alert.informativeText += " OpenCloud manages access to the updated file."
+        }
+        alert.addButton(withTitle: "Save to Original")
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Skip this confirmation for this draft"
+        alert.suppressionButton?.state = .off
+        alert.window.initialFirstResponder = cancel
+        let choice = await withTaskCancellationHandler {
+            await alert.beginSheetModal(for: window)
+        } onCancel: {
+            Task { @MainActor in
+                if window.attachedSheet === alert.window { window.endSheet(alert.window, returnCode: .cancel) }
+            }
+        }
+        try Task.checkCancellation()
+        guard choice == .alertFirstButtonReturn else { return nil }
+        return alert.suppressionButton?.state == .on
     }
 
     private func publishDraft(_ contents: TextDocumentValue, of original: WebDAVEditorDraft, in window: NSWindow,
-                              suggestedExtension: String?) async throws -> String? {
+                              suggestedExtension: String?, whileCurrent current: @escaping @MainActor @Sendable () -> Bool) async throws -> String? {
         guard canPublishDraft(original), let browser = currentBrowser, let page, let history = fileCopyHistory,
               window.attachedSheet == nil, window.isKeyWindow || browser.isControlledVerification else { throw WebDAVFailure.changed }
         guard contents.encoded.count <= WebDAVSession.maximumTextBytes else { throw WebDAVFailure.unsupportedText }
@@ -2322,10 +2410,12 @@ import FileOperations
         let name: String?
         if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
         else {
-            name = await NativeTextInputSheet(title: title, confirmTitle: "Publish Copy", message: message,
+            let sheet = NativeTextInputSheet(title: title, confirmTitle: "Publish Copy", message: message,
                 initial: initial, fieldLabel: "Filename") {
                     WebDAVSession.acceptsUnusedSiblingName($0, differingFrom: original.name) ? nil : "Enter a different, unused filename."
-                }.choose(in: window)
+                }
+            name = await sheet.choose(in: window)
+            if name != nil, current(), sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
         }
         guard let name else { return nil }
         let ownsVisit: @MainActor @Sendable () -> Bool = { [weak self, weak browser] in
@@ -2335,7 +2425,7 @@ import FileOperations
         }
         let editorIsCurrent: @MainActor @Sendable () -> Bool = { [weak window, weak browser] in
             guard let window else { return false }
-            return window.attachedSheet == nil && (window.isKeyWindow || browser?.isControlledVerification == true)
+            return current() && window.attachedSheet == nil && (window.isKeyWindow || browser?.isControlledVerification == true)
         }
         try Task.checkCancellation()
         guard ownsVisit(), editorIsCurrent(), canPublishDraft(original) else { throw WebDAVFailure.changed }
@@ -2466,7 +2556,7 @@ import FileOperations
     typealias CopyDestination = CloudPaneCopyDestination<WebDAVFolderPage>
 
     private var canReceiveOwnCloudCopy: Bool {
-        isConnected && canReviewCopies && page?.canUploadOwnCloudFile == true && failure == nil
+        isConnected && canReviewCopies && page?.canReceiveOwnCloudFileCopy == true && failure == nil
             && currentBrowser?.isReadOnlyFileSession == false
     }
 
@@ -2537,6 +2627,14 @@ import FileOperations
               !requiringStaging || receiver.transferStagingDirectory != nil,
               !requiringFolder || destination.page.canCreateFolder && receiver.folderHistory != nil else { return nil }
         return receiver
+    }
+
+    func receiveGoogleDriveCopy(_ source: GoogleDriveNextcloudFileCopy, named name: String, in expected: WebDAVFolderPage,
+                                 whileSourceIsCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> WebDAVFileCopyOutcome {
+        try await receivePaneCopy(from: "Google Drive", in: expected, whileSourceIsCurrent: whileSourceIsCurrent) {
+            session, history, current in
+            try await session.copyFromGoogleDrive(source, named: name, in: expected, history: history, confirming: current)
+        }
     }
 
     func receiveOneDriveCopy(_ source: OneDriveNextcloudSource, named name: String, in expected: WebDAVFolderPage,
@@ -2613,6 +2711,14 @@ import FileOperations
                 hasCopyActivity = hasCopyActivity || outcome != .created
                 actionStatus = Self.paneCopyMessage(outcome, from: provider, to: destination)
             }, publishing: { session, current in try await copy(session, history, current) })
+    }
+
+    func receivePCloudCopy(_ source: PCloudRESTCopySource, named name: String, in expected: WebDAVFolderPage,
+        whileSourceIsCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> WebDAVFileCopyOutcome {
+        try await receivePaneCopy(from: "pCloud", in: expected, whileSourceIsCurrent: whileSourceIsCurrent) {
+            session, history, current in
+            try await session.copyFromPCloud(source, named: name, in: expected, history: history, confirming: current)
+        }
     }
 
     private func receiveNextcloudFolderCopy(_ source: NextcloudFolderCopySource, named name: String, in expected: WebDAVFolderPage,
@@ -3421,8 +3527,9 @@ import FileOperations
 
     @objc func pasteLocalCopy() {
         guard canPasteLocalFile, let browser = currentBrowser else { return }
-        guard let offer = browser.captureLocalCopyOffer(upTo: CloudUploadGroupReport.maximumFiles) else {
-            actionStatus = "Copy up to eight local files to upload here."
+        let single = root.provider == .standard
+        guard let offer = browser.captureLocalCopyOffer(upTo: single ? 1 : CloudUploadGroupReport.maximumFiles) else {
+            actionStatus = single ? "Copy one local file to upload here." : "Copy up to eight local files to upload here."
             browser.renderWebDAVStatus()
             return
         }
@@ -3430,17 +3537,58 @@ import FileOperations
     }
 
     func receiveLocalPaneFiles(_ offer: BrowserLocalCopyOffer, for pageID: UUID) -> Bool {
-        guard canReceiveFileCopy, page?.id == pageID, offer.isCurrent else { return false }
+        guard canReceiveLocalPaneFiles(offer.urls.count), page?.id == pageID, offer.isCurrent else { return false }
         return prepareFileCopy(.upload(offer))
     }
 
+    private func validateDrop(_ info: NSDraggingInfo) -> Bool {
+        checkedDriveDrop = nil
+        checkedStandardDrop = nil
+        if root.provider == .standard {
+            guard let page, let browser = currentBrowser, let source = checkedLocalDrop(info) else { return false }
+            checkedStandardDrop = (source.key, page.id, browser.locationVisitID)
+            return true
+        }
+        guard let offer = RemoteDownloadDrag.capture(info) else { return checkedLocalDrop(info) != nil }
+        guard letsDriveCopyDrop(info), let page, offer.allowsNextcloudCopy(to: self) else { return false }
+        checkedDriveDrop = (offer.token, page.id)
+        return true
+    }
+
+    private func acceptDrop(_ info: NSDraggingInfo) -> Bool {
+        if root.provider == .standard {
+            let proposal = checkedStandardDrop
+            checkedStandardDrop = nil
+            guard let proposal, proposal.page == page?.id, proposal.visit == currentBrowser?.locationVisitID,
+                  checkedLocalDrop(info)?.key == proposal.source else { return false }
+            return acceptLocalDrop(info)
+        }
+        let proposal = checkedDriveDrop
+        checkedDriveDrop = nil
+        if let proposal {
+            guard letsDriveCopyDrop(info), let offer = RemoteDownloadDrag.capture(info),
+                  offer.token == proposal.token, page?.id == proposal.page else { return false }
+            return offer.admitNextcloudCopy(to: self)
+        }
+        guard RemoteDownloadDrag.capture(info) == nil else { return false }
+        return acceptLocalDrop(info)
+    }
+
+    private func letsDriveCopyDrop(_ info: NSDraggingInfo) -> Bool {
+        BrowserDragDropController.operation(internalSource: false, sameFileSystem: false, modifiers: NSEvent.modifierFlags,
+            allowed: info.draggingSourceOperationMask, controlAliases: table.behavior.controlAliasesEnabled) == .copy
+    }
+
     private func checkedLocalDrop(_ dragging: NSDraggingInfo) -> LocalFileDropSource? {
-        guard canReceiveFileCopy || canReceiveLocalFolder, let browser = currentBrowser, let window = browser.viewIfLoaded?.window,
+        let single = root.provider == .standard
+        guard canReceiveFileCopy || canReceiveLocalFolder || canReceiveStandardFile,
+              !single || RemoteDownloadDrag.capture(dragging) == nil,
+              let browser = currentBrowser, let window = browser.viewIfLoaded?.window,
               canPresentCopy(in: window, requiresActivePane: false), let source = BrowserDragDropController.captureLocalFileCopies(dragging,
-                upTo: CloudUploadGroupReport.maximumFiles,
+                upTo: single ? 1 : CloudUploadGroupReport.maximumFiles,
                 excluding: browser.chosenCloudRoots, controlAliases: table.behavior.controlAliasesEnabled,
                 allowingSingleFolder: canReceiveLocalFolder),
-              source.urls.first?.hasDirectoryPath == true || canReceiveFileCopy,
+              source.urls.first?.hasDirectoryPath == true || canReceiveFileCopy || canReceiveStandardFile,
               !acceptedDrops.contains(source.key) else { return nil }
         return source
     }
@@ -3468,6 +3616,7 @@ import FileOperations
         let revision = listing.selectionRevision
         let provider = page.folder.provider
         let classicUpload = provider == .ownCloudServer
+        let standardUpload = provider == .standard
         let title = copy.title(for: provider)
         typealias Result = CloudUploadPresentation.Result<(WebDAVFileCopyOutcome, String), WebDAVFolderPage>
         read(message: "Preparing the \(provider.name) copy…", trackingCopy: true, deliveringAfterStop: true,
@@ -3479,9 +3628,9 @@ import FileOperations
                     offer = offered
                     original = nil
                     try offer?.requireCurrent()
-                    let selected = if let offer { offer.urls } else { await chooseUpload(in: window, classic: classicUpload) }
+                    let selected = if let offer { offer.urls } else { await chooseUpload(in: window, provider: provider) }
                     guard let selected else { return nil }
-                    let limit = classicUpload ? 1 : CloudUploadGroupReport.maximumFiles
+                    let limit = classicUpload || standardUpload ? 1 : CloudUploadGroupReport.maximumFiles
                     guard (1...limit).contains(selected.count), Set(selected).count == selected.count
                     else { throw WebDAVFailure.invalidUploadGroup }
                     files = selected
@@ -3501,7 +3650,7 @@ import FileOperations
                         && !files.contains(where: { KnownCloudLocation.contains($0, including: browser.chosenCloudRoots) })
                         && (original == nil || self.selected?.id == original?.id && self.listing.selectionRevision == revision)
                 }
-                let staging = files.count == 1 ? transferStagingDirectory : nil
+                let staging = files.count == 1 && !standardUpload ? transferStagingDirectory : nil
                 let sources: [NextcloudUploadSource]
                 if case .upload = copy {
                     sources = try await CloudUploadPresentation.observe(files, from: offer, in: browser,
@@ -3513,6 +3662,9 @@ import FileOperations
                     if classicUpload, let source = sources.first {
                         let maximum = staging == nil ? WebDAVSession.maximumOwnCloudUploadBytes : WebDAVSession.maximumOwnCloudSingleUploadBytes
                         guard (1...maximum).contains(source.byteCount) else { throw WebDAVFailure.responseLimit }
+                    }
+                    if standardUpload, let source = sources.first, source.byteCount > WebDAVSession.maximumStandardRootUploadBytes {
+                        throw WebDAVFailure.responseLimit
                     }
                 } else { sources = [] }
                 guard admit() else { throw WebDAVFailure.changed }
@@ -3623,11 +3775,15 @@ import FileOperations
         return true
     }
 
-    private func chooseUpload(in window: NSWindow, classic: Bool) async -> [URL]? {
+    private func chooseUpload(in window: NSWindow, provider: WebDAVProvider) async -> [URL]? {
         #if DEBUG
         if currentBrowser?.isControlledVerification == true { return uploadSourceForVerification.map { [$0] } }
         #endif
-        if classic {
+        if provider == .standard {
+            return await ResidentFileChooser.chooseFiles(in: window, prompt: "Choose File",
+                message: "Choose one local file up to 4 MiB.", allowsMultiple: false)
+        }
+        if provider == .ownCloudServer {
             let maximum = transferStagingDirectory == nil ? WebDAVSession.maximumOwnCloudUploadBytes : WebDAVSession.maximumOwnCloudSingleUploadBytes
             return await ResidentFileChooser.chooseFiles(in: window, prompt: "Choose File",
                 message: "Choose one nonempty local file up to \(maximum >> 20) MiB.", allowsMultiple: false)
@@ -3657,7 +3813,7 @@ import FileOperations
             let status = switch state {
             case .matchingBytes: "The file now has the expected bytes. The original copy request is still unconfirmed."
             case .otherItem: "Another item or different bytes use this name."
-            case .nameVacant: "The name is currently available."
+            case .nameVacant: "No item was visible at the recorded name during this check."
             case .parentNotOpen: "Open the folder named in the record before checking the file."
             }
             return (true, status)
@@ -3850,7 +4006,8 @@ import FileOperations
                   browser.isActiveCommandPane else { throw WebDAVFailure.changed }
             if activity.isEmpty { return (false, "There are no locally recorded folder requests.") }
             let selected = await CloudActivitySheet.choose(title: "Folder Activity", names: activity.map(\.displayName), in: window)
-            guard let selected, current(), self.canPresent(in: window), browser.isActiveCommandPane else {
+            guard let selected, current(), self.canPresent(in: window), browser.isActiveCommandPane,
+                  self.page?.id == page.id else {
                 return (true, "")
             }
             let record = activity[selected.index]
@@ -3859,11 +4016,15 @@ import FileOperations
                 return (activity.count > 1, "Local record cleared.")
             }
             let state = try await session.verifyFolderReview(record, in: page, history: history)
+            guard current(), self.canPresent(in: window), browser.isActiveCommandPane,
+                  self.page?.id == page.id else { throw WebDAVFailure.changed }
             let observed: String = switch state {
             case .folderVisible: "A folder currently uses this name."
             case .fileVisible: "A file currently uses this name."
-            case .nameVacant: "The name is currently available."
-            case .parentNotOpen: "Open the folder named in this record before checking it."
+            case .nameVacant: "The server did not report an item at this name."
+            case .parentNotOpen:
+                page.folder.provider == .standard ? "The server did not confirm the recorded collection."
+                    : "Open the folder named in this record before checking it."
             }
             return (true, observed + " The original request is still unconfirmed.")
         }) { [weak self] report, _ in
@@ -4001,6 +4162,9 @@ import FileOperations
         }
         if canRestoreOwnCloudSelection {
             menu.addItem(BrowserMenus.item("Restore to Original Location…", #selector(restoreOwnCloudSelection), target: self))
+        }
+        if canRestoreOwnCloudSelectionWithDifferentName {
+            menu.addItem(BrowserMenus.item("Restore With a Different Name…", #selector(restoreOwnCloudSelectionWithDifferentName), target: self))
         }
         if canDownloadFolder { menu.addItem(BrowserMenus.item(downloadFolderTitle, #selector(downloadFolderSelection), target: self)) }
         if canCopyToLocalPane { menu.addItem(BrowserMenus.item(localPaneCopyTitle, #selector(copyToLocalPane), target: self)) }
@@ -4247,21 +4411,9 @@ struct WebDAVReconnectVisit: Equatable {
     }
 
     func loadWebDAVLocation(_ folder: WebDAVFolderLocation) {
-        isLoading = false
-        folderLoadingFeedbackTask?.cancel()
-        folderLoadingFeedbackTask = nil
-        overlay.isHidden = true
-        guard let owner = currentWebDAVTab, owner.root.connectionID == folder.connectionID else {
-            webDAVHost.subviews.forEach { $0.removeFromSuperview() }
-            renderWebDAVStatus()
-            return
-        }
-        if owner.superview !== webDAVHost {
-            webDAVHost.subviews.forEach { $0.removeFromSuperview() }
-            owner.removeFromSuperview()
-            pin(owner, inside: webDAVHost)
-        }
-        owner.attach(to: self, location: folder)
+        let owner = currentWebDAVTab.flatMap { $0.root.connectionID == folder.connectionID ? $0 : nil }
+        mountCloudTabView(owner, in: webDAVHost) { renderWebDAVStatus() }
+        owner?.attach(to: self, location: folder)
     }
 
     func renderWebDAVStatus() {
@@ -4321,7 +4473,12 @@ struct WebDAVReconnectVisit: Equatable {
             currentStatusAction(title: "Connect…", description: "Connect to \(provider.name)") { $0.connectWebDAV(provider) }
         }
         let access: String? = switch owner?.page?.serverChanges {
-        case .readOnly: "Read-only"
+        case .readOnly:
+            if provider == .standard, !isReadOnlyFileSession, owner?.page?.canCreateStandardRootFile == true {
+                "New File and New Folder available"
+            } else if provider == .standard, !isReadOnlyFileSession, owner?.page?.canCreateFolder == true {
+                "New Folder available"
+            } else { "Read-only" }
         case .previewCheckedChanges:
             if owner?.page?.canCreateEmptyTextFile == true && owner?.page?.canCreateFolder == true { "Can create files and folders" }
             else if owner?.page?.canCreateEmptyTextFile == true { "Can create files" }
@@ -4342,7 +4499,7 @@ struct WebDAVReconnectVisit: Equatable {
             else if folder.isSearch { "Name search" }
             else if let storage {
                 [access, Self.describeWebDAVStorage(storage, includesUsed: storageUsage == nil)].compactMap { $0 }.joined(separator: " · ")
-            } else if provider.usesStandardDAV { "Read-only" }
+            } else if provider.usesStandardDAV { access ?? "Read-only" }
             else if owner?.page?.isProjectSpace == true { "Project Space · Read-only" }
             else if provider.usesPersonalSpace { owner?.page?.canCreateFolder == true ? "Personal space · Can create folders" : "Personal space · Read-only" }
             else { access ?? "Browsing" }
@@ -4403,6 +4560,9 @@ struct WebDAVReconnectVisit: Equatable {
     @objc func downloadNextcloudTrashCopy(_ sender: Any?) { currentWebDAVTab?.downloadNextcloudTrashCopy() }
     @objc func copyFromTrashToFormerFolder(_ sender: Any?) { currentWebDAVTab?.copyFromTrashToFormerFolder() }
     @objc func restoreOwnCloudSelection(_ sender: Any?) { currentWebDAVTab?.restoreOwnCloudSelection() }
+    @objc func restoreOwnCloudSelectionWithDifferentName(_ sender: Any?) {
+        currentWebDAVTab?.restoreOwnCloudSelectionWithDifferentName()
+    }
     @objc func reviewOwnCloudRestores(_ sender: Any?) { currentWebDAVTab?.reviewOwnCloudRestores() }
     @objc func openWebDAVFolderInNewTab(_ sender: Any?) { currentWebDAVTab?.openSelectedFolderInNewTab() }
     @objc func downloadWebDAVFolderSelection(_ sender: Any?) { currentWebDAVTab?.downloadFolderSelection() }

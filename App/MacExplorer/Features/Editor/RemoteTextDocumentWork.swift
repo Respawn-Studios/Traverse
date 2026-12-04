@@ -1,6 +1,7 @@
 import AppKit
 import FileOperations
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 @MainActor struct RemoteEditorInteractions {
     var acquireSave: () async throws -> UUID

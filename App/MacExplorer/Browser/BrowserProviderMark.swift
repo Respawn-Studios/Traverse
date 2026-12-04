@@ -81,6 +81,9 @@ import AppKit
         case .webDAV(let folder): .webDAV(folder.provider)
         case .seafile: .seafile
         case .s3Bucket(let folder): .objectStorage(folder.service)
+        case .kDriveAPI: .webDAV(.kDrive)
+        case .pCloudAPI: .webDAV(.pCloud)
+        case .koofrAPI: .webDAV(.koofr)
         default: nil
         }
     }

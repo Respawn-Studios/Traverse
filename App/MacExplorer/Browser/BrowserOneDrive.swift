@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -14,8 +15,12 @@ import FileOperations
     private var selectAfterNavigation: UUID?
     private var request: (id: UUID, task: Task<Void, Never>, tracksRename: Bool)?
     private var snapshots: [UUID: NativeTextSnapshotController] = [:]
+    private enum DraftPublication: Sendable {
+        case copy(OneDrivePublicationOutcome)
+        case replacement(OneDriveDraftReplacementOutcome)
+    }
     private struct DraftCopyResult: Sendable {
-        let outcome: OneDrivePublicationOutcome
+        let outcome: DraftPublication
         let refreshed: OneDrivePage?
     }
     private var draftCopy: (id: UUID, task: Task<DraftCopyResult, Error>)?
@@ -135,6 +140,16 @@ import FileOperations
         return page.canDuplicateFolder(selected)
     }
     var canCopyEarlierVersion: Bool { canDuplicateSelectedFile }
+    var canCopyEarlierVersionToOneDrivePane: Bool { !earlierVersionPaneDestinations.isEmpty }
+
+    private var earlierVersionPaneDestinations: [CopyDestination] {
+        guard AppFeatureAvailability.policy.edition == .development, canShowProperties, selected?.canDuplicate == true,
+              let page, let browser = currentBrowser, browser.isActiveCommandPane, browser.hasFileCommandFocus,
+              !browser.isReadOnlyFileSession, let window = browser.viewIfLoaded?.window,
+              !(window.firstResponder is NSTextView), canPresent(in: window, allowingVersionPaneCopyVerification: true) else { return [] }
+        return Self.copyDestinations(from: browser, in: window, accepting: { $0.canReceiveFileCopy(from: page) })
+    }
+
     var canRestoreEarlierVersion: Bool {
         canDuplicateSelectedFile && selected?.canRestoreEarlierVersion == true
     }
@@ -214,7 +229,8 @@ import FileOperations
               !browser.isReadOnlyFileSession, browser.recoverableFileOperations != nil,
               let window = browser.viewIfLoaded?.window, window.attachedSheet == nil,
               !(window.firstResponder is NSTextView), let selected else { return false }
-        return LocalTextEditorFeature.ordinaryEnabled && Self.canReadText(selected)
+        return LocalTextEditorFeature.ordinaryEnabled && selected.canReadText
+            && EditorOpeningSupport.supportsExplicitTextDraft(forFilename: selected.name)
     }
 
     private static func canReadText(_ item: OneDriveItem) -> Bool {
@@ -1353,22 +1369,32 @@ import FileOperations
         return true
     }
 
+    private struct ActivityResult {
+        let hasRecords: Bool
+        let message: String?
+        var refreshed: OneDrivePage?
+    }
+
     @objc func reviewActivity() {
         guard canReviewActivity, let page, let history = publicationHistory, let browser = currentBrowser,
               browser.isActiveCommandPane, let window = browser.viewIfLoaded?.window, canPresent(in: window) else { return }
-        read(message: "Opening OneDrive Activity…", { [weak self, weak browser, weak window, session] current in
+        read(message: "Opening OneDrive Activity…", deliveringAfterStop: true,
+             { [weak self, weak browser, weak window, session] current -> ActivityResult in
             let records = try await session.pendingPublications(in: page, history: history)
             guard let self, let browser, let window, current(), self.canPresent(in: window), browser.isActiveCommandPane
             else { throw OneDriveFailure.changed }
-            if records.isEmpty { return (false, "There are no locally recorded OneDrive requests.") }
+            if records.isEmpty { return .init(hasRecords: false, message: "There are no locally recorded OneDrive requests.") }
             let chosen = await CloudActivitySheet.choose(title: "OneDrive Activity", names: records.map(\.title), in: window)
-            guard let chosen, current(), browser.isActiveCommandPane, self.canPresent(in: window) else { return (true, "") }
+            guard let chosen, current(), browser.isActiveCommandPane, self.canPresent(in: window) else {
+                return .init(hasRecords: true, message: nil)
+            }
             let record = records[chosen.index]
             if chosen.action == .clear {
                 try await session.clearPublication(record, in: page, history: history)
-                return (records.count > 1, "Local record cleared.")
+                return .init(hasRecords: records.count > 1, message: "Local record cleared.")
             }
             let state = try await session.checkPublication(record, in: page, history: history)
+            let editedCopy = record.editedCopyName.map { "“\($0)”" } ?? "The edited copy"
             let message = switch state {
             case .folderVisible: "A folder currently uses this name."
             case .matchingFileVisible: "The current file matches the recorded copy."
@@ -1389,11 +1415,94 @@ import FileOperations
             case .earlierVersionRestored: "The current contents match the chosen earlier version. The previous current version remains readable."
             case .preRestoreVersionVisible: "The checked pre-restore version is still current."
             case .versionRestoreUnconfirmed: "The current version or the retained previous version couldn’t be verified."
+            case .originalAndDraftVisible: "The checked original and \(editedCopy) are both visible."
+            case .editedDraftVisible: "\(editedCopy) is visible. The original name is currently available."
+            case .replacementContentsVisible: "The file at the original name currently matches the edited contents."
+            case .draftReplacementNameOccupied: "A different item uses the original name. \(editedCopy) is still visible."
+            case .draftReplacementUnconfirmed: "OneDrive could not verify the current files for this replacement."
             }
-            return (true, message + " The original request is still unconfirmed.")
+            let checked = ActivityResult(hasRecords: true, message: message + " The original request is still unconfirmed.")
+            guard [.editedDraftVisible, .originalAndDraftVisible, .draftReplacementNameOccupied].contains(state),
+                  !browser.isReadOnlyFileSession, current() else { return checked }
+            let canFinish = if state == .editedDraftVisible, AppFeatureAvailability.policy.edition == .development,
+                page.canCreateFolder, !page.isIncomplete {
+                (try? await session.canFinishDraftReplacement(record, in: page, history: history)) == true
+            } else { false }
+            return try await reviewDraftReplacement(record, in: page, history: history, remaining: records.count - 1,
+                from: browser, window: window, checked: checked, canFinish: canFinish, whileCurrent: current)
         }) { [weak self] value, _ in
-            self?.hasPublicationActivity = value.0
-            self?.notice = value.1.isEmpty ? nil : value.1
+            if let refreshed = value.refreshed { self?.show(refreshed) }
+            self?.hasPublicationActivity = value.hasRecords
+            self?.notice = value.message
+        }
+    }
+
+    private func reviewDraftReplacement(_ record: OneDrivePublicationReview, in page: OneDrivePage,
+        history: OneDrivePublicationHistory, remaining: Int, from browser: BrowserViewController,
+        window: NSWindow, checked: ActivityResult, canFinish: Bool, whileCurrent current: @escaping @MainActor @Sendable () -> Bool)
+        async throws -> ActivityResult {
+        let admitted: @MainActor @Sendable () -> Bool = { [weak self, weak browser, weak window] in
+            guard let self, let browser, let window else { return false }
+            return current() && browser.isActiveCommandPane && !browser.isReadOnlyFileSession
+                && self.page?.id == page.id && self.canPresent(in: window)
+        }
+        guard admitted(), let editedCopy = record.editedCopyName else { return checked }
+        let canSave = browser.recoverableFileOperations != nil
+        guard canFinish || canSave else { return checked }
+        let alert = NSAlert()
+        alert.messageText = "Review OneDrive Edited Copy"
+        alert.informativeText = if canFinish {
+            "Finish Publishing checks the Recycle Bin and creates a file named “\(record.name)” from “\(editedCopy)”. You can also save the edited copy to this Mac."
+        } else {
+            checked.message ?? "You can save the checked edited copy to this Mac."
+        }
+        if canFinish { alert.addButton(withTitle: "Finish Publishing") }
+        if canSave { alert.addButton(withTitle: "Save Edited Copy Locally…") }
+        let done = alert.addButton(withTitle: "Done")
+        done.keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = done
+        let answer = await withTaskCancellationHandler {
+            await alert.beginSheetModal(for: window)
+        } onCancel: {
+            Task { @MainActor [weak alert, weak window] in
+                guard let alert, let window, window.attachedSheet === alert.window else { return }
+                window.endSheet(alert.window, returnCode: .cancel)
+            }
+        }
+        guard admitted() else { return checked }
+        if canSave && answer == (canFinish ? .alertSecondButtonReturn : .alertFirstButtonReturn) {
+            notice = "Checking the edited OneDrive copy…"
+            browser.renderOneDriveStatus()
+            let verification: (() -> URL?)?
+            #if DEBUG
+            verification = browser.isControlledVerification ? downloadDestinationForVerification : nil
+            #else
+            verification = nil
+            #endif
+            let downloaded = try await CloudDownloadPresentation.chooseAndPublish(named: editedCopy, provider: "OneDrive",
+                from: browser, in: window, initialCloudRoots: browser.chosenCloudRoots, current: admitted,
+                chooseForVerification: verification) { [session] destination, operations, roots, access in
+                    try await session.prepareRecordedDraftDownload(record, in: page, history: history, to: destination,
+                        using: operations, chosenCloudRoots: roots, retaining: access, confirming: admitted)
+                }
+            guard let downloaded else { return checked }
+            return .init(hasRecords: true, message: CloudDownloadPresentation.status(for: downloaded,
+                completed: "Saved the checked edited copy on this Mac. The OneDrive activity record is still available."))
+        }
+        guard canFinish, answer == .alertFirstButtonReturn else { return checked }
+        notice = "Publishing the verified OneDrive copy…"
+        browser.renderOneDriveStatus()
+        let outcome = try await session.finishDraftReplacement(record, in: page, history: history, confirming: admitted)
+        switch outcome {
+        case .unchanged: return checked
+        case .published, .publishedWithLocalRecord:
+            let refreshed = admitted() ? try? await session.list(page.folder) : nil
+            let retained = outcome == .publishedWithLocalRecord
+            let message = "Published the checked OneDrive copy at the original name."
+                + (retained ? " A record remains in OneDrive Activity." : refreshed == nil ? " Refresh to see it." : "")
+            return .init(hasRecords: retained || remaining > 0, message: message, refreshed: refreshed)
+        case .verifiedDraftLeft, .editedCopyUnavailable, .draftCopyUnconfirmed, .needsReview:
+            return .init(hasRecords: true, message: "Publishing could not be confirmed. Check the original name and the edited copy in OneDrive Activity.")
         }
     }
 
@@ -1429,11 +1538,12 @@ import FileOperations
         activityRead = (id, task)
     }
 
-    private func canPresent(in window: NSWindow) -> Bool {
+    private func canPresent(in window: NSWindow, allowingVersionPaneCopyVerification: Bool = false) -> Bool {
         guard currentBrowser?.viewIfLoaded?.window === window, window.attachedSheet == nil else { return false }
         #if DEBUG
         if currentBrowser?.isControlledVerification == true,
-           publicationHistoryForVerification != nil || versionChoiceForVerification != nil { return true }
+           publicationHistoryForVerification != nil || versionChoiceForVerification != nil
+            || allowingVersionPaneCopyVerification && versionCopyChoiceForVerification != nil { return true }
         #endif
         return window.isKeyWindow && window.isVisible
     }
@@ -1650,11 +1760,34 @@ import FileOperations
     private enum EarlierCopyResult: Sendable {
         case empty
         case settled(OneDrivePublicationOutcome, OneDrivePage?)
+        case received(OneDrivePublicationOutcome)
+    }
+
+    private enum EarlierCopyTarget {
+        case here(OneDrivePublicationHistory)
+        case peer([CopyDestination])
+
+        var isPeer: Bool {
+            if case .peer = self { return true }
+            return false
+        }
     }
 
     @objc func copyEarlierVersion() {
-        guard canCopyEarlierVersion, let selected, let page, let history = publicationHistory, let browser = currentBrowser,
-              let window = browser.viewIfLoaded?.window, canPresent(in: window) else { return }
+        guard canCopyEarlierVersion, let history = publicationHistory else { return }
+        presentEarlierVersionCopy(to: .here(history))
+    }
+
+    @objc func copyEarlierVersionToOneDrivePane() {
+        let destinations = earlierVersionPaneDestinations
+        guard !destinations.isEmpty else { return }
+        presentEarlierVersionCopy(to: .peer(destinations))
+    }
+
+    private func presentEarlierVersionCopy(to target: EarlierCopyTarget) {
+        let isPeer = target.isPeer
+        guard let selected, let page, let browser = currentBrowser, let window = browser.viewIfLoaded?.window,
+              canPresent(in: window, allowingVersionPaneCopyVerification: isPeer) else { return }
         let selectionIsCurrent = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == selected.id
         }
@@ -1664,7 +1797,7 @@ import FileOperations
             guard let self, let browser, let window else { throw OneDriveFailure.changed }
             let admit: @MainActor @Sendable () -> Bool = {
                 current() && selectionIsCurrent() && browser.isActiveCommandPane && !browser.isReadOnlyFileSession
-                    && self.canPresent(in: window)
+                    && self.canPresent(in: window, allowingVersionPaneCopyVerification: isPeer)
             }
             guard admit() else { throw OneDriveFailure.changed }
             let rows = report.versions.filter(\.canCopyToNewFile).map {
@@ -1672,7 +1805,7 @@ import FileOperations
                     detail: $0.byteCount.map(FileSizeText.string) ?? "", value: $0.id)
             }
             guard !rows.isEmpty else { return .empty }
-            let title = "Copy Earlier OneDrive Version"
+            let title = isPeer ? "Copy Earlier Version to OneDrive Pane" : "Copy Earlier OneDrive Version"
             let sheet = NativeChoiceSheet(title: title, heading: selected.name, confirm: "Choose Version", rows: rows,
                 note: report.isIncomplete ? "Some versions could not be shown." : nil)
             let chosen: UUID?
@@ -1686,21 +1819,46 @@ import FileOperations
             guard let version = chosen else { return nil }
             if sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             guard admit() else { throw OneDriveFailure.changed }
+            let destination: CopyDestination?
+            switch target {
+            case .here: destination = nil
+            case .peer(let candidates):
+                guard let chosen = await CopyDestination.choose(candidates, title: title, in: window) else { return nil }
+                guard admit(), Self.copyReceiver(chosen, from: browser, in: window) != nil else { throw OneDriveFailure.changed }
+                destination = chosen
+            }
+            func acceptsName(_ name: String) -> Bool {
+                if isPeer { return OneDriveSession.acceptsName(name) }
+                return OneDriveSession.acceptsRename(name, from: selected.name)
+            }
             let suggested = CloudVersionPresentation.suggestedDownloadName(for: selected.name)
-            let initial = OneDriveSession.acceptsRename(suggested, from: selected.name) ? suggested : "Earlier Version Copy"
+            let initial = acceptsName(suggested) ? suggested : "Earlier Version Copy"
             let name: String?
             if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
             else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: "Create Copy",
-                    message: "Create a new file from the selected version in this OneDrive folder.",
-                    initial: initial, fieldLabel: "Copy name") {
-                        OneDriveSession.acceptsRename($0, from: selected.name) ? nil : "Enter a different, valid file name."
-                    }.choose(in: window)
+                let message = if let destination {
+                    "Copy the selected version to \(destination.title) using an unused name. The original stays in place."
+                } else { "Create a new file from the selected version in this OneDrive folder." }
+                let nameSheet = NativeTextInputSheet(title: title, confirmTitle: "Create Copy", message: message,
+                    initial: initial, fieldLabel: "Copy name") { input in
+                        if acceptsName(input) { return nil }
+                        return isPeer ? "Enter a valid OneDrive filename." : "Enter a different, valid file name."
+                    }
+                name = await nameSheet.choose(in: window)
+                if name != nil, nameSheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             }
             guard let name else { return nil }
             guard admit() else { throw OneDriveFailure.changed }
             notice = "Checking and copying the earlier OneDrive version…"
             browser.renderOneDriveStatus()
+            if let destination {
+                let source = try await session.priorVersionPaneCopySource(version, from: report, in: page, to: destination.page)
+                guard admit(), let receiver = Self.copyReceiver(destination, from: browser, in: window) else { throw OneDriveFailure.changed }
+                let outcome = try await receiver.receiveConnectedCopy(.oneDrive(source), named: name, in: destination.page,
+                    whileSourceIsCurrent: admit)
+                return .received(outcome)
+            }
+            guard case .here(let history) = target else { throw OneDriveFailure.changed }
             let outcome = try await session.copyEarlierVersion(version, from: report, named: name, in: page,
                 history: history, confirming: admit)
             let verified = outcome == .created || outcome == .createdWithLocalRecord
@@ -1711,6 +1869,12 @@ import FileOperations
             case .empty: notice = "There are no eligible earlier versions from 1 byte through 4 MiB in this history."
             case .settled(let outcome, let refreshed):
                 present(outcome, refreshed: refreshed, success: "Copied the earlier version in OneDrive.")
+            case .received(.created): notice = "Copied the earlier version to the OneDrive pane."
+            case .received(.createdWithLocalRecord):
+                notice = "Copied the earlier version. A local record remains in the receiving pane’s OneDrive Activity."
+            case .received(.nameInUse): notice = OneDriveFailure.nameInUse.userMessage
+            case .received(.needsReview), .received(.stoppedWithLocalRecord):
+                notice = "Check the receiving pane’s OneDrive Activity before trying this name again."
             }
         }
     }
@@ -1847,8 +2011,55 @@ import FileOperations
         canCreateFolder && page?.folder == folder && currentBrowser?.isReadOnlyFileSession == false
     }
 
+    func canReplaceDraft(_ original: OneDriveItem, in folder: OneDriveFolderLocation) -> Bool {
+        AppFeatureAvailability.policy.edition == .development && canPublishDraft(in: folder)
+            && page?.canReplaceTextDraft(original) == true
+    }
+
+    func draftReplacementCopyName(for original: OneDriveItem, in folder: OneDriveFolderLocation) -> String? {
+        guard canReplaceDraft(original, in: folder) else { return nil }
+        return page?.draftReplacementCopyName(for: original)
+    }
+
+    func canPresentDraftReplacement(in window: NSWindow) -> Bool {
+        guard window.attachedSheet == nil else { return false }
+        if window.isKeyWindow { return true }
+        #if DEBUG
+        if let browser = currentBrowser, browser.isControlledVerification,
+           browser.viewIfLoaded?.window === window, publicationHistoryForVerification != nil {
+            return true
+        }
+        #endif
+        return false
+    }
+
     func publishDraft(_ contents: TextDocumentValue, named name: String, in folder: OneDriveFolderLocation,
                       confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> OneDrivePublicationOutcome {
+        let result = try await writeDraft(in: folder, status: "Publishing a draft copy to OneDrive…", confirming: current) {
+            session, page, history, confirm in
+            .copy(try await session.publishTextCopy(contents, named: name, in: page, history: history, confirming: confirm))
+        }
+        guard case .copy(let outcome) = result else { throw OneDriveFailure.changed }
+        return outcome
+    }
+
+    func replaceDraft(_ contents: TextDocumentValue, original: OneDriveItem, temporaryName: String, in folder: OneDriveFolderLocation,
+                      confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> OneDriveDraftReplacementOutcome {
+        guard canReplaceDraft(original, in: folder) else { throw OneDriveFailure.changed }
+        let result = try await writeDraft(in: folder, status: "Verifying an edited copy before replacing the OneDrive file…",
+            confirming: current) { session, page, history, confirm in
+            .replacement(try await session.replaceTextWithDraft(contents, original: original, temporaryName: temporaryName,
+                in: page, history: history, confirming: confirm))
+        }
+        guard case .replacement(let outcome) = result else { throw OneDriveFailure.changed }
+        return outcome
+    }
+
+    private func writeDraft(in folder: OneDriveFolderLocation, status: String,
+                            confirming current: @escaping @MainActor @Sendable () -> Bool,
+                            _ publish: @escaping @Sendable (OneDriveSession, OneDrivePage, OneDrivePublicationHistory,
+                                @escaping @MainActor @Sendable () -> Bool) async throws -> DraftPublication)
+        async throws -> DraftPublication {
         guard canPublishDraft(in: folder), let browser = currentBrowser, let page, let history = publicationHistory, current()
         else { throw OneDriveFailure.changed }
         let id = UUID(), visit = browser.locationVisitID
@@ -1858,15 +2069,19 @@ import FileOperations
                 && request == nil && draftCopy?.id == id && !Task.isCancelled
         }
         let worker = Task { [session] in
-            let outcome = try await session.publishTextCopy(contents, named: name, in: page, history: history) {
+            let outcome = try await publish(session, page, history) {
                 ownsVisit() && current()
             }
-            let refreshed = if (outcome == .created || outcome == .createdWithLocalRecord), ownsVisit() {
+            let shouldRefresh = switch outcome {
+            case .copy(let copy): copy == .created || copy == .createdWithLocalRecord
+            case .replacement(.unchanged): false
+            case .replacement: true
+            }
+            let refreshed = if shouldRefresh, ownsVisit() {
                 try? await session.list(page.folder)
             } else { nil as OneDrivePage? }
             return DraftCopyResult(outcome: outcome, refreshed: refreshed)
         }
-        let status = "Publishing a draft copy to OneDrive…"
         draftCopy = (id, worker)
         notice = status
         browser.renderOneDriveStatus()
@@ -1879,7 +2094,26 @@ import FileOperations
             }
         }
         let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
-        if ownsVisit() { present(result.outcome, refreshed: result.refreshed, success: "Draft copy published to OneDrive.") }
+        if ownsVisit() {
+            switch result.outcome {
+            case .copy(let copy):
+                present(copy, refreshed: result.refreshed, success: "Draft copy published to OneDrive.")
+            case .replacement(.unchanged):
+                notice = "Your draft already matches the OneDrive file."
+            case .replacement(.published), .replacement(.publishedWithLocalRecord):
+                let completed: OneDrivePublicationOutcome
+                if case .replacement(.published) = result.outcome { completed = .created }
+                else { completed = .createdWithLocalRecord }
+                present(completed, refreshed: result.refreshed, success: "Published at the original name. The previous file is in the OneDrive Recycle Bin.")
+            case .replacement(.verifiedDraftLeft):
+                present(.created, refreshed: result.refreshed, success: "The verified edited copy remains in OneDrive.")
+            case .replacement(.editedCopyUnavailable):
+                if let refreshed = result.refreshed { show(refreshed) }
+                notice = "The edited copy couldn’t be checked. Replacement stopped before moving the original."
+            case .replacement(.draftCopyUnconfirmed), .replacement(.needsReview):
+                present(.needsReview, refreshed: result.refreshed, success: "")
+            }
+        }
         return result.outcome
     }
 
@@ -2066,6 +2300,7 @@ import FileOperations
                     }
                 }
                 if details.hasMore { lines.append("Some sharing entries could not be checked.") }
+                if let publication = reportedPublicationText { lines.append(publication) }
                 lines.append("OneDrive reports the entries available to your account.")
                 alert.informativeText = lines.joined(separator: "\n")
                 alert.addButton(withTitle: "Done")
@@ -2076,6 +2311,11 @@ import FileOperations
     fileprivate var reportedSharingExpiration: String? {
         guard isConnected, !hasFailure, selected != nil, let expiry = sharingReport?.firstReportedExpiration else { return nil }
         return "Earliest reported sharing expiry " + expiry.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    fileprivate var reportedPublicationText: String? {
+        guard isConnected, !hasFailure, selected != nil, let publication = sharingReport?.publication else { return nil }
+        return publication == .checkedOut ? "OneDrive reports this file is checked out." : "OneDrive reports this file is published."
     }
 
     fileprivate var reportedFolderContents: String? {
@@ -2362,6 +2602,9 @@ import FileOperations
         }
         if canBrowseVersions { menu.addItem(BrowserMenus.item("Version History…", #selector(showVersions), target: self)) }
         if canCopyEarlierVersion { menu.addItem(BrowserMenus.item("Copy Earlier OneDrive Version…", #selector(copyEarlierVersion), target: self)) }
+        if canCopyEarlierVersionToOneDrivePane {
+            menu.addItem(BrowserMenus.item("Copy Earlier Version to OneDrive Pane…", #selector(copyEarlierVersionToOneDrivePane), target: self))
+        }
         if canRestoreEarlierVersion {
             menu.addItem(BrowserMenus.item("Restore Earlier OneDrive Version…", #selector(restoreEarlierVersion), target: self))
         }
@@ -2469,21 +2712,9 @@ struct OneDriveReconnectVisit: Equatable {
     }
 
     func loadOneDriveLocation(_ folder: OneDriveFolderLocation) {
-        isLoading = false
-        folderLoadingFeedbackTask?.cancel()
-        folderLoadingFeedbackTask = nil
-        overlay.isHidden = true
-        guard let owner = currentOneDriveTab, owner.root.connectionID == folder.connectionID else {
-            oneDriveHost.subviews.forEach { $0.removeFromSuperview() }
-            renderOneDriveStatus()
-            return
-        }
-        if owner.superview !== oneDriveHost {
-            oneDriveHost.subviews.forEach { $0.removeFromSuperview() }
-            owner.removeFromSuperview()
-            pin(owner, inside: oneDriveHost)
-        }
-        owner.attach(to: self, location: folder)
+        let owner = currentOneDriveTab.flatMap { $0.root.connectionID == folder.connectionID ? $0 : nil }
+        mountCloudTabView(owner, in: oneDriveHost) { renderOneDriveStatus() }
+        owner?.attach(to: self, location: folder)
     }
 
     func renderOneDriveStatus() {
@@ -2559,7 +2790,7 @@ struct OneDriveReconnectVisit: Equatable {
             owner?.hasSelectedItems == false && bytes > 0 ? "Recycle Bin · " + FileSizeText.string(bytes) : nil
         }
         let metrics = [owner?.reportedVersionText, owner?.reportedFolderContents, owner?.checksumSummary,
-            owner?.reportedMediaText, owner?.reportedSharingExpiration, recycleBin]
+            owner?.reportedMediaText, owner?.reportedSharingExpiration, owner?.reportedPublicationText, recycleBin]
             .compactMap { $0 }.joined(separator: " · ")
         showStatusContext(connected ? "OneDrive" + identity + " · " + detail + condition + activity : "OneDrive · Disconnected",
             action: action, progress: busy ? owner?.uploadProgress : nil, storage: connected ? quota : nil,
@@ -2657,6 +2888,7 @@ struct OneDriveReconnectVisit: Equatable {
     @objc func compareOneDriveChecksum(_ sender: Any?) { currentOneDriveTab?.compareLocalChecksum() }
     @objc func openOneDriveInBrowser(_ sender: Any?) { currentOneDriveTab?.openInBrowser() }
     @objc func copyEarlierOneDriveVersion(_ sender: Any?) { currentOneDriveTab?.copyEarlierVersion() }
+    @objc func copyEarlierOneDriveVersionToPane(_ sender: Any?) { currentOneDriveTab?.copyEarlierVersionToOneDrivePane() }
     @objc func restoreEarlierOneDriveVersion(_ sender: Any?) { currentOneDriveTab?.restoreEarlierVersion() }
     @objc func uploadOneDriveFile(_ sender: Any?) { currentOneDriveTab?.uploadLocalFile() }
     @objc func uploadOneDriveFolder(_ sender: Any?) { currentOneDriveTab?.uploadLocalFolder() }

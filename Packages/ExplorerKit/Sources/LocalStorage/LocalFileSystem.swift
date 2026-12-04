@@ -243,70 +243,6 @@ public final class LocalFileSystem: @unchecked Sendable {
     }
 
     @_spi(ApplicationOwnership)
-    public func observeGoogleDriveUpload(_ url: URL, excluding chosenCloudRoots: [URL], retaining lifetime: (any Sendable)?,
-                                         allowingLargeFile: Bool = false, matching expected: FileOperationSelection? = nil)
-        async throws -> GoogleDriveLocalUpload {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization {
-                try GoogleDriveLocalUpload.observe(url, excluding: chosenCloudRoots, allowingLargeFile: allowingLargeFile,
-                    matching: expected, check: cancellation.check)
-            }
-        }
-    }
-
-    func readGoogleDriveUpload(_ selection: GoogleDriveLocalUpload, retaining lifetime: (any Sendable)?,
-                               excluding roots: [URL] = []) async throws -> Data {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization { try selection.read(excluding: roots, check: cancellation.check) }
-        }
-    }
-
-    func captureGoogleDriveUpload(_ selection: GoogleDriveLocalUpload, in spool: ProviderTransferSpool,
-                                  retaining lifetime: (any Sendable)?, excluding roots: [URL] = []) async throws -> ProviderStagedTransferBody {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization { try selection.capture(in: spool, excluding: roots, check: cancellation.check) }
-        }
-    }
-
-    func validateGoogleDriveUpload(_ selection: GoogleDriveLocalUpload, retaining lifetime: (any Sendable)?,
-                                   excluding roots: [URL] = []) async throws {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization { try selection.validate(excluding: roots, check: cancellation.check) }
-        }
-    }
-
-    @_spi(ApplicationOwnership)
-    public func observeGoogleDriveFolderUpload(_ url: URL, excluding cloudRoots: [URL], retaining lifetime: (any Sendable)?,
-                                             allowingSubfolders: Bool = false)
-        async throws -> GoogleDriveLocalFolderUpload {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization {
-                try GoogleDriveLocalFolderUpload.observe(url, excluding: cloudRoots, retaining: lifetime,
-                    allowingSubfolders: allowingSubfolders, checking: cancellation.check)
-            }
-        }
-    }
-
-    @_spi(ApplicationOwnership)
-    public func observeGoogleDriveDrop(_ url: URL, excluding cloudRoots: [URL], retaining lifetime: (any Sendable)?,
-                                      allowingLargeFile: Bool, matching expected: FileOperationSelection?,
-                                      allowingSubfolders: Bool = false) async throws -> GoogleDriveLocalDrop {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization {
-                try GoogleDriveLocalDrop.observe(url, excluding: cloudRoots, allowingLargeFile: allowingLargeFile,
-                    matching: expected, retaining: lifetime, allowingSubfolders: allowingSubfolders, checking: cancellation.check)
-            }
-        }
-    }
-
-    func validateGoogleDriveFolderUpload(_ selection: GoogleDriveLocalFolderUpload, retaining lifetime: (any Sendable)?,
-                                       excluding extraRoots: [URL] = []) async throws {
-        try await locationRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization { try selection.validate(excluding: extraRoots, checking: cancellation.check) }
-        }
-    }
-
-    @_spi(ApplicationOwnership)
     public func observeChosenCloudFolder(_ url: URL, retaining lifetime: (any Sendable)? = nil) async throws -> CloudFolderObservation {
         try await enqueueRead(retaining: lifetime, didDrain: {}) { _ in
             try withoutMaterialization { try CloudFolderObservation.observe(url) }
@@ -839,310 +775,7 @@ public final class LocalFileSystem: @unchecked Sendable {
         }
     }
 
-    /// The browser coalesces these stat-only probes to the latest visit. Git
-    /// itself is launched only for a separately requested revision read.
-    public func locateGitRepository(at directory: URL, within scope: URL? = nil,
-                                    retaining lifetime: (any Sendable)? = nil) async throws -> GitRepositoryLocation? {
-        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
-            try GitRepositoryLocation.find(at: directory, within: scope, check: cancellation.check)
-        }
-    }
-
-    public func locateGitCheckout(at directory: URL, within scope: URL? = nil,
-                                  retaining lifetime: (any Sendable)? = nil) async throws -> GitCheckoutObservation? {
-        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
-            try withoutMaterialization {
-                guard let location = try GitRepositoryLocation.find(at: directory, within: scope, check: cancellation.check) else { return nil }
-                let anchors = try location.openAnchors(check: cancellation.check)
-                let head = try? GitWorktree.readHead(anchors.metadata, check: cancellation.check)
-                try anchors.validate(check: cancellation.check)
-                return .init(location: location, head: head)
-            }
-        }
-    }
-
-    public func readGitWorktrees(in location: GitRepositoryLocation, allowedRoots: [URL]? = nil,
-                                 retaining lifetime: (any Sendable)? = nil) async throws -> GitWorktreeListing {
-        try await comparisonRead(retaining: lifetime) { cancellation in
-            try GitWorktree.list(from: location, allowedRoots: allowedRoots, check: cancellation.check)
-        }
-    }
-
-    public func verifyGitWorktree(_ worktree: GitWorktree, in location: GitRepositoryLocation, matching folder: GitSnapshotPath? = nil,
-                                  allowedRoots: [URL]? = nil,
-                                  retaining lifetime: (any Sendable)? = nil) async throws -> URL {
-        try await comparisonRead(retaining: lifetime) { cancellation in
-            try worktree.validate(from: location, matching: folder, allowedRoots: allowedRoots, check: cancellation.check)
-        }
-    }
-
-    public func inspectGitWorktreeFile(_ path: GitSnapshotPath, in worktree: GitWorktree, from location: GitRepositoryLocation,
-                                       allowedRoots: [URL]? = nil, readingText: Bool = false,
-                                       retaining lifetime: (any Sendable)? = nil) async throws -> GitWorktreeFile {
-        try await comparisonRead(retaining: lifetime) { cancellation in
-            try worktree.file(at: path, from: location, allowedRoots: allowedRoots, readingText: readingText, check: cancellation.check)
-        }
-    }
-
-    public func gitRevisionCatalog(in location: GitRepositoryLocation, pairedWith peer: GitRepositoryLocation? = nil, scratch: URL,
-                                   retaining lifetime: (any Sendable)? = nil) async throws -> GitRevisionCatalog {
-        if let peer, !location.canCompareCheckedOutRevisions(with: peer) { throw GitInspectionFailure.changed }
-        return try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.catalog(pairedWith: peer, check: cancellation.check)
-        }
-    }
-
-    public func compareGitRevisions(in location: GitRepositoryLocation, left: GitRevisionSelection,
-                                    right: GitRevisionSelection, basis: GitTreeComparison.Basis = .selectedRevisions,
-                                    wholeRepository: Bool = false, scratch: URL,
-                                    retaining lifetime: (any Sendable)? = nil) async throws -> GitTreeComparison {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.compare(left: left, right: right, basis: basis, relativeFolder: wholeRepository ? "" : location.relativeFolder,
-                             check: cancellation.check)
-        }
-    }
-
-    public func compareGitIndex(in location: GitRepositoryLocation, against revision: GitRevisionSelection? = nil,
-                                wholeRepository: Bool = false, scratch: URL,
-                                retaining lifetime: (any Sendable)? = nil) async throws -> GitStagedComparison {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.stagedComparison(relativeFolder: wholeRepository ? "" : location.relativeFolder,
-                against: revision, check: cancellation.check)
-        }
-    }
-
-    public func openGitFileHistory(in location: GitRepositoryLocation, path: GitSnapshotPath,
-                                   from revision: GitRevisionSelection = .head, scratch: URL,
-                                   retaining lifetime: (any Sendable)? = nil) async throws -> (GitRevisionCatalog, GitFileHistory) {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            let catalog = try view.catalog(check: cancellation.check)
-            let history = try view.history(of: path, from: revision, check: cancellation.check)
-            return (catalog, history)
-        }
-    }
-
-    public func gitFileHistory(in location: GitRepositoryLocation, path: GitSnapshotPath, from revision: GitRevisionSelection,
-                               scratch: URL, retaining lifetime: (any Sendable)? = nil) async throws -> GitFileHistory {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.history(of: path, from: revision, check: cancellation.check)
-        }
-    }
-
-    public func gitFileVersion(in location: GitRepositoryLocation, path: GitSnapshotPath, at revision: GitRevisionSelection,
-                               scratch: URL, retaining lifetime: (any Sendable)? = nil) async throws -> GitFileVersion {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, _ in
-            try view.fileVersion(of: path, at: revision)
-        }
-    }
-
-    public func readGitFileVersion(in location: GitRepositoryLocation, path: GitSnapshotPath, at revision: GitRevisionSelection,
-                                  scratch: URL, retaining lifetime: (any Sendable)? = nil) async throws -> (GitFileVersion, TextDocumentValue?) {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            let version = try view.fileVersion(of: path, at: revision)
-            try cancellation.check()
-            guard case .member(let member) = version.state, member.isTextCandidate else { return (version, nil) }
-            return (version, try view.text(member))
-        }
-    }
-
-    public func readGitText(in location: GitRepositoryLocation, member: GitSnapshotMember,
-                            scratch: URL, retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, _ in try view.text(member) }
-    }
-
-    public func gitLineOrigin(in location: GitRepositoryLocation, member: GitSnapshotMember, at commit: GitObjectID,
-                              line: Int, scratch: URL, retaining lifetime: (any Sendable)? = nil) async throws -> GitLineOrigin {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, _ in
-            try view.lineOrigin(of: member, at: commit, line: line)
-        }
-    }
-
-    /// Keep the HEAD version and its origin within one isolated Git read. The
-    /// caller may map an independently held buffer to the exact committed text.
-    public func gitHEADLineOrigin(in location: GitRepositoryLocation, path: GitSnapshotPath, scratch: URL,
-                                  retaining lifetime: (any Sendable)? = nil,
-                                  matchingLine: @escaping @Sendable (TextDocumentValue, @Sendable () -> Bool) throws -> Int)
-        async throws -> (version: GitFileVersion, line: Int, origin: GitLineOrigin)? {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.headLineOrigin(of: path) { text in
-                let line = try matchingLine(text, { (try? cancellation.check()) == nil })
-                try cancellation.check()
-                return line
-            }
-        }
-    }
-
-    public func gitIndexSummary(in location: GitRepositoryLocation, scratch: URL,
-                                retaining lifetime: (any Sendable)? = nil) async throws -> GitIndexSummary {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime, metadataOnly: true) { view, cancellation in
-            try view.indexSummary(check: cancellation.check)
-        }
-    }
-
-    public func gitFileStatuses(in location: GitRepositoryLocation, urls: [URL], inspectWorkingBytes: Bool = false, scratch: URL,
-                                retaining lifetime: (any Sendable)? = nil) async throws -> [GitFileStatus] {
-        let paths = urls.compactMap { location.filePath(for: $0) }
-        guard paths.count == urls.count else { throw GitInspectionFailure.unsupportedRepository }
-        return try await inspectGit(location, scratch: scratch, retaining: lifetime,
-                                    metadataOnly: !inspectWorkingBytes) { view, cancellation in
-            try view.fileStatus(paths: paths, inspectWorkingBytes: inspectWorkingBytes, check: cancellation.check)
-        }
-    }
-
-    public func readGitIndexText(in location: GitRepositoryLocation, url: URL, scratch: URL,
-                                 retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
-        guard let path = location.filePath(for: url) else { throw GitInspectionFailure.unsupportedRepository }
-        return try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.indexText(path, check: cancellation.check)
-        }
-    }
-
-    public func prepareGitIndexEdit(_ action: GitIndexEditAction, path: GitSnapshotPath,
-                                    in location: GitRepositoryLocation, scratch: URL,
-                                    matchingSavedText: LocalTextReadToken? = nil,
-                                    retaining lifetime: (any Sendable)? = nil) async throws -> GitIndexEditPlan {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.prepareIndexEdit(action, path: path, location: location, matchingSavedText: matchingSavedText,
-                check: cancellation.check)
-        }
-    }
-
-    public func applyGitIndexEdit(_ plan: GitIndexEditPlan, scratch: URL,
-                                  retaining lifetime: (any Sendable)? = nil) async throws {
-        try await comparisonRead(retaining: lifetime, checkAfterWork: false) { cancellation in
-            try withoutMaterialization {
-                let view = try GitReadView(location: plan.location, scratch: scratch, check: cancellation.check)
-                try view.applyIndexEdit(plan, check: cancellation.check)
-            }
-        }
-    }
-
-    public func readGitWorkingText(in location: GitRepositoryLocation, url: URL,
-                                   retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
-        guard location.filePath(for: url) != nil else { throw GitInspectionFailure.unsupportedRepository }
-        return try await comparisonRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization {
-                let anchors = try location.openAnchors(check: cancellation.check)
-                let bytes = try LocalTextComparisonRead.fileBytes(at: url, within: anchors.root,
-                    maximumBytes: TextDocumentValue.maximumBytes, checkCancellation: cancellation.check)
-                try anchors.validate(check: cancellation.check)
-                return try TextDocumentValue.original(bytes)
-            }
-        }
-    }
-
-    public func gitFileVersions(in location: GitRepositoryLocation, path: GitSnapshotPath, left: GitRevisionSelection,
-                                right: GitRevisionSelection, scratch: URL,
-                                retaining lifetime: (any Sendable)? = nil) async throws -> (GitFileVersion, GitFileVersion) {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            let first = try view.fileVersion(of: path, at: left)
-            try cancellation.check()
-            return (first, try view.fileVersion(of: path, at: right))
-        }
-    }
-
-    public func readGitCommitRange(in location: GitRepositoryLocation, left: GitObjectID, right: GitObjectID, scratch: URL,
-                                   retaining lifetime: (any Sendable)? = nil) async throws -> GitCommitRange {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.commitRange(left: left, right: right, check: cancellation.check)
-        }
-    }
-
-    public func readGitFolderHistory(in location: GitRepositoryLocation, from revision: GitRevisionSelection,
-                                     wholeRepository: Bool, scratch: URL,
-                                     retaining lifetime: (any Sendable)? = nil) async throws -> GitFolderHistory {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.folderHistory(from: revision, relativeFolder: wholeRepository ? "" : location.relativeFolder,
-                                   check: cancellation.check)
-        }
-    }
-
-    public func readGitCommitChanges(in location: GitRepositoryLocation, commit: GitRangeCommit, parent: GitObjectID?,
-                                     wholeRepository: Bool, scratch: URL,
-                                     retaining lifetime: (any Sendable)? = nil) async throws -> GitCommitChanges {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.commitChanges(commit, against: parent, relativeFolder: wholeRepository ? "" : location.relativeFolder,
-                check: cancellation.check)
-        }
-    }
-
-    public func readGitFirstParentChanges(in location: GitRepositoryLocation, commit: GitObjectID, scratch: URL,
-                                          retaining lifetime: (any Sendable)? = nil) async throws -> GitCommitChanges {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.firstParentChanges(in: commit, check: cancellation.check)
-        }
-    }
-
-    public func readGitFolders(in location: GitRepositoryLocation, left: GitObjectID, right: GitObjectID,
-                               at path: GitSnapshotPath?, scratch: URL,
-                               retaining lifetime: (any Sendable)? = nil) async throws -> GitRevisionFolders {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.folders(left: left, right: right, at: path, check: cancellation.check)
-        }
-    }
-
-    public func readGitWorkingFolder(in location: GitRepositoryLocation, at path: GitSnapshotPath?,
-                                     revision: GitRevisionSelection, showHidden: Bool, scratch: URL,
-                                     retaining lifetime: (any Sendable)? = nil) async throws -> GitWorkingFolder {
-        try await readGitWorkingFolder(in: location, at: path, baseline: .revision(revision), showHidden: showHidden,
-            scratch: scratch, retaining: lifetime)
-    }
-
-    public func readGitWorkingFolder(in location: GitRepositoryLocation, at path: GitSnapshotPath?,
-                                     baseline: GitWorkingFolder.Baseline, showHidden: Bool, scratch: URL,
-                                     retaining lifetime: (any Sendable)? = nil) async throws -> GitWorkingFolder {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.workingFolder(location: location, at: path, baseline: baseline, showHidden: showHidden, check: cancellation.check)
-        }
-    }
-
-    public func readGitWorkingFolderText(_ selection: GitWorkingFolder.TextSelection, scratch: URL,
-                                         retaining lifetime: (any Sendable)? = nil) async throws -> TextComparisonDocuments {
-        try await inspectGit(selection.location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            try view.workingComparison(selection, check: cancellation.check)
-        }
-    }
-
-    public func readGitWorkingFolderReference(_ selection: GitWorkingFolder.TextSelection, scratch: URL,
-                                              retaining lifetime: (any Sendable)? = nil) async throws -> TextDocumentValue {
-        try await inspectGit(selection.location, scratch: scratch, retaining: lifetime) { view, _ in
-            try view.workingReference(selection)
-        }
-    }
-
-    public func checkGitWorkingFolderContents(_ folder: GitWorkingFolder,
-                                              retaining lifetime: (any Sendable)? = nil) async throws -> GitWorkingFolder.ContentReview {
-        try await comparisonRead(retaining: lifetime) { cancellation in
-            try withoutMaterialization { try folder.checkContents(check: cancellation.check) }
-        }
-    }
-
-    public func readGitTextComparison(in location: GitRepositoryLocation, left: GitSnapshotMember?,
-                                      right: GitSnapshotMember?, scratch: URL,
-                                      retaining lifetime: (any Sendable)? = nil) async throws -> TextComparisonDocuments {
-        try await inspectGit(location, scratch: scratch, retaining: lifetime) { view, cancellation in
-            let first = try view.text(left)
-            try cancellation.check()
-            return .init(left: first, right: try view.text(right))
-        }
-    }
-
-    private func inspectGit<Value: Sendable>(_ location: GitRepositoryLocation, scratch: URL,
-        retaining lifetime: (any Sendable)?, metadataOnly: Bool = false,
-        _ read: @escaping @Sendable (GitReadView, ReadCancellation) throws -> Value) async throws -> Value {
-        let inspect: @Sendable (ReadCancellation) throws -> Value = { cancellation in
-            try withoutMaterialization {
-                let view = try GitReadView(location: location, scratch: scratch, check: cancellation.check)
-                return try read(view, cancellation)
-            }
-        }
-        // Browser badges read the index and folder metadata. They use the
-        // bounded location queue while an explicit comparison owns its slot.
-        if metadataOnly { return try await locationRead(retaining: lifetime, inspect) }
-        return try await comparisonRead(retaining: lifetime, inspect)
-    }
-
-    private func comparisonRead<Value: Sendable>(retaining lifetime: (any Sendable)?, checkAfterWork: Bool = true,
+    package func comparisonRead<Value: Sendable>(retaining lifetime: (any Sendable)?, checkAfterWork: Bool = true,
         _ read: @escaping @Sendable (ReadCancellation) throws -> Value) async throws -> Value {
         try readAdmissionLock.withLock {
             guard !comparisonPending else { throw LocalStorageError.busy }
@@ -1153,7 +786,7 @@ public final class LocalFileSystem: @unchecked Sendable {
         }, read)
     }
 
-    private func locationRead<Value: Sendable>(retaining lifetime: (any Sendable)?,
+    package func locationRead<Value: Sendable>(retaining lifetime: (any Sendable)?,
         _ read: @escaping @Sendable (ReadCancellation) throws -> Value) async throws -> Value {
         try reserveLocationRead()
         return try await enqueueRead(retaining: lifetime, didDrain: { [self] in releaseLocationRead() }, read)
@@ -1195,7 +828,7 @@ public final class LocalFileSystem: @unchecked Sendable {
         }
     }
 
-    private func enqueueRead<Value: Sendable>(retaining lifetime: (any Sendable)?,
+    package func enqueueRead<Value: Sendable>(retaining lifetime: (any Sendable)?,
         checkAfterWork: Bool = true, didEnqueue: (@Sendable () -> Void)? = nil, didDrain: @escaping @Sendable () -> Void,
         _ read: @escaping @Sendable (ReadCancellation) throws -> Value
     ) async throws -> Value {
@@ -1364,12 +997,12 @@ internal func observedCreationDate(_ time: timespec) -> Date? {
     return Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
 }
 
-private final class ReadCancellation: @unchecked Sendable {
+package final class ReadCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
     func cancel() { lock.withLock { cancelled = true } }
-    func check() throws {
+    package func check() throws {
         if lock.withLock({ cancelled }) { throw CancellationError() }
     }
 }

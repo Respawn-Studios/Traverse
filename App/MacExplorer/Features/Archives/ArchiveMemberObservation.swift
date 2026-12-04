@@ -1,4 +1,5 @@
 import AppKit
+import ArchiveStorage
 import LocalStorage
 
 /// Display facts from one current archive page. No local member URL, content

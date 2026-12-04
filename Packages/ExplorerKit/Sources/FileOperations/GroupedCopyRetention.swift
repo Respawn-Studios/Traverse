@@ -17,12 +17,44 @@ internal struct GroupedCopyRetentionHooks: Sendable {
     var checkpoint: (@Sendable (GroupedCopyRetentionCheckpoint, OperationCancellation) throws -> Void)? = nil
 }
 
+private struct GroupedRetentionBinding {
+    struct Application {
+        let state: DirectoryAnchor
+        let journal: DirectoryAnchor
+    }
+
+    let namespace: GroupedCopyFilesystemEvidence.RecoveryNamespace
+    let application: Application?
+
+    var stageParent: DirectoryAnchor { namespace.stagingParent }
+
+    func validate() throws {
+        try namespace.validate()
+        guard let application else { return }
+        let state = application.state
+        try state.validate()
+        var facts = stat()
+        var filesystem = statfs()
+        guard fstat(state.fd, &facts) == 0, facts.st_uid == geteuid(), facts.st_mode & 0o022 == 0,
+              facts.st_flags & UInt32(SF_DATALESS | SF_FIRMLINK) == 0,
+              fstatfs(state.fd, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_RDONLY) == 0 else {
+            throw FileOperationFailure.copyStorageUnavailable
+        }
+        try requireNoExtendedACL(state.fd, failure: .copyStorageUnavailable)
+        try namespace.liveVolume.validate(in: state)
+        try OrdinaryCloudAccess(chosenCloudRoots: []).requireDirectory(state)
+        let journal = try state.openDescendant(application.journal.url, requiringResident: true)
+        let root = try state.openDescendant(stageParent.url, requiringResident: true)
+        guard journal.identity.sameObject(as: application.journal.identity),
+              root.identity.sameObject(as: stageParent.identity) else { throw FileOperationFailure.copyStorageUnavailable }
+        try application.journal.validate()
+        try state.validate()
+    }
+}
+
 extension RecoverableFileOperations {
     internal func groupedRetentionRecord(_ record: GroupedCopyRecord,
         cancellation: OperationCancellation) throws -> RecoveryRetentionRecord {
-        if record.head.privateStage != nil {
-            return try inspectPrivateGroupedRetention(record, cancellation: cancellation)
-        }
         if record.head.state == .cleaned {
             let reason = "Recovery copies were already moved to Trash. Undo has ended for this operation."
             let areas = record.groups.compactMap { group -> RecoveryRetentionArea? in
@@ -32,11 +64,20 @@ extension RecoverableFileOperations {
             return RecoveryRetentionRecord(id: record.head.id, operation: "copy", createdAt: record.head.createdAt,
                 state: record.head.state.rawValue, areas: areas, logicalBytes: nil, canCleanup: false, protectionReason: reason)
         }
+        if let stage = record.head.privateStage,
+           stage.location != .application || !automaticallyGroupsPrivateCopies || nativeTrashPolicy != .existingVerifiedPaths {
+            return try inspectPrivateGroupedRetention(record, cancellation: cancellation)
+        }
         var areas: [RecoveryRetentionArea] = []
         var reason: String?
         var bytes: Int64 = 0
         do {
-            let inventory = try groupedRetentionInventory(record, cancellation: cancellation)
+            func inspect() throws -> [Int: VerifiedTree] {
+                let binding = try groupedRetentionBinding(record)
+                return try groupedRetentionInventory(record, binding: binding, cancellation: cancellation)
+            }
+            let inventory = if record.head.privateStage == nil { try inspect() }
+                else { try withoutMaterialization(inspect) }
             for group in record.groups where group.areaIdentity != nil {
                 let tree = inventory[group.ordinal]
                 let logical = try groupedRetainedBytes(group, record: record)
@@ -46,8 +87,12 @@ extension RecoverableFileOperations {
                 let shownURL: URL
                 if case .confirmed(_, let target, _) = group.cleanup { shownURL = target }
                 else { shownURL = group.areaURL }
+                let hasPayload: Bool? = record.head.privateStage == nil ? nil : group.members.contains {
+                    ["sealed", "undone"].contains(record.members[$0].progress.phase)
+                }
                 areas.append(RecoveryRetentionArea(url: shownURL, logicalBytes: logical,
-                    verified: tree != nil || group.cleanup.phase == "confirmed", protectionReason: nil))
+                    verified: tree != nil || group.cleanup.phase == "confirmed", protectionReason: nil,
+                    containsRetainedItems: hasPayload))
             }
             if areas.isEmpty { reason = "This job has no retained recovery area." }
         } catch {
@@ -80,7 +125,7 @@ extension RecoverableFileOperations {
                 throw FileOperationFailure.recoveryUncertain
             }
             let observed = try withoutMaterialization {
-                try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: directory, cancellation: cancellation)
+                try inspectGroupedCopy(record, cancellation: cancellation)
             }
             let checked = try GroupedCopyRecoveryClassifier.classify(record, observed: observed)
             guard checked.fullyAccounted else { throw FileOperationFailure.recoveryUncertain }
@@ -124,7 +169,9 @@ extension RecoverableFileOperations {
         }
         var active: Int?
         do {
-            let initial = try groupedRetentionInventory(edit.snapshot, cancellation: cancellation)
+            let binding = try groupedRetentionBinding(edit.snapshot, journal: journal.anchor)
+            let parent = binding.stageParent
+            let initial = try groupedRetentionInventory(edit.snapshot, binding: binding, cancellation: cancellation)
             guard !edit.snapshot.groups.isEmpty,
                   edit.snapshot.groups.contains(where: { $0.areaIdentity != nil }) else { throw FileOperationFailure.invalidRequest }
             try groupedRetentionCheckpoint(.inventoryVerified, edit: edit, cancellation: cancellation)
@@ -133,7 +180,7 @@ extension RecoverableFileOperations {
                 try cancellation.check()
                 // Recheck the entire job after the last observer, before the
                 // irreversible revocation of Undo, not just before native Trash.
-                let beforeInvalidation = try groupedRetentionInventory(edit.snapshot, cancellation: cancellation)
+                let beforeInvalidation = try groupedRetentionInventory(edit.snapshot, binding: binding, cancellation: cancellation)
                 guard beforeInvalidation.count == initial.count else { throw FileOperationFailure.sourceChanged }
                 for (ordinal, before) in initial {
                     guard let current = beforeInvalidation[ordinal], before.matches(current) else {
@@ -151,18 +198,17 @@ extension RecoverableFileOperations {
                 guard group.cleanup.phase == "none", let before = initial[ordinal] else { throw FileOperationFailure.recoveryUncertain }
                 cancellation.progress?.begin(.retaining, source: group.areaURL,
                     index: ordinal + 1, count: edit.snapshot.groups.count, items: edit.snapshot.groups.count)
-                let fresh = try groupedRetentionInventory(edit.snapshot, cancellation: cancellation)
+                let fresh = try groupedRetentionInventory(edit.snapshot, binding: binding, cancellation: cancellation)
                 guard let current = fresh[ordinal], before.matches(current) else { throw FileOperationFailure.sourceChanged }
-                let parent = try GroupedCopyFilesystemEvidence.checkedParent(edit.snapshot.members[0].manifest.destination)
                 let intent = GroupedCopyCleanupIntent(id: UUID(), before: current, parent: parent.identity)
                 try groupedRetentionCheckpoint(.trashIntentWillCommit, edit: edit, group: ordinal, cancellation: cancellation)
                 try cancellation.check()
                 try edit.recordCleanupIntent(intent, group: ordinal); try journal.save(edit)
                 try groupedRetentionCheckpoint(.trashIntentCommitted, edit: edit, group: ordinal, cancellation: cancellation)
-                _ = try groupedRetentionInventory(edit.snapshot, liveIntent: intent.id, cancellation: cancellation)
+                _ = try groupedRetentionInventory(edit.snapshot, binding: binding, liveIntent: intent.id, cancellation: cancellation)
                 try groupedRetentionCheckpoint(.nativeTrashWillEnter, edit: edit, group: ordinal, cancellation: cancellation)
                 // Revalidate after the final observer, immediately before native entry.
-                _ = try groupedRetentionInventory(edit.snapshot, liveIntent: intent.id, cancellation: cancellation)
+                _ = try groupedRetentionInventory(edit.snapshot, binding: binding, liveIntent: intent.id, cancellation: cancellation)
                 let segment = cancellation.segment()
                 try segment.beginMutation()
                 var returned: NSURL?
@@ -185,24 +231,30 @@ extension RecoverableFileOperations {
                 guard nativeFailure == nil else { throw nativeFailure! }
                 guard let target = returned as URL? else { throw FileOperationFailure.recoveryUncertain }
                 try groupedRetentionCheckpoint(.returnedLocationRecorded, edit: edit, group: ordinal, cancellation: cancellation)
-                try validateGroupedRetainedArea(edit.snapshot, group: group, at: target,
-                    allowNativeTrashTransition: true, cancellation: segment)
-                let after = try verifyNativeTrashResult(target, before: current, cancellation: segment)
-                try parent.validate()
-                try requireAbsent(group.areaURL.lastPathComponent, in: parent.fd)
                 let trashParent = try DirectoryAnchor(target.deletingLastPathComponent(), resolve: false)
+                if binding.application != nil { try binding.namespace.liveVolume.validate(in: trashParent) }
+                try validateGroupedRetainedArea(edit.snapshot, group: group, at: target, binding: binding,
+                    within: trashParent, allowNativeTrashTransition: true, cancellation: segment)
+                let after = try verifyNativeTrashResult(target, before: current, cancellation: segment)
+                try binding.validate()
+                try requireAbsent(group.areaURL.lastPathComponent, in: parent.fd)
                 try hooks.beforeSync?(target)
-                try syncTree(target, cancellation: segment)
+                if binding.application != nil {
+                    try trashParent.validate()
+                    try syncTree(parent: trashParent.fd, name: target.lastPathComponent, expectedRoot: after.identity, cancellation: segment)
+                } else {
+                    try syncTree(target, cancellation: segment)
+                }
                 try syncDirectory(parent); try syncDirectory(trashParent)
                 try groupedRetentionCheckpoint(.trashSynced, edit: edit, group: ordinal, cancellation: cancellation)
-                try validateGroupedRetainedArea(edit.snapshot, group: group, at: target,
-                    allowNativeTrashTransition: true, cancellation: segment)
+                try validateGroupedRetainedArea(edit.snapshot, group: group, at: target, binding: binding,
+                    within: trashParent, allowNativeTrashTransition: true, cancellation: segment)
                 guard after.matches(try verifiedTree(target, cancellation: segment)) else { throw FileOperationFailure.sourceChanged }
                 try groupedRetentionCheckpoint(.trashOutcomeWillCommit, edit: edit, group: ordinal, cancellation: cancellation)
-                try validateGroupedRetainedArea(edit.snapshot, group: group, at: target,
-                    allowNativeTrashTransition: true, cancellation: segment)
+                try validateGroupedRetainedArea(edit.snapshot, group: group, at: target, binding: binding,
+                    within: trashParent, allowNativeTrashTransition: true, cancellation: segment)
                 guard after.matches(try verifiedTree(target, cancellation: segment)) else { throw FileOperationFailure.sourceChanged }
-                try parent.validate(); try trashParent.validate()
+                try binding.validate(); try trashParent.validate()
                 try requireAbsent(group.areaURL.lastPathComponent, in: parent.fd)
                 try edit.recordCleanupOutcome(after, group: ordinal); try journal.save(edit)
                 outcomes.append(FileOperationOutcome(source: group.areaURL, destination: target, status: .succeeded, recoveryURLs: []))
@@ -210,9 +262,9 @@ extension RecoverableFileOperations {
                 cancellation.progress?.advance(items: 1)
                 active = nil
             }
-            _ = try groupedRetentionInventory(edit.snapshot, cancellation: cancellation)
+            _ = try groupedRetentionInventory(edit.snapshot, binding: binding, cancellation: cancellation)
             try groupedRetentionCheckpoint(.cleanupTerminalWillCommit, edit: edit, cancellation: cancellation)
-            _ = try groupedRetentionInventory(edit.snapshot, cancellation: cancellation)
+            _ = try groupedRetentionInventory(edit.snapshot, binding: binding, cancellation: cancellation)
             try cancellation.check()
             try edit.closeCleanup(); try journal.save(edit)
             try groupedRetentionCheckpoint(.cleanupTerminalCommitted, edit: edit, cancellation: cancellation)
@@ -227,21 +279,58 @@ extension RecoverableFileOperations {
             cancellationRequested: cancellation.isCancelled), recordID: edit.id)
     }
 
-    private func groupedRetentionInventory(_ record: GroupedCopyRecord, liveIntent: UUID? = nil,
+    private func groupedRetentionBinding(_ record: GroupedCopyRecord, journal: DirectoryAnchor? = nil) throws -> GroupedRetentionBinding {
+        try record.validate()
+        if record.head.privateStage != nil {
+            guard record.head.privateStage?.location == .application, automaticallyGroupsPrivateCopies,
+                  nativeTrashPolicy == .existingVerifiedPaths else { throw FileOperationFailure.unsupported }
+        }
+        let namespace = try GroupedCopyFilesystemEvidence.recoveryNamespace(record, journalDirectory: directory,
+            protecting: protectedLocations)
+        guard record.head.privateStage != nil else { return .init(namespace: namespace, application: nil) }
+        // Holding a rebinding here avoids mixing a live cleanup intent with legacy
+        // persisted digests that still incorporate the original device number.
+        guard namespace.liveVolume == record.members[0].manifest.destination.volume else {
+            throw FileOperationFailure.copyStorageUnavailable
+        }
+        let state = try DirectoryAnchor(directory.deletingLastPathComponent(), resolve: false)
+        let catalog = if let journal { journal } else { try state.openDescendant(directory, requiringResident: true) }
+        let binding = GroupedRetentionBinding(namespace: namespace, application: .init(state: state, journal: catalog))
+        try binding.validate()
+        try OrdinaryCloudAccess(chosenCloudRoots: []).requireDirectory(namespace.destination)
+        return binding
+    }
+
+    private func groupedRetentionInventory(_ record: GroupedCopyRecord, binding: GroupedRetentionBinding, liveIntent: UUID? = nil,
         cancellation: OperationCancellation) throws -> [Int: VerifiedTree] {
         try record.validate()
-        guard record.head.privateStage == nil,
-              [.completed, .stoppedSettled, .undone, .cleanupReview].contains(record.head.state),
+        guard [.completed, .stoppedSettled, .undone, .cleanupReview].contains(record.head.state),
               record.head.reviewIntent == nil else { throw FileOperationFailure.recoveryUncertain }
-        let observed = try GroupedCopyFilesystemEvidence.inspect(record, cancellation: cancellation)
-        let parent = try GroupedCopyFilesystemEvidence.checkedParent(record.members[0].manifest.destination)
-        // Cleanup invalidates the whole job, including its untouched tail. A
-        // later unrelated occupant there must remain protected rather than be
-        // ignored merely because no staging group was declared for that member.
+        try binding.validate()
+        let parent = binding.stageParent
+        if binding.application != nil {
+            let cloud = OrdinaryCloudAccess(chosenCloudRoots: [])
+            try cloud.requireDirectory(binding.namespace.destination)
+            for group in record.groups where group.areaIdentity != nil {
+                switch group.cleanup {
+                case .none, .intent:
+                    try validateGroupedRetainedArea(record, group: group, at: group.areaURL, binding: binding, within: parent,
+                        allowNativeTrashTransition: false, checkContents: false, cancellation: cancellation)
+                case .returned, .confirmed: break
+                }
+            }
+        }
+        let observed = try inspectGroupedCopy(record, cancellation: cancellation)
+        guard observed.liveVolume == binding.namespace.liveVolume else { throw FileOperationFailure.sourceChanged }
+        // Keep the adjacent protocol's vacant-tail requirement. An undeclared
+        // private member has nothing to clean in the public namespace, even
+        // when a later Copy used the same name.
         for member in record.members where member.progress.phase == "notDeclared" {
             try cancellation.check()
-            guard case .absent = observed.members[member.ordinal].publicSlot else {
-                throw FileOperationFailure.recoveryUncertain
+            switch observed.members[member.ordinal].publicSlot {
+            case .absent: break
+            case .occupied where binding.application != nil: break
+            default: throw FileOperationFailure.recoveryUncertain
             }
         }
         var result: [Int: VerifiedTree] = [:]
@@ -256,40 +345,57 @@ extension RecoverableFileOperations {
             case .none:
                 let states = try GroupedCopyRecoveryClassifier.classifyRetainedGroup(record, observed: observed, groupOrdinal: group.ordinal)
                 guard states.allSatisfy({ [.neverStaged, .sealedUnpublished, .confirmedPublication, .confirmedUndone].contains($0.state) }) else { throw FileOperationFailure.recoveryUncertain }
-                try validateGroupedRetainedArea(record, group: group, at: group.areaURL,
+                try validateGroupedRetainedArea(record, group: group, at: group.areaURL, binding: binding, within: parent,
                     allowNativeTrashTransition: false, cancellation: cancellation)
-                result[group.ordinal] = try verifiedTree(group.areaURL, cancellation: cancellation)
+                let tree = try verifiedTree(parent: parent.fd, name: group.areaURL.lastPathComponent, cancellation: cancellation)
+                guard let areaIdentity = group.areaIdentity, tree.identity.sameObject(as: areaIdentity) else {
+                    throw FileOperationFailure.sourceChanged
+                }
+                result[group.ordinal] = tree
             case .intent(let intent):
                 guard intent.id == liveIntent else { throw FileOperationFailure.recoveryUncertain }
-                try validateGroupedRetainedArea(record, group: group, at: group.areaURL,
+                try validateGroupedRetainedArea(record, group: group, at: group.areaURL, binding: binding, within: parent,
                     allowNativeTrashTransition: false, cancellation: cancellation)
-                let before = try verifiedTree(group.areaURL, cancellation: cancellation)
+                let before = try verifiedTree(parent: parent.fd, name: group.areaURL.lastPathComponent, cancellation: cancellation)
                 guard intent.before.matches(before) else { throw FileOperationFailure.sourceChanged }
                 result[group.ordinal] = before
             case .returned:
                 throw FileOperationFailure.recoveryUncertain
             case .confirmed(let intent, let target, let after):
                 try requireAbsent(group.areaURL.lastPathComponent, in: parent.fd)
-                try validateGroupedRetainedArea(record, group: group, at: target,
+                let trashParent = try DirectoryAnchor(target.deletingLastPathComponent(), resolve: false)
+                if binding.application != nil { try binding.namespace.liveVolume.validate(in: trashParent) }
+                try validateGroupedRetainedArea(record, group: group, at: target, binding: binding, within: trashParent,
                     allowNativeTrashTransition: true, cancellation: cancellation)
                 guard intent.before.matchesNativeTrashTransition(after), after.matches(try verifiedTree(target, cancellation: cancellation)) else { throw FileOperationFailure.sourceChanged }
             }
         }
-        try parent.validate()
+        try binding.validate()
         return result
     }
 
     /// The group fingerprint does not encode descendant inode identities. Check
     /// each original member-area and sealed payload as well, even after native Trash.
     private func validateGroupedRetainedArea(_ record: GroupedCopyRecord, group: GroupedCopyGroup,
-        at root: URL, allowNativeTrashTransition: Bool, cancellation: OperationCancellation) throws {
+        at root: URL, binding: GroupedRetentionBinding, within parent: DirectoryAnchor, allowNativeTrashTransition: Bool,
+        checkContents: Bool = true, cancellation: OperationCancellation) throws {
         guard let identity = group.areaIdentity else { throw FileOperationFailure.recoveryUncertain }
-        let area = try DirectoryAnchor(root, resolve: false)
+        let privateStage = binding.application != nil
+        func openArea(_ url: URL, within holder: DirectoryAnchor) throws -> DirectoryAnchor {
+            guard privateStage else { return try DirectoryAnchor(url, resolve: false) }
+            let area = try holder.openDescendant(url, requiringResident: true)
+            try textRequirePrivateDirectory(area)
+            return area
+        }
+        let area = try openArea(root, within: parent)
         guard area.identity.sameObject(as: identity) else { throw FileOperationFailure.sourceChanged }
         let marker = try NativeRenameEntry.observe(parent: area, name: GroupedCopyGroup.markerName)
         guard marker.nameBytes == Data(GroupedCopyGroup.markerName.utf8), marker.identity.type == S_IFREG,
-              marker.identity.size <= 256,
-              try OperationJournal.read(name: GroupedCopyGroup.markerName, anchor: area) == group.marker else { throw FileOperationFailure.recoveryUncertain }
+              marker.identity.size <= 256 else { throw FileOperationFailure.recoveryUncertain }
+        let markerBytes = if privateStage {
+            try OperationJournal.readPrivateRecord(name: GroupedCopyGroup.markerName, anchor: area, maximumBytes: 256)
+        } else { try OperationJournal.read(name: GroupedCopyGroup.markerName, anchor: area) }
+        guard markerBytes == group.marker else { throw FileOperationFailure.recoveryUncertain }
         var expected = [Data(GroupedCopyGroup.markerName.utf8)]
         for ordinal in group.members {
             let member = record.members[ordinal]
@@ -310,11 +416,14 @@ extension RecoverableFileOperations {
             if case .neverStaged = member.progress {
                 try requireAbsent(url.lastPathComponent, in: area.fd)
                 let publicParent = try GroupedCopyFilesystemEvidence.checkedParent(member.manifest.destination)
-                try requireAbsent(member.manifest.destination.name, in: publicParent.fd)
+                if privateStage {
+                    _ = try NativeRenameEntry.optional(parent: publicParent, name: member.manifest.destination.name)
+                    try publicParent.validate()
+                } else { try requireAbsent(member.manifest.destination.name, in: publicParent.fd) }
                 continue
             }
             guard let seal = member.progress.seal else { throw FileOperationFailure.recoveryUncertain }
-            let privateArea = try DirectoryAnchor(url, resolve: false)
+            let privateArea = try openArea(url, within: area)
             guard privateArea.identity.sameObject(as: seal.areaIdentity) else { throw FileOperationFailure.sourceChanged }
             let children = try GroupedCopyFilesystemEvidence.children(in: privateArea, cancellation: cancellation, limit: 1)
             let publicParent = try GroupedCopyFilesystemEvidence.checkedParent(member.manifest.destination)
@@ -331,10 +440,16 @@ extension RecoverableFileOperations {
                 guard entry.nameBytes == declaration.payloadName,
                       entry.identity.sameObject(as: seal.proof.payload.identity) else { throw FileOperationFailure.sourceChanged }
                 try GroupedCopyAdmission.requireResidentRegular(parent: privateArea, name: payload, expected: entry.identity)
-                try requireAbsent(member.manifest.destination.name, in: publicParent.fd)
+                if privateStage, case .sealed = member.progress, group.phase == .settled {
+                    // The held old stage must still be separate from anything
+                    // now at the public name, including a possible hard link.
+                    let occupant = try NativeRenameEntry.optional(parent: publicParent, name: member.manifest.destination.name)
+                    guard occupant?.identity.sameObject(as: entry.identity) != true else { throw FileOperationFailure.recoveryUncertain }
+                } else { try requireAbsent(member.manifest.destination.name, in: publicParent.fd) }
             }
             try privateArea.validate(); try publicParent.validate()
         }
+        if !checkContents { try area.validate(); return }
         for ordinal in group.members {
             try cancellation.check()
             let member = record.members[ordinal]
@@ -346,7 +461,7 @@ extension RecoverableFileOperations {
                 holder = try GroupedCopyFilesystemEvidence.checkedParent(member.manifest.destination)
                 name = member.manifest.destination.name
             } else {
-                holder = try DirectoryAnchor(root.appendingPathComponent(declaration.areaURL.lastPathComponent, isDirectory: true), resolve: false)
+                holder = try openArea(root.appendingPathComponent(declaration.areaURL.lastPathComponent, isDirectory: true), within: area)
                 guard holder.identity.sameObject(as: seal.areaIdentity) else { throw FileOperationFailure.sourceChanged }
                 name = String(decoding: declaration.payloadName, as: UTF8.self)
             }

@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-@testable import FileOperations
+@_spi(ApplicationOwnership) @testable import FileOperations
 import Testing
 
 private struct ContinuationFixture: Sendable {
@@ -195,11 +195,19 @@ private func replaceContinuationDescendant(_ file: URL, unit: URL, replacement: 
         try #require(reached)
         let token = try #require(result.continuation)
         #expect(token.remainingSources.map(\.path) == [remaining.path])
-        _ = try await service.prepareContinuation(token)
+        let prepared = try await service.prepareContinuation(token)
         let occupant = try f.file("remaining", destination: true, text: "new occupant")
-        #expect(await continuationFailure { try await service.prepareContinuation(token) } == .destinationChanged)
+        #expect(await continuationFailure { try await service.prepareContinuation(token) } == .conflict)
+        let blocked = await service.perform(prepared)
+        #expect(blocked.transferIsSettled && blocked.recordID == nil)
+        #expect(blocked.result.items.contains { $0.status == .failed(.conflict) })
         #expect(try String(contentsOf: occupant, encoding: .utf8) == "new occupant")
         #expect(FileManager().fileExists(atPath: remaining.path))
+        #expect(token.use.isUnclaimed)
+        try FileManager().removeItem(at: occupant)
+        let retry = try await service.prepareContinuation(token)
+        #expect(await service.perform(retry).result.disposition == .succeeded)
+        #expect(!FileManager().fileExists(atPath: remaining.path))
     }
 
     @Test func nestedMergeContinuesExactLeafAndRetainsAncestorsForIndependentUndo() async throws {
@@ -276,6 +284,8 @@ private func replaceContinuationDescendant(_ file: URL, unit: URL, replacement: 
         try Data("changed".utf8).write(to: child)
         #expect(try DirectoryAnchor(folder, resolve: false).identity.sameObject(as: unchangedParent))
         #expect(await continuationFailure { try await service.prepareContinuation(token) } == .sourceChanged)
+        #expect(!token.use.isUnclaimed)
+        #expect(await continuationFailure { try await service.prepareContinuation(token) } == .invalidRequest)
         #expect(FileManager().fileExists(atPath: child.path))
     }
 
@@ -305,10 +315,42 @@ private func replaceContinuationDescendant(_ file: URL, unit: URL, replacement: 
         try FileManager().removeItem(at: target)
         try Data("replacement".utf8).write(to: target, options: .withoutOverwriting)
         #expect(await continuationFailure { try await service.prepareContinuation(token) } == .destinationChanged)
+        #expect(!token.use.isUnclaimed)
         let refused = await service.perform(prepared, resolutions: [prepared.conflicts[0].id: .replace])
         #expect(refused.result.disposition == .failed && refused.recordID == nil && refused.continuation == nil)
         #expect(try String(contentsOf: target, encoding: .utf8) == "replacement")
         #expect(FileManager().fileExists(atPath: source.path))
+    }
+
+    @Test(arguments: [false, true])
+    func changedObjectAfterContinuationReviewRetiresAllPreparedCopies(_ replacesSource: Bool) async throws {
+        let f = try ContinuationFixture(); defer { f.remove() }
+        let source = try f.file("same"), target = try f.file("same", destination: true, text: "original target")
+        let replaced = replacesSource ? source : target
+        let original = try Data(contentsOf: replaced)
+        let retained = f.root.appendingPathComponent("Retained original")
+        let admissions = ContinuationCounter()
+        let service = f.service(RecoveryHooks(afterAdmission: {
+            guard admissions.next() == 2 else { return }
+            try? FileManager().moveItem(at: replaced, to: retained)
+            try? original.write(to: replaced, options: .withoutOverwriting)
+        }))
+        let plan = try await service.prepareTransfer(sources: [source], destinationDirectory: f.destination, move: false)
+        let initial = await service.perform(plan, resolutions: [plan.conflicts[0].id: .skip])
+        let token = try #require(initial.continuation)
+        let prepared = try await service.prepareContinuation(token)
+        let duplicate = try await service.prepareContinuation(token)
+        let result = await service.perform(prepared, resolutions: [prepared.conflicts[0].id: .replace])
+        let failure: FileOperationFailure = replacesSource ? .sourceChanged : .destinationChanged
+        #expect(result.transferIsSettled && result.recordID == nil && result.continuation == nil)
+        #expect(result.result.items.contains { $0.status == .failed(failure) })
+        #expect(!token.use.isUnclaimed)
+        #expect(await continuationFailure { try await service.prepareContinuation(token) } == .invalidRequest)
+        let replay = await service.perform(duplicate, resolutions: [duplicate.conflicts[0].id: .replace])
+        #expect(replay.result.disposition == .failed && replay.recordID == nil)
+        #expect(try Data(contentsOf: source) == Data("fixture".utf8))
+        #expect(try Data(contentsOf: target) == Data("original target".utf8))
+        #expect(try Data(contentsOf: retained) == original)
     }
 
     @Test func priorUndoAndServiceChangeInvalidateRemainingWork() async throws {
@@ -320,12 +362,56 @@ private func replaceContinuationDescendant(_ file: URL, unit: URL, replacement: 
         let result = await service.perform(plan, resolutions: [plan.conflicts[0].id: .skip])
         let token = try #require(result.continuation)
         #expect(await continuationFailure { try await f.service().prepareContinuation(token) } == .invalidRequest)
+        #expect(token.use.isUnclaimed)
         let prepared = try await service.prepareContinuation(token)
         let id = try #require(result.recordID)
         #expect(await service.undo(recordID: id).result.disposition == .succeeded)
         #expect(await continuationFailure { try await service.prepareContinuation(token) } == .recoveryUncertain)
         let refused = await service.perform(prepared, resolutions: [prepared.conflicts[0].id: .replace])
         #expect(refused.result.disposition == .failed && refused.recordID == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func aDurableInverseRetiresContinuationsThatInheritedTheEarlierRecord(_ stopsAfterOneInverse: Bool) async throws {
+        let f = try ContinuationFixture(); defer { f.remove() }
+        let first = try f.file("first"), second = try f.file("second")
+        let third = try f.file("third"), fourth = try f.file("fourth")
+        _ = try f.file("third", destination: true, text: "Earlier third")
+        let occupiedFourth = try f.file("fourth", destination: true, text: "Earlier fourth")
+        let firstDestination = f.destination.appendingPathComponent("first")
+        let service = f.service(RecoveryHooks(beforeExclusiveRename: { from, to in
+            if stopsAfterOneInverse && from == firstDestination && to == first { throw CancellationError() }
+        }))
+        let plan = try await service.prepareTransfer(sources: [first, second, third, fourth], destinationDirectory: f.destination, move: true)
+        let moved = await service.perform(plan, resolutions: Dictionary(uniqueKeysWithValues: plan.conflicts.map { ($0.id, .skip) }))
+        let rootRecordID = try #require(moved.recordID)
+        let continued = try await service.prepareContinuation(try #require(moved.continuation))
+        let review = continued.conflicts.map { ($0.id, $0.source == third ? TransferConflictResolution.keepBoth : .skip) }
+        let next = await service.perform(continued, resolutions: Dictionary(uniqueKeysWithValues: review))
+        let token = try #require(next.continuation)
+        let nextRecordID = try #require(next.recordID)
+        #expect(nextRecordID != rootRecordID && token.previousRecordID == nextRecordID)
+        let history = try await service.inspectExistingHistory()
+        let earlier = try #require(history.records.first { $0.id == rootRecordID && $0.canUndo })
+        let later = try #require(history.records.first { $0.id == nextRecordID && $0.canUndo })
+        let genericSuccess = RecoverableOperationResult(result: .init(items: [
+            .init(source: nil, destination: nil, status: .succeeded, recoveryURLs: [], role: .job)
+        ], cancellationRequested: false), recordID: earlier.id)
+        #expect(!service.retireOrdinaryContinuation(token, afterUndo: genericSuccess, of: earlier))
+        #expect(token.use.isUnclaimed)
+
+        let undone = await service.undo(recordID: earlier.id)
+        #expect(undone.result.disposition == (stopsAfterOneInverse ? .partial : .succeeded))
+        #expect(!service.retireOrdinaryContinuation(token, afterUndo: undone, of: later))
+        #expect(!f.service().retireOrdinaryContinuation(token, afterUndo: undone, of: earlier))
+        #expect(service.retireOrdinaryContinuation(token, afterUndo: undone, of: earlier))
+        #expect(!service.retireOrdinaryContinuation(token, afterUndo: undone, of: earlier))
+        #expect(!token.use.isUnclaimed)
+        #expect(await continuationFailure { try await service.prepareContinuation(token) } == .invalidRequest)
+        #expect(try Data(contentsOf: stopsAfterOneInverse ? firstDestination : first) == Data("fixture".utf8))
+        #expect(try Data(contentsOf: second) == Data("fixture".utf8))
+        #expect(try Data(contentsOf: fourth) == Data("fixture".utf8))
+        #expect(try Data(contentsOf: occupiedFourth) == Data("Earlier fourth".utf8))
     }
 
     @Test func priorCleanupIntentInvalidatesRemainingWorkWithoutTrashingFixture() async throws {

@@ -1,4 +1,5 @@
 import AppKit
+import ArchiveStorage
 import ExplorerCore
 @_spi(ArchiveFixtureOperations) import FileOperations
 import LocalStorage

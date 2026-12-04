@@ -1,10 +1,9 @@
 # Using Traverse
 
 Traverse is a Mac file explorer for Apple Silicon and Intel with macOS 15 or
-later. This guide describes current source across public, Preview and
-Development editions. For features in the public direct build, start with the
-[Traverse 0.5.0 guide](traverse-0.5.md). The [main README](../../README.md)
-links to downloads, setup and the community.
+later. This guide describes current source; a downloaded release
+has its own feature set in its release notes. Start with the
+[main README](../../README.md) for downloads, setup and community links.
 
 ## Workspace and navigation
 
@@ -274,8 +273,8 @@ access, Traverse starts with its own folder picker. Choose **Use System
 Picker…** if you need macOS to grant folder access.
 Browse it like other folders with tabs, Back, Forward, and Search. It appears
 under **Locations** and **This Mac → Network Storage**. Choose **Remember
-folder access** in the picker to keep the drive and its name on this Mac.
-Traverse checks its folder when you open the drive or switch back to its tab. Inside
+access** in the picker to keep the drive and its name on this Mac. Traverse
+checks its folder when you open the drive or switch back to its tab. Inside
 that tab, the address bar starts at the named drive. Click an ancestor
 breadcrumb to go directly there while keeping the chosen drive context.
 If a remembered drive is temporarily unavailable when restoring **Last
@@ -288,9 +287,8 @@ shortcut keeps the provider and its files as they are. Use **Settings →
 Permissions** to forget remembered folder access.
 Use **Hide Online-Only Files** in the tab’s filter menu to keep available
 files and folders in view. The filter stays with that folder visit.
-In a qualifying Preview or Development build, **File → Copy Available Text
-to Local Pane…** from a named synced drive saves one available UTF-8 text
-file up to 64 KiB. **Copy Available File
+In a named synced drive, **File → Copy Available Text to Local Pane…**
+saves one available UTF-8 text file up to 64 KiB. **Copy Available File
 to Local Pane…** saves the data from one available PNG, JPEG or PDF up to
 16 MiB. Use the pane divider or drag the selected file onto the ordinary
 local pane in the same window to open the same Copy review. Choose a
@@ -308,12 +306,6 @@ Use the Proton Drive or Custom Synced Folder entries for other installed
 sync apps. macOS and the provider’s app handle sync for these connections.
 
 #### Direct connections
-
-The signed public 0.5.0 download offers the synced-drive workflows above.
-It does not offer direct provider sign-in. The following sections describe
-provider capabilities in separately configured Preview and Development
-builds. Individual read and write actions depend on the build, connection
-and selected item. [Public 0.5.0 cloud workflows](traverse-0.5.md#open-cloud-storage-already-on-your-mac)
 
 Direct Google Drive and personal OneDrive sign-in are available in local
 builds configured for those providers. **Synced Folders** opens iCloud Drive,
@@ -338,6 +330,15 @@ one version and open it with your signed-in browser.
 For stored files, the history also shows the editor Google reports, when
 available. The footer keeps the number of versions shown for your selection.
 
+With the Google Docs editing pilot enabled in Development, Traverse can
+edit one short paragraph with supported formatting. It can fill a blank
+paragraph, clear an inherited paragraph, or preserve uniform bold, italic,
+or bold italic formatting when Google reports the underlying style.
+Google checks the opened revision before accepting the save.
+If a save is unconfirmed, use **Review Google Doc Edit**. Traverse can offer
+**Dismiss Local Record** after checking that the document has changed since
+the attempted save. Dismissing clears the reminder on this Mac.
+
 For **OneDrive Personal**, give the connection an optional name and select
 **Keep me signed in on this Mac** to reopen it from **Locations** or
 **This Mac → Network Storage**. The footer shows the account and storage
@@ -361,10 +362,11 @@ an optional name and save its sign-in to reopen it from **Locations** or
 **This Mac → Network Storage**. **Switch Account…** opens another account
 with its own saved-connection choice.
 In a new Personal Dropbox sign-in, select **Allow text edits this session**
-to save a local draft back to its checked original at the top level of your
-account or in one of its direct, unshared folders. Normal Save updates the
-draft on your Mac. **Save Changes to Dropbox…** asks for confirmation and
-Dropbox refuses a changed revision.
+to save a local draft back to its checked original in your Dropbox home
+or an eligible nested folder. Traverse checks each folder along the path
+and refuses reported sharing or locks. Normal Save updates the draft on
+your Mac. **Save Changes to Dropbox…** asks for confirmation, and Dropbox
+refuses a changed revision. Check an unconfirmed save in **Dropbox Activity**.
 Opening a saved sign-in leaves this session-only option off.
 **Compare Dropbox Checksum…** checks the selected version against a separate
 local file of up to 16 MiB using Dropbox’s content hash. The footer shows
@@ -443,8 +445,9 @@ up to four subfolders across two levels, including empty folders, and up to eigh
 files of 4 MiB each across the group. Traverse reviews the names before
 starting and reports how many items it verified. Completed items stay in
 Nextcloud if an upload stops. **Copy Activity** shows unconfirmed file copies,
-and **Folder Activity** shows unconfirmed folder creations. Open the exact
-containing folder to verify an item. **File Change Activity** shows moves and
+and **Folder Activity** shows unconfirmed folder creations. To check a recorded
+file, open its containing folder or a checked ancestor on the same account.
+Open the containing folder to check a folder creation. **File Change Activity** shows moves and
 renames. With two different folders open in panes signed into the same
 Nextcloud account, **Move to Nextcloud Pane…** moves one eligible file under
 the same name. Traverse checks the file’s revision, the owned and unshared
@@ -497,7 +500,11 @@ In local Preview and Development, signing in with an app token lets you create
 an empty folder at an eligible OpenCloud Personal root or in an eligible
 ownCloud Infinite Scale Personal folder. OpenCloud browser sign-in opens a
 read-only session. Traverse reports the server's acknowledgement and the visible name.
-Folder Activity can check the current name after an interrupted request.
+**Folder Activity** can check the current name after an interrupted request.
+In OpenCloud and ownCloud Infinite Scale, a nested Personal folder request
+can also be checked from the Personal root. Traverse checks the recorded
+parent and shows what currently uses the name. The original request stays
+in Activity for you to review.
 Saved Preview sign-ins are specific to that Preview profile. Open **Cloud
 Storage** from a disconnected tab to reconnect in that same tab.
 In an OpenCloud or ownCloud Infinite Scale Personal or Project Space, select
@@ -530,11 +537,185 @@ Traverse checks the server path, strong ETag and length before and after the dow
 subfolders, four levels, and 64 MiB total. Traverse checks the complete listing
 again before creating the local folder. Project Space downloads also recheck
 the signed-in account’s project membership and the IDs on the selected
-folder and its contents. Project Space and standard WebDAV connections
-remain read-only.
+folder and its contents.
+
+In Development, choose **Allow new files and folders here** on a **Custom
+WebDAV** connection. Traverse checks the signed-in account, the exact
+starting collection and permission to add a child. Use **New File…**,
+**New Folder…**, or upload one local file up to 4 MiB under an unused name.
+**Edit a Local Copy…** opens eligible text, including files without an
+extension. **Save** updates that local draft. **Publish to WebDAV…** creates
+a separate checked file and can suggest an extension from the draft.
+You can remember this permission for the same collection and account.
+Use **Copy Activity** or **Folder Activity** to check an unconfirmed request.
+
 Choose **Infomaniak kDrive** for a plan that includes WebDAV. Enter the numeric
 kDrive ID from the web app, your Infomaniak email, and a dedicated app password.
 Traverse connects to that drive for this session. [Infomaniak setup guide](https://www.infomaniak.com/en/support/faq/2504/sync-kdrive-via-webdav-on-macos).
+
+Development builds also offer separate **Koofr API** and **Infomaniak kDrive
+API** connections. Koofr API uses an app password and opens the account’s
+primary storage. Its footer shows approximate storage use when Koofr reports
+both values. **Allow creating files and folders at the storage root** enables
+**New Folder…**, **New File…**, and **Upload Files to Koofr…** there for unused
+names. Upload one local file up to 16 MiB, or up to eight files at a time at
+the root, each up to 4 MiB. The footer shows progress while Traverse reads
+back a larger upload to verify it.
+**Allow new files inside writable folders** enables **New File…** and one
+upload or named copy at a time in a checked folder. The same single-file
+limit applies to local uploads there. Existing connections keep
+the permissions granted when they were saved. **Edit a Local Copy…** opens
+UTF-8 files up to 64 KiB from your primary storage. **Publish to Koofr…**
+creates a separate file in the current folder when new copies are enabled.
+**Save** updates your local draft.
+With original text saving enabled, **Save Changes to Koofr…** updates a
+checked `.txt` file. Enable it separately at the storage root or inside
+folders. Koofr checks the opened file’s size, modified time and hash before
+accepting the edit. Once the save and refreshed listing
+agree, you can keep editing and save again in the same draft. **Koofr
+Activity…** can check an uncertain save and open the local copy of the
+previous text.
+With a compatible local pane beside Koofr, **Copy to Other Pane** can send
+those same batches or bring one checked file onto your Mac. You can also
+paste or drop local files into the Koofr listing. A verified incoming local
+copy can be undone. If a batch stops, earlier verified copies remain available.
+Use **Koofr Activity…** to check any copy Traverse could not confirm.
+**Duplicate…** creates a checked copy of a selected file at a different
+name. If the selected file changes during preparation, reopen the file before
+trying the copy again.
+With **Allow renaming files in primary storage** enabled on a new connection,
+**Rename…** gives an eligible file up to 4 MiB an unused name in its current
+folder. Previously saved root-only permission still applies at the root.
+**Koofr Activity…** can check an unconfirmed rename at its recorded folder
+after reconnecting.
+You can also copy an eligible file up to 4 MiB from one checked Koofr pane
+into a writable folder in another Koofr pane. The review names the receiving
+account and folder. Traverse keeps the original and uses the new file name
+you enter in the review.
+Choose **Remember this Koofr sign-in on this Mac** to keep a named connection
+in Locations and This Mac after closing its tab. Opening it checks the account
+and primary storage again. The connection’s menu can rename or forget it.
+The kDrive API connection uses an Infomaniak API token and opens the selected
+drive. Both new and remembered kDrive API connections can download one
+eligible current file up to 64 MiB from a checked private folder, with local
+Undo. Larger files show byte progress as Traverse downloads and verifies the
+copy. The footer shows reported drive storage when available.
+Use **Check Storage** to refresh it.
+On a new kDrive API connection, choose **Allow new files and folders in this
+session** to use **New File…** in a writable private folder with a complete
+listing. **New Folder…** also requires kDrive’s folder creation permission.
+You can open an eligible text file with **Edit a Local Copy…** and publish
+the editor text as a separate file up to 64 KiB. The filename and extension
+are editable. **Allow checked text edits** separately enables saving changes
+to eligible original files. Each open file keeps its own checked draft while
+its kDrive folder view stays current. Ordinary **Save** updates your local draft.
+Use **Upload Files to kDrive…**, paste, or drop up to eight local files of up
+to 4 MiB each to create separate copies. In a split workspace you can copy
+the same selection from a local pane into kDrive. Each name must be unused.
+The footer reports verified uploads, and verified copies stay in kDrive if
+the group stops. If kDrive saves a file under a different name, Traverse
+reports that name before sending any more files. Use **Copy to Local Pane…**
+on one kDrive file, and local Undo to remove that verified download from the
+receiving pane.
+**Copy to kDrive Pane…** copies one eligible file up to 4 MiB to a different
+private kDrive folder in a split workspace, including folders connected through
+another account. The receiving connection needs creation access. The review
+shows the receiving account and folder and lets you choose an unused filename.
+Traverse keeps the original and reads back the copy. If the copy is unconfirmed,
+open **kDrive Copy Activity…** from the receiving connection to check it.
+Select an eligible private kDrive folder and choose **Download Folder…** or
+**Copy Folder to Local Pane…** to copy its tree. Traverse supports up to 16
+files and 8 subfolders within the checked folder, with up to 4 MiB of file data
+and four relative path components. The verified download uses a new unused
+local folder and supports local Undo.
+Use **Duplicate…** to copy an eligible file under an unused name in the same
+private kDrive folder. Traverse checks the source revision and reads back the
+new file.
+Choose **Allow renaming files and empty folders** to use **Rename…** on a
+checked file within the same private folder. Traverse checks for conflicts
+and confirms the same file and content revision under the new name without
+downloading it. You can also rename an empty folder you created directly
+inside your private space. Traverse checks that the folder is empty before
+showing the name field, again before sending the rename, and after kDrive
+replies. Case-only renames are unavailable. Use **kDrive Rename Activity…**
+to check the current name after an unconfirmed request.
+Choose **Remember rename access for this connection** to keep the permission
+when reopening a new saved connection. Earlier saved file-rename grants keep
+their existing scope.
+Choose **Version History…** for an eligible file to see the earlier versions
+kDrive reports, including versions marked for indefinite retention. Open an
+earlier UTF-8 text version up to 64 KiB read-only. **Download Version…** makes
+a marked local copy with Undo for a version up to 4 MiB when kDrive serves
+the bytes directly. With creation enabled, **Copy Version in kDrive…** can
+save that earlier version under a separate name in the same folder.
+Traverse verifies the uploaded bytes and reports the name kDrive used. If
+the upload cannot be confirmed, **kDrive Copy Activity…** shows the local
+record. Open the recorded folder and choose **Check Result**. If kDrive
+returned a file, Traverse checks that exact file and name against the recorded
+checksum, even if kDrive gave the copy another name. If the reply was
+lost, Traverse can compare what's currently at the requested name. Reopening a
+remembered kDrive connection uses browsing permissions by default. Choose
+**Remember creation access for this connection** at setup to keep permission
+to create separate files and folders on that saved connection. Editing
+original files requires a fresh session opt-in.
+
+In a direct **pCloud** Development connection, check the account and storage use in the
+footer. **Version History…** shows the available revision dates and sizes.
+**Open Read-Only Version** can open earlier text up to 64 KiB when pCloud
+supplies a checksum for that exact revision. **Download Version…** saves a
+checked local copy up to 4 MiB with Undo. With file creation enabled, **Copy
+Version in pCloud…** creates a separate file from a checked earlier version
+up to 4 MiB. The current file and its history stay available.
+Remembering a new pCloud connection also keeps the explicit choice to allow
+creating folders and uploading copies. With that choice enabled on a new
+connection, **New File…**, Upload, Paste and dropping local files work inside
+owned nested folders. Existing saved connections keep their original access.
+Enter a name and extension for a new file, upload one local file up to 16 MiB,
+or upload up to eight local files of up to 4 MiB each. One upload review shows
+the receiving folder and names. The footer shows verification progress for
+single files larger than 4 MiB.
+Verified files stay available if the group stops. If pCloud chooses a
+different name, Traverse shows it and holds the remaining uploads.
+Use **Upload Folder to pCloud…**, Paste, or drop one local folder to create
+a new folder in an eligible destination. The local folder can contain up
+to eight files of up to 4 MiB each. Review shows the destination and child
+names before creating anything. A changed source or name conflict stops
+the remaining files. Already verified files stay in the new folder.
+**Edit a Local Copy…**
+opens a local draft, and **Publish to pCloud…** saves its current text as a
+separate file. **Duplicate…** copies an eligible file to an unused name in the
+current folder. Traverse checks the copied bytes. During local-file upload,
+Traverse shows the actual name pCloud chose when it needs to keep both files.
+Use **Rename…** on an empty folder you own to give it an unused name.
+If the result is uncertain, pCloud Activity can check the folder’s current name.
+When a saved account reconnects, **Activity…** shows its locally recorded
+requests. **Check Result** can find the current file at the original requested
+name in the recorded folder and verify matching bytes even when the upload
+reply was lost. The request stays unconfirmed for review.
+**Download from pCloud…** and **Copy to Local Pane…** support one eligible
+current file up to 64 MiB. The footer shows byte progress for files larger
+than 4 MiB. Traverse checks the downloaded bytes and offers Undo for the
+verified local copy. Dragging a file to a local pane supports up to 4 MiB.
+On a private folder you own, **Download Folder…** and **Copy Folder to Local
+Pane…** can make one checked local copy with up to 16 files, eight subfolders,
+four levels, and 4 MiB in total. Traverse checks the folder before and after
+downloading its files. A changed folder or occupied local name stops the copy.
+Undo applies to the local copy.
+Use two panes to copy one eligible file between pCloud and a local folder.
+You can also copy a checked file to a second writable pCloud pane. The review
+names the receiving account when two accounts are connected.
+From **Version History → Copy Version in pCloud…**, choose the current folder
+or an eligible second pane when both are available. Traverse can copy one
+earlier version up to 4 MiB, including to a second signed-in pCloud account.
+The existing file stays in place. Traverse checks the new file in the
+receiving folder and records unconfirmed results in the receiving account’s
+Activity.
+With a writable Nextcloud pane beside pCloud, **Copy to Nextcloud Pane…**
+copies one checked file up to 4 MiB into the receiving folder under an unused
+name. The receiving folder sets who can access its copy.
+**Go → pCloud Trash…** shows the first level of the account’s Trash, including
+the restore location pCloud reports when you check an entry.
+
 Choose **Fastmail Files** for a Fastmail plan that includes WebDAV. Enter the
 email address you signed up with and a Files (WebDAV) app password to browse
 My Files read-only for this session. [Fastmail setup guide](https://www.fastmail.help/hc/en-us/articles/1500000277882-Remote-file-access-WebDAV).
@@ -663,6 +844,16 @@ short exclusive WebDAV write lock before sending the edit. Ordinary Save
 keeps the draft on this Mac, and **Original Save Activity** can check an
 uncertain response without sending the edit again.
 
+OpenCloud Development builds also support saving an eligible text draft to
+its original file at the Personal root or one folder directly inside it.
+Keep the original folder open. Traverse checks its account, folder, file
+revision and reported sharing before saving under an exclusive write lock.
+
+If Nextcloud or ownCloud Server refuses a stale or locked save, Traverse
+checks the original after releasing its lock. A verified refusal needs no
+Activity review. If the request has an uncertain outcome, keep the local
+draft and use **Original Save Activity** to verify what reached the server.
+
 When a connected draft comparison reports different changes in the same
 region, select the change and choose **Review Draft Conflict…**. Review
 excerpts from when you opened the draft, from the current original, and
@@ -712,6 +903,13 @@ supplies a lifecycle expiry or replication state, those details appear in
 the report and the selected file's footer shows the most relevant one. The
 check reads metadata only.
 
+In Development, a manual Amazon S3 connection can enable **Save New Version in
+Amazon S3…** for an eligible connected text draft of up to 64 KiB. The bucket
+must stay private and versioned, and the original folder must remain open.
+Amazon S3 checks the current content validator before accepting the upload.
+Traverse verifies both numbered versions afterward. If the save is unconfirmed,
+use **S3 Save Activity** to check the current version or recover the local backup.
+
 For Amazon S3 in local Preview, choose **Allow new AWS S3 objects** and enter
 the bucket owner's AWS account ID to enable checked uploads to the chosen
 prefix. Upload, Paste a Copy, and drops of local files into the listing can
@@ -734,10 +932,32 @@ File** to create an empty `.txt` object. **Upload Folder to Amazon S3…** creat
 a new prefix from one local folder. Choose an empty folder or one with a single
 level of up to eight files of 1 byte to 4 MiB each. Completed uploads stay
 available if the group stops. Review unconfirmed requests
-in **S3 Activity** before trying the name again. Other S3 providers in this
-form are read-only, including the Hetzner and Scaleway Object Storage choices.
-Enter the bucket’s region for the service you choose. The form keeps access
-keys for the current session. Paste a `s3://bucket/folder/` address in the
+in **S3 Activity** before trying the name again. The Hetzner Object Storage
+profile in this form is read-only.
+
+In a Development Scaleway connection, choose the project and a bucket with
+versioning enabled. Allow creating new objects to use **New File…** or upload
+one local file of 1 byte to 16 MiB to an unused key. You can also upload
+up to eight files of 1 byte to 4 MiB each with one review, including through
+**Copy to Other Pane** from a local folder. Each completed upload stays
+available if the group stops. Use **Scaleway Upload Activity** to check an
+unconfirmed upload before trying its name again. **Duplicate…** copies a
+checked current object to an unused key. **Edit a Local Copy…** opens eligible text, and **Publish
+to Scaleway…** saves the draft under a new name. You can remember the selected
+project and its creation permission. **Version History…** shows numbered
+Standard versions that Traverse can check. For earlier objects within the
+size limit, open a text comparison, save a checked local copy, or use
+**Copy Earlier Version in Scaleway…** to create a separate object up to 4 MiB.
+
+In a Development DigitalOcean Spaces or Wasabi connection, **Version History…**
+shows earlier numbered versions of a checked object in a version-enabled bucket.
+You can open or compare eligible text and save a local copy of a checked
+Standard version up to 16 MiB. Opening an editable local draft keeps changes
+on this Mac.
+
+Enter the bucket’s region for the service you choose. For a session-only
+connection, Traverse keeps access keys until you disconnect. Paste an
+`s3://bucket/folder/` address in the
 Bucket field to fill Bucket and Folder Prefix. **Go → Copy S3 Folder
 Address** copies the current folder in the same format. The service and
 signing region come from the connection form.
@@ -770,7 +990,8 @@ connection’s Extra page after entering the bucket owner. **Request Restore…*
 then reviews one eligible versioned archive. Standard retrieval may take several
 hours, and AWS may charge for the request, retrieval, and one day of temporary
 storage. **Archive Activity…** checks the recorded version after reconnecting,
-including when the initial request could not be confirmed.
+including when the initial request could not be confirmed. The same access key,
+bucket owner and allowed prefix can check a record in a read-only connection.
 
 For a supported text object, **Edit a Local Copy…** creates a draft in
 Traverse. Compare it with the checked original while the same S3 folder is
@@ -809,6 +1030,17 @@ folder. Ordinary **Save** updates your local draft.
 
 Traverse Development offers these connections and the additional actions below.
 
+After an interrupted folder copy, reopen the chosen iCloud folder and use
+**Review iCloud Copies…** to check the saved progress. Traverse compares
+the recorded files with their current copies on this Mac. A separate
+individual review remains available for an unconfirmed file.
+
+In Development, **Duplicate…** makes a new copy of one downloaded UTF-8 file
+up to 64 KiB in a checked iCloud folder. Choose an unused sibling name with
+the same extension. The original stays in place. macOS may fetch the source
+if it is evicted before the coordinated read, and manages sync after creation.
+Use **Review iCloud Copies…** if Traverse could not verify the new file.
+
 For one available iCloud file in Development, **Properties → Remove
 Download…** asks macOS to free this Mac’s local copy when it reports complete
 sync and no pending transfer or conflict. The file stays in iCloud. Use
@@ -832,7 +1064,8 @@ Mac. Use **Review iCloud Moves…** to check a move that needs attention.
 | OpenCloud and ownCloud Infinite Scale | Browse your Personal space and save local copies of supported files, folders, and earlier file versions. |
 | Seafile | Browse your libraries and view earlier versions or recent deleted items. With file changes enabled, upload new copies or create supported folders and empty text files. |
 | S3-compatible storage | Browse and download from the bucket and prefix you choose. Eligible Amazon S3 connections can opt in to creating new objects. |
-| pCloud, Koofr, Hetzner Storage Box, Infomaniak kDrive, Fastmail Files, Synology NAS and standard WebDAV | Browse and download using the selected service’s connection form. These connections are read-only. |
+| pCloud, Koofr, Hetzner Storage Box, Infomaniak kDrive, Fastmail Files and Synology NAS | Browse and download using the selected service’s connection form. |
+| Custom WebDAV | Browse and download. In Development, a checked starting collection can opt in to new folders, new files, single-file uploads and separate editor copies. |
 
 When **Upload Folder** is available in a Dropbox App Folder, Seafile library,
 Nextcloud folder, or supported ownCloud Server folder, you can also drag one
@@ -953,9 +1186,11 @@ In My Drive, select an unshared folder you own and choose **Duplicate…** to
 create a separate sibling with a new name. The folder can be empty or contain
 up to eight checked files without subfolders. Each file can be up to 4 MiB,
 with up to 16 MiB in total. The copy inherits the parent’s sharing settings.
-With two folders from the same My Drive account open side by side, choose
-**Copy to Other Drive Pane…** or drag the selected folder into the receiving
-pane. Traverse reviews the receiving folder, name and file count before copying.
+With two My Drive panes open side by side, choose **Copy to Other Drive
+Pane…** or drag the selected folder into the receiving pane. Traverse
+reviews the receiving folder, name and file count before copying. With two
+different accounts, the review also identifies both accounts. The copy
+uses the receiving account’s folder sharing settings and keeps the source.
 If the copy stops partway through, the verified items stay in place and any
 unconfirmed item is available in **Review Drive Activity**.
 In **Starred in Google Drive**, choose **Remove Star** from the
@@ -1022,17 +1257,41 @@ must still match before the local copy is saved.
 **Version History…** can also save an earlier OneDrive version up to 256 MiB.
 Traverse checks the selected version's ID and size before and after the
 transfer. OneDrive's version metadata does not include a content checksum.
+In Development, **Copy Earlier Version to OneDrive Pane…** creates a named
+copy of an eligible version up to 4 MiB in a second writable pane connected
+to the same OneDrive. Use **OneDrive Activity** to check an unconfirmed copy.
 With changes enabled, **Restore Earlier Version…** makes a checked earlier
 version current for an eligible unshared file. Both versions must be from
 1 byte through 4 MiB. Traverse checks the new current bytes and verifies that
 the version from before the restore is still available. Use **OneDrive
 Activity** to check an unconfirmed restore.
 
+**Publish New OneDrive Copy** also accepts an empty local draft. The name
+must be unused, and the original remains available.
+
+In Development, **Replace OneDrive File…** is available for a checked
+nonempty text draft up to 64 KiB with changes enabled. Traverse verifies a
+separate edited copy, checks that the original reached the OneDrive
+Recycle Bin, then creates a new file at the original name. The local
+draft and separate edited copy stay available. Use **OneDrive Activity**
+to check a replacement that could not be confirmed. If the original reached
+the Recycle Bin and the final upload is still unused, **Finish Publishing**
+rechecks the edited copy and publishes it under the original name. Choose
+**Save Edited Copy Locally…** to keep a copy on this Mac while the replacement
+record stays available. When OneDrive reports
+that the file is checked out, check it in before replacing it.
+
 In S3 storage, select up to eight eligible objects and choose **Download
 Selected Files…** or **Copy to Local Pane…**. Traverse shows progress in the
 footer and keeps independent local Undo for each completed copy. The selected
 files may total up to 64 MiB. In Amazon S3, a selected file larger than
 16 MiB needs private local staging.
+
+With uploads enabled, **Publish New Copy** from an Amazon S3 or Cloudflare
+R2 draft can create an empty text file at an unused name. The original
+remains available. Use the provider's **Activity** view to check an
+unconfirmed copy.
+
 In Amazon S3 **Deleted Objects…**, **Download a Copy…** can save a checked
 earlier version of up to 64 MiB. Versions above 16 MiB need private staging and
 show download progress. **Save a New S3 Copy…** saves a checked
@@ -1047,18 +1306,32 @@ account’s S3 API endpoint and a bucket-scoped **Object Read only** key without
 a session token. The shortcut opens from Locations or This Mac.
 
 In Development builds, allow new files when connecting to a Cloudflare R2
-prefix. Use **New File** to create an empty object or **Upload to
-Cloudflare R2…** to upload up to eight nonempty local files of 4 MiB each.
+prefix. **New Folder…** creates a checked zero-byte placeholder that appears
+as an empty folder. **New File** creates an empty object. **Upload to
+Cloudflare R2…** accepts one nonempty local file up to 16 MiB or up to eight
+nonempty files of 4 MiB each.
 You can also paste, drop, or copy those files from another local pane into
 the prefix. Each gesture opens the same upload review.
 Traverse reviews the names before starting and checks each new object.
 An interruption leaves verified objects available and stops the remaining uploads.
-**Duplicate…** copies the data of one checked, nonempty object up to 4 MiB
+**Duplicate…** copies the data of one checked, nonempty object up to 16 MiB
 into the current prefix. An editable local text draft can also **Publish to
 Cloudflare R2…** as a new object up to 64 KiB. These actions require a vacant
 name. The new object uses the bucket’s access rules. Use **S3 Activity…**
 to check a copy the app could not confirm. Cloudflare R2 in Preview supports
 browsing and downloads.
+
+In Development, enable **Allow edits to existing R2 text files** when
+connecting to a prefix with a write key. **Save Changes to Cloudflare R2…**
+in a local draft checks the original object before submitting the edit. R2
+accepts the save only while its content validator matches. This supports plain
+UTF-8 objects up to 64 KiB in the Standard storage class. **R2 Original Save
+Activity…** checks the current object independently and lets you save a copy
+of the previous text on this Mac. Once Traverse verifies the save and stores
+its backup, you can continue editing in the same window. Activity keeps each
+previous text available until you clear its local backup. If the backup store
+is unavailable or full, resolve it in Activity before another save. The edit
+permission lasts for this connection.
 
 For a Nextcloud installation, enter its HTTPS address and approve the
 connection in your browser. You can also paste a Nextcloud Files link or your
@@ -1091,8 +1364,10 @@ checks its reported location and opens the current folder for read-only
 browsing while the file stays in Trash.
 When server writes are enabled, **Restore to Original
 Location…** returns one eligible file to its former unshared folder. A file
-already using the name stays in place. **Restore Activity…** checks pending
-restores from Trash or the account’s top-level folder.
+already using the name stays in place. With checked Development writes,
+**Restore With a Different Name…** offers an unused name in the same former
+folder. **Restore Activity…** checks pending restores from Trash or the
+account’s top-level folder.
 At the ownCloud Server root, **Go → Find by Name in ownCloud Server…**
 shows a read-only list of checked filename and folder-name matches. Open a
 result to navigate to its current folder. The server can also search indexed
@@ -1119,7 +1394,8 @@ up to eight local files of up to 4 MiB each and four subfolders across two
 levels. Traverse checks each newly created folder before uploading into it.
 Verified items stay in the new folder if the upload stops. Use **Folder
 Activity…** to check an unconfirmed folder or **Copy Activity…** to find an
-unconfirmed file and reopen its destination folder for verification.
+unconfirmed file. Check the file from its destination folder or a checked
+ancestor on the same account.
 Use **Rename…** on one eligible file in its existing unshared folder.
 Traverse checks the selected version, chooses an unused sibling name, and
 verifies the file’s identity at the new location. **File Change Activity…**
@@ -1200,6 +1476,9 @@ In a writable Seafile folder, select a file and choose **Copy Earlier Seafile
 Version…** to save a revision of up to 4 MiB under a new name in the same
 folder. The copy uses the folder’s access rules. Open **Seafile Activity**
 to check an unconfirmed copy before trying the name again.
+**Copy Earlier Version to Seafile Pane…** sends a checked revision up to
+4 MiB to a different writable Seafile pane in the same signed-in account.
+Choose a new name before copying. The original revision stays in place.
 **Copy Earlier Dropbox Version…** offers the same new-name workflow for a
 checked file in a writable Dropbox App Folder. Use **Dropbox Activity** to
 check a copy that could not be confirmed.
@@ -1222,6 +1501,11 @@ Dropbox. The separate local download remains available for eligible versions.
 In a configured OneDrive tab, select one eligible file up to 4 MiB. If another
 pane is open to a writable Nextcloud folder, **Copy to Nextcloud Pane…**
 creates a new file there and keeps the OneDrive original.
+From My Drive, use **Copy to Nextcloud Pane…** or drop one eligible stored
+file up to 16 MiB onto a writable Nextcloud pane. Google Docs, Sheets and Slides
+have separate Office export actions for copies up to 4 MiB. Each copy uses an
+unused name and keeps the Google original. **Copy Activity** can check a copy
+that Traverse could not confirm.
 In a configured My Drive tab, **Copy Folder to Nextcloud Pane…** copies an
 unshared folder you own into a separate writable Nextcloud pane. It accepts
 up to eight unshared stored files of 4 MiB each and 16 MiB total. The folder
@@ -1285,11 +1569,13 @@ Use **Duplicate Folder…** to make the same checked copy beside the original
 in a writable Nextcloud folder. **Duplicate…** also works on one eligible
 Nextcloud file of up to 16 MiB.
 
-In two separate Seafile panes on the same account, **Copy to Seafile Pane…**
-copies one checked file of up to 4 MiB into a different writable library
-folder. Choose a vacant name. The destination folder’s access governs the
-new copy, and the original stays in its folder. For an unconfirmed request,
-open **Seafile Activity** to check the recorded name.
+In two separate Seafile panes, **Copy to Seafile Pane…** copies one checked
+file of up to 4 MiB into a different writable library folder. The panes can
+use different accounts. The name prompt identifies the receiving account and
+server for a copy between accounts. Choose a vacant name. The destination
+folder’s access governs the new copy, and the original stays in its folder.
+For an unconfirmed request, open **Seafile Activity** in the receiving pane
+to check the recorded name.
 With two different libraries on the same Seafile account, **Copy Folder to
 Seafile Pane…** copies a flat folder containing up to eight nonempty files,
 at most 4 MiB each and 16 MiB total. Empty folders are supported. If the
@@ -1663,26 +1949,60 @@ Conflicts offer **Skip** and **Keep Both**, with explicit **Replace** and folder
 unrelated destination items; skipped or changed source items can remain after
 a merged move. Replace and Merge always require an explicit choice. Default
 Skip/Keep Both preferences apply only to the supported ordinary conflict types.
+If a file disappears during preparation or a new folder name is taken, the
+originating folder’s footer explains what to do next.
 
 The queue shows waiting work, the active operation and results needing attention.
-Pause Queue holds waiting jobs; it does not pause an arbitrary active byte stream.
-Stop requests cancellation and retains the operation until work and cleanup settle.
+When a transfer needs a choice, the status bar shows **Waiting for choices**.
+**Show Choices** in Transfer Queue brings its original window forward.
+Select waiting transfers and use **Move Earlier**, **Move Later**, or
+Option–Up and Option–Down to change their priority together. The active
+transfer keeps running.
+To remove several transfers that are still waiting, select them and choose
+**Cancel Waiting Transfers** from the context menu. This leaves the active
+transfer and its files in place.
+**Pause Queue** holds waiting jobs. **Stop** requests cancellation of the
+active transfer and keeps its status visible while cleanup finishes. Existing
+waiting jobs stay paused. If the stopped transfer settles and nothing is
+waiting, the next transfer can start on its own. A separate **Pause Queue**
+remains in effect until **Resume Queue**.
 A partial or uncertain result stays visible rather than becoming a success.
 When Traverse verifies a Copy or Move stopped before publishing an item, it
 keeps that result in History. Completed items keep their own Undo, and the
-transfer result can offer Continue for the checked remaining items.
+transfer result can offer **Continue Remaining** for the checked items. If a
+new item takes a destination name before you continue, free that name to use
+**Continue Remaining** again in the same session.
+If **Stop** takes effect before Undo changes a Copy or Move, the footer shows
+the stopped result and the same **Undo** can be used again.
 If the source or destination changes after conflict review, Traverse checks
-the selection again. A verified refusal before any changes leaves the other
-queued transfers running.
-An access or storage limit before publication can appear as an ordinary
-transfer result when Traverse verifies there is nothing to recover. A
-partially written stage or an uncertain filesystem result stays in
-Needs Attention.
+the selection again. A refused or unreadable input during preparation
+appears in that transfer’s Results while other queued transfers keep running.
+In **Transfer Queue**, right-click one or more finished results and choose
+**Dismiss Result** or **Dismiss Results**. **Clear Finished** clears settled
+results shown in the queue. Both hide matching Results buttons in open
+windows. Undo and Recovery records remain available in History.
+If a resolved Recovery review still holds waiting work, choose **Resume** to
+continue. Cancelling the last waiting transfer also clears that review’s hold.
+An access or storage limit before publication can appear in Results when
+Traverse verifies the outcome. An interrupted regular-file copy can stay in
+**History** once Traverse verifies that it discarded its own incomplete
+private stage. **Needs Attention** shows any stage or filesystem result
+that still needs review.
+If an operation-storage failure holds the queue, cancelling the last waiting
+job clears that hold. The failure remains in Results.
+When a settled transfer runs out of space or reaches a quota, the queue pauses
+at the next job for that destination. Free space and choose **Resume**, move
+a job for another destination ahead, or cancel the jobs waiting for the full
+destination. If you paused the queue yourself, resume it when you’re ready.
 An interrupted Rename that reached preparation only stays in **History**.
 If an occupied name or Stop leaves the original in place and Traverse can
 verify that no rename went through, the result needs no Recovery reminder.
 Traverse also keeps a verified private Copy stage there when it never started
 publishing. You can check the recorded paths or retained staging from History.
+In Development, **Undo File Operation** reverses the files that a completed or
+settled partial copy published from Traverse’s private staging. If Undo stops
+between files, use **Undo** again for the remaining copies. **Results** shows
+which files were published or stopped, including late name conflicts.
 
 Open **Operation Recovery** to see **Needs Attention** for results that require
 inspection, **Undo** for reversible changes, and **History** for all recorded
@@ -1710,6 +2030,9 @@ If Traverse cannot verify the registered storage folder, the drive’s copy
 storage stays on hold with its existing registration and recovery history.
 You can inspect retained data in **Operation Recovery**. File listings,
 Search, and Storage Analysis leave the private staging folder out.
+For an eligible Copy in the app's private storage in Development, choose
+**Check Recovery Storage** before **Move Recovery Copies to Trash…**. This
+ends Undo for that Copy. Published files remain in their destination.
 Use **Find loaded operations** to filter the current section by the recorded
 name, location, or operation. Use **Load Earlier Operations** to include more
 History in the search.
@@ -2002,10 +2325,10 @@ assertions under their request and folds the complete entry. URLs and
 referenced files stay as source text.
 In `nginx.conf` or `*.nginx.conf`, press **F12** on a literal `proxy_pass`
 upstream name to jump to its unique declaration in the current HTTP or stream
-context. The editor reads the current draft for this command.
-The Outline follows nested
-blocks such as `http`, `server`, and `location`. Include arguments stay
-as text in the editor.
+context. Use **Find nginx Upstream References…** or **Shift-F12** from a
+declaration or a reference to list its literal uses in the current draft.
+The Outline follows nested blocks such as `http`, `server`, and `location`.
+Include arguments stay as text in the editor.
 Perl scripts, modules, and PSGI files highlight source and list named packages,
 classes, subroutines, and methods in the Outline. Fold a completed body from
 the gutter or **View → Code Folding**. The editor treats quotes, here-documents,
@@ -2163,6 +2486,9 @@ names and clear positional arguments in calls to functions in the current file.
 Traverse shows the argument position and a possible parameter when it can
 check the separators or a written label. Use **Go to Declaration** to jump to
 the selected signature’s source or **Copy Signature** to copy its text.
+In Elixir, the command shows signatures for parenthesized calls to `def` and
+`defp` functions in the current module. It includes the piped value when
+highlighting the active parameter of a direct pipeline call.
 In PowerShell, **Show Call Parameters…** reads inline parameters and
 `param(...)` blocks for a unique function called directly in the current
 script. An exact written flag such as `-Quiet` highlights its declaration.
@@ -2629,7 +2955,10 @@ declaration or fold its multiline arguments in the draft.
 
 Open `build.ninja` or another `.ninja` file for syntax highlighting and an outline
 of literal rules, pools, and build targets declared on one line. The editor
-recognizes Ninja escapes and variables as you type. [Ninja manual](https://ninja-build.org/manual.html#_lexical_syntax)
+recognizes Ninja escapes and variables as you type. **Go to Ninja Rule** jumps
+from a literal rule name in a build statement to its unique declaration.
+**Find Ninja Rule Uses…** lists literal build statements in the current file.
+These commands use the open draft. [Ninja manual](https://ninja-build.org/manual.html#_ninja_file_reference)
 
 Open WebAssembly text (`.wat`) or a spec-test script (`.wast`) for syntax
 highlighting, **Toggle Line Comment**, and an Outline of named modules and
@@ -2999,6 +3328,11 @@ In a Task v3 `Taskfile.yml`, `Taskfile.yaml` or `.dist` variant, use
 **Go to Task Definition** and **Find Task Calls…** link literal names in
 dependencies and `task:` calls to definitions in that draft. Traverse reads
 the source without running tasks or following includes.
+In a local `.github/workflows` YAML file, use **Go → Go to Workflow Job** on a
+literal `needs` entry. **Find Dependent Jobs…** shows direct `needs` references
+to a declared job in the open draft. Traverse reads literal inline lists,
+indented lists, and single names without evaluating expressions or running a
+workflow.
 Use **Go → Go to JSON Pointer…** to jump to a value in a complete JSON or
 JSONC document. Enter `/services/0/name` or paste a fragment such as
 `#/services/0/name`. The editor opens the fold around
@@ -3087,8 +3421,10 @@ Missing Delimiter**. Traverse applies the single change if the whole draft
 then parses. The edit uses normal Undo.
 
 Go files show types, functions and receiver methods in Document Outline and
-project declaration search. Go's raw strings and rune literals stay separate
-from code when the editor highlights text and matches brackets.
+project declaration search. Structure also shows build constraints written
+at the top of the file and `//go:embed` directives on standalone variables.
+Go's raw strings and rune literals stay separate from code when the editor
+highlights text and matches brackets.
 
 Open a legacy `project.pbxproj` in the editor to see its Xcode targets and
 build configurations in the Outline or Structure view. Select a row to jump
@@ -3298,6 +3634,8 @@ checks a small selection of top-level folders from the saved observations.
 Use **Largest Files** to rank files across the whole analysis. Choose a file type
 to find its largest items. **Largest by Type** in the Overview opens the same
 ranking directly from the File Types chart without browsing through folders.
+If the stored result stays busy, use **Try Again** to reopen the same page
+with its current filters. This uses the recorded scan.
 The ranking shows what share of the recorded size its visible files represent.
 Its map places any remaining measured files in a single area for context.
 Use **Filter by Extension…** in the ranking’s type menu to find files ending
@@ -3319,8 +3657,12 @@ filename filter. **No Minimum** keeps the other filters.
 Files with unavailable sizes are reported separately.
 Choose **Extension Breakdown…** in the same menu to compare up to 16 suffixes
 by recorded size, with totals for other and unclassified extensions. Select a
-suffix to rank its files. The breakdown counts observed names and can count
+suffix to rank its files, or choose **No supported extension** to rank the
+unclassified group. The breakdown counts observed names and can count
 the same hard-linked file more than once.
+In **Largest Folders**, the same filter ranks folders by the recorded names
+with no supported suffix. It works in **Direct Files** and **Top Level**
+when the saved scan includes this breakdown.
 **File Type Breakdown…** groups all recorded files in the current scope into
 categories such as Images, Archives and Documents. Select a category to
 see its largest measured files without rescanning.
@@ -3756,12 +4098,14 @@ contents stay in place. Undo removes the new image.
 A checksummed read-only DMG with a verified 512-byte-sector GUID map can also
 supply the source, including supported compressed images. Traverse checks the
 entire guest disk and adds the partition in a separate raw `.img`.
-For a checked 512-byte-sector GUID image with no EFI System Partition, choose
-**EFI System Partition** in an eligible gap. It adds a 260 MiB FAT32 volume with
-an empty `EFI` directory to a separate image. A fixed VHD stays a fixed VHD.
-A checked fixed VHDX or self-contained, uncompressed QCOW2 produces a raw
-`.img` copy. The existing GUID identifiers are preserved. Use one image at a
-time.
+For a checked GUID image with no EFI System Partition, choose **EFI System
+Partition** in an eligible gap. It adds a FAT32 volume with an empty `EFI`
+directory to a separate image. The volume is 260 MiB on a 512-byte-sector
+image and 300 MiB on a raw `.img` or `.raw` with 4 KiB logical sectors. Use
+a reader configured for the output sector size. A 512-byte-sector fixed VHD
+stays a fixed VHD. A checked 512-byte-sector fixed VHDX or self-contained,
+uncompressed QCOW2 produces a raw `.img` copy. The existing GUID identifiers
+are preserved. Use one image at a time.
 In a plain Apple Partition Map image, choose an entire eligible free entry
 for HFS+ or case-sensitive HFSX. Traverse checks the whole entry for old data.
 **File → Disk Image → Format → Format Partition in New Image…** makes a separate copy of an

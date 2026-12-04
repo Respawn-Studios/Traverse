@@ -11,7 +11,7 @@ private struct RetentionFixture: Sendable {
     let journal: URL
     let trash: URL
 
-    init() throws {
+    init(isolatedProfile: Bool = false) throws {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let base = package.appendingPathComponent(".build/test-fixtures", isDirectory: true)
@@ -20,9 +20,10 @@ private struct RetentionFixture: Sendable {
         root = base.appendingPathComponent("retention-" + UUID().uuidString)
         source = root.appendingPathComponent("source")
         destination = root.appendingPathComponent("destination")
-        journal = root.appendingPathComponent("journal")
+        let profile = isolatedProfile ? root.appendingPathComponent("profile", isDirectory: true) : root
+        journal = profile.appendingPathComponent("journal")
         trash = root.appendingPathComponent("fixture-trash")
-        for directory in [root, source, destination, trash] {
+        for directory in [root, source, destination, trash] + (isolatedProfile ? [profile] : []) {
             try FileManager().createDirectory(at: directory, withIntermediateDirectories: false,
                                               attributes: [.posixPermissions: 0o700])
         }
@@ -65,7 +66,8 @@ private struct RetentionFixture: Sendable {
         return url
     }
 
-    func service(afterTrash: (@Sendable () throws -> Void)? = nil) -> RecoverableFileOperations {
+    func service(afterTrash: (@Sendable () throws -> Void)? = nil, hooks: RecoveryHooks = RecoveryHooks(),
+                 prefersPrivateTransferStorage: Bool = false) -> RecoverableFileOperations {
         let trash = self.trash
         let legacy = LocalFileOperations(trash: { source in
             let target = trash.appendingPathComponent(source.lastPathComponent)
@@ -75,7 +77,9 @@ private struct RetentionFixture: Sendable {
             try afterTrash?()
             return target
         })
-        return RecoverableFileOperations(journalDirectory: journal, hooks: RecoveryHooks(), legacy: legacy)
+        return RecoverableFileOperations(journalDirectory: journal, hooks: hooks, legacy: legacy,
+            protecting: prefersPrivateTransferStorage ? [journal.deletingLastPathComponent()] : [],
+            prefersPrivateTransferStorage: prefersPrivateTransferStorage)
     }
 
     func replacedRecord(inputs: Int = 1) async throws -> UUID {
@@ -284,7 +288,9 @@ private final class RetentionSaveFailure: @unchecked Sendable {
 private final class RetentionGate: @unchecked Sendable {
     let entered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
-    func waitUntilEntered() { entered.wait() }
+    func waitUntilEntered(until deadline: DispatchTime = .distantFuture) -> Bool {
+        entered.wait(timeout: deadline) == .success
+    }
 }
 
 @Test func retentionStopDrainsNativeOutcomeAndProtectsRemainingAreas() async throws {
@@ -293,7 +299,7 @@ private final class RetentionGate: @unchecked Sendable {
     let gate = RetentionGate()
     let service = fixture.service(afterTrash: { gate.entered.signal(); gate.release.wait() })
     let task = Task { await service.cleanupRecovery(recordID: id) }
-    await Task.detached { gate.waitUntilEntered() }.value
+    _ = await Task.detached { gate.waitUntilEntered() }.value
     task.cancel(); gate.release.signal()
     let result = await task.value
     #expect(result.result.disposition == .partial)
@@ -314,13 +320,137 @@ private final class RetentionGate: @unchecked Sendable {
     let gate = RetentionGate()
     let service = fixture.service(afterTrash: { gate.entered.signal(); gate.release.wait() })
     let task = Task { await service.cleanupRecovery(recordID: id) }
-    await Task.detached { gate.waitUntilEntered() }.value
+    _ = await Task.detached { gate.waitUntilEntered() }.value
     task.cancel(); gate.release.signal()
     let cleaned = await task.value
     #expect(cleaned.result.disposition == .succeeded)
     #expect(cleaned.result.cancellationRequested)
     #expect(try await fixture.service().retentionInspection().records.first?.state == "cleaned")
 }
+
+#if DEBUG
+private func privateEmptyRetentionCopy(_ fixture: RetentionFixture) async throws -> (record: JournalRecord, area: URL) {
+    let source = try fixture.file("one", in: fixture.source)
+    let engine = fixture.service(prefersPrivateTransferStorage: true)
+    let copied = await engine.perform(.copy(sources: [source], destinationDirectory: fixture.destination))
+    try #require(copied.result.disposition == .succeeded)
+    let id = try #require(copied.recordID)
+    let retained = try await engine.retentionRecord(recordID: id)
+    try #require(retained.holdsOnlyEmptyStaging && retained.canCleanup && retained.areas.count == 1)
+    let area = try #require(retained.areas.first?.url)
+    try #require(OperationJournal.sameURLRepresentation(area.deletingLastPathComponent(),
+        PrivateTransferStorage.url(for: fixture.journal)))
+    let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
+    try #require(record.state == "committed" && record.trashIntents.isEmpty)
+    return (record, area)
+}
+
+@Test func retentionPrivateEmptyCleanupStopBeforeIntentPreservesColdUndo() async throws {
+    let fixture = try RetentionFixture(isolatedProfile: true); defer { fixture.remove() }
+    let (record, area) = try await privateEmptyRetentionCopy(fixture)
+    let gate = RetentionGate()
+    var hooks = RecoveryHooks()
+    hooks.beforePrivateEmptyCleanupIntent = {
+        gate.entered.signal()
+        guard gate.release.wait(timeout: .now() + 15) == .success else { throw FileOperationFailure.ioFailure }
+    }
+    let engine = fixture.service(hooks: hooks, prefersPrivateTransferStorage: true)
+    let reviewed = try await engine.retentionRecord(recordID: record.id)
+    let task = Task { await engine.cleanupRecovery(reviewed) }
+    let entered = await Task.detached { gate.waitUntilEntered(until: .now() + 10) }.value
+    task.cancel()
+    gate.release.signal()
+    let stopped = await task.value
+    try #require(entered)
+    #expect(stopped.result.disposition == .cancelled && stopped.result.cancellationRequested)
+    #expect(stopped.result.items.flatMap(\.recoveryURLs).isEmpty)
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.trash.path).isEmpty)
+    let reopened = try #require(try OperationJournal(fixture.journal).inspectRecord(record.id))
+    #expect(reopened.revision == record.revision && reopened.state == record.state
+        && reopened.failureStage == record.failureStage && reopened.trashIntents.isEmpty)
+    let cold = fixture.service(prefersPrivateTransferStorage: true)
+    #expect(await cold.undo(recordID: record.id).result.disposition == .succeeded)
+    #expect(try String(contentsOf: area.appendingPathComponent("payload"), encoding: .utf8) == "fixture")
+    #expect(try String(contentsOf: fixture.source.appendingPathComponent("one"), encoding: .utf8) == "fixture")
+    #expect(!FileManager().fileExists(atPath: fixture.destination.appendingPathComponent("one").path))
+}
+
+@Test func retentionPrivateEmptyCleanupChangedAreaBeforeIntentPreservesOriginalHead() async throws {
+    let fixture = try RetentionFixture(isolatedProfile: true); defer { fixture.remove() }
+    let (record, area) = try await privateEmptyRetentionCopy(fixture)
+    let intruder = area.appendingPathComponent("unrecorded")
+    let body = Data("keep this unrelated entry".utf8)
+    var hooks = RecoveryHooks()
+    hooks.beforePrivateEmptyCleanupIntent = { try body.write(to: intruder, options: .withoutOverwriting) }
+    let engine = fixture.service(hooks: hooks, prefersPrivateTransferStorage: true)
+    let reviewed = try await engine.retentionRecord(recordID: record.id)
+    let refused = await engine.cleanupRecovery(reviewed)
+    #expect(refused.result.items.map(\.status) == [.failed(.sourceChanged)])
+    #expect(refused.result.items.flatMap(\.recoveryURLs).isEmpty)
+    #expect(try Data(contentsOf: intruder) == body)
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.trash.path).isEmpty)
+    #expect(try String(contentsOf: fixture.destination.appendingPathComponent("one"), encoding: .utf8) == "fixture")
+    let reopened = try #require(try OperationJournal(fixture.journal).inspectRecord(record.id))
+    #expect(reopened.revision == record.revision && reopened.state == record.state
+        && reopened.failureStage == record.failureStage && reopened.trashIntents.isEmpty)
+}
+
+@Test(arguments: [false, true])
+func retentionPrivateEmptyCleanupFirstIntentWriteFailureRequiresFreshHead(lostAcknowledgement: Bool) async throws {
+    let fixture = try RetentionFixture(isolatedProfile: true); defer { fixture.remove() }
+    let (record, area) = try await privateEmptyRetentionCopy(fixture)
+    let fault: @Sendable () throws -> Void = { throw FileOperationFailure.ioFailure }
+    let hooks = lostAcknowledgement ? JournalStorageHooks(afterCommitBeforeAcknowledgement: fault)
+        : JournalStorageHooks(beforeSaveCommit: fault)
+    let engine = fixture.service(prefersPrivateTransferStorage: true)
+    let reviewed = try await engine.retentionRecord(recordID: record.id)
+    let selection = try #require(reviewed.cleanupSelection)
+    let failed = await engine.cleanupRecovery(recordID: record.id, progress: nil, journalHooks: hooks, expecting: selection)
+    #expect(failed.result.items.map(\.status) == [.failed(.recoveryUncertain)])
+    #expect(failed.result.items.flatMap(\.recoveryURLs).contains(area))
+    #expect(FileManager().fileExists(atPath: area.path))
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.trash.path).isEmpty)
+    let reopened = try #require(try OperationJournal(fixture.journal).inspectRecord(record.id))
+    if lostAcknowledgement {
+        #expect(reopened.revision == record.revision + 1 && reopened.state == "cleanupReview")
+        #expect(reopened.failureStage == "cleanup-trash-intent")
+        #expect(reopened.trashIntents.map(\.source) == [area] && reopened.steps.count == record.steps.count)
+        #expect(await engine.undo(recordID: record.id).result.disposition == .failed)
+    } else {
+        #expect(reopened.revision == record.revision && reopened.state == record.state
+            && reopened.failureStage == record.failureStage && reopened.trashIntents.isEmpty)
+        #expect(await engine.undo(recordID: record.id).result.disposition == .succeeded)
+    }
+}
+
+@Test(arguments: [false, true])
+func retentionPrivateEmptyCleanupAfterNativeTrashPreservesOutcome(lostNativeResult: Bool) async throws {
+    let fixture = try RetentionFixture(isolatedProfile: true); defer { fixture.remove() }
+    let (record, area) = try await privateEmptyRetentionCopy(fixture)
+    let engine = fixture.service(afterTrash: {
+        if lostNativeResult { throw FileOperationFailure.ioFailure }
+    }, prefersPrivateTransferStorage: true)
+    let reviewed = try await engine.retentionRecord(recordID: record.id)
+    let result = await engine.cleanupRecovery(reviewed)
+    let received = fixture.trash.appendingPathComponent(area.lastPathComponent, isDirectory: true)
+    #expect(try FileManager().contentsOfDirectory(atPath: fixture.trash.path) == [area.lastPathComponent])
+    #expect(!FileManager().fileExists(atPath: area.path))
+    #expect(try String(contentsOf: fixture.source.appendingPathComponent("one"), encoding: .utf8) == "fixture")
+    #expect(try String(contentsOf: fixture.destination.appendingPathComponent("one"), encoding: .utf8) == "fixture")
+    let reopened = try #require(try OperationJournal(fixture.journal).inspectRecord(record.id))
+    #expect(reopened.trashIntents.map(\.source) == [area])
+    if lostNativeResult {
+        #expect(result.result.disposition == .failed && reopened.state == "cleanupReview")
+        #expect(reopened.steps.count == record.steps.count)
+        #expect(await engine.cleanupRecovery(recordID: record.id).result.disposition == .failed)
+    } else {
+        #expect(result.result.disposition == .succeeded && reopened.state == "cleaned")
+        #expect(result.result.items.first?.destination?.path == received.path)
+        #expect(reopened.steps.last?.destination.path == received.path && reopened.steps.last?.after != nil)
+    }
+    #expect(await engine.undo(recordID: record.id).result.disposition == .failed)
+}
+#endif
 
 @Test func retentionDistinguishesAZeroByteCopyFromEmptyStaging() async throws {
     let fixture = try RetentionFixture(); defer { fixture.remove() }

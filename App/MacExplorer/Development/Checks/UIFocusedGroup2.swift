@@ -1,5 +1,6 @@
 #if DEBUG && !TRAVERSE_NETWORK_QUALIFICATION
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import Darwin
 import Carbon
 import ExplorerCore

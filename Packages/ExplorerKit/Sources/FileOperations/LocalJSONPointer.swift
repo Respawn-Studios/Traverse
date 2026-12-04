@@ -44,6 +44,9 @@ public struct LocalJSONPointer: Sendable {
         return String(decoding: bytes.dropFirst(), as: UTF8.self).removingPercentEncoding
     }
 
+    @_spi(ApplicationOwnership)
+    public func matches(path: [Data]) -> Bool { members == path }
+
     public enum Lookup<Value: Equatable & Sendable>: Equatable, Sendable {
         case found(Value), missing, invalidDocument, limit
     }

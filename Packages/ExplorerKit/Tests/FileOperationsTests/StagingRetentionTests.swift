@@ -228,6 +228,444 @@ private struct StageFixture: Sendable {
     #expect(try await f.service().retentionRecord(recordID: id).canCleanup == false)
 }
 
+@Test func stagingRefusesAnIdenticalMemberReplacedAfterSync() async throws {
+    let fixture = try StageFixture()
+    defer { fixture.remove() }
+    let input = fixture.source.appendingPathComponent("tree", isDirectory: true)
+    try FileManager().createDirectory(at: input, withIntermediateDirectories: false)
+    let original = try fixture.file("leaf", in: input)
+    let hooks = RecoveryHooks(beforeStagingProof: { _ in
+        let areas = try FileManager().contentsOfDirectory(at: fixture.destination, includingPropertiesForKeys: nil)
+        try #require(areas.count == 1)
+        let area = try #require(areas.first)
+        let staged = area.appendingPathComponent("payload/leaf")
+        let kept = fixture.root.appendingPathComponent("kept-stage-member")
+        try FileManager().moveItem(at: staged, to: kept)
+        try FileManager().copyItem(at: kept, to: staged)
+    })
+    let result = await fixture.service(hooks).perform(.copy(sources: [input], destinationDirectory: fixture.destination))
+    let id = try #require(result.recordID)
+    let record = try fixture.record(id)
+    #expect(result.result.disposition == .failed && !result.transferIsSettled)
+    #expect(!record.areas.isEmpty && record.areas.allSatisfy { $0.stagingProof == nil } && record.steps.isEmpty)
+    #expect(try Data(contentsOf: original) == Data("complete fixture content".utf8))
+    #expect(!FileManager().fileExists(atPath: fixture.destination.appendingPathComponent("tree").path))
+    #expect(try await fixture.service().retentionRecord(recordID: id).canCleanup == false)
+}
+
+private enum PrivateDirectoryStageChange: CaseIterable, Sendable {
+    case none, badBytesFromCopy, addedBeforeSync, replacedAfterSync
+}
+
+@Test(arguments: PrivateDirectoryStageChange.allCases)
+private func privateDirectoryCopySealsOnlyTheSyncedReceiptTree(_ change: PrivateDirectoryStageChange) async throws {
+    let fixture = try StageFixture()
+    defer { fixture.remove() }
+    let input = fixture.source.appendingPathComponent("Checked folder", isDirectory: true)
+    let nested = input.appendingPathComponent("Nested", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    let leaf = try fixture.file("Leaf.txt", in: nested)
+    let bytes = try Data(contentsOf: leaf)
+    let source = try DirectoryAnchor(nested, resolve: false)
+    let original = try EntrySnapshot(parent: source.fd, name: leaf.lastPathComponent)
+    let state = fixture.root.appendingPathComponent("directory-copy-state", isDirectory: true)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let journal = state.appendingPathComponent("journal", isDirectory: true)
+    let storage = PrivateTransferStorage.url(for: journal)
+    let synced = StageCounter()
+    let injected = StageCounter()
+    var hooks = RecoveryHooks()
+    hooks.copyFaults.afterNativeCopy = { input, output in
+        guard change == .badBytesFromCopy, try EntrySnapshot(fd: input).sameObject(as: original) else { return }
+        let known = try EntrySnapshot(fd: output)
+        let stage = try #require(entryURL(for: output, matching: known))
+        try editStageAndRestoreTimes(stage)
+        _ = injected.advance()
+    }
+    hooks.beforeSync = { payload in
+        guard change == .addedBeforeSync, payload.lastPathComponent == "payload" else { return }
+        try bytes.write(to: payload.appendingPathComponent("Nested/Extra.txt"), options: .withoutOverwriting)
+        _ = injected.advance()
+    }
+    hooks.beforeStagingProof = { _ in
+        _ = synced.advance()
+        guard change == .replacedAfterSync else { return }
+        let areas = try FileManager.default.contentsOfDirectory(at: storage, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".mac-explorer-recovery-") }
+        try #require(areas.count == 1)
+        let staged = try #require(areas.first).appendingPathComponent("payload/Nested/Leaf.txt")
+        let retained = fixture.root.appendingPathComponent("retained-staged-file")
+        try FileManager.default.moveItem(at: staged, to: retained)
+        try FileManager.default.copyItem(at: retained, to: staged)
+        _ = injected.advance()
+    }
+    let engine = RecoverableFileOperations(journalDirectory: journal, hooks: hooks,
+        protecting: [state], prefersPrivateTransferStorage: true)
+    let result = await engine.perform(.copy(sources: [input], destinationDirectory: fixture.destination))
+    let id = try #require(result.recordID)
+    let record = try #require(try OperationJournal(journal).inspectRecord(id))
+    let area = try #require(record.areas.first)
+    let target = fixture.destination.appendingPathComponent(input.lastPathComponent)
+    #expect(area.url.deletingLastPathComponent() == storage)
+    #expect(synced.value == (change == .addedBeforeSync ? 0 : 1))
+    #expect(injected.value == (change == .none ? 0 : 1))
+    let cold = RecoverableFileOperations(journalDirectory: journal, protecting: [state], prefersPrivateTransferStorage: true)
+    if change == .none {
+        #expect(result.result.disposition == .succeeded && result.transferIsSettled)
+        #expect(area.stagingProof?.version == 2 && area.stagingProof?.nodeCount == 3)
+        #expect(try Data(contentsOf: target.appendingPathComponent("Nested/Leaf.txt")) == bytes)
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+    } else {
+        #expect(result.result.disposition == .failed && !result.transferIsSettled)
+        let failure: FileOperationFailure = change == .badBytesFromCopy ? .copyContentMismatch : .sourceChanged
+        #expect(result.result.items.contains { $0.status == .failed(failure) })
+        #expect(record.steps.isEmpty && area.stagingProof == nil)
+        #expect(try await cold.retentionRecord(recordID: id).canCleanup == false)
+    }
+    #expect(!FileManager.default.fileExists(atPath: target.path))
+    #expect(try Data(contentsOf: leaf) == bytes)
+}
+
+private enum PrivateRegularStagingFault: CaseIterable, Sendable {
+    case none, largeFile, largeStageChanged, replacedSourceBeforeCopy, replacedSourceWithUnknownStage, beforeSyncEdit
+    case afterSyncEdit, afterSyncReplacement, afterSealMetadata, afterSealSourceEdit
+}
+
+@Test(arguments: PrivateRegularStagingFault.allCases, [false, true])
+private func privateRegularCopySealsOnlyTheExactSyncedFile(_ fault: PrivateRegularStagingFault, keepingBoth: Bool) async throws {
+    let fixture = try StageFixture()
+    defer { fixture.remove() }
+    let state = fixture.root.appendingPathComponent("app-state", isDirectory: true)
+    try FileManager.default.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let journal = state.appendingPathComponent("journal", isDirectory: true)
+    let storage = PrivateTransferStorage.url(for: journal)
+    let input = try fixture.file()
+    if fault == .largeFile || fault == .largeStageChanged { try Data(repeating: 0x3a, count: 8 << 20).write(to: input) }
+    let bytes = try Data(contentsOf: input)
+    let originalName = fixture.destination.appendingPathComponent(input.lastPathComponent)
+    let occupant = Data("Existing conflict bytes".utf8)
+    if keepingBoth { try occupant.write(to: originalName, options: .withoutOverwriting) }
+    let occupantBefore = keepingBoth ? try verifiedTree(originalName, cancellation: .init()) : nil
+    let target = keepingBoth ? fixture.destination.appendingPathComponent("file (1)") : originalName
+    let sourceParent = try DirectoryAnchor(fixture.source, resolve: false)
+    let original = try EntrySnapshot(parent: sourceParent.fd, name: input.lastPathComponent)
+    try #require(PersistentVolumeBinding.qualified(in: sourceParent) != nil)
+
+    let staged: @Sendable () throws -> URL = {
+        let areas = try FileManager.default.contentsOfDirectory(at: storage, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".mac-explorer-recovery-") }
+        try #require(areas.count == 1)
+        return try #require(areas.first).appendingPathComponent("payload")
+    }
+    let injected = StageCounter()
+    var hooks = RecoveryHooks()
+    let replacedSource = fault == .replacedSourceBeforeCopy || fault == .replacedSourceWithUnknownStage
+    if replacedSource {
+        let retained = fixture.root.appendingPathComponent("retained-source")
+        hooks.beforeTransferStaging = { payload in
+            try FileManager.default.moveItem(at: input, to: retained)
+            try bytes.write(to: input, options: .withoutOverwriting)
+            if fault == .replacedSourceWithUnknownStage {
+                try bytes.write(to: payload.deletingLastPathComponent().appendingPathComponent("unrecognized"),
+                    options: .withoutOverwriting)
+            }
+            _ = injected.advance()
+        }
+        hooks.copyFaults.beforeNativeCopy = { _, _ in Issue.record("Read a replacement for a checked Copy source") }
+    }
+    hooks.beforeSync = { payload in
+        if (fault == .beforeSyncEdit || fault == .largeStageChanged) && payload.lastPathComponent == "payload" {
+            try editStageAndRestoreTimes(payload)
+            _ = injected.advance()
+        }
+    }
+    hooks.beforeStagingProof = { _ in
+        if fault == .afterSyncEdit {
+            try editStageAndRestoreTimes(staged())
+            _ = injected.advance()
+        } else if fault == .afterSyncReplacement {
+            let payload = try staged()
+            let parked = fixture.root.appendingPathComponent("original-staged-file")
+            let contents = try Data(contentsOf: payload)
+            try FileManager.default.moveItem(at: payload, to: parked)
+            try contents.write(to: payload, options: .withoutOverwriting)
+            _ = injected.advance()
+        }
+    }
+    hooks.afterStagingProof = {
+        if fault == .afterSealSourceEdit {
+            try editStageAndRestoreTimes(input)
+            _ = injected.advance()
+        }
+        if fault == .afterSealMetadata {
+            let payload = try staged()
+            var mark: UInt8 = 0x5d
+            guard setxattr(payload.path, "com.traverse.generated", &mark, 1, 0, XATTR_NOFOLLOW) == 0 else { throw posixFailure() }
+            _ = injected.advance()
+        }
+    }
+    let warm = RecoverableFileOperations(journalDirectory: journal, hooks: hooks,
+        protecting: [state], prefersPrivateTransferStorage: true, automaticallyGroupsPrivateCopies: false)
+    let plan = try await warm.prepareTransfer(sources: [input], destinationDirectory: fixture.destination, move: false)
+    try #require(plan.groupedCopy == nil && plan.conflicts.count == (keepingBoth ? 1 : 0))
+    let choices: [UUID: TransferConflictResolution] = if let conflict = plan.conflicts.first { [conflict.id: .keepBoth] } else { [:] }
+    let copied = await warm.perform(plan, resolutions: choices)
+    let expectsSuccess = fault == .none || fault == .largeFile
+    #expect(injected.value == (expectsSuccess ? 0 : 1))
+    let id = try #require(copied.recordID)
+    let inspected = try OperationJournal(journal).inspectRecord(id)
+    let record = try #require(inspected)
+    let area = try #require(record.areas.first)
+    #expect(record.version == 3 && record.areas.count == 1)
+    #expect(area.url.deletingLastPathComponent() == storage)
+    if fault == .afterSealSourceEdit {
+        let updated = try EntrySnapshot(parent: sourceParent.fd, name: input.lastPathComponent)
+        #expect(updated.sameObject(as: original) && updated.size == original.size)
+        #expect(try Data(contentsOf: input) != bytes)
+    } else if replacedSource {
+        #expect(try !EntrySnapshot(parent: sourceParent.fd, name: input.lastPathComponent).sameObject(as: original))
+        #expect(try Data(contentsOf: input) == bytes)
+        #expect(try Data(contentsOf: fixture.root.appendingPathComponent("retained-source")) == bytes)
+        #expect(!FileManager.default.fileExists(atPath: area.url.appendingPathComponent("payload").path))
+        if fault == .replacedSourceWithUnknownStage {
+            #expect(try Data(contentsOf: area.url.appendingPathComponent("unrecognized")) == bytes)
+        }
+    } else {
+        #expect(try Data(contentsOf: input) == bytes)
+        #expect(try EntrySnapshot(parent: sourceParent.fd, name: input.lastPathComponent) == original)
+    }
+
+    let cold = RecoverableFileOperations(journalDirectory: journal, protecting: [state], prefersPrivateTransferStorage: true)
+    if expectsSuccess {
+        #expect(copied.result.disposition == .succeeded && copied.transferIsSettled && record.state == "committed")
+        #expect(area.stagingProof?.version == 2 && area.stagingProof?.nodeCount == 1)
+        #expect(try Data(contentsOf: target) == bytes)
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        #expect(try Data(contentsOf: input) == bytes)
+    } else if fault == .afterSealSourceEdit || fault == .replacedSourceBeforeCopy {
+        #expect(copied.result.disposition == .failed && copied.transferIsSettled)
+        #expect(copied.result.items.contains { $0.status == .failed(.sourceChanged) && $0.recoveryURLs.isEmpty })
+        #expect(record.steps.isEmpty && record.state == "committed" && record.failureStage == JournalRecord.transferRefusedStage)
+        #expect((area.stagingProof != nil) == (fault == .afterSealSourceEdit))
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        #expect(try await cold.inspectExistingHistory().unfinishedCount == 0)
+        if fault == .afterSealSourceEdit {
+            #expect(try Data(contentsOf: area.url.appendingPathComponent("payload")) == bytes)
+        }
+    } else {
+        #expect(copied.result.disposition == .failed && !copied.transferIsSettled)
+        #expect(copied.result.items.contains { $0.status == .failed(.sourceChanged) })
+        #expect(record.steps.isEmpty && record.state == "needsReview")
+        #expect((area.stagingProof != nil) == (fault == .afterSealMetadata))
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        #expect(try await cold.retentionRecord(recordID: id).canCleanup == false)
+    }
+    if let occupantBefore {
+        #expect(try Data(contentsOf: originalName) == occupant)
+        #expect(occupantBefore.matches(try verifiedTree(originalName, cancellation: .init())))
+    }
+}
+
+@Test private func keepBothDoesNotReplaceAnOccupantCreatedAtPublication() async throws {
+    let fixture = try StageFixture()
+    defer { fixture.remove() }
+    let input = try fixture.file()
+    let original = try Data(contentsOf: input)
+    let oldTarget = fixture.destination.appendingPathComponent("file")
+    let newTarget = fixture.destination.appendingPathComponent("file (1)")
+    let oldBytes = Data("Existing conflict".utf8), lateBytes = Data("Late occupant".utf8)
+    try oldBytes.write(to: oldTarget, options: .withoutOverwriting)
+    let state = fixture.root.appendingPathComponent("app-state", isDirectory: true)
+    try FileManager().createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let journal = state.appendingPathComponent("journal", isDirectory: true)
+    var hooks = RecoveryHooks()
+    hooks.beforeRename = {
+        do { try lateBytes.write(to: newTarget, options: .withoutOverwriting) }
+        catch { Issue.record("The late occupant could not be created: \(error)") }
+    }
+    let engine = RecoverableFileOperations(journalDirectory: journal, hooks: hooks, protecting: [state], prefersPrivateTransferStorage: true)
+    let plan = try await engine.prepareTransfer(sources: [input], destinationDirectory: fixture.destination, move: false)
+    let conflict = try #require(plan.conflicts.first)
+    let result = await engine.perform(plan, resolutions: [conflict.id: .keepBoth])
+    #expect(result.transferIsSettled && result.result.items.map(\.status) == [.failed(.conflict)])
+    #expect(try Data(contentsOf: input) == original && Data(contentsOf: oldTarget) == oldBytes && Data(contentsOf: newTarget) == lateBytes)
+    let cold = RecoverableFileOperations(journalDirectory: journal, protecting: [state], prefersPrivateTransferStorage: true)
+    #expect(try await cold.inspectExistingHistory().unfinishedCount == 0)
+}
+
+@Test private func privateRegularCloneRequiresPlainSourceAndNeverReplacesStage() throws {
+    let fixture = try StageFixture()
+    defer { fixture.remove() }
+    let source = try fixture.file()
+    let bytes = Data(repeating: 0x31, count: 8 << 20)
+    try bytes.write(to: source)
+    try #require(chmod(source.path, 0o600) == 0)
+    let parent = try DirectoryAnchor(fixture.source, resolve: false)
+    let area = try DirectoryAnchor(fixture.destination, resolve: false)
+    try #require(PersistentVolumeBinding.qualified(in: parent) != nil)
+    let ordinary = OrdinaryCloudAccess(chosenCloudRoots: [])
+    let original = try EntrySnapshot(parent: parent.fd, name: source.lastPathComponent)
+    let cloned = try clonePrivateRegularCopy(from: parent, name: source.lastPathComponent,
+        expecting: original, into: area, cloud: ordinary, cancellation: .init())
+    let receipt = try #require(cloned)
+    #expect(receipt.permitsSecurityTransition())
+    #expect(receipt.source == original && receipt.destination.inode != original.inode)
+    #expect(throws: FileOperationFailure.conflict) {
+        try clonePrivateRegularCopy(from: parent, name: source.lastPathComponent,
+            expecting: original, into: area, cloud: ordinary, cancellation: .init())
+    }
+    try editStageAndRestoreTimes(source)
+    #expect(try Data(contentsOf: area.url.appendingPathComponent("payload")) == bytes)
+    #expect(try EntrySnapshot(parent: area.fd, name: "payload") == receipt.destination)
+
+    let richSource = try fixture.file("rich-source")
+    try bytes.write(to: richSource)
+    var marker: UInt8 = 0x7a
+    try #require(setxattr(richSource.path, "com.traverse.generated", &marker, 1, 0, XATTR_NOFOLLOW) == 0)
+    let richFacts = try EntrySnapshot(parent: parent.fd, name: richSource.lastPathComponent)
+    #expect(try clonePrivateRegularCopy(from: parent, name: richSource.lastPathComponent,
+        expecting: richFacts, into: area, cloud: ordinary, cancellation: .init()) == nil)
+    #expect(try EntrySnapshot(parent: area.fd, name: "payload") == receipt.destination)
+}
+
+private enum PrivateCopyOutcomeBoundary: CaseIterable, Sendable {
+    case completed, occupiedNext, missingNext, combinedRollback, combinedLostAcknowledgement, finalRollback
+}
+
+@Test(arguments: PrivateCopyOutcomeBoundary.allCases)
+private func privateSameVolumeCopyCommitsEachConfirmedOutcomeBeforeNextStaging(_ boundary: PrivateCopyOutcomeBoundary) async throws {
+    let fixture = try StageFixture(); defer { fixture.remove() }
+    let state = fixture.root.appendingPathComponent("app-state", isDirectory: true)
+    try FileManager().createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let journal = state.appendingPathComponent("journal")
+    let privateRoot = PrivateTransferStorage.url(for: journal)
+    let parent = try DirectoryAnchor(fixture.destination, resolve: false)
+    try #require(PersistentVolumeBinding.qualified(in: parent) != nil)
+    do {
+        let store = try OperationJournal(journal)
+        try store.validateWritableCatalog()
+        let storage = try #require(PrivateTransferStorage.prepare(for: parent, journal: store, cloud: .init(chosenCloudRoots: [])))
+        #expect(storage.root.url == privateRoot)
+    }
+
+    let inputs = try ["first", "second", "third"].map { try fixture.file($0) }
+    let originals = try inputs.map { try verifiedTree($0, cancellation: .init()) }
+    let targets = inputs.map { fixture.destination.appendingPathComponent($0.lastPathComponent) }
+    let first = targets[0], second = targets[1], third = targets[2]
+    let movedSecond = fixture.root.appendingPathComponent("held second")
+    let occupant = Data("unrelated occupant".utf8)
+    let metrics = JournalMetrics()
+    var hooks = RecoveryHooks()
+    hooks.beforeSync = { url in
+        guard url == first else { return }
+        if boundary == .occupiedNext {
+            try occupant.write(to: second, options: .withoutOverwriting)
+        } else if boundary == .missingNext {
+            try FileManager().moveItem(at: inputs[1], to: movedSecond)
+        }
+    }
+    hooks.journalHooks.metrics = metrics
+    hooks.journalHooks.beforeSaveCommit = {
+        let manager = FileManager()
+        if boundary == .combinedRollback, manager.fileExists(atPath: first.path), !manager.fileExists(atPath: second.path) {
+            throw FileOperationFailure.ioFailure
+        }
+        if boundary == .finalRollback, manager.fileExists(atPath: third.path) {
+            throw FileOperationFailure.ioFailure
+        }
+    }
+    hooks.journalHooks.afterCommitBeforeAcknowledgement = {
+        let manager = FileManager()
+        if boundary == .combinedLostAcknowledgement, manager.fileExists(atPath: first.path), !manager.fileExists(atPath: second.path) {
+            throw FileOperationFailure.ioFailure
+        }
+    }
+    let warm = RecoverableFileOperations(journalDirectory: journal, hooks: hooks, protecting: [state],
+        prefersPrivateTransferStorage: true, automaticallyGroupsPrivateCopies: false)
+    let copied = await warm.perform(.copy(sources: inputs, destinationDirectory: fixture.destination))
+    let id = try #require(copied.recordID)
+    let record = try #require(try OperationJournal(journal).inspectRecord(id))
+    let cold = RecoverableFileOperations(journalDirectory: journal, protecting: [state], prefersPrivateTransferStorage: true)
+    let history = try await cold.inspectExistingHistory()
+    let summary = try #require(history.records.first { $0.id == id })
+    let expected = Data("complete fixture content".utf8)
+
+    #expect(record.version == 3)
+    #expect(record.areas.allSatisfy {
+        $0.url.deletingLastPathComponent() == privateRoot && $0.stagingProof?.version == 2 && $0.stagingProof?.nodeCount == 1
+    })
+    for (index, input) in inputs.enumerated() {
+        let location = boundary == .missingNext && index == 1 ? movedSecond : input
+        #expect(originals[index].matches(try verifiedTree(location, cancellation: .init())))
+    }
+    #expect(try Data(contentsOf: first) == expected)
+
+    switch boundary {
+    case .completed, .occupiedNext, .missingNext:
+        #expect(copied.transferIsSettled && record.state == "committed" && summary.canUndo)
+        #expect(record.steps.allSatisfy { $0.after != nil })
+        #expect(try Data(contentsOf: third) == expected)
+        if boundary == .completed {
+            #expect(copied.result.disposition == .succeeded && record.steps.count == 3)
+            // Existing catalog, one initial save, four per member, one terminal save.
+            #expect(metrics.snapshot.stages["commit"]?.calls == 14)
+        } else {
+            #expect(record.steps.count == 2 && summary.transferRefusedBeforePublication)
+            #expect(copied.result.items.contains { $0.destination == second && $0.status != .succeeded })
+        }
+        #expect(await cold.undo(recordID: id).result.disposition == .succeeded)
+    case .combinedRollback, .combinedLostAcknowledgement, .finalRollback:
+        #expect(!copied.transferIsSettled && copied.continuation == nil)
+        #expect(summary.canRecover && !summary.canUndo)
+        let pending = boundary == .finalRollback ? third : first
+        #expect(copied.result.items.contains {
+            $0.destination == pending && $0.status == .failed(.recoveryUncertain) && $0.recoveryURLs.contains(pending)
+        })
+        let unusedLocations = record.locations.filter { location in
+            location.deletingLastPathComponent() == privateRoot && !record.areas.contains { $0.url == location }
+        }
+        if boundary == .finalRollback {
+            #expect(record.steps.count == 3 && record.steps.dropLast().allSatisfy { $0.after != nil } && record.steps.last?.after == nil)
+            #expect(unusedLocations.isEmpty)
+        } else {
+            #expect(record.steps.count == 1 && record.areas.count == 1)
+            #expect(!FileManager().fileExists(atPath: second.path) && !FileManager().fileExists(atPath: third.path))
+            if boundary == .combinedRollback {
+                #expect(record.steps.first?.after == nil && unusedLocations.isEmpty)
+            } else {
+                #expect(record.steps.first?.after != nil && unusedLocations.count == 1)
+                #expect(unusedLocations.allSatisfy { !FileManager().fileExists(atPath: $0.path) })
+            }
+        }
+        #expect(await cold.recover(recordID: id).result.disposition == .succeeded)
+    }
+    #expect(!FileManager().fileExists(atPath: first.path) && !FileManager().fileExists(atPath: third.path))
+    if boundary == .occupiedNext {
+        #expect(try Data(contentsOf: second) == occupant)
+    } else {
+        #expect(!FileManager().fileExists(atPath: second.path))
+    }
+    for (index, input) in inputs.enumerated() {
+        let location = boundary == .missingNext && index == 1 ? movedSecond : input
+        #expect(originals[index].matches(try verifiedTree(location, cancellation: .init())))
+    }
+}
+
+private func editStageAndRestoreTimes(_ url: URL) throws {
+    let fd = open(url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { throw posixFailure() }
+    defer { close(fd) }
+    var facts = stat(), newByte: UInt8 = 0x7d
+    guard fstat(fd, &facts) == 0, facts.st_size > 0 else { throw posixFailure() }
+    let before = EntrySnapshot(facts)
+    var times = [facts.st_atimespec, facts.st_mtimespec]
+    guard pwrite(fd, &newByte, 1, 0) == 1, futimens(fd, &times) == 0, fsync(fd) == 0 else { throw posixFailure() }
+    let after = try EntrySnapshot(fd: fd)
+    try #require(after.sameObject(as: before) && after.size == before.size
+        && after.modifiedSeconds == before.modifiedSeconds && after.modifiedNanos == before.modifiedNanos)
+}
+
 @Test func stagingUndoneCopyAndNewFolderUseDurableMaterialization() async throws {
     for folder in [false, true] {
         let f = try StageFixture(); defer { f.remove() }

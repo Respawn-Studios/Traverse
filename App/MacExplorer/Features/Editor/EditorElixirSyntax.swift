@@ -50,7 +50,13 @@ enum EditorElixirSyntax {
                     if valid, stylesWords { try cursor.emit(start, .number) }
                 } else {
                     try cursor.advance()
-                    if [40, 41, 44, 46, 59, 64, 91, 93, 123, 125].contains(unit) {
+                    if (unit == 60 || unit == 62), cursor.at(cursor.index, unit) {
+                        while cursor.at(cursor.index, unit) { try cursor.advance() }
+                        if cursor.index - start == 2 { try cursor.emit(start, .punctuation) }
+                    } else if unit == 124, cursor.at(cursor.index, 62) {
+                        try cursor.advance()
+                        try cursor.emit(start, .punctuation)
+                    } else if [38, 40, 41, 44, 46, 59, 64, 91, 93, 123, 125].contains(unit) {
                         try cursor.emit(start, .punctuation)
                     }
                 }
@@ -254,9 +260,140 @@ enum EditorElixirSyntax {
                 guard EditorDocumentOutline.isIdentifier(heading, language: .elixir) else { continue }
             } else { continue }
             guard entries.count < EditorDocumentOutline.maximumEntries else { return .init(availability: .limited, entries: entries) }
+            let parameters: Int? = if (word == "def" || word == "defp"), tokens.indices.contains(index + 2),
+               tokens[index + 2].kind == .punctuation, source.substring(with: tokens[index + 2].range) == "(" {
+                tokens[index + 2].range.location
+            } else { nil }
             entries.append(.init(title: heading, line: location.line, offset: token.range.location, depth: blocks,
-                kind: modules.contains(word) ? .type : .function))
+                kind: modules.contains(word) ? .type : .function, parametersOffset: parameters))
         }
         return cancelled() ? .init(availability: .limited, entries: []) : .init(availability: .ready, entries: entries)
+    }
+
+    private struct DelimitedGroup {
+        let token: Int
+        let closing: String
+        let blockDepth: Int
+        var commas: [Int] = []
+    }
+    private static let closingDelimiters = ["(": ")", "[": "]", "{": "}", "<<": ">>"]
+
+    static func callParameters(_ query: EditorCallParameterQuery, in source: NSString,
+                               cancelled: @Sendable () -> Bool) -> EditorCallParameterQuery.Result? {
+        guard !query.tokens.contains(where: { $0.kind == .comment && NSLocationInRange(query.caret, $0.range) }) else { return nil }
+        let code = query.tokens.filter { $0.kind != .comment }
+        guard let definitions = localDefinitions(query.outline.entries, at: query.caret, in: source, tokens: code, cancelled: cancelled),
+              !definitions.isEmpty else { return nil }
+        let openings = Set(definitions.compactMap(\.parametersOffset))
+        var signatures: [Int: [String]] = [:]
+        var groups: [DelimitedGroup] = []
+        var blockDepth = 0
+        var selected: (token: Int, argument: Int)?
+        for (index, item) in code.enumerated() {
+            if index.isMultiple(of: 128), cancelled() { return nil }
+            if item.kind == .keyword {
+                switch source.substring(with: item.range) {
+                case "do", "fn": blockDepth += 1
+                case "end": blockDepth = max(0, blockDepth - 1)
+                default: break
+                }
+            }
+            guard item.kind == .punctuation else { continue }
+            let punctuation = source.substring(with: item.range)
+            let offset = item.range.location
+            switch punctuation {
+            case "(", "[", "{", "<<":
+                guard groups.count < 128, let close = closingDelimiters[punctuation] else { return nil }
+                groups.append(.init(token: index, closing: close, blockDepth: blockDepth))
+            case ",":
+                guard let last = groups.indices.last, groups[last].blockDepth == blockDepth else { continue }
+                if groups[last].commas.count < 33 { groups[last].commas.append(offset) }
+            case ")", "]", "}", ">>":
+                guard let group = groups.popLast(), group.closing == punctuation else { return nil }
+                guard punctuation == ")", group.commas.count <= 32 else { continue }
+                let start = code[group.token].range.location
+                if openings.contains(start) {
+                    let arguments = zip([start + 1] + group.commas.map { $0 + 1 }, group.commas + [offset]).map { lower, upper in
+                        source.substring(with: .init(location: lower, length: upper - lower)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    if arguments == [""] { signatures[start] = [] }
+                    else if arguments.allSatisfy({ !$0.isEmpty }) { signatures[start] = arguments }
+                }
+                if selected == nil, start < query.caret, query.caret <= offset, group.token > 0,
+                   code[group.token - 1].kind == .function, NSMaxRange(code[group.token - 1].range) == start {
+                    selected = (group.token - 1, group.commas.prefix { $0 < query.caret }.count + 1)
+                }
+            default: break
+            }
+        }
+        guard let selected, !cancelled(), !openings.contains(NSMaxRange(code[selected.token].range)) else { return nil }
+        let prefix = selected.token > 0 ? source.substring(with: code[selected.token - 1].range) : ""
+        guard ![".", "&", "@"].contains(prefix), !functions.contains(prefix) else { return nil }
+        let name = source.substring(with: code[selected.token].range)
+        let argument = selected.argument + (prefix == "|>" ? 1 : 0)
+        var candidates: [EditorCallParameterQuery.Candidate] = []
+        var hasMore = false
+        for entry in definitions where entry.title.utf16.elementsEqual(name.utf16) {
+            guard let open = entry.parametersOffset, let parameters = signatures[open], parameters.count >= argument
+                || parameters.isEmpty && argument == 1 else { continue }
+            let signature = name + "(" + parameters.joined(separator: ", ") + ")"
+            guard signature.utf16.count <= 512 else { continue }
+            if candidates.count == 8 { hasMore = true; break }
+            candidates.append(.init(signature: signature, parameter: parameters.indices.contains(argument - 1) ? parameters[argument - 1] : nil,
+                                    entry: entry, argumentTemplate: nil))
+        }
+        guard !candidates.isEmpty else { return nil }
+        return .init(name: name, argument: argument, candidates: candidates, hasMore: hasMore, emptyArguments: nil)
+    }
+
+    private enum Block {
+        case module(Int), ordinary, quoted, protocolBody
+    }
+
+    private static func localDefinitions(_ entries: [EditorDocumentOutline.Entry], at caret: Int, in source: NSString,
+                                         tokens: [TextSyntaxToken], cancelled: () -> Bool) -> [EditorDocumentOutline.Entry]? {
+        let declared = Dictionary(uniqueKeysWithValues: entries.filter { $0.parametersOffset != nil }.map { ($0.offset, $0) })
+        var moduleOpenings: [Int: Block] = [:]
+        var blocks: [Block] = []
+        var ownerAtCaret: Int?
+        var checkedCaret = false
+        var local: [Int: [EditorDocumentOutline.Entry]] = [:]
+        for (index, item) in tokens.enumerated() {
+            if index.isMultiple(of: 128), cancelled() { return nil }
+            if !checkedCaret, item.range.location >= caret {
+                checkedCaret = true
+                for block in blocks.reversed() {
+                    if case .ordinary = block { continue }
+                    if case .module(let owner) = block { ownerAtCaret = owner }
+                    break
+                }
+            }
+            guard item.kind == .keyword else { continue }
+            let word = source.substring(with: item.range)
+            if modules.contains(word) {
+                // Require a literal, dotted module name followed by a block.
+                var nameEnd = index + 1
+                guard tokens.indices.contains(nameEnd), tokens[nameEnd].kind == .type else { return nil }
+                while tokens.indices.contains(nameEnd + 2), tokens[nameEnd + 1].kind == .punctuation,
+                      source.substring(with: tokens[nameEnd + 1].range) == ".", tokens[nameEnd + 2].kind == .type {
+                    nameEnd += 2
+                }
+                let body = nameEnd + 1
+                guard tokens.indices.contains(body), tokens[body].kind == .keyword, source.substring(with: tokens[body].range) == "do",
+                      word != "defimpl" else { return nil }
+                moduleOpenings[body] = word == "defmodule" ? .module(item.range.location) : .protocolBody
+            } else if word == "do" || word == "fn" {
+                let quote = word == "do" && index > 0 && tokens[index - 1].kind == .keyword
+                    && source.substring(with: tokens[index - 1].range) == "quote"
+                blocks.append(moduleOpenings[index] ?? (quote ? .quoted : .ordinary))
+            } else if word == "end" {
+                guard !blocks.isEmpty else { return nil }
+                blocks.removeLast()
+            } else if let entry = declared[item.range.location], case .module(let owner) = blocks.last {
+                local[owner, default: []].append(entry)
+            }
+        }
+        guard blocks.isEmpty, let ownerAtCaret else { return nil }
+        return local[ownerAtCaret]
     }
 }

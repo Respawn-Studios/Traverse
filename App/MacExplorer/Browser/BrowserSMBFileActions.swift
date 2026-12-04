@@ -1,5 +1,7 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import ExplorerCore
+@_spi(ApplicationOwnership) import FileOperations
 @_spi(Qualification) import LocalStorage
 
 @MainActor extension BrowserViewController {
@@ -57,8 +59,10 @@ import ExplorerCore
 @MainActor final class BrowserSMBFileActions {
     private weak var browser: BrowserViewController?
     private var work: Task<Void, Never>?
-    private var remoteUndoBarrier = false, localRecordAtBarrier: UUID?
-    var blocksImplicitUndo: Bool { remoteUndoBarrier && browser?.lastRecoveryRecordID == localRecordAtBarrier }
+    private var localUndoBoundary: LocalFileUndoBoundary?
+    func blocksImplicitUndo(for record: OperationRecoveryRecord?) -> Bool {
+        localUndoBoundary?.permits(record, using: browser?.recoverableFileOperations) == false
+    }
     #if DEBUG
     var confirmDeleteForVerification: (() async -> Bool)?
     var destinationForVerification: ((RemoteMoveDestinationModel) async -> String?)?
@@ -278,7 +282,7 @@ import ExplorerCore
                     clipboard.finish(confirmed: confirmed, canRetain: result.outcome == .collision && owner.session.latest.failure == nil)
                     clipboardFinished = true
                 }
-                if confirmed { remoteUndoBarrier = true; localRecordAtBarrier = browser.lastRecoveryRecordID }
+                if confirmed { localUndoBoundary = .init(engine: browser.recoverableFileOperations) }
                 let message: String
                 switch result.outcome {
                 case .confirmed:
@@ -306,7 +310,7 @@ import ExplorerCore
             } catch {
                 retainClipboard = false
                 let uncertain = error as? SMBActionFailure == .reviewRequired
-                if uncertain { remoteUndoBarrier = true; localRecordAtBarrier = browser.lastRecoveryRecordID }
+                if uncertain { localUndoBoundary = .init(engine: browser.recoverableFileOperations) }
                 let message: String
                 if !started, let failure = error as? RemoteSourceObservationFailure {
                     message = failure.userMessage

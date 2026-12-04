@@ -42,9 +42,9 @@ private func quarantine(_ fd: Int32, _ value: Data) throws {
             -> Bool
         {
             NativeCopyReceipt(
-                relative: "", source: identity, destination: identity, destinationBeforeIdentity: identity,
+                relative: "", source: identity, destination: identity, creation: .written(identity, .init(quarantine: before)),
                 destinationOwnership: .init(uid: geteuid(), gid: getegid()), sourceBefore: .init(),
-                destinationBefore: .init(quarantine: before), sourceAfter: .init(quarantine: sourceAfter),
+                sourceAfter: .init(quarantine: sourceAfter),
                 destinationAfter: .init(quarantine: after)
             ).permitsSecurityTransition()
         }
@@ -64,8 +64,8 @@ private func quarantine(_ fd: Int32, _ value: Data) throws {
         let second = try verifiedTree(other, cancellation: .init()).identity
         let q = CopySecurity(quarantine: SecurityAttribute(createdMark))
         let receipt = NativeCopyReceipt(
-            relative: "", source: first, destination: second, destinationBeforeIdentity: first,
-            destinationOwnership: .init(uid: geteuid(), gid: getegid()), sourceBefore: .init(), destinationBefore: q,
+            relative: "", source: first, destination: second, creation: .written(first, q),
+            destinationOwnership: .init(uid: geteuid(), gid: getegid()), sourceBefore: .init(),
             sourceAfter: .init(), destinationAfter: q)
         #expect(!receipt.permitsSecurityTransition())
     }

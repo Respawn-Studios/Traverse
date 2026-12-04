@@ -1,4 +1,5 @@
 import SwiftUI
+@_spi(Qualification) import NetworkStorage
 @_spi(Qualification) import LocalStorage
 
 struct SMBFileActionHistoryView: View {

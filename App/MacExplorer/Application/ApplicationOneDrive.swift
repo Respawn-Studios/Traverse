@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -33,12 +34,12 @@ import AppKit
 
     private var connection: OneDriveConnectionWindow?
     private var tabs: [UUID: OneDriveTabController] = [:]
-    private var drains: [UUID: Task<Void, Never>] = [:]
+    private let drains = CloudDrainCoordinator()
     private var shortcutObservation: Task<Void, Never>?
     private var openingShortcut: Task<Void, Never>?
     private var checkedShortcut = false
     private(set) var savedShortcuts: [OneDriveSavedSignIn.SavedShortcut] = []
-    var hasManagedSession: Bool { connection != nil || openingShortcut != nil || !tabs.isEmpty || !drains.isEmpty }
+    var hasManagedSession: Bool { connection != nil || openingShortcut != nil || !tabs.isEmpty || drains.hasPendingDrains }
 
     func loadSavedShortcutIfNeeded() {
         guard !checkedShortcut else { return }
@@ -60,9 +61,7 @@ import AppKit
     private func presentSavedShortcuts(_ shortcuts: [OneDriveSavedSignIn.SavedShortcut]) {
         guard savedShortcuts != shortcuts else { return }
         savedShortcuts = shortcuts
-        for browser in ApplicationOperationCoordinator.shared.liveBrowsers where browser.isViewLoaded && !browser.isBrowserSuspended {
-            browser.updateSidebarVolumes()
-        }
+        BrowserVisitGuard.refreshLiveBrowserSidebars()
     }
 
     func manage(_ shortcut: OneDriveSavedSignIn.SavedShortcut, from browser: BrowserViewController) {
@@ -222,21 +221,15 @@ import AppKit
     }
 
     private func retainDrain(_ drain: Task<Void, Never>) {
-        let id = UUID()
-        drains[id] = Task { [weak self] in
-            await drain.value
-            self?.drains.removeValue(forKey: id)
-        }
+        drains.retain(drain)
     }
 
     func closeAndDrain() async {
         connection?.window?.close()
-        openingShortcut?.cancel()
-        shortcutObservation?.cancel()
-        await openingShortcut?.value
-        await shortcutObservation?.value
-        for tab in Array(tabs.values) { disconnect(tab) }
-        for drain in Array(drains.values) { await drain.value }
+        await drains.drainAll(
+            cancelActive: { [openingShortcut, shortcutObservation].compactMap { $0 } },
+            disconnectTabs: { for tab in Array(tabs.values) { disconnect(tab) } }
+        )
     }
 
     #if DEBUG

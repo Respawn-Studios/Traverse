@@ -117,7 +117,7 @@ import LocalStorage
 
             for blockedSave in [false,true] {
                 let settings = blockedSave
-                    ? BrowserSettings(persist: false,persistenceFile: admitted.appendingPathComponent("source/Blocker/preferences.json"),skipDiskRead: true)
+                    ? BrowserSettings(persist: false, persistenceFile: admitted.appendingPathComponent("source/Blocker/preferences.json"))
                     : BrowserSettings(persist: false)
                 let browser = BrowserViewController(settings: settings)
                 browser.folderAccess = FolderAccessController(backend: Backend())

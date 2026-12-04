@@ -24,8 +24,8 @@ def main():
     objects=[product/(name+'.o')for name in ['ExplorerCore','FileOperations','LocalStorage','SSHConfiguration']]
     hashes={str(p.relative_to(REPO)):d.digest(p)for p in objects}
     graph={str(p.relative_to(REPO)):d.digest(p)for p in [control,*sorted((REPO/'Packages/ExplorerKit/Sources/LocalStorage').glob('TAR*.swift')),
-        REPO/'Packages/ExplorerKit/Sources/LocalStorage/ArchiveProducedFacts.swift',REPO/'Packages/ExplorerKit/Sources/LocalStorage/ZIPSourceFile.swift',
-        REPO/'Packages/ExplorerKit/Sources/LocalStorage/ZIPSourceSecurity.swift',REPO/'Packages/ExplorerKit/Sources/FileOperations/ArchiveProduction.swift']}
+        REPO/'Packages/ExplorerKit/Sources/ArchiveStorage/ArchiveProducedFacts.swift',REPO/'Packages/ExplorerKit/Sources/ArchiveStorage/ZIPSourceFile.swift',
+        REPO/'Packages/ExplorerKit/Sources/ArchiveStorage/ZIPSourceSecurity.swift',REPO/'Packages/ExplorerKit/Sources/FileOperations/ArchiveProduction.swift']}
     d.put(root/'inputs.json',dict(nativeCase=args.native_case,sourceSHA256=graph,objectSHA256=hashes,fixtureCase=fixture.name,fixtureSHA256=frozen,
         generatedOnly=True,maximumCompilerRSSBytes=512<<20,maximumRuntimeRSSBytes=128<<20,maximumCaseBytes=64<<20,plannedCrashChildren=2))
     binary=root/'source/tar-extraction-controls';report=dict(passed=False)

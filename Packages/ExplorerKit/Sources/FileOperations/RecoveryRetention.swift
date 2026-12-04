@@ -285,6 +285,29 @@ extension RecoverableFileOperations {
         try withoutMaterialization { try ExternalCopyStorage.validateOwnedArea(saved, record: record, journalDirectory: directory) }
     }
 
+    private func privateEmptyCleanupStorage(_ area: RetainedArea, record: JournalRecord,
+                                            journal: OperationJournal) throws -> PrivateTransferStorage? {
+        guard prefersPrivateTransferStorage, record.version == 3, record.operation == "Copy",
+              record.state == "committed", record.trashIntents.isEmpty, record.areas.count == 1,
+              let saved = record.areas.first, saved.privateProductionRoot == nil,
+              OperationJournal.sameURLRepresentation(saved.url, area.url),
+              !ExternalCopyStorage.contains(area.url),
+              let url = PrivateTransferStorage.applicationRoot(for: saved,
+                  journalDirectory: directory, protecting: protectedLocations) else { return nil }
+        return try withoutMaterialization {
+            let profile = try DirectoryAnchor(directory.deletingLastPathComponent(), resolve: false)
+            let root = try profile.openDescendant(url, requiringResident: true)
+            guard root.device == journal.anchor.device,
+                  let volume = try PersistentVolumeBinding.qualified(in: root),
+                  try PersistentVolumeBinding.qualified(in: journal.anchor) == volume,
+                  record.persistentVolumes?.binding(for: saved.identity.device)?.uuid == volume.uuid else { return nil }
+            let storage = PrivateTransferStorage(root: root, owner: record.owner)
+            try storage.validateRoot()
+            try root.validate()
+            return storage
+        }
+    }
+
     private func cleanupRetainedRecord(_ id: UUID, expecting selection: RecoveryRetentionSelection?, cancellation: OperationCancellation,
                                        journalHooks: JournalStorageHooks) throws -> RecoverableOperationResult {
         let journal = try OperationJournal(directory, hooks: journalHooks, cancellation: cancellation)
@@ -299,8 +322,17 @@ extension RecoverableFileOperations {
         if case .selectionGroupV2(let grouped)? = current {
             return cleanupSelectionGroupRecord(grouped, journal: journal, cancellation: cancellation)
         }
-        if case .groupedCopyV1? = current {
+        if case .groupedCopyV1(let record)? = current {
+            let applicationStage = record.head.privateStage?.location == .application
+            guard !applicationStage || (automaticallyGroupsPrivateCopies && selection != nil) else {
+                throw FileOperationFailure.unsupported
+            }
             guard let grouped = try journal.openGroupedEdit(id) else { throw FileOperationFailure.recoveryUncertain }
+            if applicationStage {
+                return try withoutMaterialization {
+                    self.cleanupGroupedRecord(grouped, journal: journal, cancellation: cancellation)
+                }
+            }
             return cleanupGroupedRecord(grouped, journal: journal, cancellation: cancellation)
         }
         if current?.legacy.map({ [8, 10].contains($0.version) }) == true {
@@ -314,19 +346,27 @@ extension RecoverableFileOperations {
         let retentionBasis = record.snapshot
         let areas = try retainedAreas(retentionBasis, cancellation: cancellation)
         guard !areas.isEmpty else { throw FileOperationFailure.invalidRequest }
+        var privateStorage: PrivateTransferStorage?
         // Verify every nested area as well as its container before the first mutation.
         for area in areas {
             try requireExternalRetentionArea(at: area.url, record: retentionBasis)
-            _ = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation)
+            let checked = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation)
+            if areas.count == 1, !checked.containsRetainedItems {
+                privateStorage = try? privateEmptyCleanupStorage(area, record: retentionBasis, journal: journal)
+            }
         }
         let roots = outermost(areas.map(\.url))
         try OperationJournal.validateCapacity(steps: record.steps.count + roots.count, areas: record.areas.count,
             locations: record.locations.count + roots.count * 2, trashIntents: record.trashIntents.count + roots.count)
         try cancellation.check()
-        // Invalidate Undo durably before writing any native Trash intent.
-        record.setState("cleanupReview")
-        record.setFailureStage("cleanup-prepared")
-        try journal.save(record)
+        enum CleanupBoundary { case unchanged, savingFirstIntent, recorded }
+        var boundary = CleanupBoundary.unchanged
+        if privateStorage == nil {
+            record.setState("cleanupReview")
+            record.setFailureStage("cleanup-prepared")
+            try journal.save(record)
+            boundary = .recorded
+        }
         var outcomes: [FileOperationOutcome] = []
         do {
             for (index, url) in roots.enumerated() {
@@ -334,14 +374,32 @@ extension RecoverableFileOperations {
                 cancellation.progress?.begin(.retaining, source: url, index: index + 1, count: roots.count,
                                               items: roots.count)
                 guard let area = areas.first(where: { $0.url == url }) else { throw FileOperationFailure.recoveryUncertain }
+                #if DEBUG
+                if privateStorage != nil { try hooks.beforePrivateEmptyCleanupIntent?() }
+                #endif
                 // Fresh recursive guards are required at each mutation boundary.
-                let before = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation).tree
+                let checked = try validateRetainedArea(area, record: record.snapshot, cancellation: cancellation)
+                let before = checked.tree
                 let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
                 guard before.identity.device == parent.identity.device else { throw FileOperationFailure.unsupported }
+                if let privateStorage {
+                    guard !checked.containsRetainedItems,
+                          parent.identity.sameObject(as: privateStorage.root.identity) else {
+                        throw FileOperationFailure.sourceChanged
+                    }
+                    try withoutMaterialization { try privateStorage.validateRoot() }
+                    // One owned empty area can end Undo in the same transaction as its intent.
+                    record.setState("cleanupReview")
+                }
                 record.setFailureStage("cleanup-trash-intent")
                 try record.bindPersistentVolume(in: parent)
                 try record.appendTrashIntent(JournalTrashIntent(source: url, sourceParent: parent.identity, before: before))
+                if case .unchanged = boundary {
+                    try cancellation.check()
+                    boundary = .savingFirstIntent
+                }
                 try journal.save(record)
+                boundary = .recorded
                 hooks.afterIntent?()
                 // Journal synchronization can take time. Recheck the full retained tree
                 // after the durable intent, immediately before admission to native Trash.
@@ -358,6 +416,9 @@ extension RecoverableFileOperations {
                 let native = legacy.execute(.trash(sources: [url]),
                     observing: FileOperationSelection(urls: [url], identities: [before.identity]), cancellation: draining) {
                         try self.requireExternalRetentionArea(at: area.url, record: retentionBasis)
+                        if let privateStorage {
+                            try withoutMaterialization { try privateStorage.validateRoot() }
+                        }
                     }
                 guard let item = native.items.first else { throw FileOperationFailure.recoveryUncertain }
                 let known = [item.destination].compactMap { $0 } + item.recoveryURLs
@@ -383,10 +444,24 @@ extension RecoverableFileOperations {
             record.setState("cleaned"); record.setFailureStage(nil)
             try journal.save(record)
         } catch {
-            record.setState("cleanupReview")
-            try? journal.save(record)
-            outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: operationStatus(error),
-                                                  recoveryURLs: record.locations))
+            let status: FileOperationStatus
+            let recoveryURLs: [URL]
+            switch boundary {
+            case .unchanged:
+                status = operationStatus(error)
+                recoveryURLs = []
+            case .savingFirstIntent:
+                // SQLite may have committed before the acknowledgement failed.
+                // Leave either durable head intact and require fresh inspection.
+                status = .failed(.recoveryUncertain)
+                recoveryURLs = record.locations
+            case .recorded:
+                record.setState("cleanupReview")
+                try? journal.save(record)
+                status = operationStatus(error)
+                recoveryURLs = record.locations
+            }
+            outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: status, recoveryURLs: recoveryURLs))
         }
         return RecoverableOperationResult(result: FileOperationResult(items: outcomes,
             cancellationRequested: cancellation.isCancelled), recordID: id)

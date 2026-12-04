@@ -932,9 +932,11 @@ enum EditorSettingsAppChecks {
     static func stringCatalogChoiceCheck() throws -> String {
         let draft = #"""
         {
-          "sourceLanguage": "en", "version": "1.0",
+          "sourceLanguage": "en", "version": "1.1",
           "strings": {
-            "Open" : { "localizations" : { "en" : { "stringUnit" : { "state" : "translated", "value" : "Open" } } } },
+            "Open" : { "comment" : "Open the selected item", "localizations" : {
+              "en" : { "stringUnit" : { "state" : "translated", "value" : "Open" } }
+            } },
             "Close" : { "localizations" : { "fr" : { "stringUnit" : { "state" : "translated", "value" : "Fermer" } } } },
             "Settings" : { "localizations" : { "fr" : { "stringUnit" : { "state" : "needs_review", "value" : "Préférences" } } } },
             "Photos 🧭" : { "localizations" : { "fr" : { "variations" : { "device" : {
@@ -1317,6 +1319,11 @@ enum EditorSettingsAppChecks {
     }
     private static func languageDetectionChecks() throws -> String {
         for (source, expected) in [("{\"🧭\":true}", TextSyntaxLanguage.json), ("[1,2,3]", .json),
+            ("// Build settings\n{\"name\":\"🧭\", \"ready\":true}", .jsonc),
+            ("[\"https://example.invalid/path\", /* generated */ 1,]", .jsonc),
+            ("[1,]", .jsonc),
+            ("// Draft settings\n{name: 'Notes', count: +0x2a,}", .json5),
+            ("['🧭',.5,Infinity]", .json5),
             ("#!/usr/bin/env -S python3 -u\nprint('ready')\n", .python),
             ("def hello(name: str) -> str:\n    return name\n", .python),
             ("#!/bin/zsh\necho ready\n", .shell), ("#!/usr/bin/env node\nconst ready = true;", .javascript),
@@ -1335,10 +1342,18 @@ enum EditorSettingsAppChecks {
                        "class Example:\n", "int answer = 42;", "first,second\nthis could,be prose\nso could,this"] {
             try require(TextSyntaxLanguage.detected(in: source) == nil, "ambiguous-editor-text-stays-plain")
         }
+        try require(TextSyntaxLanguage.detected(in: "// Only a comment\n") == nil
+            && TextSyntaxLanguage.detected(in: "/* incomplete */ {\"ready\":") == nil
+            && TextSyntaxLanguage.detected(in: "/* valid scalar */ true") == nil
+            && TextSyntaxLanguage.detected(in: "{\"url\":\"https://example.invalid/\"}") == .json
+            && TextSyntaxLanguage.detected(in: "{record: () => 1}") == nil,
+            "JSON detection keeps comment-like strings and refuses unfinished data and expressions")
         let suffix = TextSyntaxLanguage.python.suggestedFilenameExtension
         try require(FilenamePrompt.addingSuggestedExtension(suffix, to: "Script") == "Script.py"
             && FilenamePrompt.addingSuggestedExtension(TextSyntaxLanguage.rust.suggestedFilenameExtension, to: "Library") == "Library.rs"
             && FilenamePrompt.addingSuggestedExtension(TextSyntaxLanguage.yaml.suggestedFilenameExtension, to: "Config") == "Config.yaml"
+            && FilenamePrompt.addingSuggestedExtension(TextSyntaxLanguage.jsonc.suggestedFilenameExtension, to: "Settings") == "Settings.jsonc"
+            && FilenamePrompt.addingSuggestedExtension(TextSyntaxLanguage.json5.suggestedFilenameExtension, to: "Settings") == "Settings.json5"
             && FilenamePrompt.addingSuggestedExtension(suffix, to: "script.txt") == "script.txt"
             && FilenamePrompt.addingSuggestedExtension(TextSyntaxLanguage.plain.suggestedFilenameExtension, to: "Notes") == "Notes",
             "language-suggests-an-editable-new-filename-without-changing-an-explicit-extension")

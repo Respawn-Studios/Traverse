@@ -4,6 +4,7 @@ import Darwin
 import Carbon
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 import FileOperations
 import StorageAnalysis
 

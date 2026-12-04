@@ -1,4 +1,5 @@
 import Compression
+@_spi(ApplicationOwnership) @_spi(ArchiveProduction) import ArchiveStorage
 import Foundation
 
 /// A standalone RFC 7932 stream for inline text. Keep the full input and
@@ -20,10 +21,10 @@ enum InlineBrotliText {
 }
 
 /// Decode one exact stream from a caller-bounded in-memory input.
-enum BoundedCompressionStream {
-    enum Failure: Error { case limit, invalid }
+package enum BoundedCompressionStream {
+    package enum Failure: Error { case limit, invalid }
 
-    static func decode(_ packed: Data, algorithm: compression_algorithm, maximumBytes: Int,
+    package static func decode(_ packed: Data, algorithm: compression_algorithm, maximumBytes: Int,
                        check: () throws -> Void) throws -> Data {
         var bytes = Data(count: maximumBytes + 1)
         let written = try packed.withUnsafeBytes { (input: UnsafeRawBufferPointer) in

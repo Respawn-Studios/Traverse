@@ -182,6 +182,8 @@ internal struct JournalStorageHooks: Sendable {
     /// Generated-fixture diagnostics only: a numeric SQLite result, never SQL,
     /// paths or error bodies. This observer cannot change error handling.
     var observedSQLiteFailureCode: (@Sendable (Int32) -> Void)? = nil
+    /// Acknowledged first inserts only. Old revisions and imports do not advance it.
+    var localUndoRecordCreated: (@Sendable (UUID, LocalUndoCatalogIdentity) -> Void)? = nil
 }
 
 package final class OperationJournal {
@@ -209,12 +211,15 @@ package final class OperationJournal {
 
     init(_ url: URL, hooks: JournalStorageHooks = JournalStorageHooks(), cancellation: OperationCancellation = OperationCancellation(),
          existingGroupedSession: ProductionCopySession? = nil,
+         existingPrivateGroupedHistory: SelectionGroupHistoryIdentity? = nil,
          existingSelectionHistory: SelectionGroupHistoryIdentity? = nil,
-         existingHistory: SelectionGroupHistoryIdentity? = nil) throws {
-        guard [existingGroupedSession != nil, existingSelectionHistory != nil, existingHistory != nil].count(where: { $0 }) <= 1 else {
+         existingHistory: SelectionGroupHistoryIdentity? = nil,
+         groupedCatalogOnCreation: Bool = false) throws {
+        guard [existingGroupedSession != nil, existingPrivateGroupedHistory != nil, existingSelectionHistory != nil,
+               existingHistory != nil].count(where: { $0 }) <= 1 else {
             throw FileOperationFailure.invalidRequest
         }
-        let observedHistory = existingSelectionHistory ?? existingHistory
+        let observedHistory = existingSelectionHistory ?? existingPrivateGroupedHistory ?? existingHistory
         selectionHistory = existingSelectionHistory
         self.cancellation = cancellation
         self.hooks = hooks
@@ -231,7 +236,16 @@ package final class OperationJournal {
             created = mkdirat(parent.fd, url.lastPathComponent, 0o700) == 0
             if !created, errno != EEXIST { throw posixFailure() }
         }
+        let prefersGroupedBootstrap = created && groupedCatalogOnCreation
         anchor = try DirectoryAnchor(url, resolve: false)
+        if prefersGroupedBootstrap {
+            // Keep the requested URL representation while checking that the
+            // new store is the exact resident child of the held parent.
+            let child = try parent.openDescendant(url, requiringResident: true)
+            guard anchor.identity.sameObject(as: child.identity) else { throw FileOperationFailure.destinationChanged }
+            try parent.validate()
+            try anchor.validate()
+        }
         var attributes = stat()
         guard fstat(anchor.fd, &attributes) == 0, attributes.st_uid == geteuid(),
               attributes.st_mode & 0o077 == 0 else { throw FileOperationFailure.accessDenied }
@@ -265,10 +279,14 @@ package final class OperationJournal {
                 // execution uses its existing catalog and never imports/upgrades.
                 didImport = true
             }
-            if existingHistory != nil { didImport = true }
+            if existingHistory != nil || existingPrivateGroupedHistory != nil { didImport = true }
+            let initializesGroupedCatalog = prefersGroupedBootstrap
+                && (try? Self.privateDirectoryEntries(in: anchor, limit: 1)) == [marker]
             store = try SQLiteJournalStore(anchor: anchor, owner: owner, hooks: hooks, cancellation: cancellation,
                 expectedIdentity: observedHistory?.database ?? existingGroupedSession?.receipt.database,
-                requiresGroupedCatalog: existingGroupedSession != nil, requiresSelectionCatalog: existingSelectionHistory != nil)
+                requiresGroupedCatalog: existingGroupedSession != nil || existingPrivateGroupedHistory != nil,
+                requiresSelectionCatalog: existingSelectionHistory != nil,
+                groupedCatalogOnCreation: initializesGroupedCatalog)
             if let observedHistory {
                 try observedHistory.validateOpened(anchor: anchor, markerFD: lockFD, owner: owner, database: store!.fileIdentity)
             }
@@ -416,6 +434,7 @@ package final class OperationJournal {
             guard !refusedIDs.contains(session.id), store != nil else { throw FileOperationFailure.recoveryUncertain }
             expectedIdentity = store!.fileIdentity
             try store!.save(session)
+            if session.revision == 1 { recordLocalUndoCreation(session.id, in: store!) }
         } catch {
             let original = error
             session.invalidate()
@@ -426,7 +445,17 @@ package final class OperationJournal {
                 do {
                     let reopened = try SQLiteJournalStore(anchor: anchor, owner: owner, hooks: hooks,
                         cancellation: cancellation.draining(), expectedIdentity: expectedIdentity)
-                    _ = try reopened.catalogRecord(session.id)
+                    let observed = try reopened.catalogRecord(session.id)
+                    if session.snapshot.isInitialManifest {
+                        if observed == nil {
+                            try reopened.validateFiles()
+                            session.noteFirstManifestAbsence()
+                        } else if case .groupedCopyV1? = observed, try reopened.hasExactFirstGroupedManifest(session.snapshot) {
+                            // Preserve the failed save and its retired edit. History
+                            // can now recognize the original catalog and insertion.
+                            recordLocalUndoCreation(session.id, in: reopened)
+                        }
+                    }
                     store = reopened
                 } catch {
                     storageFailure = error
@@ -454,6 +483,7 @@ package final class OperationJournal {
         if let storageFailure { throw storageFailure }
         guard !refusedIDs.contains(session.id), let store, storageRefusal == nil else { throw FileOperationFailure.recoveryUncertain }
         try store.save(session)
+        if session.revision == 1 { recordLocalUndoCreation(session.id, in: store) }
     }
 
     /// Conservative full-record entry for legacy/fixture snapshots. This never accepts
@@ -466,6 +496,11 @@ package final class OperationJournal {
         }
         try store.saveSnapshot(record)
         record.revision += 1
+        if record.revision == 1 { recordLocalUndoCreation(record.id, in: store) }
+    }
+
+    private func recordLocalUndoCreation(_ id: UUID, in store: SQLiteJournalStore) {
+        hooks.localUndoRecordCreated?(id, store.localUndoCatalog)
     }
 
     func inspect() throws -> (records: [JournalRecord], refused: [URL]) {
@@ -1141,7 +1176,7 @@ package final class OperationJournal {
                     digest.update(data: Data(name.utf8)); digest.update(data: Data(SHA256.hash(data: data)))
                     latest = record
                 }
-                let fingerprint = digest.finalize().map { String(format: "%02x", $0) }.joined()
+                let fingerprint = digest.finalize().lowercaseHex
                 if let old = imported[id.uuidString] {
                     guard old.revision == group.maximum, old.digest == fingerprint, old.name == group.latestName else {
                         throw FileOperationFailure.recoveryUncertain
@@ -1283,7 +1318,11 @@ extension OperationJournal {
         return try store.loadSelectionGroup(id.uuidString)
     }
     func beginSelectionGroup(_ manifest: SelectionGroupManifest) throws -> SelectionGroupRecord {
-        try selectionWrite { try $0.beginSelectionGroup(manifest) }
+        try selectionWrite { store in
+            let record = try store.beginSelectionGroup(manifest)
+            recordLocalUndoCreation(manifest.id, in: store)
+            return record
+        }
     }
     func appendSelectionGroup(_ record: SelectionGroupRecord, _ event: SelectionGroupEvent) throws -> SelectionGroupRecord {
         try selectionWrite { try $0.appendSelectionGroup(record, event) }
@@ -1360,7 +1399,13 @@ extension OperationJournal {
     func reserveTextV2(slot:RevisionDigest,newJob: Bool = true,edges:Int = 1) throws {
         try validateWritableCatalog(); guard let store else { throw FileOperationFailure.recoveryUncertain }; try store.reserveTextV2(slot:slot,newJob:newJob,edges:edges)
     }
-    func beginTextV2(_ manifest: TextRevisionManifestV2) throws -> TextRevisionRecordV2 { try textWriteV2 { try $0.beginTextV2(manifest) } }
+    func beginTextV2(_ manifest: TextRevisionManifestV2) throws -> TextRevisionRecordV2 {
+        try textWriteV2 { store in
+            let record = try store.beginTextV2(manifest)
+            recordLocalUndoCreation(record.id, in: store)
+            return record
+        }
+    }
     func appendTextV2(_ old: TextRevisionRecordV2, event: TextRevisionEventV2, transition: TextRevisionTransitionV2? = nil) throws -> TextRevisionRecordV2 {
         try textWriteV2 { try $0.appendTextV2(old, event: event, transition: transition) }
     }

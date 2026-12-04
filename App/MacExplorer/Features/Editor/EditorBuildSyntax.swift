@@ -9,7 +9,7 @@ enum EditorBuildSyntax {
         let stripsTabs: Bool
     }
     private struct DockerStages {
-        enum Instruction: String { case from = "FROM", copy = "COPY" }
+        enum Instruction: String { case from = "FROM", copy = "COPY", run = "RUN" }
 
         struct Stage {
             let offset: Int
@@ -58,7 +58,7 @@ enum EditorBuildSyntax {
         init(tracksUses: Bool = false) { uses = tracksUses ? [] : nil }
 
         mutating func begin(_ instruction: Instruction, at offset: Int) {
-            if instruction == .copy && uses == nil { return }
+            if instruction != .from && uses == nil { return }
             if instruction == .from && complete.count >= EditorDocumentOutline.maximumEntries {
                 limited = true
                 return
@@ -79,11 +79,12 @@ enum EditorBuildSyntax {
                 complete.append(.init(offset: finished.offset, title: definition.title, alias: definition.alias,
                     aliasRange: aliasRange, lastHeaderOffset: end))
             }
-            guard uses != nil, let source = text.map({ $0 as NSString }), let owningStage = complete.last?.offset,
-                  let use = EditorBuildSyntax.dockerStageArgument(finished.instruction, source: source),
-                  let range = finished.sourceRange(use) else { return }
-            uses?.append(.init(instruction: finished.instruction, owningStage: owningStage,
-                name: source.substring(with: use), range: range))
+            guard uses != nil, let source = text.map({ $0 as NSString }), let owningStage = complete.last?.offset else { return }
+            for use in EditorBuildSyntax.dockerStageArguments(finished.instruction, source: source) {
+                guard let range = finished.sourceRange(use) else { continue }
+                uses?.append(.init(instruction: finished.instruction, owningStage: owningStage,
+                    name: source.substring(with: use), range: range))
+            }
         }
 
         private static func definition(_ text: String?) -> (title: String, alias: String?) {
@@ -233,7 +234,7 @@ enum EditorBuildSyntax {
         }
         let missing = EditorDraftReferenceResult.unavailable(direction == .target
             ? "Place the insertion point on a literal reference to an earlier Docker stage."
-            : "Place the insertion point on a Docker stage name or a literal FROM or COPY reference.")
+            : "Place the insertion point on a Docker stage name or a literal FROM, COPY, or RUN bind mount reference.")
         var stages: DockerStages? = .init(tracksUses: true), makeTargets: MakeTargets?
         guard case .tokens = color(Array(draft.utf16), docker: true, stages: &stages, targets: &makeTargets, cancelled: cancelled),
               let stages, let uses = stages.uses, !stages.limited, stages.pending?.instruction != .from,
@@ -275,16 +276,16 @@ enum EditorBuildSyntax {
             if boundTarget(use) == selected { found.append(use.range) }
             if found.count > EditorDraftReferenceResult.maximumMatches { break }
         }
-        guard !found.isEmpty else { return .unavailable("No literal FROM or COPY references to this stage were found.") }
+        guard !found.isEmpty else { return .unavailable("No literal references to this stage were found.") }
         return .locations(found, named: stage.title, in: draft)
     }
 
-    private static func dockerStageArgument(_ instruction: DockerStages.Instruction, source: NSString) -> NSRange? {
+    private static func dockerStageArguments(_ instruction: DockerStages.Instruction, source: NSString) -> [NSRange] {
         func isSpace(_ offset: Int) -> Bool { [9, 13, 32].contains(source.character(at: offset)) }
         let end = source.length
-        guard end > 0, isSpace(0) else { return nil }
-        var position = 0, fromFlag: NSRange?
-        let prefix = "--from="
+        guard end > 0, isSpace(0) else { return [] }
+        var position = 0, references: [NSRange] = []
+        let copyPrefix = "--from="
         while position < end {
             while position < end, isSpace(position) { position += 1 }
             let first = position
@@ -293,16 +294,48 @@ enum EditorBuildSyntax {
             let word = NSRange(location: first, length: position - first), argument = source.substring(with: word)
             if instruction == .from {
                 if argument.hasPrefix("--platform=") { continue }
-                return word
+                return [word]
             }
             guard argument.hasPrefix("--") else { break }
-            if argument == "--from" { return nil }
-            if argument.hasPrefix(prefix) {
-                guard fromFlag == nil, word.length > prefix.utf16.count else { return nil }
-                fromFlag = .init(location: first + prefix.utf16.count, length: word.length - prefix.utf16.count)
+            if instruction == .run {
+                if let mount = dockerBindMountReference(argument, at: first) { references.append(mount) }
+            } else {
+                if argument == "--from" { return [] }
+                if argument.hasPrefix(copyPrefix) {
+                    guard references.isEmpty, word.length > copyPrefix.utf16.count else { return [] }
+                    references.append(.init(location: first + copyPrefix.utf16.count, length: word.length - copyPrefix.utf16.count))
+                }
             }
         }
-        return fromFlag
+        return references
+    }
+
+    /// A leading RUN option with literal comma-separated bind settings. Quoted
+    /// CSV, expansion, and shell arguments are outside this navigation rule.
+    private static func dockerBindMountReference(_ option: String, at offset: Int) -> NSRange? {
+        let prefix = "--mount="
+        guard option.hasPrefix(prefix), !option.utf8.contains(where: { [34, 36, 39, 92, 96].contains($0) }) else { return nil }
+        let fields = option.dropFirst(prefix.count).split(separator: ",", omittingEmptySubsequences: false)
+        var fieldOffset = offset + prefix.utf16.count, from: NSRange?
+        var seen = Set<Substring>()
+        for field in fields {
+            let keyValue = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let key = keyValue.first, seen.insert(key).inserted else { return nil }
+            let value = keyValue.count == 2 ? keyValue[1] : nil
+            switch key {
+            case "type": guard value == "bind" else { return nil }
+            case "from":
+                guard let value, DockerStages.aliasKey(String(value)) != nil else { return nil }
+                from = NSRange(location: fieldOffset + key.utf16.count + 1, length: value.utf16.count)
+            case "source", "src", "target", "dst", "destination":
+                guard value?.isEmpty == false else { return nil }
+            case "ro", "readonly", "rw", "readwrite":
+                guard value == nil || value == "true" || value == "false" else { return nil }
+            default: return nil
+            }
+            fieldOffset += field.utf16.count + 1
+        }
+        return from
     }
 
     private static func color(_ units: [UInt16], docker: Bool, stages: inout DockerStages?,

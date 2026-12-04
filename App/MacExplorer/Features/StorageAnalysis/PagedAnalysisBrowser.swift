@@ -18,17 +18,30 @@ enum StoredLocationAction: String, CaseIterable {
 }
 enum AnalysisBrowserMode: String, CaseIterable { case browse = "Browse", largest = "Largest Files" }
 
+extension StoredLargestDirectFolders.Folder {
+    var recordedLocationLabel: String {
+        let relative = String(decoding: relativePath, as: UTF8.self)
+        let sourceName: String? = switch source {
+        case 1: "Data"
+        case 2: "System"
+        default: nil
+        }
+        if relative.isEmpty { return sourceName ?? "Scan Root" }
+        return sourceName.map { $0 + "/" + relative } ?? relative
+    }
+}
+
 /// Native presentation of one result page. Folder navigation reuses stored
 /// metadata; it never scans another scope or accumulates the entire hierarchy.
 @MainActor
 final class PagedAnalysisBrowserModel: ObservableObject {
     enum FileBreakdownPanel {
         case loading(FileBreakdownKind), report(StoredExtensionBreakdown), types(StoredFolderFileTypes), sizes(StoredSizeBreakdown),
-             unavailable(FileBreakdownKind)
+             busy(FileBreakdownKind), unavailable(FileBreakdownKind)
 
         var kind: FileBreakdownKind {
             switch self {
-            case .loading(let kind), .unavailable(let kind): kind
+            case .loading(let kind), .busy(let kind), .unavailable(let kind): kind
             case .report: .extensions
             case .types: .fileTypes
             case .sizes: .sizes
@@ -42,11 +55,12 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         case topLevel = "Top Level", directFiles = "Direct Files"
     }
     enum FolderRankingPanel {
-        case loading, topLevel(StoredAnalysisBreakdown), directFiles(StoredLargestDirectFolders), unavailable
+        case loading, topLevel(StoredAnalysisBreakdown), directFiles(StoredLargestDirectFolders), busy, unavailable
     }
     struct FolderRankLocation: Equatable {
         let id: UInt64
         let title: String
+        let recordedPath: String?
     }
     struct RankedFolderTile {
         enum Target: Equatable { case folder(UInt64), directFiles }
@@ -67,6 +81,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     @Published private(set) var title: String
     @Published private(set) var loading = false
     @Published private(set) var message = ""
+    @Published private(set) var canRetryPage = false
     @Published private(set) var ancestors: [Location] = []
     @Published private(set) var cursor: UInt64 = 0
     @Published private(set) var selectedID: UInt64?
@@ -94,6 +109,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     @Published var showsLargestMap = false
     #if DEBUG
     var largestToolbarIsStackedForVerification: Bool?
+    var beforeBusyReadRetryForVerification: (() -> Void)?
     #endif
     var allowsPageMotion: () -> Bool = { true }
     var pageMotionMode: () -> BrowserMotionMode = { .full }
@@ -101,6 +117,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     @Published private(set) var actionMessage = ""
     @Published var operationFeedback: AnalysisOperationFeedback?
     private var observedRows: [StoredAnalysisRow] = []
+    private var displayedPageScope: (mode: AnalysisBrowserMode, node: UInt64, directOnly: Bool)?
     private var largestFileInfo: [UInt64: StoredLargestFile] = [:]
     private var largestCounts: (known: UInt64, unknown: UInt64, measuredBytes: UInt64?, metric: AnalysisLargestFileMetric)?
     private struct RankingKey: Equatable {
@@ -141,7 +158,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     private var fileBreakdownRequest: Task<Void, Never>?
     private var folderRankingRequest: Task<Void, Never>?
     private var folderRankingRevision = UUID()
-    private var lastFolderRanking: (panel: FolderRankingPanel, metric: AnalysisLargestFileMetric, root: UInt64)?
+    private var lastFolderRanking: (panel: FolderRankingPanel, metric: AnalysisLargestFileMetric, root: UInt64, scope: FolderRankingScope)?
     private var locationActionID: UUID?
     private var folderRankingNeedsRead = false
     private var token = UUID()
@@ -157,6 +174,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     var canSort: Bool { !closed && readView != nil && sortedPagesAvailable && mode == .browse }
     var canChooseLargest: Bool { !closed && readView?.supportsLargestFiles == true }
     var canFilterLargestByExtension: Bool { canChooseLargest && readView?.supportsLargestFilesByExtension == true }
+    var canFilterWithoutSupportedExtension: Bool { canFilterLargestByExtension && readView?.supportsFilesWithoutSupportedExtension == true }
     var canFilterLargestByName: Bool { canChooseLargest && readView?.supportsLargestFilesByName == true }
     var canFilterLargestByMinimumSize: Bool { canChooseLargest && readView?.supportsLargestFilesByMinimumSize == true }
     var canCombineLargestFilters: Bool { canChooseLargest && readView?.supportsCombinedLargestFilters == true }
@@ -168,6 +186,9 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         case .topLevel: readView?.supportsTopLevelFolderExtensionFilter == true
         case .directFiles: readView?.supportsLargestFolderExtensionFilter == true
         }
+    }
+    var canFilterFolderRankingWithoutSupportedExtension: Bool {
+        canFilterFolderRankingByExtension && readView?.supportsFilesWithoutSupportedExtension == true
     }
     var canRankFolder: Bool { canChooseLargest && readView?.supportsFolderLargestFiles == true }
     var offersExpandedDirectFolders: Bool {
@@ -189,11 +210,15 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     var largestFileLimit: Int { showsExpandedLargestFiles ? StoredLargestFiles.expandedLimit : StoredLargestFiles.standardLimit }
     var folderRankingPresentation: UUID { folderRankingRevision }
     var folderRankingRoot: FolderRankLocation? { folderRankingTrail.last }
+    var folderRankingScopeLabel: String? {
+        guard let folder = folderRankingRoot else { return nil }
+        return folder.recordedPath ?? folderRankingTrail.map(\.title).joined(separator: " › ")
+    }
     var previousRankedFolder: FolderRankLocation? { folderRankingTrail.dropLast().last }
-    private var previousFolderRanking: (panel: FolderRankingPanel, metric: AnalysisLargestFileMetric, root: UInt64)? {
+    private var previousFolderRanking: (panel: FolderRankingPanel, metric: AnalysisLargestFileMetric)? {
         guard case .loading = folderRankingPanel, let lastFolderRanking,
-              lastFolderRanking.root == (folderRankingRoot?.id ?? 0) else { return nil }
-        return lastFolderRanking
+              lastFolderRanking.root == (folderRankingRoot?.id ?? 0), lastFolderRanking.scope == folderRankingScope else { return nil }
+        return (lastFolderRanking.panel, lastFolderRanking.metric)
     }
     var showsPreviousFolderRanking: Bool { previousFolderRanking != nil }
     var displayedFolderRankingPanel: FolderRankingPanel? { previousFolderRanking?.panel ?? folderRankingPanel }
@@ -224,7 +249,8 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             } + [(nil, "Other top-level folders", report.remainder)]
         case .directFiles(let report):
             groups = report.folders.map { folder in
-                (.folder(folder.id), folder.title ?? (folder.source == 1 ? "Data" : folder.source == 2 ? "System" : rootTitle), folder.value)
+                let label = folder.id == 0 ? rootTitle : folder.recordedLocationLabel
+                return (.folder(folder.id), label, folder.value)
             } + [(nil, "Other folders", report.remainder)]
         default:
             return []
@@ -294,6 +320,15 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     }
     var offersLargestShare: Bool { mode == .largest && (largestCounts?.measuredBytes ?? 0) > 0 }
     var displayedLargestMetric: AnalysisLargestFileMetric { largestCounts?.metric ?? largestMetric }
+    var tableAccessibilityLabel: String {
+        if loading {
+            if rows.isEmpty { return "Loading recorded observations." }
+            return mode == .largest ? "Previous Largest Files ranking while the new ranking loads."
+                : "Previous stored page while the requested page loads."
+        }
+        return mode == .largest ? "Largest observed file names in \(title), at most \(largestFileLimit)."
+            : "Stored storage-analysis page, at most 256 items. Double-click a folder to inspect it."
+    }
 
     func measuredShare(for row: StoredAnalysisRow) -> String? {
         guard offersLargestShare,
@@ -368,7 +403,8 @@ final class PagedAnalysisBrowserModel: ObservableObject {
                     if largestFilenameQuery != nil, largestFileExtension != nil || largestFileType != nil {
                         message = "No recorded files match these filters."
                     } else if let extensionFilter = largestFileExtension {
-                        message = "No observed files match .\(extensionFilter.value)."
+                        message = extensionFilter.isWithoutSupportedSuffix ? "No observed files lack a supported extension."
+                            : "No observed files match \(extensionFilter.displayName)."
                     } else if largestFilenameQuery != nil { message = "No observed filenames match this text." }
                     else if largestFileType != nil { message = "No observed files match this type." }
                     else { message = isRankingFolder ? "No files were observed in this folder." : "No files were observed in this analysis." }
@@ -409,9 +445,10 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         dismissRankingReports()
         operationFeedback?.close(); operationFeedback = nil
         changeObservation = nil; changeBrowser = nil; changeEngine = nil
-        knownTrashes.removeAll(); observedRows = []
-        largestFileInfo = [:]; largestCounts = nil; browsePosition = nil
-        closed = true; token = UUID(); pending = nil; request?.cancel(); rows = []; loading = false
+        knownTrashes.removeAll(); browsePosition = nil
+        closed = true; token = UUID(); pending = nil; request?.cancel(); loading = false
+        canRetryPage = false
+        withdrawDisplayedPage()
         // A closed hosting view may retain its observed model until a later
         // render pass. Release this view's store ownership now; an in-flight
         // query keeps its own handle until actual drain.
@@ -458,7 +495,8 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         sortGeneration = UUID(); load()
     }
     func changeLargestFileExtension(_ value: AnalysisFileExtension) {
-        guard canFilterLargestByExtension, mode == .largest, value != largestFileExtension else { return }
+        guard canFilterLargestByExtension, mode == .largest, value != largestFileExtension,
+              !value.isWithoutSupportedSuffix || canFilterWithoutSupportedExtension else { return }
         largestFileType = nil; largestFileExtension = value
         if !canCombineLargestFilters { largestFilenameQuery = nil }
         sortGeneration = UUID(); load()
@@ -518,6 +556,16 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         readFileBreakdown(kind, in: id, metric: folderRankingMetric, directFilesOnly: directFilesOnly)
     }
 
+    func retryFileBreakdown(presentation: UUID) {
+        guard !closed, !actionRunning, fileBreakdownRequest == nil, presentation == fileBreakdownPresentation,
+              case .busy(let kind) = fileBreakdownPanel else { return }
+        if let ranked = rankedFolderBreakdownSelection {
+            showRankedFileBreakdown(kind, folder: ranked.folder, presentation: ranked.presentation)
+        } else {
+            showFileBreakdown(kind)
+        }
+    }
+
     private func readFileBreakdown(_ kind: FileBreakdownKind, in folder: UInt64, metric: AnalysisLargestFileMetric, directFilesOnly: Bool) {
         guard let readView else { return }
         let expected = token, ranked = rankedFolderBreakdownSelection
@@ -525,24 +573,32 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         let suffix = ranked != nil ? displayedFolderRankingExtension : largestFileExtension
         let name = ranked == nil ? largestFilenameQuery : nil
         let minimum = ranked == nil ? largestMinimumBytes : nil
-        fileBreakdownPresentation = UUID()
+        let presentation = UUID()
+        fileBreakdownPresentation = presentation
         fileBreakdownPanel = .loading(kind)
         fileBreakdownRequest = Task { [weak self] in
             defer { self?.fileBreakdownRequest = nil }
-            let result: FileBreakdownPanel?
-            switch kind {
-            case .extensions:
-                result = (try? await readView.extensionBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly)).map(FileBreakdownPanel.report)
-            case .fileTypes:
-                result = (try? await readView.folderFileTypes(in: folder, metric: metric, directFilesOnly: directFilesOnly)).map(FileBreakdownPanel.types)
-            case .sizes:
-                result = (try? await readView.sizeBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly,
-                    fileType: fileType, fileExtension: suffix, matching: name, minimumBytes: minimum)).map(FileBreakdownPanel.sizes)
+            let panel: FileBreakdownPanel
+            do {
+                panel = try await Self.readWhenAvailable(onBusy: { self?.storedReadWasBusy() }) {
+                    switch kind {
+                    case .extensions:
+                        return .report(try await readView.extensionBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly))
+                    case .fileTypes:
+                        return .types(try await readView.folderFileTypes(in: folder, metric: metric, directFilesOnly: directFilesOnly))
+                    case .sizes:
+                        return .sizes(try await readView.sizeBreakdown(in: folder, metric: metric, directFilesOnly: directFilesOnly,
+                            fileType: fileType, fileExtension: suffix, matching: name, minimumBytes: minimum))
+                    }
+                }
+            } catch StorageScanFailure.busy {
+                panel = .busy(kind)
+            } catch {
+                panel = .unavailable(kind)
             }
             guard let self, !Task.isCancelled, !closed, token == expected, readViewID == readView.viewID,
-                  rankedFolderBreakdownSelection == ranked,
-                  fileBreakdownPanel != nil else { return }
-            fileBreakdownPanel = result ?? .unavailable(kind)
+                  rankedFolderBreakdownSelection == ranked, fileBreakdownPresentation == presentation else { return }
+            fileBreakdownPanel = panel
         }
     }
     func dismissFileBreakdown() {
@@ -586,6 +642,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     }
     func changeFolderRankingExtension(_ suffix: AnalysisFileExtension, presentation: UUID) {
         guard showsFolderRanking, canFilterFolderRankingByExtension, presentation == folderRankingRevision,
+              !suffix.isWithoutSupportedSuffix || canFilterFolderRankingWithoutSupportedExtension,
               folderRankingFileExtension != suffix else { return }
         folderRankingType = nil
         folderRankingFileExtension = suffix
@@ -603,7 +660,10 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     }
     func rankFoldersInside(_ id: UInt64, presentation: UUID) {
         guard canRankFoldersInside(id, presentation: presentation), let title = rankedFolderTitle(id) else { return }
-        folderRankingTrail.append(.init(id: id, title: title))
+        let recordedPath: String? = if case .directFiles(let report) = folderRankingPanel {
+            report.folders.first { $0.id == id }?.recordedLocationLabel
+        } else { nil }
+        folderRankingTrail.append(.init(id: id, title: title, recordedPath: recordedPath))
         folderRankingScope = .directFiles
         requestFolderRanking()
     }
@@ -667,7 +727,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             if report.usesFilters {
                 let type = ranked == nil ? largestFileType : displayedFolderRankingType
                 let suffix = ranked == nil ? largestFileExtension : displayedFolderRankingExtension
-                if let suffix { scope.append("Extension .\(suffix.value)") }
+                if let suffix { scope.append(suffix.isWithoutSupportedSuffix ? suffix.displayName : "Extension " + suffix.displayName) }
                 else if let type { scope.append(type.title) }
                 if ranked == nil, let query = largestFilenameQuery { scope.append("Name contains \(StorageScanPresentation.reportName(query.value))") }
                 if ranked == nil, let minimum = largestMinimumBytes { scope.append("At least \(minimum) bytes") }
@@ -691,7 +751,8 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         let size = counts.metric == .logical ? "Logical Size" : "Allocated Size"
         let scope = if node == 0 { largestDirectOnly ? "Directly in the scan root" : "Entire scan" }
             else { (largestDirectOnly ? "Directly in " : "Across ") + StorageScanPresentation.reportName(title) }
-        let type = largestFileExtension.map { "Extension .\($0.value)" } ?? largestFileType?.title ?? "All File Types"
+        let type = largestFileExtension.map { $0.isWithoutSupportedSuffix ? $0.displayName : "Extension " + $0.displayName }
+            ?? largestFileType?.title ?? "All File Types"
         var filters = [scope, type]
         if let query = largestFilenameQuery { filters.append("Name contains \(StorageScanPresentation.reportName(query.value))") }
         if let minimum = largestMinimumBytes { filters.append("At least \(minimum) bytes") }
@@ -723,12 +784,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             rows.append(("Other top-level folders", report.remainder))
         case .directFiles(let report):
             all = report.total
-            rows = report.folders.map { folder in
-                let path = String(decoding: folder.relativePath, as: UTF8.self)
-                let source = folder.source == 1 ? "Data" : folder.source == 2 ? "System" : "Scan Root"
-                let label = if path.isEmpty { source } else { folder.source == 0 ? path : source + "/" + path }
-                return (label, folder.value)
-            }
+            rows = report.folders.map { ($0.recordedLocationLabel, $0.value) }
             rows.append(("Other folders", report.remainder))
         default: return
         }
@@ -741,10 +797,9 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             return "\(bytes) · \(value.counts.regularFiles) files\(measurement)"
         }
         let size = folderRankingMetric == .logical ? "Logical Size" : "Allocated Size"
-        let type = displayedFolderRankingExtension.map { "Extension .\($0.value)" }
+        let type = displayedFolderRankingExtension.map { $0.isWithoutSupportedSuffix ? $0.displayName : "Extension " + $0.displayName }
             ?? displayedFolderRankingType?.title ?? "All File Types"
-        let scope = folderRankingTrail.isEmpty ? "Entire scan"
-            : "Within " + folderRankingTrail.map { StorageScanPresentation.reportName($0.title) }.joined(separator: "/")
+        let scope = folderRankingScopeLabel.map { "Within " + StorageScanPresentation.reportName($0) } ?? "Entire scan"
         var lines = ["Largest Folders · \(folderRankingScope.rawValue) · \(size)", "\(scope) · \(type)", "Total · " + summary(all)]
         if folderRankingMetric == .allocated { lines.append("Hard links and shared blocks can overlap across folders.") }
         lines += rows.filter { $0.value.counts.regularFiles > 0 }.map { "• \(StorageScanPresentation.reportName($0.title)) · \(summary($0.value))" }
@@ -754,6 +809,12 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     private func publishAnalysisReport(_ lines: [String], success: String, to pasteboard: NSPasteboard) {
         if case .text = BrowserClipboard.publish(lines.joined(separator: "\n"), urls: [], to: pasteboard) { actionMessage = success }
         else { actionMessage = "The clipboard could not be updated." }
+    }
+
+    func retryFolderRanking(presentation: UUID) {
+        guard !closed, showsFolderRanking, !actionRunning, folderRankingRequest == nil,
+              presentation == folderRankingRevision, case .busy = folderRankingPanel else { return }
+        requestFolderRanking()
     }
 
     private func requestFolderRanking() {
@@ -773,30 +834,37 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         let suffix = folderRankingFileExtension
         folderRankingRequest = Task { [weak self] in
             let panel: FolderRankingPanel
-            switch scope {
-            case .topLevel:
-                let target = suffix.map { StoredAnalysisDrillTarget.matchingExtension(folder: root, $0) }
-                    ?? type.map { .filtered(folder: root, facet: .fileTypes, key: UInt64($0.rawValue)) }
-                    ?? .folder(root)
-                let report = try? await readView.breakdown(target, metric: metric.byteMetric)
-                panel = report.map(FolderRankingPanel.topLevel) ?? .unavailable
-            case .directFiles:
-                let report = if let suffix {
-                    try? await readView.largestDirectFolders(in: root, metric: metric, matchingExtension: suffix, expanded: expanded)
-                } else if expanded {
-                    try? await readView.expandedLargestDirectFolders(in: root, metric: metric, matching: type)
-                } else if let type {
-                    try? await readView.largestDirectFolders(in: root, metric: metric, matching: type)
-                } else { try? await readView.largestDirectFolders(in: root, metric: metric) }
-                panel = report.map(FolderRankingPanel.directFiles) ?? .unavailable
+            do {
+                panel = try await Self.readWhenAvailable(onBusy: { self?.storedReadWasBusy() }) {
+                    switch scope {
+                    case .topLevel:
+                        let target = suffix.map { StoredAnalysisDrillTarget.matchingExtension(folder: root, $0) }
+                            ?? type.map { .filtered(folder: root, facet: .fileTypes, key: UInt64($0.rawValue)) }
+                            ?? .folder(root)
+                        return .topLevel(try await readView.breakdown(target, metric: metric.byteMetric))
+                    case .directFiles:
+                        let report = if let suffix {
+                            try await readView.largestDirectFolders(in: root, metric: metric, matchingExtension: suffix, expanded: expanded)
+                        } else if expanded {
+                            try await readView.expandedLargestDirectFolders(in: root, metric: metric, matching: type)
+                        } else if let type {
+                            try await readView.largestDirectFolders(in: root, metric: metric, matching: type)
+                        } else { try await readView.largestDirectFolders(in: root, metric: metric) }
+                        return .directFiles(report)
+                    }
+                }
+            } catch StorageScanFailure.busy {
+                panel = .busy
+            } catch {
+                panel = .unavailable
             }
             guard let self else { return }
             defer { folderRankingRequest = nil; pumpFolderRanking() }
             guard !Task.isCancelled, !closed, showsFolderRanking, folderRankingRevision == expected,
                   readViewID == readView.viewID else { return }
             switch panel {
-            case .topLevel, .directFiles: lastFolderRanking = (panel, metric, root)
-            case .loading, .unavailable: lastFolderRanking = nil
+            case .topLevel, .directFiles: lastFolderRanking = (panel, metric, root, scope)
+            case .loading, .busy, .unavailable: lastFolderRanking = nil
             }
             folderRankingPanel = panel
         }
@@ -849,7 +917,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
     }
     func limitLargestFiles(to fileExtension: AnalysisFileExtension) {
         guard rankedFolderBreakdownSelection == nil, case let .report(.exact(report)) = fileBreakdownPanel,
-              report.rows.contains(where: { $0.fileExtension == fileExtension }) else { return }
+              canRank(fileExtension, in: report) else { return }
         dismissRankingReports()
         changeLargestFileExtension(fileExtension)
     }
@@ -857,11 +925,17 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         guard rankedFolderBreakdownSelection == selection, selection.presentation == folderRankingRevision,
               rankedFolderTitle(selection.folder) == selection.title, let onOpenRankedFolder,
               case let .report(.exact(report)) = fileBreakdownPanel,
-              report.rows.contains(where: { $0.fileExtension == fileExtension }) else { return }
+              canRank(fileExtension, in: report) else { return }
         dismissFileBreakdown()
         rank(folder: selection.folder, title: selection.title, type: nil, fileExtension: fileExtension, metric: folderRankingMetric,
              directOnly: selection.directFilesOnly)
         onOpenRankedFolder()
+    }
+    private func canRank(_ fileExtension: AnalysisFileExtension, in report: StoredExtensionBreakdown.Report) -> Bool {
+        if fileExtension.isWithoutSupportedSuffix {
+            return canFilterWithoutSupportedExtension && report.withoutExtension.names > report.withoutExtension.unknown
+        }
+        return report.rows.contains { $0.fileExtension == fileExtension }
     }
     func limitLargestFiles(to type: AnalysisFileType, in selection: RankedFolderBreakdownSelection? = nil) {
         guard case .types(let report) = fileBreakdownPanel,
@@ -1010,6 +1084,10 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         guard !hasRequestedPage else { return }
         load()
     }
+    func retryPage() {
+        guard canRetryPage, !closed, !loading else { return }
+        load()
+    }
     func open(_ row: StoredAnalysisRow) {
         guard !closed, mode == .browse, rows.contains(where: { $0.id == row.id }), row.kind == .directory, !loading else { return }
         guard ancestors.count < maximumFolderDepth else {
@@ -1026,27 +1104,40 @@ final class PagedAnalysisBrowserModel: ObservableObject {
         let old = ancestors[index]; ancestors.removeSubrange(index...)
         node = old.id; title = old.title; cursor = old.cursor; previous = old.previous; load()
     }
+    private func withdrawDisplayedPage() {
+        displayedPageScope = nil
+        observedRows = []
+        largestFileInfo = [:]
+        largestCounts = nil
+        rows = []
+    }
+
     private func load() {
         guard !closed else { return }
         hasRequestedPage = true
         dismissFileBreakdown()
         cancelLocationAction(); selectedID = nil
+        canRetryPage = false
         token = UUID(); loading = true
-        message = if mode == .largest && largestCounts != nil { "Ranking files… Previous ranking shown." }
-            else { "Loading stored observations…" }
-        // Retain the previous recorded rows while the replacement query runs.
-        // Loading disables all row actions; an error withdraws them. Keeping
-        // the native canvas/header steady avoids flashing an empty dark table.
+        let directOnly = mode == .largest && largestDirectOnly
+        // Keep the previous page while updating metrics or filters within its scope.
+        if let displayedPageScope, displayedPageScope != (mode, node, directOnly) { withdrawDisplayedPage() }
+        if mode == .largest {
+            message = rows.isEmpty ? "Ranking files…" : "Ranking files… Previous ranking shown."
+        } else {
+            message = rows.isEmpty ? "Loading stored observations…" : "Loading stored observations… Previous page shown."
+        }
         nextPageAvailable = false
         pending = (node, cursor, sortOrder, mode, largestMetric, largestFileType, largestFileExtension, largestFilenameQuery,
-            largestMinimumBytes, largestSizeBand, largestDirectOnly, showsExpandedLargestFiles)
+            largestMinimumBytes, largestSizeBand, directOnly, showsExpandedLargestFiles)
         request?.cancel(); pump()
     }
     private func pump() {
         guard !closed, request == nil, let pending else { return }
         self.pending = nil
         guard let readView else {
-            loading = false; rows = []; observedRows = []; largestFileInfo = [:]; largestCounts = nil
+            withdrawDisplayedPage()
+            loading = false
             nextPageAvailable = false
             message = "This saved analysis is no longer open. Reopen it to continue browsing."
             return
@@ -1057,10 +1148,8 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             sizeBand: pending.sizeBand, direct: pending.directOnly)
         let cached = expandedRanking.flatMap { $0.key == rankingKey ? $0.value : nil }
         request = Task { [weak self] in
-            do {
+            @MainActor func readPage() async throws -> ([StoredAnalysisRow], Bool, StoredLargestFiles?) {
                 try Task.checkCancellation()
-                let values: [StoredAnalysisRow], more: Bool
-                var largest: StoredLargestFiles?
                 if pending.mode == .largest {
                     let page: StoredLargestFiles
                     let classification: AnalysisFileRankingFilter? = if let suffix = pending.fileExtension { .suffix(suffix) }
@@ -1094,13 +1183,17 @@ final class PagedAnalysisBrowserModel: ObservableObject {
                         page = try await readView.largestFiles(in: pending.node, metric: pending.metric, fileType: pending.fileType)
                     }
                     let limit = pending.expanded ? StoredLargestFiles.expandedLimit : StoredLargestFiles.standardLimit
-                    largest = page; values = page.files.prefix(limit).map(\.row); more = false
+                    return (page.files.prefix(limit).map(\.row), false, page)
                 } else if readView.supportsSortedPages {
                     let page = try await readView.sortedPage(parent: pending.node, after: pending.cursor, order: pending.order)
-                    values = page.rows; more = page.hasMore
+                    return (page.rows, page.hasMore, nil)
                 } else {
-                    values = try await readView.page(parent: pending.node, after: pending.cursor); more = values.count == 256
+                    let values = try await readView.page(parent: pending.node, after: pending.cursor)
+                    return (values, values.count == 256, nil)
                 }
+            }
+            do {
+                let (values, more, largest) = try await Self.readWhenAvailable(onBusy: { self?.storedReadWasBusy() }, readPage)
                 guard let self else { return }
                 if self.token == token, !Task.isCancelled {
                     self.largestFileInfo = [:]; self.largestCounts = nil
@@ -1109,6 +1202,7 @@ final class PagedAnalysisBrowserModel: ObservableObject {
                         self.largestFileInfo = Dictionary(uniqueKeysWithValues: largest.files.prefix(values.count).map { ($0.id, $0) })
                         self.largestCounts = (largest.rankableFileNames, largest.unknownSizeFileNames, largest.measuredBytes, pending.metric)
                     }
+                    self.displayedPageScope = (pending.mode, pending.node, pending.directOnly)
                     self.observedRows = values; self.nextPageAvailable = more; self.loading = false
                     self.applyKnownChanges()
                     self.pagePresentation = UUID()
@@ -1116,14 +1210,38 @@ final class PagedAnalysisBrowserModel: ObservableObject {
             } catch {
                 guard let self else { return }
                 if self.token == token, !Task.isCancelled {
+                    self.withdrawDisplayedPage()
+                    self.canRetryPage = (error as? StorageScanFailure) == .busy && self.readViewID == readView.viewID
+                    self.message = self.canRetryPage ? "The recorded analysis is busy."
+                        : "This page is unavailable. The result may have changed; Analyze Again to refresh."
                     self.loading = false
-                    self.rows = []; self.observedRows = []; self.largestFileInfo = [:]; self.largestCounts = nil
-                    self.message = "This page is unavailable. The result may have changed; Analyze Again to refresh."
                 }
             }
             guard let self else { return }
             self.request = nil; self.pump()
         }
+    }
+
+    private static func readWhenAvailable<Value>(onBusy: @MainActor () -> Void,
+                                                 _ read: @MainActor () async throws -> Value) async throws -> Value {
+        // A shared catalog reader can still be draining after a selection
+        // change or Refresh. Retry only the same checked stored query.
+        for delay in [65, 125, 250] {
+            try Task.checkCancellation()
+            do { return try await read() }
+            catch StorageScanFailure.busy {
+                onBusy()
+                try await Task.sleep(for: .milliseconds(delay))
+            }
+        }
+        try Task.checkCancellation()
+        return try await read()
+    }
+
+    private func storedReadWasBusy() {
+        #if DEBUG
+        beforeBusyReadRetryForVerification?()
+        #endif
     }
 }
 
@@ -1182,8 +1300,7 @@ struct PagedAnalysisBrowser: View {
             }
             StoredAnalysisTable(rows: model.rows, model: model, selectedID: model.mode == .largest ? model.selectedID : nil)
                 .frame(minHeight: 110)
-                .accessibilityLabel(model.mode == .largest ? "Largest observed file names in \(model.title), at most \(model.largestFileLimit)."
-                    : "Stored storage-analysis page, at most 256 items. Double-click a folder to inspect it.")
+                .accessibilityLabel(model.tableAccessibilityLabel)
             locationActions
             if let feedback = model.operationFeedback { AnalysisOperationFeedbackView(model: feedback) }
             if let share = model.largestMeasuredShare {
@@ -1192,7 +1309,14 @@ struct PagedAnalysisBrowser: View {
                     .interfaceFont(.caption).foregroundStyle(.secondary)
                     .accessibilityIdentifier("analysis-largest-measured-share")
             }
-            Text(model.message).interfaceFont(.caption).foregroundStyle(.secondary).lineLimit(2)
+            HStack {
+                Text(model.message).interfaceFont(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if model.canRetryPage {
+                    Button("Try Again", action: model.retryPage)
+                        .controlSize(.small)
+                        .help("Retry this recorded page")
+                }
+            }
         }
     }
 
@@ -1273,7 +1397,7 @@ struct PagedAnalysisBrowser: View {
     }
 
     private var largestFileFilter: some View {
-        let classification = model.largestFileExtension.map { ".\($0.value)" } ?? model.largestFileType?.title
+        let classification = model.largestFileExtension?.displayName ?? model.largestFileType?.title
         let filename = model.largestFilenameQuery.map { "Name contains \($0.value)" }
         let size = model.largestMinimumBytes.map { "At least \(FileSizeText.unsigned($0))" }
         let filters = [classification, filename, size, model.largestSizeBand?.title].compactMap { $0 }.joined(separator: " · ")
@@ -1352,9 +1476,11 @@ struct PagedAnalysisBrowser: View {
             if let panel = model.fileBreakdownPanel {
                 let presentation = model.fileBreakdownPresentation
                 AnalysisFileBreakdownView(panel: panel, folder: model.title + (model.largestDirectOnly ? " · Direct files" : ""), metric: model.largestMetric,
+                    canSelectWithoutSupportedSuffix: model.canFilterWithoutSupportedExtension,
                     select: model.limitLargestFiles, selectType: { model.limitLargestFiles(to: $0) },
                     selectBand: { model.limitLargestFiles(to: $0) }, canCopy: model.canCopyFileBreakdown,
-                    copy: { model.copyFileBreakdown(presentation: presentation) }, dismiss: model.dismissFileBreakdown)
+                    copy: { model.copyFileBreakdown(presentation: presentation) },
+                    retry: { model.retryFileBreakdown(presentation: presentation) }, dismiss: model.dismissFileBreakdown)
             } else if let field = editingFilter { fileFilterEntry(field) }
         }
     }
@@ -1508,9 +1634,11 @@ private struct StoredAnalysisTable: NSViewRepresentable {
         }
         #endif
         if changed {
-            // Animate only a single known local removal/restoration. Page and
-            // sort replacements keep the existing full reload semantics.
-            if model.allowsPageMotion(), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            // Keep single-row motion on the settled page. A new or pending
+            // page replaces the table contents outright.
+            let animateChanges = !newPage && !model.loading && model.allowsPageMotion()
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            if animateChanges,
                oldIDs.count == newIDs.count + 1,
                let index = oldIDs.firstIndex(where: { !newIDs.contains($0) }),
                oldIDs.enumerated().filter({ $0.offset != index }).map(\.element) == newIDs {
@@ -1519,7 +1647,7 @@ private struct StoredAnalysisTable: NSViewRepresentable {
                     table.removeRows(at: IndexSet(integer: index), withAnimation: .effectFade)
                 }
                 table.deselectAll(nil)
-            } else if model.allowsPageMotion(), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            } else if animateChanges,
                       newIDs.count == oldIDs.count + 1,
                       let index = newIDs.firstIndex(where: { !oldIDs.contains($0) }),
                       newIDs.enumerated().filter({ $0.offset != index }).map(\.element) == oldIDs {

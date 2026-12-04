@@ -64,9 +64,9 @@ private final class ReverseRenameTarget: @unchecked Sendable {
         let original=SecurityAttribute(Data("original creator".utf8)),created=SecurityAttribute(Data("current creator".utf8))
         let unrelated=SecurityAttribute(Data("unrelated creator".utf8))
         func permits(_ after:SecurityAttribute?,sourceAfter:SecurityAttribute?=nil) -> Bool {
-            NativeCopyReceipt(relative:"",source:tree.identity,destination:tree.identity,destinationBeforeIdentity:tree.identity,
+            NativeCopyReceipt(relative:"",source:tree.identity,destination:tree.identity,creation:.written(tree.identity,.init(provenance:created)),
                 destinationOwnership:.init(uid:geteuid(),gid:getegid()),sourceBefore:.init(provenance:original),
-                destinationBefore:.init(provenance:created),sourceAfter:.init(provenance:sourceAfter ?? original),
+                sourceAfter:.init(provenance:sourceAfter ?? original),
                 destinationAfter:.init(provenance:after)).permitsSecurityTransition()
         }
         #expect(permits(created))

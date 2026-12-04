@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -49,7 +50,7 @@ struct SavedSyncedCloudVisit {
 extension BrowserLocation {
     var isLiveCloudStorageRoute: Bool {
         switch self {
-        case .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket: true
+        case .webDAV, .dropbox, .oneDrive, .seafile, .s3Bucket, .kDriveAPI, .pCloudAPI, .koofrAPI: true
         default: false
         }
     }
@@ -62,6 +63,9 @@ extension BrowserLocation {
         case (.oneDrive(let root), .oneDrive(let folder)): root.connectionID == folder.connectionID
         case (.seafile(let root), .seafile(let folder)): root.connectionID == folder.connectionID
         case (.s3Bucket(let root), .s3Bucket(let folder)): root.connectionID == folder.connectionID
+        case (.kDriveAPI(let root), .kDriveAPI(let folder)): root.connectionID == folder.connectionID
+        case (.pCloudAPI(let root), .pCloudAPI(let folder)): root.connectionID == folder.connectionID
+        case (.koofrAPI(let root), .koofrAPI(let folder)): root.connectionID == folder.connectionID
         default: false
         }
     }
@@ -406,6 +410,9 @@ extension BrowserLocation {
         if let owner = oneDriveTabs[tab.id], owner.isConnected { return .oneDrive(owner.root) }
         if let owner = seafileTabs[tab.id], owner.isConnected { return .seafile(owner.root) }
         if let owner = s3BucketTabs[tab.id], owner.isConnected { return .s3Bucket(owner.root) }
+        if let owner = kDriveAPITabs[tab.id], owner.isConnected { return .kDriveAPI(owner.root) }
+        if let owner = pCloudAPITabs[tab.id], owner.isConnected { return .pCloudAPI(owner.root) }
+        if let owner = koofrAPITabs[tab.id], owner.isConnected { return .koofrAPI(owner.root) }
         return nil
     }
 
@@ -421,7 +428,8 @@ extension BrowserLocation {
         } else if let current = activeCloudStorageRoot(for: tab), current.sharesCloudConnection(with: tab.location) {
             root = current
             account = oneDriveTabs[tab.id]?.page?.accountDisplayName ?? dropboxTabs[tab.id]?.page?.accountDisplayName
-                ?? seafileTabs[tab.id]?.reconnectIdentity.accountLabel
+                ?? seafileTabs[tab.id]?.reconnectIdentity.accountLabel ?? kDriveAPITabs[tab.id]?.accountLabel
+                ?? koofrAPITabs[tab.id]?.page?.accountDisplayName
             server = webDAVTabs[tab.id]?.serverName ?? seafileTabs[tab.id]?.serverName ?? s3BucketTabs[tab.id]?.serverName
         } else { return [] }
         var context: [String] = []
@@ -466,13 +474,34 @@ extension BrowserLocation {
         return connected.first { $0.root.isRoot } ?? connected.first
     }
 
+    func savedKDriveAPITab(for shortcut: KDriveSavedConnection.SavedShortcut) -> KDriveAPITabController? {
+        cloudStoragePanes.lazy.filter { !$0.isBrowserSuspended }.compactMap { pane in
+            pane.tabs.lazy.compactMap { pane.kDriveAPITabs[$0.id] }.first { $0.isConnected && $0.savedShortcut == shortcut }
+        }.first
+    }
+
+    func savedPCloudAPITab(for shortcut: PCloudRESTSavedConnection.SavedShortcut) -> PCloudAPITabController? {
+        cloudStoragePanes.lazy.filter { !$0.isBrowserSuspended }.compactMap { pane in
+            pane.tabs.lazy.compactMap { pane.pCloudAPITabs[$0.id] }.first { $0.isConnected && $0.savedShortcut == shortcut }
+        }.first
+    }
+
+    func savedKoofrAPITab(for shortcut: KoofrRESTSavedConnection.SavedShortcut) -> KoofrAPITabController? {
+        cloudStoragePanes.lazy.filter { !$0.isBrowserSuspended }.compactMap { pane in
+            pane.tabs.lazy.compactMap { pane.koofrAPITabs[$0.id] }.first { $0.isConnected && $0.savedShortcut == shortcut }
+        }.first
+    }
+
     var cloudStorageLocationRows: [SidebarNode] { cloudStorageLocationRows(hidingSavedOneDrive: []) }
 
     func cloudStorageLocationRows(hidingSavedOneDrive: Set<UUID>,
                                   hidingSavedDropbox: [DropboxSavedConnection.SavedShortcut] = [],
                                   hidingSavedWebDAV: [WebDAVSavedConnections.SavedShortcut] = [],
                                   hidingSavedSeafile: [SeafileSavedConnection.SavedShortcut] = [],
-                                  hidingSavedS3: [S3SavedConnection.SavedShortcut] = []) -> [SidebarNode] {
+                                  hidingSavedS3: [S3SavedConnection.SavedShortcut] = [],
+                                  hidingSavedKDrive: [KDriveSavedConnection.SavedShortcut] = [],
+                                  hidingSavedPCloud: [PCloudRESTSavedConnection.SavedShortcut] = [],
+                                  hidingSavedKoofr: [KoofrRESTSavedConnection.SavedShortcut] = []) -> [SidebarNode] {
         let synced = availableSyncedDrives.map { drive in
             SidebarNode(drive.name, location: .directory(drive.selection.url),
                         icon: drive.drive.icon, children: [], detail: "Synced on this Mac", syncedDrive: drive.drive)
@@ -488,7 +517,13 @@ extension BrowserLocation {
                 let seafile = pane.seafileTabs[tab.id]
                 if let shortcut = seafile?.savedShortcut, hidingSavedSeafile.contains(shortcut) { return nil }
                 if let shortcut = pane.s3BucketTabs[tab.id]?.savedShortcut, hidingSavedS3.contains(shortcut) { return nil }
-                let account = oneDrive?.page?.accountDisplayName ?? dropbox?.page?.accountDisplayName ?? seafile?.reconnectIdentity.accountLabel
+                let kDrive = pane.kDriveAPITabs[tab.id]
+                if let shortcut = kDrive?.savedShortcut, hidingSavedKDrive.contains(shortcut) { return nil }
+                if let shortcut = pane.pCloudAPITabs[tab.id]?.savedShortcut, hidingSavedPCloud.contains(shortcut) { return nil }
+                let koofr = pane.koofrAPITabs[tab.id]
+                if let shortcut = koofr?.savedShortcut, hidingSavedKoofr.contains(shortcut) { return nil }
+                let account = oneDrive?.page?.accountDisplayName ?? dropbox?.page?.accountDisplayName
+                    ?? seafile?.reconnectIdentity.accountLabel ?? kDrive?.accountLabel
                 let name = tab.connectionName(for: root) ?? account ?? root.displayName
                 let server = pane.webDAVTabs[tab.id]?.serverName ?? pane.seafileTabs[tab.id]?.serverName ?? pane.s3BucketTabs[tab.id]?.serverName
                 let folder = root.sharesCloudConnection(with: tab.location) && tab.location != root ? tab.location.displayName : nil
@@ -496,6 +531,9 @@ extension BrowserLocation {
                 let detail = if oneDrive != nil { ["OneDrive", folder].compactMap { $0 }.joined(separator: " · ") }
                     else if let dropbox { ["Dropbox", dropbox.reconnectIdentity.access == .appFolder ? "App Folder" : "Personal", folder]
                         .compactMap { $0 }.joined(separator: " · ") }
+                    else if case .kDriveAPI = root { ["kDrive API", folder].compactMap { $0 }.joined(separator: " · ") }
+                    else if case .pCloudAPI = root { ["pCloud API", folder].compactMap { $0 }.joined(separator: " · ") }
+                    else if koofr != nil { ["Koofr API", folder].compactMap { $0 }.joined(separator: " · ") }
                     else { location.isEmpty ? "Switch to its tab" : location }
                 return SidebarNode(name, location: root, icon: "cloud", children: [], detail: detail)
             }
@@ -525,18 +563,23 @@ extension BrowserLocation {
         return menu
     }
 
+    @discardableResult
     func manageSavedCloudConnection(named name: String, mark: BrowserProviderMark,
         checking isCurrent: @escaping @MainActor () -> Bool, adding add: @escaping @MainActor () -> Void,
         renaming rename: @escaping @MainActor (String) async throws -> Void,
-        forgetting forget: @escaping @MainActor () async throws -> Void) {
+        forgetting forget: @escaping @MainActor () async throws -> Void,
+        didFinish: @escaping @MainActor () -> Void = {}) -> Task<Void, Never>? {
         enum Action: Sendable { case add, rename, forget }
-        guard let window = viewIfLoaded?.window, window.isKeyWindow, window.attachedSheet == nil, isActiveCommandPane else { return }
+        guard let window = viewIfLoaded?.window, window.isKeyWindow || isControlledVerification,
+              window.attachedSheet == nil, isActiveCommandPane else { return nil }
         let visit = locationVisitID
-        Task { [weak self, weak window] in
+        return Task { [weak self, weak window] in
+            defer { didFinish() }
             guard let self, let window else { return }
             @MainActor func canManage() -> Bool {
                 !Task.isCancelled && !isBrowserSuspended && isActiveCommandPane && locationVisitID == visit
-                    && window.isKeyWindow && window.attachedSheet == nil && viewIfLoaded?.window === window && isCurrent()
+                    && (window.isKeyWindow || isControlledVerification) && window.attachedSheet == nil
+                    && viewIfLoaded?.window === window && isCurrent()
             }
             guard canManage() else { return }
             let icon = mark.image(maximumSize: 24)
@@ -545,7 +588,7 @@ extension BrowserLocation {
                 .init(title: "Add Another Connection…", detail: "", value: .add, icon: icon),
                 .init(title: "Forget Connection…", detail: "", value: .forget, icon: icon),
             ])
-            guard let action = await sheet.choose(in: window) else { return }
+            guard let action = await sheet.choose(in: window, allowingControlledVerification: isControlledVerification) else { return }
             if sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
             guard canManage() else { return }
             do {
@@ -564,7 +607,16 @@ extension BrowserLocation {
                     alert.informativeText = "Traverse will disconnect this connection and remove its saved sign-in from this Mac."
                     alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
                     alert.addButton(withTitle: "Forget Connection").hasDestructiveAction = true
-                    guard await alert.beginSheetModal(for: window) == .alertSecondButtonReturn, canManage() else { return }
+                    let response: NSApplication.ModalResponse = await withTaskCancellationHandler {
+                        guard !Task.isCancelled else { return .cancel }
+                        return await alert.beginSheetModal(for: window)
+                    } onCancel: {
+                        Task { @MainActor [weak window, weak alert] in
+                            guard let window, let alert, let sheet = window.attachedSheet, sheet === alert.window else { return }
+                            window.endSheet(sheet, returnCode: .cancel)
+                        }
+                    }
+                    guard response == .alertSecondButtonReturn, canManage() else { return }
                     try await forget()
                 }
             } catch {

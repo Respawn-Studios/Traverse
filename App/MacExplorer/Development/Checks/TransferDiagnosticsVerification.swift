@@ -1,5 +1,7 @@
 #if DEBUG
 import AppKit
+@_spi(Qualification) import NetworkStorage
+import ArchiveStorage
 import FileOperations
 @_spi(Qualification) import LocalStorage
 

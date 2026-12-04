@@ -174,13 +174,13 @@ import ExplorerCore
             let legacySettings = BrowserSettings(persist: false, restoredData: Data(#"{"version":3}"#.utf8))
             try require(legacySettings.startupMode == .computer && !legacySettings.restoresSession, "Legacy startup policy was silently opted in")
             let persistedFile = root.appendingPathComponent("source/onboarding-preferences/preferences.json")
-            let durable = BrowserSettings(persist: false, persistenceFile: persistedFile, skipDiskRead: true)
+            let durable = BrowserSettings(persist: false, persistenceFile: persistedFile)
             try await durable.chooseStartup(.computer)
             let persistedData = try await Task.detached { try Data(contentsOf: persistedFile) }.value
             let durableRestored = BrowserSettings(persist: false, restoredData: persistedData)
             try require(durableRestored.startupMode == .computer && !durableRestored.restoresSession,
                 "Explicit startup selection did not survive an actual reopen")
-            let blockedSetup = BrowserSettings(persist: false, persistenceFile: root.appendingPathComponent("source/Blocker/preferences.json"), skipDiskRead: true)
+            let blockedSetup = BrowserSettings(persist: false, persistenceFile: root.appendingPathComponent("source/Blocker/preferences.json"))
             var completionEvents = 0
             let completionObserver = blockedSetup.$initialSetupCompleted.dropFirst().sink { if $0 { completionEvents += 1 } }
             do { try await blockedSetup.completeInitialSetup(); throw UIVerification.Failure(message: "Blocked setup save reported completion") }

@@ -1,7 +1,9 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import CloudStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 import UniformTypeIdentifiers
 
 /// A configured account client belongs to the application build. The
@@ -109,9 +111,7 @@ private struct GoogleDriveAppClient: Sendable {
             }
             guard savedShortcuts != shortcuts else { return }
             savedShortcuts = shortcuts
-            for browser in ApplicationOperationCoordinator.shared.liveBrowsers where browser.isViewLoaded && !browser.isBrowserSuspended {
-                browser.updateSidebarVolumes()
-            }
+            BrowserVisitGuard.refreshLiveBrowserSidebars()
         }
     }
 
@@ -310,7 +310,9 @@ private struct GoogleDriveAppClient: Sendable {
 
     func publishDraft(_ contents: TextDocumentValue, from editor: NSWindow, source: URL,
                       settings: BrowserSettings, origin: BrowserViewController?,
-                      driveOrigin: GoogleDriveDraftOrigin?, suggestedExtension: String?) async throws -> String? {
+                      driveOrigin: GoogleDriveDraftOrigin?, suggestedExtension: String?,
+                      whileCurrent draftIsCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> String? {
+        guard draftIsCurrent() else { return nil }
         guard editor.isVisible, editor.isKeyWindow, let state = AppStorageLocations.stateDirectory else {
             throw GoogleDriveFailure.receiptUnavailable
         }
@@ -323,7 +325,8 @@ private struct GoogleDriveAppClient: Sendable {
         let suffix = source.pathExtension.isEmpty ? suggestedExtension ?? "" : source.pathExtension
         let suggestion = source.deletingPathExtension().lastPathComponent + " copy" + (suffix.isEmpty ? "" : "." + suffix)
         return try await controller.publishDraft(contents, in: editor, suggestedName: suggestion,
-            history: GoogleDriveCopyHistory(stateDirectory: state), currentTab: origin?.currentGoogleDriveTab, origin: driveOrigin)
+            history: GoogleDriveCopyHistory(stateDirectory: state), currentTab: origin?.currentGoogleDriveTab,
+            origin: driveOrigin, whileCurrent: draftIsCurrent)
     }
 
     func reviewCopies(from editor: NSWindow, settings: BrowserSettings, origin: BrowserViewController?,
@@ -578,6 +581,20 @@ private struct GoogleDriveAppClient: Sendable {
         let message = isSheet ? "Choose a local folder and an unused name for the first sheet’s CSV copy." : nil
         return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: result.contents, suggestedName: name,
             from: browser, in: window, driveOrigin: isSheet ? nil : origin, copyMessage: message, whileCurrent: whileCurrent)
+    }
+
+    static func editHistoricalLocalCopy(_ saved: GoogleDriveHistoricalText, of item: GoogleDriveSelectedItem,
+                                        from browser: BrowserViewController, in window: NSWindow,
+                                        origin: GoogleDriveDraftOrigin?,
+                                        whileCurrent: @escaping @MainActor () -> Bool) async throws -> String? {
+        guard saved.version.canViewText, saved.version.isRetained, !saved.version.isCurrent,
+              saved.fileName.utf8.elementsEqual(item.name.utf8) else { throw GoogleDriveFailure.changed }
+        let base = localCopyName(item) as NSString
+        let suffix = base.pathExtension.isEmpty ? "txt" : base.pathExtension
+        let name = base.deletingPathExtension + " Earlier Version." + suffix
+        let message = "Choose a local folder and an unused name for the selected earlier version."
+        return try await ApplicationLocalTextEditors.shared.editLocalCopy(of: saved.contents, suggestedName: name,
+            from: browser, in: window, driveOrigin: origin, copyMessage: message, whileCurrent: whileCurrent)
     }
 
     private static func localCopyName(_ item: GoogleDriveSelectedItem) -> String {
@@ -1633,23 +1650,29 @@ private struct GoogleDriveAppClient: Sendable {
 
     func publishDraft(_ contents: TextDocumentValue, in owner: NSWindow, suggestedName: String,
                       history: GoogleDriveCopyHistory, currentTab: GoogleDriveBrowserTabController?,
-                      origin: GoogleDriveDraftOrigin?) async throws -> String? {
+                      origin: GoogleDriveDraftOrigin?,
+                      whileCurrent draftIsCurrent: @escaping @MainActor @Sendable () -> Bool) async throws -> String? {
         try await editorAction { [self] in
+            let editorIsCurrent: @MainActor @Sendable () -> Bool = {
+                draftIsCurrent() && owner.isVisible && owner.isKeyWindow && owner.attachedSheet == nil
+                    && !self.closed && self.teardown == nil
+            }
+            guard editorIsCurrent() else { return nil }
             if let origin {
                 guard let tab = origin.tab, browserTabs.contains(tab), tab.isConnected else {
                     return "This draft’s Google Drive connection is closed. Your local draft is still here."
                 }
                 if case .sharedDrive(let folder) = origin.destination {
-                    guard let target = tab.draftDestination(in: owner, matching: folder, isConnected: { [weak self] in
-                        self?.closed == false && self?.teardown == nil
-                    }) else { return "Open this draft’s original Shared Drive folder in Traverse to publish a copy there." }
+                    guard let target = tab.draftDestination(in: owner, matching: folder, isConnected: editorIsCurrent) else { return "Open this draft’s original Shared Drive folder in Traverse to publish a copy there." }
                     return try await publishNativeDraft(contents, suggestedName: suggestedName, to: target, using: tab, history: history)
                 }
                 guard case .myDrive(let destination) = origin.destination else { throw GoogleDriveFailure.changed }
+                let targetIsCurrent: @MainActor @Sendable () -> Bool = {
+                    editorIsCurrent() && self.browserTabs.contains(tab) && tab.isConnected
+                }
                 @MainActor func requireCurrent() throws {
                     try Task.checkCancellation()
-                    guard owner.isVisible, owner.isKeyWindow, owner.attachedSheet == nil,
-                          !closed, teardown == nil, browserTabs.contains(tab), tab.isConnected else { throw GoogleDriveFailure.changed }
+                    guard targetIsCurrent() else { throw GoogleDriveFailure.changed }
                 }
                 try requireCurrent()
                 let target = try await tab.session.observePublicationDestination(destination)
@@ -1657,24 +1680,24 @@ private struct GoogleDriveAppClient: Sendable {
                 let folderName = target.folderPath.map(GoogleDriveFolderLocation.visibleName).joined(separator: " › ")
                 guard let name = await GoogleDriveNewItems.chooseDraftName(suggestedName, in: owner, folderName: folderName) else { return nil }
                 try requireCurrent()
-                let result = try await tab.session.publishNewTextCopy(contents, named: name, in: target, history: history)
+                let result = try await tab.session.publishNewTextCopy(contents, named: name, in: target, history: history,
+                    confirming: targetIsCurrent)
                 tab.presentEditorPublication(result, in: origin.folder)
                 return GoogleDriveNewItems.message(for: result)
             }
             if let nativeTab = currentTab, browserTabs.contains(nativeTab), nativeTab.isConnected {
-                guard let target = nativeTab.draftDestination(in: owner, isConnected: { [weak self] in
-                    self?.closed == false && self?.teardown == nil
-                }) else { throw GoogleDriveFailure.unsupportedItem }
+                guard let target = nativeTab.draftDestination(in: owner, isConnected: editorIsCurrent) else { throw GoogleDriveFailure.unsupportedItem }
                 return try await publishNativeDraft(contents, suggestedName: suggestedName, to: target, using: nativeTab, history: history)
             }
-            guard let destination = try await chooseDriveFolder(in: owner), owner.isVisible, !closed else { return nil }
+            guard let destination = try await chooseDriveFolder(in: owner), editorIsCurrent() else { return nil }
             let folderName = Self.visibleName(destination.name)
             let detail = "The new file uses the sharing settings of \(folderName). Drive can contain more than one file with the same name."
             guard let name = await EditorCopyNameChooser.choose(in: owner, title: "Publish a new Google Drive copy", detail: detail,
                 name: suggestedName, label: "Google Drive copy name", action: "Publish Copy"),
-                owner.isVisible, !closed, teardown == nil else { return nil }
+                editorIsCurrent() else { return nil }
             try Task.checkCancellation()
-            let result = try await session.publishNewTextCopy(contents, named: name, in: destination, history: history)
+            let result = try await session.publishNewTextCopy(contents, named: name, in: destination, history: history,
+                confirming: editorIsCurrent)
             return GoogleDriveNewItems.message(for: result)
         }
     }

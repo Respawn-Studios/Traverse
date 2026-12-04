@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
 
@@ -38,6 +39,18 @@ enum ConnectionStorageSpaceDisplay {
         }
         if isS3BucketLocation {
             renderS3BucketStatus()
+            return
+        }
+        if isKDriveAPILocation {
+            renderKDriveStatus()
+            return
+        }
+        if isPCloudAPILocation {
+            renderPCloudStatus()
+            return
+        }
+        if isKoofrAPILocation {
+            renderKoofrStatus()
             return
         }
         connectionIndicator.contextAction = nil

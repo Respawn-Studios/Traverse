@@ -5,24 +5,24 @@ import FileOperations
 extension BrowserViewController {
     /// Keep queued history and its captured action context together. An older
     /// clean completion must not replace the review cause in the shared UI.
-    func presentQueuedTransferResult(_ id: UUID) {
+    func presentQueuedTransferResult(_ id: UUID, announcingInFooter: Bool = true) {
         let queue = operationCoordinator.transfers
         guard let completed = queue.results.first(where: { $0.id == id }) else { return }
         let displayed = queue.reviewResult ?? completed
-        lastOperationResult = displayed.outcome.result
-        operationHistory.transferIsSettled = displayed.outcome.transferIsSettled
+        operationHistory.setQueuedResult(displayed.outcome.result, id: displayed.id)
+        operationHistory.transferIsSettled = displayed.transferIsSettled
         operationHistory.diagnosticTrace = displayed.diagnosticTrace
-        lastTransferContinuation = displayed.engine === recoverableFileOperations ? displayed.outcome.continuation : nil
+        lastTransferContinuation = displayed.engine === recoverableFileOperations ? displayed.availableContinuation : nil
         continuationMoveClipboard = displayed.clipboard
         lastRecoveryRecordID = displayed.engine === recoverableFileOperations ? displayed.outcome.recordID : nil
         if let workspace { workspace.browsers.values.forEach { $0.validateNavigationButtons() } }
         else { validateNavigationButtons() }
         if let presenter = operationResultPresenter { presenter(completed.outcome.result); return }
+        guard announcingInFooter, !metadataSearch.isShowingResults else { return }
         if completed.id != displayed.id, completed.outcome.result.disposition == .succeeded {
-            let summary = completed.resultDescription.summary
-            status.stringValue = "Latest transfer: \(summary) · Another transfer needs attention"
+            status.stringValue = "Latest transfer: \(completed.summary) · Another transfer needs attention"
         } else {
-            status.stringValue = displayed.resultDescription.summary
+            status.stringValue = displayed.summary
         }
         #if DEBUG
         queuedTransferStatusPresentedForVerification?(completed.id, status.stringValue)
@@ -59,16 +59,35 @@ extension BrowserClipboardState {
     /// Successful Move completion retains its existing exact-generation policy.
     /// Manual app-only dismissal invalidates revision and cannot reach this path.
     func consumeCompletedMove(_ clipboard: MoveClipboardContext?, after result: FileOperationResult) {
-        guard let clipboard, clipboard.revision == revision, clipboard.changeCount == pasteboard.changeCount else { return }
+        consumeCompletedMove(clipboard, after: result, afterRead: {})
+    }
+
+    private func consumeCompletedMove(_ clipboard: MoveClipboardContext?, after result: FileOperationResult,
+                                      afterRead: () -> Void) {
+        guard let clipboard else { return }
+        let board = pasteboard
+        func isCurrent() -> Bool {
+            pasteboard === board && clipboard.revision == revision && clipboard.changeCount == board.changeCount
+        }
+        guard isCurrent() else { return }
         let succeeded = Set(result.items.compactMap { $0.status == .succeeded ? $0.source : nil })
         let allMoved = !clipboard.operationSources.isEmpty && Set(clipboard.operationSources).isSubset(of: succeeded)
         if result.disposition != .succeeded || (!allMoved && !succeeded.isEmpty) {
             feedback?.moveAttemptIncomplete = true
         }
         guard result.disposition == .succeeded, allMoved,
-              (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL])?
-                .map({ $0 as URL }) == clipboard.sources else { return }
-        pasteboard.clearContents()
+              let captured = BrowserClipboard.readFiles(from: board, isCurrent: isCurrent),
+              captured.urls == clipboard.sources else { return }
+        afterRead()
+        guard isCurrent() else { return }
+        board.clearContents()
         clear()
     }
+
+    #if DEBUG
+    func consumeCompletedMoveForVerification(_ clipboard: MoveClipboardContext, after result: FileOperationResult,
+                                             afterRead: () -> Void) {
+        consumeCompletedMove(clipboard, after: result, afterRead: afterRead)
+    }
+    #endif
 }

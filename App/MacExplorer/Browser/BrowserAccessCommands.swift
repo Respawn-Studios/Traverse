@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
@@ -71,7 +72,7 @@ struct BrowserICloudFolderActivity: Equatable {
         case stagingFile(completed: Int, total: Int)
         case copyingGroup(completed: Int, total: Int)
         case groupFinished(completed: Int, total: Int, outcome: GroupEnd)
-        case folderCopyFinished(completed: Int, total: Int, outcome: GroupEnd)
+        case folderCopyFinished(completed: Int, total: Int, outcome: GroupEnd, savedProgress: Bool = false)
 
         var message: String {
             switch self {
@@ -99,7 +100,7 @@ struct BrowserICloudFolderActivity: Equatable {
             case .copyingGroup(let completed, let total): "Creating copy \(completed + 1) of \(total)…"
             case .groupFinished(let completed, let total, let outcome):
                 "\(completed) of \(total) created on this Mac · \(outcome.caption)"
-            case .folderCopyFinished(let completed, let total, let outcome):
+            case .folderCopyFinished(let completed, let total, let outcome, _):
                 "Folder created · \(completed) of \(total) files copied · \(outcome.caption)"
             }
         }
@@ -122,8 +123,8 @@ struct BrowserICloudFolderActivity: Equatable {
 
         var needsCopyReview: Bool {
             switch self {
-            case .needsReview, .localRecordReview(.copies, _), .groupFinished(_, _, .needsReview),
-                 .folderCopyFinished(_, _, .needsReview): true
+            case .needsReview, .localRecordReview(.copies, _), .groupFinished(_, _, .needsReview): true
+            case .folderCopyFinished(_, _, let outcome, let savedProgress): outcome == .needsReview || savedProgress
             default: false
             }
         }
@@ -570,6 +571,7 @@ extension BrowserViewController {
         if isOneDriveLocation { currentOneDriveTab?.showProperties(); return }
         if isSeafileLocation { currentSeafileTab?.showProperties(); return }
         if isS3BucketLocation { currentS3BucketTab?.showProperties(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.showFileProperties(); return }
         if isRemoteLocation { showObservedRemoteProperties(); return }
         let urls = orderedSelectedURLs.isEmpty ? location.directoryURL.map { [$0] } ?? [] : orderedSelectedURLs
         showLocalProperties(for: urls)
@@ -675,6 +677,10 @@ extension BrowserViewController {
             guard !Task.isCancelled else { return }
             let copyRecords = try? await engine.pendingICloudTextCopies(in: choice.folder, includingSubfolders: true)
             guard !Task.isCancelled else { return }
+            let progress: Bool? = if ApplicationLocalTextEditors.iCloudCopiesAvailable {
+                (try? await engine.pendingICloudFolderCopyProgress(in: choice.folder)).map { !$0.isEmpty }
+            } else { false }
+            guard !Task.isCancelled else { return }
             let renames = try? await engine.hasICloudRenameReview(in: choice.folder)
             guard !Task.isCancelled else { return }
             let moves: Bool? = if ApplicationLocalTextEditors.iCloudCopiesAvailable {
@@ -684,12 +690,14 @@ extension BrowserViewController {
                   chosenICloudTextFolder?.id == choice.id, locationVisitID == visit,
                   recoverableFileOperations === engine, currentICloudFolderActivity == previous else { return }
             var kinds: Set<BrowserICloudFolderActivity.SavedReview> = []
-            if copyRecords.map({ $0.contains { $0.state == .needsVerification } }) ?? (priorReview?.kinds.contains(.copies) == true) {
+            let hasCopyReview = copyRecords?.contains { $0.state == .needsVerification } == true || progress == true
+            let copyStoreUnavailable = copyRecords == nil || progress == nil
+            if hasCopyReview || (copyStoreUnavailable && priorReview?.kinds.contains(.copies) == true) {
                 kinds.insert(.copies)
             }
             if renames ?? (priorReview?.kinds.contains(.renames) == true) { kinds.insert(.renames) }
             if moves ?? (priorReview?.kinds.contains(.moves) == true) { kinds.insert(.moves) }
-            let unavailable = copyRecords == nil || renames == nil || moves == nil
+            let unavailable = copyStoreUnavailable || renames == nil || moves == nil
             let next = kinds.isEmpty && !unavailable ? nil
                 : BrowserICloudFolderActivity.SavedReviews(kinds: kinds, hasUnavailableStore: unavailable)
             guard next != priorReview else { return }

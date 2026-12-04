@@ -15,10 +15,12 @@ struct AnalysisFolderRankingView: View {
                 let presentation = model.fileBreakdownPresentation
                 ScrollView {
                     AnalysisFileBreakdownView(panel: panel, folder: selection.title + (selection.directFilesOnly ? " · Direct files" : " and subfolders"),
-                        metric: metric, select: { model.limitLargestFiles(to: $0, in: selection) },
+                        metric: metric, canSelectWithoutSupportedSuffix: model.canFilterWithoutSupportedExtension,
+                        select: { model.limitLargestFiles(to: $0, in: selection) },
                         selectType: { model.limitLargestFiles(to: $0, in: selection) },
                         selectBand: { model.limitLargestFiles(to: $0, in: selection) },
                         canCopy: model.canCopyFileBreakdown, copy: { model.copyFileBreakdown(presentation: presentation) },
+                        retry: { model.retryFileBreakdown(presentation: presentation) },
                         dismiss: model.dismissFileBreakdown, dismissTitle: "Back to Folders")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -50,19 +52,20 @@ struct AnalysisFolderRankingView: View {
             }.controlSize(.small)
             let tiles = model.folderRankingTiles
             HStack {
-                if let root = model.folderRankingRoot {
+                if let scope = model.folderRankingScopeLabel {
                     if let previous = model.previousRankedFolder {
                         let presentation = model.folderRankingPresentation
+                        let previousLabel = previous.recordedPath ?? previous.title
                         Button {
                             model.rankFoldersBack(presentation: presentation)
                         } label: {
-                            Label("Back to \(previous.title)", systemImage: "chevron.left")
+                            Label("Back to \(previousLabel)", systemImage: "chevron.left")
                         }.labelStyle(.iconOnly).controlSize(.small)
-                            .help("Back to \(previous.title)")
+                            .help("Back to \(previousLabel)")
                             .accessibilityIdentifier("analysis-folder-rank-back")
                     }
-                    Text(model.showsPreviousFolderRanking ? "Updating ranking…" : "Within \(root.title)")
-                        .lineLimit(1).truncationMode(.middle).help(root.title)
+                    Text(model.showsPreviousFolderRanking ? "Updating ranking…" : "Within \(scope)")
+                        .lineLimit(1).truncationMode(.middle).help(scope)
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     Button("All Folders") { model.rankFoldersEverywhere() }.controlSize(.small)
                 } else {
@@ -123,7 +126,8 @@ struct AnalysisFolderRankingView: View {
     }
 
     private var folderFilter: some View {
-        let title = model.folderRankingFileExtension.map { ".\($0.value)" } ?? model.folderRankingType?.title ?? "All File Types"
+        let title = model.folderRankingFileExtension?.displayName ?? model.folderRankingType?.title ?? "All File Types"
+        let presentation = model.folderRankingPresentation
         return Menu {
             Button("All File Types") { model.changeFolderRankingType(nil) }
             Menu("File Type") {
@@ -132,8 +136,14 @@ struct AnalysisFolderRankingView: View {
                 }
             }
             Divider()
+            if model.canFilterFolderRankingWithoutSupportedExtension {
+                Button(AnalysisFileExtension.withoutSupportedSuffix.displayName) {
+                    model.changeFolderRankingExtension(.withoutSupportedSuffix, presentation: presentation)
+                }
+            }
             Button("Filter by Extension…") {
-                extensionDraft = model.folderRankingFileExtension?.value ?? ""
+                let suffix = model.folderRankingFileExtension
+                extensionDraft = suffix?.isWithoutSupportedSuffix == false ? suffix?.value ?? "" : ""
                 extensionPresentation = model.folderRankingPresentation
                 editingExtension = true
             }
@@ -170,6 +180,11 @@ struct AnalysisFolderRankingView: View {
             topLevelResults(report)
         case .directFiles(let report):
             directResults(report)
+        case .busy:
+            let presentation = model.folderRankingPresentation
+            Text("The recorded analysis is busy.").foregroundStyle(.secondary)
+            Button("Try Again") { model.retryFolderRanking(presentation: presentation) }
+            Spacer(minLength: 0)
         case .unavailable:
             Text("The recorded folders couldn’t be ranked.").foregroundStyle(.secondary)
             Spacer(minLength: 0)
@@ -184,8 +199,7 @@ struct AnalysisFolderRankingView: View {
         let measured = all.overflowed ? nil : all.knownBytes
         return VStack(alignment: .leading, spacing: 6) {
             if report.value.counts.regularFiles == 0 {
-                let matching = report.fileExtension.map { "No recorded files have the .\($0.value) extension." }
-                    ?? (model.displayedFolderRankingType == nil ? nil : "No recorded files match this type.")
+                let matching = emptyFilterCaption(suffix: report.fileExtension, type: model.displayedFolderRankingType)
                 Text(matching ?? "No files were observed in this analysis.").foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             } else {
@@ -217,8 +231,7 @@ struct AnalysisFolderRankingView: View {
         let measured = all.overflowed ? nil : all.knownBytes
         return VStack(alignment: .leading, spacing: 6) {
             if report.folders.isEmpty {
-                let matching = report.fileExtension.map { "No recorded files have the .\($0.value) extension." }
-                    ?? (report.fileType == nil ? nil : "No recorded files match this type.")
+                let matching = emptyFilterCaption(suffix: report.fileExtension, type: report.fileType)
                 let message = (report.total.counts.regularFiles == 0 ? matching : nil) ?? "No folder has a measured size above zero."
                 Text(message).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -226,11 +239,9 @@ struct AnalysisFolderRankingView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(report.folders) { folder in
-                            let relative = String(decoding: folder.relativePath, as: UTF8.self)
-                            let root = folder.source == 1 ? "Data" : folder.source == 2 ? "System" : "Scan Root"
-                            let showPath = relative.contains("/") || folder.source != 0
-                            let location = folder.source == 0 ? relative : relative.isEmpty ? root : root + "/" + relative
-                            folderRow(folder.id, title: folder.title ?? root, location: showPath ? location : nil,
+                            let path = folder.recordedLocationLabel
+                            let title = folder.title ?? path
+                            folderRow(folder.id, title: title, location: title == path ? nil : path,
                                       value: folder.value, measured: measured)
                             Divider()
                         }
@@ -254,8 +265,18 @@ struct AnalysisFolderRankingView: View {
         }
     }
 
+    private func emptyFilterCaption(suffix: AnalysisFileExtension?, type: AnalysisFileType?) -> String? {
+        if let suffix {
+            return suffix.isWithoutSupportedSuffix ? "No files without a supported extension were recorded here."
+                : "No recorded files have the \(suffix.displayName) extension."
+        }
+        return type == nil ? nil : "No recorded files match this type."
+    }
+
     private var previousRankingCaption: String {
-        let type = model.displayedFolderRankingExtension.map { "the .\($0.value) extension" }
+        let type = model.displayedFolderRankingExtension.map {
+            $0.isWithoutSupportedSuffix ? "files without a supported extension" : "the \($0.displayName) extension"
+        }
             ?? model.displayedFolderRankingType?.title ?? "all file types"
         return "Updating ranking… Showing previous sizes for \(type)."
     }

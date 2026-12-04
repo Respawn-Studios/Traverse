@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import ArchiveStorage
 @_spi(ApplicationOwnership) import LocalStorage
 
 /// One read-only native raster window per connected browser tab.

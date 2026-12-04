@@ -84,7 +84,7 @@ extension StoredAnalysisBreakdown {
               strictInteger(frame["metric"]) == metric.rawValue,
               let children = frame["rows"] as? [[String: Any]], children.count <= 13 else { throw StorageScanFailure.invalidOutput }
         if let suffix = target.fileExtension {
-            guard frame["file_extension"] as? String == suffix.value, try storedNumber(frame["parent"]) == parent,
+            guard frame["file_extension"] as? String == suffix.wireValue, try storedNumber(frame["parent"]) == parent,
                   frame["filter_facet"] == nil, frame["filter_key"] == nil else { throw StorageScanFailure.invalidOutput }
         } else if frame["file_extension"] != nil {
             throw StorageScanFailure.invalidOutput

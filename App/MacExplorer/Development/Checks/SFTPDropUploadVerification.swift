@@ -1,5 +1,7 @@
 #if DEBUG
 import AppKit
+@_spi(Qualification) @testable import NetworkStorage
+@testable import ArchiveStorage
 import ExplorerCore
 import FileOperations
 @_spi(Qualification) @testable import LocalStorage
@@ -293,6 +295,9 @@ import FileOperations
             browser.settings.interfaceSize = .init(150); browser.settings.appearance = .light; browser.settings.motion.mode = .reduced
         }
         defer { browser.settings.interfaceSize = previousSize; browser.settings.appearance = previousAppearance; browser.settings.motion.mode = previousMotion }
+        let previousEngine = browser.recoverableFileOperations
+        let localUndo = try await prepareLocalUndo(in: browser, root: root)
+        defer { browser.recoverableFileOperations = previousEngine }
         let transport = Transport(actions: true, fileBytes: 2 << 30), session = SFTPBrowserSession(id: UUID(), transport: transport)
         let store = SFTPRemoteActionStore(directory: root.appendingPathComponent("state/file-actions"))
         let owner = SFTPTabController(session: session, address: try .init("sftp://generated.invalid"),
@@ -344,6 +349,7 @@ import FileOperations
         browser.renameSelection(nil); try await done(3)
         try require(browser.sftpFileActions.lastResult?.record.destinationName == "Renamed.txt"
             && browser.sftpFileActions.blocksImplicitUndo)
+        try await verifyOlderResultKeepsUndoBlocked(localUndo, in: browser)
         try selectFile(); browser.operationNamePrompt = { _, _ in "Folder on server" }
         browser.renameSelection(nil); try await done(3)
         let afterNameConflict = try await store.inspect()
@@ -463,6 +469,7 @@ import FileOperations
         try await wait { browser.sftpTabs[closeTab] == nil }
         try require(!browser.commandEnabled(#selector(BrowserViewController.disconnectCurrentConnection(_:))))
         return ["Ordinary New Folder and file Rename share existing commands; Cancel records nothing and a name conflict has a fixed actionable result",
+            "Opening an older local Queue Result after server Rename leaves its unrelated local Undo blocked",
             "Metadata-only Rename/Delete remain available beyond the download body limit; permanent Delete asks once and Cancel changes nothing",
             "The same Delete command routes an empty folder to its distinct durable action; nonempty refusal preserves the folder and Cancel records nothing",
             "Empty-folder Delete is enabled only for the qualified direct tab; a routed tab does not advertise or admit it",
@@ -470,6 +477,92 @@ import FileOperations
             "Connection Storage reviews durable file-action results and explicitly clears completed local records without a remote request",
             "An uncertain action closes/drains its tab, keeps cold local review and leaves Connect usable without a ghost busy browser",
             "Go Disconnect routes to the actual current protocol, drains SFTP and disables after disconnect"]
+    }
+
+    private struct LocalUndoFixture {
+        let engine: RecoverableFileOperations
+        let earlierJob: UUID
+        let earlierRecord: UUID
+        let latestRecord: UUID
+        let source: URL
+        let destination: URL
+    }
+
+    private static func prepareLocalUndo(in browser: BrowserViewController, root: URL) async throws -> LocalUndoFixture {
+        let area = root.appendingPathComponent("server-undo-boundary", isDirectory: true)
+        let source = area.appendingPathComponent("source", isDirectory: true)
+        let destination = area.appendingPathComponent("destination", isDirectory: true)
+        let names = ["Earlier.txt", "Latest.txt", "Later One.txt", "Later Two.txt"]
+        try await Task.detached {
+            for folder in [area, source, destination] {
+                try FileManager().createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            }
+            for name in names {
+                try Data(name.utf8).write(to: source.appendingPathComponent(name), options: .withoutOverwriting)
+            }
+        }.value
+        let engine = RecoverableFileOperations(journalDirectory: area.appendingPathComponent("history", isDirectory: true))
+        browser.recoverableFileOperations = engine
+        browser.navigate(to: .directory(destination))
+        try await wait { !browser.isLoading && browser.location.directoryURL == destination }
+        let queue = browser.operationCoordinator.transfers
+        func copy(_ name: String) async throws -> (job: UUID, record: UUID) {
+            guard let id = queue.enqueue(sources: [source.appendingPathComponent(name)], destination: destination, move: false,
+                title: "Generated local Copy", origin: browser, engine: engine, metadataPolicy: .strict) else { throw Failure.scope }
+            try await wait { !queue.hasUnfinishedWork && queue.results.contains(where: { $0.id == id }) }
+            guard let result = queue.results.first(where: { $0.id == id }), let record = result.outcome.recordID,
+                  result.outcome.result.disposition == .succeeded else { throw Failure.scope }
+            return (id, record)
+        }
+        let earlier = try await copy(names[0])
+        let latest = try await copy(names[1])
+        try await wait { browser.lastRecoveryRecordID == latest.record
+            && browser.recoveryRecords.first?.id == latest.record && browser.recoveryRecords.first?.canUndo == true }
+        return .init(engine: engine, earlierJob: earlier.job, earlierRecord: earlier.record, latestRecord: latest.record,
+            source: source, destination: destination)
+    }
+
+    private static func verifyOlderResultKeepsUndoBlocked(_ local: LocalUndoFixture, in browser: BrowserViewController) async throws {
+        guard let window = browser.view.window else { throw Failure.scope }
+        browser.operationCoordinator.transfers.showResult(local.earlierJob, in: browser)
+        guard let view = window.attachedSheet?.contentView,
+              let done = UIVerification.viewTree(from: view).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Done" })
+        else { throw Failure.scope }
+        done.performClick(nil)
+        try await wait { window.attachedSheet == nil }
+        browser.focusBrowserContent()
+        try require(browser.lastRecoveryRecordID == local.earlierRecord
+            && browser.recoveryRecords.first?.id == local.latestRecord)
+        try require(browser.sftpFileActions.blocksImplicitUndo && !browser.canUndoFileOperation)
+        browser.undoFileOperation(nil)
+        try require(browser.operationTask == nil && browser.recoveryWindow == nil
+            && FileManager().fileExists(atPath: local.destination.appendingPathComponent("Latest.txt").path))
+
+        browser.openOperationRecovery(recordID: local.earlierRecord, presentingWindow: false)
+        try await wait { browser.recoveryWindow?.selectedRecordID == local.earlierRecord }
+        browser.recoveryWindow?.close()
+        browser.focusBrowserContent()
+        let names = ["Later One.txt", "Later Two.txt"]
+        var newer: [UUID] = []
+        for name in names {
+            // The engine is shared. These completions do not assign a result to
+            // the server browser, as when the local work runs in another window.
+            let outcome = await local.engine.perform(.copy(sources: [local.source.appendingPathComponent(name)],
+                destinationDirectory: local.destination))
+            guard let id = outcome.recordID, outcome.result.disposition == .succeeded else { throw Failure.scope }
+            newer.append(id)
+        }
+        browser.inspectOperationRecovery()
+        for (name, id) in zip(names.reversed(), newer.reversed()) {
+            try await wait { browser.canUndoFileOperation && browser.fileUndoCandidateForVerification?.id == id }
+            browser.undoFileOperation(nil)
+            try await wait { browser.operationTask == nil && browser.lastRecoveryRecordID == id }
+            try require(!FileManager().fileExists(atPath: local.destination.appendingPathComponent(name).path))
+        }
+        try await wait { browser.fileUndoCandidateForVerification?.id == local.latestRecord }
+        try require(browser.sftpFileActions.blocksImplicitUndo && !browser.canUndoFileOperation)
+        try require(FileManager().fileExists(atPath: local.destination.appendingPathComponent("Earlier.txt").path)
+            && FileManager().fileExists(atPath: local.destination.appendingPathComponent("Latest.txt").path))
     }
     /// One whole native Copy/Duplicate flow, using the existing simulated
     /// transport. It proves App composition and cold receipt presentation,

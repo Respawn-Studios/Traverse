@@ -3,6 +3,7 @@ import AppKit
 import Darwin
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 import SwiftUI
 
 @MainActor enum DriveDetailsVerification {

@@ -24,14 +24,14 @@ public enum FileAccessPolicy: String, Sendable, Equatable {
 /// An explicit local-build policy for named network helpers. The legacy internal
 /// type/file name stays stable for existing standalone SMB qualification tools.
 /// Provisioned/TestFlight identity remains a separate fail-closed configuration.
-enum SMBBundledHelperIdentity {
-    enum Failure: Error, Sendable { case policy, parent, helper, changed, child }
-    static let storeParent = "com.respawnstudios.traverse"
-    static let storeTeam = "CDLNJRG82U"
+package enum SMBBundledHelperIdentity {
+    package enum Failure: Error, Sendable { case policy, parent, helper, changed, child }
+    package static let storeParent = "com.respawnstudios.traverse"
+    package static let storeTeam = "CDLNJRG82U"
     private static let remoteEditorQAPrefix = "local.macexplorer.sandbox.remote-editor."
     /// Runtime channel admission is explicit too: app-target compiler flags do
     /// not necessarily propagate into a separately compiled package target.
-    static func permitsLocalChannel(_ value: Any?, qualificationAllowed: Bool) -> Bool {
+    package static func permitsLocalChannel(_ value: Any?, qualificationAllowed: Bool) -> Bool {
         guard let value else { return true } // Existing development bundles.
         guard let channel = value as? String else { return false }
         return channel == "development" || channel == "development-preview"
@@ -40,7 +40,7 @@ enum SMBBundledHelperIdentity {
     /// Both exact local parents still require their own enclosing seal, signer,
     /// role manifest and freshly bound child identity. Preview is never a
     /// fallback for distribution or a generic alternate bundle identifier.
-    static func permitsDevelopmentParent(_ identifier: String, channel: Any?, reviewCase: Any?) -> Bool {
+    package static func permitsDevelopmentParent(_ identifier: String, channel: Any?, reviewCase: Any?) -> Bool {
         if identifier == "local.macexplorer.development" {
             return channel == nil || channel as? String == "development"
         }
@@ -48,7 +48,7 @@ enum SMBBundledHelperIdentity {
               let tag = reviewCase as? String, UUID(uuidString: tag)?.uuidString == tag else { return false }
         return true
     }
-    enum Role: String, Sendable {
+    package enum Role: String, Sendable {
         case browser, resolver, sftp
         var basename: String { self == .sftp ? "sftp-metadata-worker" : "smb-\(rawValue)-worker" }
         var identifier: String { self == .sftp ? "local.macexplorer.sftp.metadata" : "local.macexplorer.smb.\(rawValue)" }
@@ -57,7 +57,7 @@ enum SMBBundledHelperIdentity {
         var isSFTP: Bool { self == .sftp }
         var storeIdentifier: String { self == .sftp ? "com.respawnstudios.traverse.sftp.metadata" : "com.respawnstudios.traverse.smb.\(rawValue)" }
     }
-    struct Manifest: Sendable {
+    package struct Manifest: Sendable {
         let parent: String, team: String, digest: String
         let qualification: Bool
         init(_ fields: [String: Any], role: Role, qualificationAllowed: Bool) throws {
@@ -78,13 +78,13 @@ enum SMBBundledHelperIdentity {
             self.parent = parent; self.team = team; self.digest = digest; qualification = channel == "qualification"
         }
     }
-    struct FileObservation: Equatable, Sendable {
+    package struct FileObservation: Equatable, Sendable {
         let device: dev_t, inode: ino_t, size: off_t, modified: timespec, changed: timespec
         init(_ facts: stat) {
             device = facts.st_dev; inode = facts.st_ino; size = facts.st_size
             modified = facts.st_mtimespec; changed = facts.st_ctimespec
         }
-        static func == (lhs: Self, rhs: Self) -> Bool {
+        package static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
                 && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
                 && lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
@@ -92,15 +92,15 @@ enum SMBBundledHelperIdentity {
     }
     /// Immutable Security handles are used only on the admitted preparation/
     /// session executors. No secret or access grant is stored in this token.
-    final class Prepared: @unchecked Sendable {
-        let helper: URL
+    package final class Prepared: @unchecked Sendable {
+        package let helper: URL
         private let observation: FileObservation, unique: Data, requirement: SecRequirement
         private let expires: TimeInterval
         fileprivate init(helper: URL, observation: FileObservation, unique: Data, requirement: SecRequirement) {
             self.helper = helper; self.observation = observation; self.unique = unique; self.requirement = requirement
             expires = ProcessInfo.processInfo.systemUptime + 30
         }
-        func validateInstallation() throws {
+        package func validateInstallation() throws {
             guard ProcessInfo.processInfo.systemUptime < expires else { throw Failure.changed }
             let opened = Darwin.open(helper.path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
             guard opened >= 0 else { throw Failure.changed }; defer { Darwin.close(opened) }
@@ -109,7 +109,7 @@ enum SMBBundledHelperIdentity {
         }
         /// Caller retains this exact direct child unreaped until the check
         /// returns. A stopped/exited/substituted process receives no input.
-        func validateChild(_ pid: pid_t) throws {
+        package func validateChild(_ pid: pid_t) throws {
             guard pid > 0, ProcessInfo.processInfo.systemUptime < expires else { throw Failure.child }
             var child: SecCode?
             guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary, [], &child) == errSecSuccess,
@@ -118,7 +118,7 @@ enum SMBBundledHelperIdentity {
         }
     }
 
-    static func prepare(_ role: Role, bundle: URL) throws -> Prepared {
+    package static func prepare(_ role: Role, bundle: URL) throws -> Prepared {
         if let channel = Bundle.main.object(forInfoDictionaryKey: "MacExplorerDistributionChannel") as? String,
            channel == "app-store" || channel == "developer-id" {
             return try prepareStore(role, bundle: bundle, channel: channel)
@@ -278,7 +278,7 @@ enum SMBBundledHelperIdentity {
     /// The enclosing seal protects this role map. Apple may re-sign code during
     /// processing, so the distribution contract binds identifiers/signers, then
     /// freshly binds the installed child CDHash. It never reuses a build hash.
-    struct StoreManifest {
+    package struct StoreManifest {
         init(_ fields: [String: Any], role: Role, channel: String = "app-store", policy: FileAccessPolicy = .selectedFolders) throws {
             let expected = role.isSFTP ? Set(["sftp"]) : Set(["browser", "resolver"])
             guard channel == "app-store" || channel == "developer-id",
@@ -295,7 +295,7 @@ enum SMBBundledHelperIdentity {
                   }) else { throw Failure.policy }
         }
     }
-    static func storeRightsAdmitted(_ rights: [String: Any], helper: Bool, policy: FileAccessPolicy = .selectedFolders,
+    package static func storeRightsAdmitted(_ rights: [String: Any], helper: Bool, policy: FileAccessPolicy = .selectedFolders,
                                     channel: String = "app-store", updaterSelected: Bool = false) -> Bool {
         func boolean(_ name: String, _ expected: Bool) -> Bool {
             guard let value = rights[name] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }

@@ -249,11 +249,23 @@ enum EditorOpeningSupport {
     /// A finite name family shares the existing file-type preference key. No
     /// content read, wildcard execution or stored-rule migration is involved.
     static func key(forFilename name: String) -> String? {
-        guard !name.isEmpty, name.utf8.count <= 1024, !name.contains("/"), !name.utf8.contains(0) else { return nil }
+        guard validFilename(name) else { return nil }
         if AutomaticMetadataPolicy.isEnvironmentFile(name) { return "env" }
         let lower = name.lowercased()
         if lower.hasSuffix(".nginx.conf") { return "nginxconf" }
         return namedFamilies[lower] ?? EditorPreferences.extensionKey((name as NSString).pathExtension)
+    }
+
+    /// An explicitly opened provider draft still uses its bounded text decoder.
+    /// Extensionless names can start in plain text and receive a language suggestion.
+    static func supportsExplicitTextDraft(forFilename name: String) -> Bool {
+        guard validFilename(name), name != ".", name != ".." else { return false }
+        if let key = key(forFilename: name) { return extensions.contains(key) }
+        return (name as NSString).pathExtension.isEmpty
+    }
+
+    private static func validFilename(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 1024 && !name.contains("/") && !name.utf8.contains(0)
     }
     static func recommendedTarget(for key: String) -> EditorOpeningTarget {
         byExtension[key]?.recommendedOpening ?? .systemDefault

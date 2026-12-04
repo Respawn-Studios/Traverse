@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import CryptoKit
 import Darwin
 import ExplorerCore

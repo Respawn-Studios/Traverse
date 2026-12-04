@@ -47,6 +47,7 @@ public final class StorageAnalysisResult: @unchecked Sendable {
     public var supportsExpandedLargestFiles: Bool { policyBinding.supportsExpandedLargestFiles }
     public var supportsFolderLargestFiles: Bool { policyBinding.supportsFolderLargestFiles }
     public var supportsLargestFilesByExtension: Bool { policyBinding.supportsLargestFilesByExtension }
+    @_spi(ApplicationOwnership) public var supportsFilesWithoutSupportedExtension: Bool { policyBinding.largestFileExtensionRevision == 2 }
     @_spi(ApplicationOwnership)
     public var supportsCombinedLargestFilters: Bool { policyBinding.supportsCombinedLargestFilters }
     @_spi(ApplicationOwnership) public var supportsExtensionBreakdown: Bool { policyBinding.supportsExtensionBreakdown }
@@ -440,6 +441,7 @@ public final class StorageAnalysisResult: @unchecked Sendable {
         let isExpandedFolderRanking = isDirectFolderRanking && cursor == UInt64(StoredLargestDirectFolders.expandedLimit)
         guard fileExtension == nil || ((fileRanking || combinesFilenameInput || folderExtensionRanking || folderExtensionBreakdown
                                         || sizeBreakdown) && filterKey == nil),
+              fileExtension?.isWithoutSupportedSuffix != true || supportsFilesWithoutSupportedExtension,
               !folderExtensionRanking || (supportsLargestFolderExtensionFilter && fileExtension != nil),
               !folderExtensionBreakdown || (supportsTopLevelFolderExtensionFilter && fileExtension != nil),
               usesFilenameInput == (filenameQuery != nil),
@@ -516,7 +518,7 @@ public final class StorageAnalysisResult: @unchecked Sendable {
                         admission.withLock { queryWorkerLaunches += 1 }
                         #endif
                         let filter = filterKey.map { ["--filter-key", String($0)] }
-                            ?? fileExtension.map { ["--file-extension", $0.value] } ?? []
+                            ?? fileExtension.map { ["--file-extension", $0.wireValue] } ?? []
                         let minimum = rankMinimum.map { ["--rank-minimum", String($0)] } ?? []
                         let band = rankSizeBand.map { ["--rank-size-band", String($0.rawValue)] } ?? []
                         let arguments = ["--read-result", files.path.path, "--result-quota", String(files.quota),

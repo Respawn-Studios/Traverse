@@ -1,4 +1,7 @@
 import AppKit
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) import CloudStorage
+import GitStorage
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(ApplicationOwnership) @_spi(Qualification) import LocalStorage
@@ -79,6 +82,9 @@ extension BrowserViewController {
         removedDrive?.retire()
         if let nextcloud = webDAVTabs.removeValue(forKey: id) { ApplicationWebDAV.shared.disconnect(nextcloud) }
         if let dropbox = dropboxTabs.removeValue(forKey: id) { ApplicationDropbox.shared.disconnect(dropbox) }
+        if let kDrive = kDriveAPITabs.removeValue(forKey: id) { ApplicationKDriveAPI.shared.disconnect(kDrive) }
+        if let pCloud = pCloudAPITabs.removeValue(forKey: id) { ApplicationPCloudAPI.shared.disconnect(pCloud) }
+        if let koofr = koofrAPITabs.removeValue(forKey: id) { ApplicationKoofrAPI.shared.disconnect(koofr) }
         if let oneDrive = oneDriveTabs.removeValue(forKey: id) { ApplicationOneDrive.shared.disconnect(oneDrive) }
         if let seafile = seafileTabs.removeValue(forKey: id) { ApplicationSeafile.shared.disconnect(seafile) }
         if let bucket = s3BucketTabs.removeValue(forKey: id) { ApplicationS3Bucket.shared.disconnect(bucket) }
@@ -201,6 +207,18 @@ extension BrowserViewController {
             if let parent = currentS3BucketTab?.page?.path.dropLast().last { navigate(to: .s3Bucket(parent)) }
             return
         }
+        if case .kDriveAPI(let location) = location {
+            if let parent = location.parent { navigate(to: .kDriveAPI(parent)) }
+            return
+        }
+        if case .pCloudAPI(let location) = location {
+            if let parent = location.parent { navigate(to: .pCloudAPI(parent)) }
+            return
+        }
+        if case .koofrAPI(let location) = location {
+            if let parent = location.parent { navigate(to: .koofrAPI(parent)) }
+            return
+        }
         guard !isBrowserSuspended, !isAtSyncedDriveRoot, let parent = location.parent else { return }
         if case .directory(let url) = parent, openChosenCloudNeighbor(url) { return }
         saveViewState()
@@ -221,6 +239,9 @@ extension BrowserViewController {
         if isArchiveLocation { currentArchive?.refresh(); return }
         if isWebDAVLocation { currentWebDAVTab?.refresh(); return }
         if isDropboxLocation { currentDropboxTab?.refresh(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.refresh(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.refresh(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.refresh(); return }
         if isOneDriveLocation { currentOneDriveTab?.refresh(); return }
         if isSeafileLocation { currentSeafileTab?.refresh(); return }
         if isS3BucketLocation { currentS3BucketTab?.refresh(); return }
@@ -244,6 +265,9 @@ extension BrowserViewController {
         if isGoogleDriveLocation { currentGoogleDriveTab?.activateSelection(); return }
         if isWebDAVLocation { currentWebDAVTab?.activateSelection(); return }
         if isDropboxLocation { currentDropboxTab?.activateSelection(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.activateSelection(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.activateSelection(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.activateSelection(); return }
         if isOneDriveLocation { currentOneDriveTab?.activateSelection(); return }
         if isSeafileLocation { currentSeafileTab?.activateSelection(); return }
         if isS3BucketLocation { currentS3BucketTab?.activateSelection(); return }
@@ -752,7 +776,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         }
         if item.action == #selector(createFolder(_:)) {
             let named = item.representedObject as? String == "named-local-folder"
-            let needsName = isRemoteLocation || isArchiveLocation || isS3BucketLocation
+            let needsName = isRemoteLocation || isArchiveLocation || isS3BucketLocation || isKoofrAPILocation
             item.title = named || needsName ? "New Folder…" : "New Folder"
             item.isHidden = named && needsName
         }
@@ -762,7 +786,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         if item.action == #selector(editTextInTraverse(_:)) {
             let offersCopy = inlinePreviewOwnsFocus ? workspace?.preview.canEditLocalCopy(from: self) == true
                 : isWebDAVLocation || isDropboxLocation || isOneDriveLocation || isSeafileLocation
-                    || isS3BucketLocation || selectedCloudTextForPreview != nil
+                    || isS3BucketLocation || isKDriveAPILocation || isPCloudAPILocation || isKoofrAPILocation || selectedCloudTextForPreview != nil
             item.title = offersCopy ? "Edit a Local Copy…" : "Edit in Traverse"
         }
         if item.action == #selector(renameSelection(_:)) {
@@ -904,10 +928,80 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
             if action == #selector(selectAllBrowserFiles(_:)) { return (currentWebDAVTab?.table.numberOfRows ?? 0) > 0 }
             if smbRejectsLocalAction(action) { return false }
         }
+        if case .kDriveAPI(let location) = location {
+            if action == #selector(openSelection(_:)) { return currentKDriveAPITab?.canOpenSelection == true }
+            if action == #selector(openKDriveFolderInNewTab(_:)) { return currentKDriveAPITab?.canOpenFolderInNewTab == true }
+            if action == #selector(editTextInTraverse(_:)) { return currentKDriveAPITab?.canEditLocalCopy == true }
+            if action == #selector(createTextFile(_:)) { return canCreateTextFile }
+            if action == #selector(pasteFileURLs(_:)) { return currentKDriveAPITab?.canPasteLocalFile == true }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(moveToOtherPane(_:)) { return currentKDriveAPITab?.canMoveToKDrivePane == true }
+            if action == #selector(uploadKDriveFile(_:)) { return currentKDriveAPITab?.canCreateFiles == true }
+            if action == #selector(downloadKDriveFolder(_:)) { return currentKDriveAPITab?.canDownloadFolder == true }
+            if action == #selector(showKDriveVersionHistory(_:)) { return currentKDriveAPITab?.canShowVersionHistory == true }
+            if action == #selector(restoreEarlierKDriveVersion(_:)) { return currentKDriveAPITab?.canRestoreEarlierVersion == true }
+            if action == #selector(createFolder(_:)) { return currentKDriveAPITab?.canCreateFolder == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(reviewKDriveFileCopies(_:)) { return currentKDriveAPITab?.canReviewFileCopies == true }
+            if action == #selector(reviewKDriveTrash(_:)) { return currentKDriveAPITab?.canReviewTrash == true }
+            if action == #selector(reviewKDriveTrashActivity(_:)) { return currentKDriveAPITab?.canReviewTrashActivity == true }
+            if action == #selector(trashSelection(_:)) { return currentKDriveAPITab?.canMoveSelectedFileToTrash == true }
+            if action == #selector(renameSelection(_:)) { return currentKDriveAPITab?.canRenameSelectedItem == true }
+            if action == #selector(reviewKDriveRenames(_:)) { return currentKDriveAPITab?.canReviewRenames == true }
+            if action == #selector(goUp(_:)) { return location.parent != nil }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentKDriveAPITab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if case .pCloudAPI(let location) = location {
+            if action == #selector(openSelection(_:)) { return currentPCloudAPITab?.canOpenSelection == true }
+            if action == #selector(trashSelection(_:)) { return currentPCloudAPITab?.canMoveSelectedFileToTrash == true }
+            if action == #selector(createFolder(_:)) { return currentPCloudAPITab?.canCreateFolder == true }
+            if action == #selector(renameSelection(_:)) { return currentPCloudAPITab?.canRenameFolder == true }
+            if action == #selector(createTextFile(_:)) { return currentPCloudAPITab?.canUploadFile == true }
+            if action == #selector(editTextInTraverse(_:)) { return currentPCloudAPITab?.canEditLocalCopy == true }
+            if action == #selector(showProperties(_:)) { return currentPCloudAPITab?.canShowFileProperties == true }
+            if action == #selector(downloadPCloudSelection(_:)) { return currentPCloudAPITab?.canDownloadSelection == true }
+            if action == #selector(downloadPCloudFolder(_:)) { return currentPCloudAPITab?.canDownloadFolder == true }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(uploadPCloudFile(_:)) { return currentPCloudAPITab?.canUploadFile == true }
+            if action == #selector(uploadPCloudFolder(_:)) { return currentPCloudAPITab?.canUploadLocalFolder == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(pasteFileURLs(_:)) { return currentPCloudAPITab?.canPasteLocalFile == true }
+            if action == #selector(showPCloudRevisionHistory(_:)) { return currentPCloudAPITab?.canShowFileProperties == true }
+            if action == #selector(reviewPCloudTrash(_:)) { return currentPCloudAPITab?.canReviewTrash == true }
+            if action == #selector(copyPCloudToPCloudPane(_:)) { return currentPCloudAPITab?.canCopyToPCloudPane == true }
+            if action == #selector(copyPCloudToNextcloudPane(_:)) { return currentPCloudAPITab?.canCopyToNextcloudPane == true }
+            if action == #selector(goUp(_:)) { return location.parent != nil }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentPCloudAPITab?.table.numberOfRows ?? 0) > 0 }
+            if smbRejectsLocalAction(action) { return false }
+        }
+        if action == #selector(downloadKoofrSelection(_:)) { return currentKoofrAPITab?.canDownloadSelection == true }
+        if action == #selector(downloadKoofrFolderSelection(_:)) { return currentKoofrAPITab?.canDownloadFolder == true }
+        if action == #selector(copyKoofrToKoofrPane(_:)) { return currentKoofrAPITab?.canCopyToKoofrPane == true }
+        if action == #selector(moveKoofrToKoofrPane(_:)) { return currentKoofrAPITab?.canMoveToKoofrPane == true }
+        if action == #selector(uploadKoofrFile(_:)) { return currentKoofrAPITab?.canCreateFiles == true }
+        if action == #selector(reviewKoofrFileCopies(_:)) { return currentKoofrAPITab?.canReviewFileCopies == true }
+        if case .koofrAPI(let location) = location {
+            if action == #selector(openSelection(_:)) { return currentKoofrAPITab?.canOpenSelection == true }
+            if action == #selector(renameSelection(_:)) { return currentKoofrAPITab?.canRenameFile == true }
+            if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
+            if action == #selector(pasteFileURLs(_:)) { return currentKoofrAPITab?.canPasteLocalFile == true }
+            if action == #selector(createFolder(_:)) { return currentKoofrAPITab?.canCreateFolder == true }
+            if action == #selector(goUp(_:)) { return location.parent != nil && currentKoofrAPITab?.isConnected == true }
+            if action == #selector(selectAllBrowserFiles(_:)) { return (currentKoofrAPITab?.table.numberOfRows ?? 0) > 0 }
+            if action == #selector(createTextFile(_:)) { return canCreateTextFile }
+            if action == #selector(editTextInTraverse(_:)) { return canEditTextInTraverse }
+            if action == #selector(copyToOtherPane(_:)) { return canCopyToOtherPane }
+            if action == #selector(showDownloadOptions(_:)) { return false }
+            if smbRejectsLocalAction(action) { return false }
+        }
         if action == #selector(downloadWebDAVSelection(_:)) { return false }
         if action == #selector(downloadNextcloudTrashCopy(_:)) { return currentWebDAVTab?.canDownloadNextcloudTrashCopy == true }
         if action == #selector(copyFromTrashToFormerFolder(_:)) { return currentWebDAVTab?.canCopyFromTrashToFormerFolder == true }
         if action == #selector(restoreOwnCloudSelection(_:)) { return currentWebDAVTab?.canRestoreOwnCloudSelection == true }
+        if action == #selector(restoreOwnCloudSelectionWithDifferentName(_:)) {
+            return currentWebDAVTab?.canRestoreOwnCloudSelectionWithDifferentName == true
+        }
         if action == #selector(reviewOwnCloudRestores(_:)) { return currentWebDAVTab?.canReviewOwnCloudRestores == true }
         if action == #selector(openWebDAVFolderInNewTab(_:)) { return currentWebDAVTab?.canOpenFolderInNewTab == true }
         if action == #selector(openSelectionInNextcloud(_:)) || action == #selector(copyNextcloudLink(_:)) {
@@ -968,6 +1062,9 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
             || action == #selector(checkS3BucketLifecycle(_:)) || action == #selector(checkS3BucketObjectLock(_:)) {
             return currentS3BucketTab?.canShowBucketSettings == true
         }
+        if action == #selector(checkScalewayBucketVersioning(_:)) { return currentS3BucketTab?.canCheckScalewayVersioning == true }
+        if action == #selector(checkWasabiBucketCompliance(_:)) { return currentS3BucketTab?.canCheckWasabiCompliance == true }
+        if action == #selector(checkBackblazeBucketLifecycle(_:)) { return currentS3BucketTab?.canCheckBackblazeLifecycle == true }
         if action == #selector(copyS3FolderAddress(_:)) { return currentS3BucketTab?.canCopyFolderAddress == true }
         if action == #selector(copyS3ObjectAddress(_:)) { return currentS3BucketTab?.canCopyObjectAddress == true }
         if action == #selector(showSeafileLibraryTrash(_:)) { return currentSeafileTab?.canReviewTrash == true }
@@ -981,9 +1078,11 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         if action == #selector(openOneDriveInBrowser(_:)) { return currentOneDriveTab?.canOpenInBrowser == true }
         if action == #selector(openOneDriveFolderInNewTab(_:)) { return currentOneDriveTab?.canOpenFolderInNewTab == true }
         if action == #selector(copyEarlierOneDriveVersion(_:)) { return currentOneDriveTab?.canCopyEarlierVersion == true }
+        if action == #selector(copyEarlierOneDriveVersionToPane(_:)) { return currentOneDriveTab?.canCopyEarlierVersionToOneDrivePane == true }
         if action == #selector(restoreEarlierOneDriveVersion(_:)) { return currentOneDriveTab?.canRestoreEarlierVersion == true }
         if action == #selector(showSeafileVersionHistory(_:)) { return currentSeafileTab?.canBrowseVersions == true }
         if action == #selector(copyEarlierSeafileVersion(_:)) { return currentSeafileTab?.canCopyEarlierVersion == true }
+        if action == #selector(copyEarlierSeafileVersionToPane(_:)) { return currentSeafileTab?.canCopyEarlierVersionToSeafilePane == true }
         if isDropboxLocation {
             if action == #selector(openSelection(_:)) { return currentDropboxTab?.canOpenSelection == true }
             if action == #selector(moveToOtherPane(_:)) { return currentDropboxTab?.canMoveToDropboxPane == true }
@@ -1055,13 +1154,16 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         if action == #selector(downloadS3RestoredArchive(_:)) { return currentS3BucketTab?.canDownloadRestoredArchive == true }
         if action == #selector(requestS3ArchiveRestore(_:)) { return currentS3BucketTab?.canRequestArchiveRestore == true }
         if action == #selector(reviewS3ArchiveRestores(_:)) { return currentS3BucketTab?.canReviewArchiveRestores == true }
+        if action == #selector(reviewAWSOriginalSaves(_:)) { return currentS3BucketTab?.canReviewAWSOriginalSaves == true }
+        if action == #selector(reviewR2OriginalSaves(_:)) { return currentS3BucketTab?.canReviewR2OriginalSaves == true }
+        if action == #selector(reviewS3EarlierVersionActivity(_:)) { return currentS3BucketTab?.canReviewEarlierVersionActivity == true }
         if action == #selector(openS3FolderInNewTab(_:)) { return currentS3BucketTab?.canOpenFolderInNewTab == true }
         if action == #selector(showS3VersionHistory(_:)) { return currentS3BucketTab?.canBrowseVersions == true }
         if action == #selector(showS3ObjectTags(_:)) || action == #selector(showS3ObjectLockStatus(_:)) {
             return currentS3BucketTab?.canInspectObjectVersionMetadata == true
         }
         if action == #selector(copyEarlierS3Version(_:)) { return currentS3BucketTab?.canCopyEarlierVersion == true }
-        if action == #selector(uploadS3File(_:)) { return currentS3BucketTab?.canUploadFile == true }
+        if action == #selector(uploadS3File(_:)) { return currentS3BucketTab?.canChooseUploadFile == true }
         if action == #selector(uploadS3Folder(_:)) { return currentS3BucketTab?.canUploadLocalFolder == true }
         if action == #selector(reviewS3Uploads(_:)) { return currentS3BucketTab?.canReviewUploads == true }
         if isS3BucketLocation {

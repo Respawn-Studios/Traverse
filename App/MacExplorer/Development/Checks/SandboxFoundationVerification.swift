@@ -81,7 +81,7 @@
                 browser.settings.motion.mode = .reduced
                 browser.settings.folderSummariesEnabled = false
                 await browser.settings.drainPreferencesForVerification()
-                let reopened = await BrowserSettings.loadPortable()
+                let reopened = await BrowserSettings.loadStored()
                 try require(
                     reopened.motion.mode == .reduced && !reopened.folderSummariesEnabled
                         && reopened.preferencesPersistenceStatus.isEmpty,
@@ -95,7 +95,7 @@
                 }.value
                 checks.append("explicit private preferences Save/reopen and exact case marker")
             } else {
-                guard let owner = try await PortablePreferencesReader().read(marker),
+                guard let owner = try await PreferencesSnapshotReader().read(marker, requiringPrivateDurability: true),
                     let fields = try JSONSerialization.jsonObject(with: owner) as? [String: Any],
                     fields["case"] as? String == root.lastPathComponent
                 else {

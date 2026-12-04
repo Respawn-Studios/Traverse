@@ -1,4 +1,5 @@
 import ExplorerCore
+@_spi(ApplicationOwnership) import CloudStorage
 import Foundation
 @_spi(ApplicationOwnership) import LocalStorage
 

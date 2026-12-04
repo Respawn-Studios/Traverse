@@ -6,10 +6,22 @@ import FileOperations
 /// Each provider keeps ownership of the resulting checked copy.
 @MainActor final class CloudLocalFileDrag {
     struct Item: Equatable {
+        private enum Identity: Equatable { case row(UUID), provider(String) }
         let page: UUID
-        let item: UUID
+        private let identity: Identity
         let name: String
-        var isFolder = false
+        let isFolder: Bool
+
+        var item: UUID? { if case .row(let id) = identity { id } else { nil } }
+        var providerItem: String? { if case .provider(let id) = identity { id } else { nil } }
+
+        init(page: UUID, item: UUID, name: String, isFolder: Bool = false) {
+            self.page = page; identity = .row(item); self.name = name; self.isFolder = isFolder
+        }
+
+        init(page: UUID, providerItem: String, name: String) {
+            self.page = page; identity = .provider(providerItem); self.name = name; isFolder = false
+        }
     }
 
     struct Selection {
@@ -131,10 +143,7 @@ import FileOperations
     }
 
     static func status(_ result: RecoverableOperationResult?) -> String? {
-        result.map {
-            $0.result.disposition == .succeeded ? "Copied to the local pane."
-                : "The copy did not complete. Check Operation Recovery."
-        }
+        result.map { CloudDownloadPresentation.status(for: $0, completed: "Copied to the local pane.") }
     }
 
     #if DEBUG

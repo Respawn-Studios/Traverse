@@ -1,4 +1,5 @@
 import AppKit
+import NetworkStorage
 import ExplorerCore
 import LocalStorage
 import SwiftUI

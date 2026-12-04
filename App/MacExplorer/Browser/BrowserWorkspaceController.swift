@@ -1,4 +1,5 @@
 import AppKit
+import GitStorage
 import Combine
 @_spi(ApplicationOwnership) import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
@@ -1039,6 +1040,12 @@ final class BrowserWorkspaceController: NSViewController {
         target.seafileTabs[id]?.rebind(to: target)
         target.s3BucketTabs[id] = source.s3BucketTabs.removeValue(forKey: id)
         target.s3BucketTabs[id]?.rebind(to: target)
+        target.kDriveAPITabs[id] = source.kDriveAPITabs.removeValue(forKey: id)
+        target.kDriveAPITabs[id]?.rebind(to: target)
+        target.pCloudAPITabs[id] = source.pCloudAPITabs.removeValue(forKey: id)
+        target.pCloudAPITabs[id]?.rebind(to: target)
+        target.koofrAPITabs[id] = source.koofrAPITabs.removeValue(forKey: id)
+        target.koofrAPITabs[id]?.rebind(to: target)
         target.archiveTabs[id] = source.archiveTabs.removeValue(forKey: id)
         target.archiveTabs[id]?.rebind(to: target)
         target.sftpClosedUploadNotices[id] = source.sftpClosedUploadNotices.removeValue(forKey: id)

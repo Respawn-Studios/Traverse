@@ -1,4 +1,5 @@
 import Foundation
+@_spi(ArchiveProduction) import ArchiveStorage
 @_spi(ArchiveProduction) import FileOperations
 @_spi(ArchiveProduction) import LocalStorage
 

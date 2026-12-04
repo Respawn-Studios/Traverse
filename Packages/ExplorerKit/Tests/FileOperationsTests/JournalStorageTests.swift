@@ -4,6 +4,33 @@ import SQLite3
 @testable import FileOperations
 import Testing
 
+@Test func indexedJournalAreaPreservesFirstNativeMatch() throws {
+    let url = URL(fileURLWithPath: "/generated/stage", isDirectory: true)
+    func identity(_ inode: ino_t, changed: Int = 7, birth: Int = 1) -> EntrySnapshot {
+        var facts = stat()
+        facts.st_dev = 1; facts.st_ino = inode; facts.st_mode = mode_t(S_IFDIR) | 0o700
+        facts.st_birthtimespec.tv_sec = birth
+        facts.st_ctimespec.tv_sec = changed; facts.st_mtimespec.tv_sec = changed
+        return EntrySnapshot(facts)
+    }
+    var record = JournalRecord(version: 3, owner: UUID(), id: UUID(), operation: "Copy")
+    let current = identity(9, changed: 10)
+    let firstMatchingArea = JournalArea(url: url, identity: identity(9))
+    let warm = JournalEditSession(record, new: true)
+    try warm.appendArea(firstMatchingArea)
+    #expect(warm.area(at: url, matching: current) == firstMatchingArea)
+    #expect(warm.area(at: url, matching: identity(9, birth: 2)) == nil)
+
+    let earlierDifferent = JournalArea(url: url, identity: identity(8))
+    let laterMatching = JournalArea(url: url, identity: identity(9, changed: 8))
+    record.areas = [earlierDifferent, firstMatchingArea, laterMatching]
+    let reopened = JournalEditSession(record, new: false)
+    #expect(reopened.area(at: url, matching: current) == firstMatchingArea)
+    let differentRepresentation = URL(fileURLWithPath: url.path, isDirectory: false)
+    let expected = record.areas.first { $0.url == differentRepresentation && $0.identity.sameObject(as: current) }
+    #expect(reopened.area(at: differentRepresentation, matching: current) == expected)
+}
+
 @Test func freshCatalog10LocalTextSaveStartsAndCommitsFirstRecord() async throws {
     let base = try FileOperationTestFixtures.base()
     let root = base.appendingPathComponent("fresh-text-record-" + UUID().uuidString, isDirectory: true)

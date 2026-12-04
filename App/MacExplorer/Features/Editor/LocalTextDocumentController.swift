@@ -1,4 +1,6 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
+import GitStorage
 @_spi(ApplicationOwnership) import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -23,25 +25,29 @@ struct EditorSaveDestination: Sendable, CustomStringConvertible, CustomDebugStri
 
 enum EditorCloseChoice { case save, textCopy, discard, review, cancel }
 
-typealias EditorCloudCopyPublisher = @MainActor (NSWindow, URL, TextDocumentValue, String?) async throws -> String?
 typealias EditorCheckedOriginalSaver = @MainActor (NSWindow, URL, TextDocumentValue, @escaping @MainActor @Sendable () -> Bool) async throws -> String?
+typealias EditorCheckedCloudCopyPublisher = @MainActor (NSWindow, URL, TextDocumentValue, String?, @escaping @MainActor @Sendable () -> Bool) async throws -> String?
 typealias EditorCloudCopyReviewer = @MainActor (NSWindow) async throws -> String?
 
 enum EditorConnectedDraftProvider: String {
     case oneDrive = "OneDrive", seafile = "Seafile", s3 = "Amazon S3", cloudflare = "Cloudflare R2", nextcloud = "Nextcloud"
+    case scaleway = "Scaleway", webDAV = "WebDAV"
     case ownCloudServer = "ownCloud Server"
+    case pCloud = "pCloud", koofr = "Koofr", kDrive = "kDrive"
 }
 
 struct EditorConnectedDraft {
     struct Publication {
         let provider: EditorConnectedDraftProvider
-        let folderName: String
+        let folderName: String?
         let isAvailable: @MainActor () -> Bool
-        let publish: @MainActor (TextDocumentValue, NSWindow, String?) async throws -> String?
+        let publish: @MainActor (TextDocumentValue, NSWindow, String?, @escaping @MainActor @Sendable () -> Bool) async throws -> String?
     }
     struct OriginalSave {
+        var title: String? = nil
         let isAvailable: @MainActor () -> Bool
         let save: @MainActor (TextDocumentValue, NSWindow, @escaping @MainActor @Sendable () -> Bool) async throws -> String?
+        var resetConfirmation: (@MainActor () -> Void)? = nil
     }
 
     let providerName: String
@@ -52,9 +58,9 @@ struct EditorConnectedDraft {
 
 struct EditorConnectedDraftCopy {
     let provider: EditorConnectedDraftProvider
-    let folderName: String
+    let folderName: String?
     let isAvailable: @MainActor (URL) -> Bool
-    let publish: EditorCloudCopyPublisher
+    let publish: EditorCheckedCloudCopyPublisher
 }
 
 /// A closed, input-free observation vocabulary. No text, names, locations or
@@ -102,17 +108,18 @@ struct EditorDocumentInteractions {
     var finishMutation: (UUID) -> Void
     var chooseTextCopyDestination: ((NSWindow, URL, String?) async -> EditorSaveDestination?)? = nil
     var showTextCopyResults: ((UUID) -> Bool)? = nil
-    var publishICloudCopy: EditorCloudCopyPublisher? = nil
+    var publishICloudCopy: EditorCheckedCloudCopyPublisher? = nil
     var canPublishICloudCopy: ((URL) -> Bool)? = nil
     var iCloudDraftFolder: String? = nil
     var reviewICloudCopies: EditorCloudCopyReviewer? = nil
-    var publishGoogleDriveCopy: EditorCloudCopyPublisher? = nil
+    var publishGoogleDriveCopy: EditorCheckedCloudCopyPublisher? = nil
     var reviewGoogleDriveCopies: EditorCloudCopyReviewer? = nil
     var googleDriveDraftFolder: String? = nil
     var canSaveDropboxChanges: ((URL) -> Bool)? = nil
     var saveDropboxChanges: EditorCheckedOriginalSaver? = nil
     var connectedDraftCopy: EditorConnectedDraftCopy? = nil
-    var connectedDraftOriginalSave: (provider: String, isAvailable: (URL) -> Bool, save: EditorCheckedOriginalSaver)? = nil
+    var connectedDraftOriginalSave: (provider: String, title: String?, isAvailable: (URL) -> Bool,
+                                     save: EditorCheckedOriginalSaver, resetConfirmation: (() -> Void)?)? = nil
     var iCloudOriginal: EditorDraftOriginal? = nil
     var googleDriveOriginal: EditorDraftOriginal? = nil
     var connectedOriginal: (provider: String, source: EditorDraftOriginal)? = nil
@@ -219,11 +226,17 @@ final class LocalTextDocumentController {
                 return draft.isAvailable(currentURL)
             }
             window.onPublishConnectedDraft = { [weak self] in
-                self?.publishCloudCopy(using: draft.publish, provider: draft.provider.rawValue)
+                guard let self else { return }
+                let suffix = language.suggestedFilenameExtension
+                publishCloudChange(using: { native, source, value, current in
+                    guard current() else { throw CancellationError() }
+                    return try await draft.publish(native, source, value, suffix, current)
+                }, provider: draft.provider.rawValue, updatesOriginal: false)
             }
         }
         if let draft = interactions.connectedDraftOriginalSave {
             window.connectedOriginalSaveProvider = draft.provider
+            window.connectedOriginalSaveTitle = draft.title
             window.canSaveConnectedOriginal = { [weak self] in
                 guard let self else { return false }
                 return draft.isAvailable(currentURL)
@@ -402,6 +415,7 @@ final class LocalTextDocumentController {
                   files.binding == binding, window.window?.isKeyWindow == true else { return }
             let previous = diskNotice?.binding == binding ? diskNotice?.notice : nil
             diskNotice = notice.map { (binding, $0) }
+            if notice != nil { interactions.connectedDraftOriginalSave?.resetConfirmation?() }
             if previous != notice { refresh() }
         }
     }
@@ -440,6 +454,7 @@ final class LocalTextDocumentController {
     }
 
     private func install(_ opened: EditorOpenedDocument) {
+        interactions.connectedDraftOriginalSave?.resetConfirmation?()
         state = TextDocumentState(value: opened.contents, binding: opened.binding)
         pendingFileJump = nil
         window.surface.install(opened.contents)
@@ -696,14 +711,25 @@ final class LocalTextDocumentController {
         }
     }
 
-    private func publishCloudCopy(using publish: @escaping EditorCloudCopyPublisher, provider: String) {
+    private func publishCloudCopy(using publish: @escaping EditorCheckedCloudCopyPublisher, provider: String) {
         let suffix = language.suggestedFilenameExtension
-        publishCloudChange(using: { native, source, value, _ in try await publish(native, source, value, suffix) },
-                           provider: provider, updatesOriginal: false)
+        publishCloudChange(using: { native, source, value, current in
+            try await publish(native, source, value, suffix, current)
+        }, provider: provider, updatesOriginal: false)
     }
 
+    #if DEBUG
+    func saveConnectedOriginalForVerification(_ contents: TextDocumentValue, in parent: NSWindow,
+        confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> String? {
+        guard let action = interactions.connectedDraftOriginalSave, action.isAvailable(currentURL) else {
+            throw FileOperationFailure.sourceChanged
+        }
+        return try await action.save(parent, currentURL, contents, current)
+    }
+    #endif
+
     private func publishCloudChange(using publish: @escaping EditorCheckedOriginalSaver, provider: String, updatesOriginal: Bool) {
-        guard let draft = captureCurrentText(),
+        guard let draft = captureCurrentText(), let editor = draft.editor,
               draft.format.encoding == .utf8,
               let native = window.window, native.isKeyWindow, native.attachedSheet == nil else { return }
         let source = currentURL
@@ -713,16 +739,24 @@ final class LocalTextDocumentController {
             defer { self.fileTask = nil; self.refresh() }
             do {
                 let value = try await Task.detached(priority: .userInitiated) {
-                    try TextDocumentValue.edited(draft.text, format: draft.format)
+                    try TextDocumentValue.editedForSave(draft.text, format: draft.format)
                 }.value
                 try Task.checkCancellation()
                 let operation = updatesOriginal ? "Save" : "Copy"
                 self.textCopyNotice = try await publish(native, source, value) { [weak self] in
                     guard let self else { return false }
-                    return !closing && !closed && currentURL == source && draft.editor != nil && window.editableBufferIdentity == draft.editor
+                    // The admitted task owns the busy state. Keep checking the same
+                    // editable text generation while that busy state is visible.
+                    return !Task.isCancelled && !closing && !closed && currentURL == source && window.window === native
+                        && window.canSearchOpenBuffer && window.surface.textView.isEditable && window.openBufferIdentity == editor
                 } ?? "\(operation) cancelled. Your editor text is still here."
             } catch is CancellationError {
-                let activity = provider == "Nextcloud" ? "Original Save Activity" : "\(provider) Activity"
+                let activity = switch provider {
+                case "Nextcloud": "Original Save Activity"
+                case "Cloudflare R2": "R2 Original Save Activity"
+                case "Amazon S3": "S3 Save Activity"
+                default: "\(provider) Activity"
+                }
                 self.textCopyNotice = updatesOriginal ? "Stopped waiting for \(provider). Check \(activity) before trying again."
                     : "Copy stopped. Your editor text is still here."
             } catch let failure as TextDocumentFailure {
@@ -741,7 +775,37 @@ final class LocalTextDocumentController {
                 self.textCopyNotice = failure.userMessage
             } catch let failure as S3Failure {
                 self.textCopyNotice = failure.userMessage
+            } catch let failure as S3EarlierTextPromotionFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as S3AWSOriginalTextSaveFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as S3AWSOriginalTextBucketFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as R2OriginalTextSaveFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as KDriveRESTTextSaveFailure {
+                self.textCopyNotice = failure.editorMessage
+            } catch let failure as KDriveRESTFileCopyFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as KDriveRESTRenameFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as KDriveRESTFailure {
+                self.textCopyNotice = failure == .changed
+                    ? "The checked kDrive connection or selection changed. Your draft is here. Check \(updatesOriginal ? "kDrive Activity" : "kDrive Copy Activity") if you confirmed the request."
+                    : failure.userMessage
             } catch let failure as WebDAVFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as PCloudRESTFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as PCloudRESTFileUploadFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as PCloudRESTEditorDraftFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as KoofrRESTFileCopyFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as KoofrRESTOriginalTextFailure {
+                self.textCopyNotice = failure.userMessage
+            } catch let failure as KoofrRESTFailure {
                 self.textCopyNotice = failure.userMessage
             } catch {
                 self.textCopyNotice = updatesOriginal ? "\(provider) couldn’t confirm the save. Your local draft is still here."
@@ -927,6 +991,7 @@ final class LocalTextDocumentController {
             case .confirmed(let generation, let binding, let url, let record, let baselineAdopted):
                 guard generation == snapshot.id else { throw TextDocumentFailure.invalidReceipt }
                 try state.finishSave(snapshot, result: .confirmed(binding))
+                if case .freshCopy = snapshot.intent { interactions.connectedDraftOriginalSave?.resetConfirmation?() }
                 if url != initialURL { openedOriginal = nil }
                 initialURL = url; latestRecordID = record ?? latestRecordID; uncertainRecordID = nil
                 unresolvedPublication = nil; historyReviewReason = nil
@@ -1028,6 +1093,7 @@ final class LocalTextDocumentController {
         }
     }
     func stop() {
+        interactions.connectedDraftOriginalSave?.resetConfirmation?()
         let stoppingTextCopy = pendingTextCopy != nil
         if let capture = state?.activeCapture {
             try? state?.requestStop(for: capture); preparation.stopSave(capture.id)
@@ -1187,6 +1253,8 @@ final class LocalTextDocumentController {
         case .lineTooLong: "A line is too long for this editor. The edit was not saved."
         case .embeddedNUL, .invalidUTF8, .invalidUTF16, .invalidUTF32: "This text is not supported. The edit was not saved."
         case .mixedLineEndings, .unsupportedLineEnding: "These line endings are not supported. The edit was not saved."
+        case .ambiguousLeadingByteOrderMark:
+            "Move or remove the leading U+FEFF character before saving. A reader would treat it as a byte-order mark."
         default: "The text could not be prepared. Your visible text is still here."
         }
     }

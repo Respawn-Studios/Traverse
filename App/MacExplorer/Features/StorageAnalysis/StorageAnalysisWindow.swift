@@ -1057,8 +1057,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
 
     private func actOnComparedBranchItem(_ change: AnalysisRefreshComparison.BranchEntry, in branch: Data,
         comparison: AnalysisRefreshComparison, metric: AnalysisLargestFileMetric, action: StoredLocationAction) {
-        guard let node = change.currentNode,
-              comparison.branches[branch]?.ranks(for: metric)?.contains(change) == true else { return }
+        guard let node = change.currentNode, comparison.containsBranchItem(change, in: branch, metric: metric) else { return }
         actOnComparedNode(node, comparison: comparison, action: action)
     }
 

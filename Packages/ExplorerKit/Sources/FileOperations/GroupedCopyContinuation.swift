@@ -10,11 +10,18 @@ internal struct GroupedCopyContinuationRecord: Sendable {
 }
 
 extension RecoverableFileOperations {
+    /// A verified inverse supersedes a continuation from the old record revision.
+    @_spi(ApplicationOwnership)
+    public func retireGroupedContinuation(_ token: TransferContinuation, afterUndoOf recordID: UUID) -> Bool {
+        guard token.session == continuationSession, token.groupedRecords.contains(where: { $0.id == recordID }) else { return false }
+        return (try? token.use.claim()) != nil
+    }
+
     internal func groupedContinuation(plan: TransferPlan, admission: GroupedCopyAdmission,
                                      record: GroupedCopyRecord) -> TransferContinuation? {
         guard record.head.state == .stoppedSettled, !record.head.undoInvalidated,
               record.head.reviewIntent == nil, record.members.count == plan.entries.count else { return nil }
-        let ordinals = record.members.filter { $0.progress.phase == "notDeclared" }.map(\.ordinal)
+        let ordinals = record.members.indices.filter { mayContinueGroupedMember($0, in: record) }
         guard !ordinals.isEmpty else { return nil }
         let units = ordinals.map { ordinal -> ContinuationUnit in
             let tree = admission.members[ordinal].sourceTree
@@ -45,13 +52,16 @@ extension RecoverableFileOperations {
                   record.head.state == .stoppedSettled, !record.head.undoInvalidated, record.head.reviewIntent == nil,
                   !dependency.memberOrdinals.isEmpty, dependency.memberOrdinals.count <= OperationJournal.maximumInputs,
                   Set(dependency.memberOrdinals).count == dependency.memberOrdinals.count,
-                  dependency.memberOrdinals.allSatisfy({ record.members.indices.contains($0) && record.members[$0].progress.phase == "notDeclared" }) else { throw FileOperationFailure.recoveryUncertain }
+                  dependency.memberOrdinals.allSatisfy({ mayContinueGroupedMember($0, in: record) }) else {
+                throw FileOperationFailure.recoveryUncertain
+            }
             if dependency.privateStage != nil {
                 guard prefersPrivateTransferStorage else { throw FileOperationFailure.copyStorageUnavailable }
                 let parent = try GroupedCopyFilesystemEvidence.checkedParent(record.members[0].manifest.destination)
                 try cloud.requireDirectory(parent)
             }
-            let observed = try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: journal.anchor.url, cancellation: cancellation)
+            let observed = try GroupedCopyFilesystemEvidence.inspect(record, journalDirectory: journal.anchor.url,
+                protecting: protectedLocations, cancellation: cancellation)
             guard try GroupedCopyRecoveryClassifier.classify(record, observed: observed).fullyAccounted else { throw FileOperationFailure.recoveryUncertain }
             // Original admitted guards remain authoritative even after a later
             // ordinary continuation narrows this set to its still-untouched tail.
@@ -69,6 +79,20 @@ extension RecoverableFileOperations {
                       unit.entry.destinationIdentity == nil, unit.entry.children == nil,
                       token.metadataPolicy == record.head.metadataPolicy, !token.isMove else { throw FileOperationFailure.recoveryUncertain }
             }
+        }
+    }
+
+    private func mayContinueGroupedMember(_ ordinal: Int, in record: GroupedCopyRecord) -> Bool {
+        guard record.members.indices.contains(ordinal) else { return false }
+        switch record.members[ordinal].progress {
+        case .notDeclared: return true
+        case .neverStaged: return record.head.privateStage?.location == .application
+        case .sealed(let declaration, _):
+            // Continue prepares a new Copy from the original. The old seal must
+            // still verify in private storage and grants no publication authority.
+            return record.head.privateStage?.location == .application
+                && record.groups[declaration.groupOrdinal].phase == .settled
+        default: return false
         }
     }
 }

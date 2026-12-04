@@ -58,6 +58,12 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
     }
 
     struct Scope: Equatable, Sendable {
+        struct RustMethod: Equatable, Sendable {
+            let implementation: Int
+            let hasReceiver: Bool
+            let nested: [Range<Int>]
+        }
+
         struct PythonDefinition: Equatable, Sendable {
             struct MethodDecorator: Equatable, Sendable {
                 enum Kind: String, Sendable {
@@ -91,6 +97,7 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         let tags: TagPair?
         let openingOffset: Int?
         let pythonDefinition: PythonDefinition?
+        var rustMethod: RustMethod? = nil
 
         init(entry: Entry, end: Int, contentStartsAfterLine: Int? = nil, tags: TagPair? = nil, openingOffset: Int? = nil,
              pythonDefinition: PythonDefinition? = nil) {
@@ -165,8 +172,66 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         switch language {
         case .python: pythonReceiverMembers(for: member, in: source, lines: lines, matchingPrefix: matchingPrefix)?.declarations
         case .swift: swiftReceiverDeclarations(for: member, in: source, lines: lines, tokens: tokens, matchingPrefix: matchingPrefix)
+        case .rust where !matchingPrefix: rustReceiverDeclarations(for: member, in: source, lines: lines, tokens: tokens)
         default: nil
         }
+    }
+
+    private func rustReceiverDeclarations(for member: NSRange, in source: NSString, lines: EditorLineIndex,
+                                          tokens: [TextSyntaxToken]) -> [Entry]? {
+        guard availability == .ready, lines.length == source.length,
+              EditorCodeNameSearch.identifier(in: source, at: member, language: .rust) == member else { return nil }
+        func tokenEnding(at offset: Int) -> TextSyntaxToken? {
+            var lower = 0, upper = tokens.count
+            while lower < upper {
+                let middle = (lower + upper) / 2
+                if NSMaxRange(tokens[middle].range) < offset { lower = middle + 1 }
+                else { upper = middle }
+            }
+            guard tokens.indices.contains(lower), NSMaxRange(tokens[lower].range) == offset else { return nil }
+            return tokens[lower]
+        }
+        func beforeTrivia(_ end: Int) -> Int {
+            let limit = max(0, end - 256)
+            var offset = end
+            while offset > limit {
+                if EditorLexicalCursor.white(source.character(at: offset - 1)) { offset -= 1 }
+                else if let token = tokenEnding(at: offset), token.kind == .comment,
+                        token.range.length > 0, token.range.location >= limit {
+                    offset = token.range.location
+                } else { break }
+            }
+            return offset
+        }
+        let raw = member.location >= 2 && source.character(at: member.location - 2) == 114
+            && source.character(at: member.location - 1) == 35
+        let period = beforeTrivia(member.location - (raw ? 2 : 0)) - 1
+        guard period >= 0, source.character(at: period) == 46 else { return nil }
+        let end = beforeTrivia(period)
+        guard end >= 4 else { return nil }
+        let receiver = NSRange(location: end - 4, length: 4)
+        guard source.substring(with: receiver) == "self",
+              EditorCodeNameSearch.identifier(in: source, at: receiver, language: .rust) == receiver else { return nil }
+        let preceding = beforeTrivia(receiver.location)
+        guard !raw, preceding == 0 || ![35, 36, 39, 46, 58].contains(source.character(at: preceding - 1)),
+              tokenEnding(at: end)?.kind == .keyword, tokenEnding(at: end)?.range == receiver else { return [] }
+
+        var call = NSMaxRange(member)
+        let limit = min(source.length, call + 256)
+        while call < limit, EditorLexicalCursor.white(source.character(at: call)) { call += 1 }
+        let name = source.substring(with: member).utf16
+        guard call < limit, source.character(at: call) == 40,
+              name.first.map(EditorLexicalCursor.asciiIdentifierStart) == true,
+              name.allSatisfy(EditorLexicalCursor.asciiIdentifierContinuation),
+              let caller = scope(containing: member), let body = caller.openingOffset,
+              let scope = caller.rustMethod, scope.hasReceiver, body < receiver.location, call < caller.end,
+              !scope.nested.contains(where: { $0.contains(receiver.location) }) else { return [] }
+
+        let matches = scopes.filter { candidate in
+            candidate.rustMethod?.implementation == scope.implementation && candidate.entry.title.utf16.elementsEqual(name)
+        }
+        guard matches.count == 1, let match = matches.first, match.rustMethod?.hasReceiver == true else { return [] }
+        return [match.entry]
     }
 
     private func swiftReceiverDeclarations(for member: NSRange, in source: NSString, lines: EditorLineIndex,
@@ -543,7 +608,7 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
             return .init(availability: result.limited ? .limited : .ready, entries: result.entries, scopes: scopes,
                          diagnostic: result.diagnostic)
         }
-        var entries: [Entry] = []
+        var entries = language == .go ? goBuildConstraints(source, tokens: tokens, lines: lines, cancelled: cancelled) : []
         var containers: [UInt16] = []
         var indents: [Int] = []
         var hasINISection = false
@@ -575,9 +640,13 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
             case .patch:
                 entry = EditorPatchSyntax.outlineEntry(for: token, in: source, lines: lines)
             case .swift, .python, .gdScript, .starlark, .rust, .javascript, .typescript, .go, .kotlin:
-                entry = token.kind == .keyword
-                    ? declaration(token.range, source: source, lines: lines, language: language,
-                                  following: tokens[(index + 1)...], matches: preparedDelimiters?.matches, indents: &indents) : nil
+                if token.kind == .keyword {
+                    entry = declaration(token.range, source: source, lines: lines, language: language,
+                        following: tokens[(index + 1)...], matches: preparedDelimiters?.matches, indents: &indents)
+                } else if language == .go, token.kind == .comment, let preparedDelimiters {
+                    entry = goEmbedDirective(token.range, source: source, lines: lines, following: tokens[(index + 1)...],
+                        enclosing: preparedDelimiters.pairs)
+                } else { entry = nil }
             case .c, .cpp, .objectiveC, .objectiveCPP, .java, .csharp:
                 entry = EditorCFamilyOutline.declaration(for: token, in: source, lines: lines, language: language,
                     pairs: preparedDelimiters?.matches).map { declaration in
@@ -668,6 +737,81 @@ struct EditorDocumentOutline: Equatable, Sendable, CustomStringConvertible, Cust
         }
         let limited = aliasLimitReached || EditorCFamilyOutline.languages.contains(language) && preparedDelimiters == nil
         return .init(availability: limited ? .limited : .ready, entries: entries, scopes: scopes)
+    }
+
+    /// Recognize written constraints in the source header. The compiler owns
+    /// expression validation and determines which tags are active for a build.
+    private static func goBuildConstraints(_ source: NSString, tokens: [TextSyntaxToken], lines: EditorLineIndex,
+                                           cancelled: @Sendable () -> Bool) -> [Entry] {
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        let nonWhitespace = whitespace.inverted
+        let leadingBOM = source.length > 0 && source.character(at: 0) == 0xfeff ? 1 : 0
+        var end = leadingBOM
+        var modern: [Entry] = [], legacy: [Entry] = []
+        for token in tokens.prefix(128) {
+            if cancelled() { return [] }
+            let start = token.range.location
+            guard start >= end, start < 16_384, token.kind == .comment,
+                  source.rangeOfCharacter(from: nonWhitespace, range: NSRange(location: end, length: start - end)).location == NSNotFound
+            else { break }
+            end = NSMaxRange(token.range)
+            guard token.range.length <= maximumTitleUnits, let location = lines.location(at: start) else { continue }
+            let lineStart = max(leadingBOM, start - (location.column - 1))
+            let indent = NSRange(location: lineStart, length: start - lineStart)
+            guard source.rangeOfCharacter(from: nonWhitespace, range: indent).location == NSNotFound else { continue }
+            let comment = source.substring(with: token.range).trimmingCharacters(in: whitespace)
+            guard comment.hasPrefix("//") else { continue }
+            let content = comment.dropFirst(2)
+            let legacyContent = content.drop(while: isHorizontalSpace)
+            let isModern = content.hasPrefix("go:build") && content.dropFirst(8).first.map(isHorizontalSpace) == true
+            let isLegacy = legacyContent.hasPrefix("+build") && legacyContent.dropFirst(6).first.map(isHorizontalSpace) == true
+            guard isModern || isLegacy else { continue }
+            let entry = Entry(title: comment, line: location.line, offset: start, depth: 0, kind: .property)
+            if isModern { modern.append(entry) } else { legacy.append(entry) }
+            if modern.count + legacy.count == 16 { break }
+        }
+        // gofmt can keep a matching legacy directive beside its newer one.
+        return modern.isEmpty ? legacy : modern
+    }
+
+    /// A lexical jump to the directive. Go resolves the written patterns at build time.
+    private static func goEmbedDirective(_ range: NSRange, source: NSString, lines: EditorLineIndex,
+                                         following: ArraySlice<TextSyntaxToken>, enclosing pairs: [EditorDelimiterWalk.Pair]) -> Entry? {
+        let prefix = "//go:embed"
+        let start = range.location
+        let nonWhitespace = CharacterSet.whitespacesAndNewlines.inverted
+        guard (prefix.utf16.count + 2...maximumTitleUnits).contains(range.length),
+              source.substring(with: NSRange(location: start, length: prefix.utf16.count)) == prefix,
+              let location = lines.location(at: start), location.column <= 257,
+              source.rangeOfCharacter(from: nonWhitespace,
+                  range: NSRange(location: start + 1 - location.column, length: location.column - 1)).location == NSNotFound
+        else { return nil }
+        let directive = source.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = directive.dropFirst(prefix.count)
+        guard patterns.first.map(isHorizontalSpace) == true, !patterns.drop(while: isHorizontalSpace).isEmpty,
+              !pairs.contains(where: { $0.opening < start && start < $0.closing }) else { return nil }
+        var end = NSMaxRange(range)
+        for token in following.prefix(64) {
+            let next = token.range.location
+            guard (end...min(source.length, end + 2_048)).contains(next),
+                  source.rangeOfCharacter(from: nonWhitespace, range: NSRange(location: end, length: next - end)).location == NSNotFound
+            else { return nil }
+            if token.kind == .comment, token.range.length >= 2,
+               source.substring(with: NSRange(location: next, length: 2)) == "//" {
+                end = NSMaxRange(token.range)
+                continue
+            }
+            guard token.kind == .keyword, token.range.length == 3, source.substring(with: token.range) == "var",
+                  let variable = lines.location(at: next), let line = lines.contentRange(at: variable.line - 1) else { return nil }
+            let afterVar = NSMaxRange(token.range)
+            let spelling = source.substring(with: NSRange(location: afterVar,
+                length: min(maximumTitleUnits, NSMaxRange(line) - afterVar)))
+            let words = spelling.split(maxSplits: 1, whereSeparator: isHorizontalSpace)
+            guard spelling.first.map(isHorizontalSpace) == true, words.count == 2, isIdentifier(String(words[0]), language: .go),
+                  let type = words[1].drop(while: isHorizontalSpace).first, type == "[" || type.isLetter || type == "_" else { return nil }
+            return .init(title: directive, line: location.line, offset: start, depth: 0, kind: .property)
+        }
+        return nil
     }
 
     private static func yamlKey(_ range: NSRange, source: NSString, lines: EditorLineIndex, indents: inout [Int]) -> Entry? {

@@ -1,4 +1,5 @@
 import ExplorerCore
+@_spi(ApplicationOwnership) import DiskImages
 @_spi(ApplicationOwnership) import LocalStorage
 import SwiftUI
 
@@ -7,6 +8,7 @@ struct DiskImageProperties: View {
         case idle, reading, checked(RawDiskImageLayout), checkedVHDX(VHDXDiskImage), unavailable(String)
     }
     private enum APFSCheck: Equatable { case idle, checking, stopping, stopped, passed, incomplete, unavailable(String) }
+    private static let opticalGapNote = "Areas outside the checked partitions can overlap the ISO 9660 volume."
 
     let source: FilePropertiesModel.DiskImageSource
     let read: @MainActor (FilePropertiesModel.DiskImageSource) async throws -> RawDiskImageLayout
@@ -118,8 +120,14 @@ struct DiskImageProperties: View {
                 if showsMap {
                     partitionMap(for: layout).disabled(apfsTask != nil)
                 }
-                if let ranges = layout.guidUnallocatedRanges ?? layout.primaryMBRUnallocatedRanges, !ranges.isEmpty {
-                    unallocatedRanges(ranges, title: layout.scheme == .guid ? "Unallocated in GUID usable area" : "Unallocated in primary MBR")
+                if let container = layout.extendedMBRContainer {
+                    LabeledContent("Extended MBR container", value: "Primary slot \(container.primarySlot)")
+                        .interfaceFont(.caption)
+                    Text("Byte \(container.bytes.lowerBound.formatted()) to before \(container.bytes.upperBound.formatted())")
+                        .interfaceFont(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                if let gaps = unallocatedLayoutRanges(layout), !gaps.ranges.isEmpty {
+                    unallocatedRanges(gaps.ranges, title: gaps.title)
                 }
                 let shown = showsMap ? layout.partitions.filter { $0.id == selectedPartition } : layout.partitions
                 ForEach(shown) { partition in
@@ -381,7 +389,9 @@ struct DiskImageProperties: View {
                     }
                 }.pickerStyle(.menu)
             }
-            Text("Gray areas are outside the checked partition ranges and can contain partition tables or other data.")
+            Text(layout.opticalVolume == nil
+                 ? "Gray areas are outside the checked partition ranges and can contain partition tables or other data."
+                 : Self.opticalGapNote)
                 .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -510,6 +520,7 @@ struct DiskImageProperties: View {
         if let sector = layout.logicalSectorBytes { lines.append("Logical sector: \(sector) bytes") }
         if let volume = layout.opticalVolume {
             lines.append("ISO 9660: \(volume.capacity) bytes · \(volume.blockBytes) bytes per block")
+            if !layout.partitions.isEmpty { lines.append(Self.opticalGapNote) }
         }
         for partition in layout.partitions {
             let kind = name(of: partition.kind)
@@ -518,13 +529,25 @@ struct DiskImageProperties: View {
             lines.append("\(title): \(bytes.lowerBound) to before \(bytes.upperBound) (\(bytes.upperBound - bytes.lowerBound) bytes)")
             if let name = partition.guidEntry?.name { lines.append("  Partition name: " + StorageScanPresentation.reportName(name)) }
         }
-        if let ranges = layout.guidUnallocatedRanges ?? layout.primaryMBRUnallocatedRanges, !ranges.isEmpty {
-            lines.append(layout.scheme == .guid ? "Unallocated in GUID usable area" : "Unallocated in primary MBR")
-            lines += ranges.map { "  \($0.lowerBound) to before \($0.upperBound) (\($0.upperBound - $0.lowerBound) bytes)" }
+        if let container = layout.extendedMBRContainer {
+            let bytes = container.bytes
+            lines.append("Extended MBR container in primary slot \(container.primarySlot) · \(bytes.lowerBound) to before \(bytes.upperBound)")
+        }
+        if let gaps = unallocatedLayoutRanges(layout), !gaps.ranges.isEmpty {
+            lines.append(gaps.title)
+            lines += gaps.ranges.map { "  \($0.lowerBound) to before \($0.upperBound) (\($0.upperBound - $0.lowerBound) bytes)" }
         }
         if layout.hasUnverifiedEmbeddedMap { lines.append("A separate disk layout could not be verified.") }
         if layout.hasUnverifiedExtendedPartition { lines.append("The extended partition’s logical layout couldn’t be verified.") }
         return lines.joined(separator: "\n")
+    }
+
+    private func unallocatedLayoutRanges(_ layout: RawDiskImageLayout) -> (title: String, ranges: [Range<UInt64>])? {
+        guard layout.opticalVolume == nil else { return nil }
+        if let ranges = layout.guidUnallocatedRanges { return ("Unallocated in GUID usable area", ranges) }
+        if let ranges = layout.primaryMBRUnallocatedRanges { return ("Unallocated in primary MBR", ranges) }
+        if let ranges = layout.extendedMBROutsideUnallocatedRanges { return ("Unallocated outside MBR primary entries", ranges) }
+        return nil
     }
 
     private func name(of kind: RawDiskImageLayout.PartitionKind) -> String {

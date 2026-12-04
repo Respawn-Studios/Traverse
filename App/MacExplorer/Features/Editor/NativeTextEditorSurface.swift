@@ -1414,13 +1414,20 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         guard canFindDeclaration, let prepared = currentOutlineForSymbols, let lines = lineIndex else { return [] }
         let selection = textView.selectedRange(), source = textView.string as NSString
         let usesReceiver = prepared.language == .python || prepared.language == .swift
-        let range: NSRange? = if usesReceiver { EditorCodeNameSearch.identifier(in: source, at: selection, language: prepared.language) }
+        let rust = prepared.language == .rust
+        let identifier = usesReceiver || rust
+            ? EditorCodeNameSearch.identifier(in: source, at: selection, language: prepared.language) : nil
+        let rustMatches = rust ? identifier.flatMap {
+            prepared.value.receiverDeclarations(for: $0, in: source, lines: lines, language: .rust, tokens: syntaxTokens)
+        } : nil
+        let range: NSRange? = if usesReceiver || rustMatches != nil { identifier }
             else { selection.length == 0 ? rangeOfWord(at: selection) : selection }
         guard let range else { return [] }
         guard (1...180).contains(range.length), range.location >= 0, range.location <= source.length - range.length,
               isCode(range) else { return [] }
         let name = source.substring(with: range)
-        let scoped = prepared.value.receiverDeclarations(for: range, in: source, lines: lines, language: prepared.language, tokens: syntaxTokens)
+        let scoped = rustMatches ?? prepared.value.receiverDeclarations(for: range, in: source, lines: lines,
+            language: prepared.language, tokens: syntaxTokens)
         let declarations = scoped ?? prepared.value.entries.filter { $0.kind.isDeclaration && $0.title.utf16.elementsEqual(name.utf16) }
         return declarations.map { entry in
             let end = lines.start(ofLine: entry.line + 1) ?? lines.length

@@ -1,5 +1,6 @@
 #if DEBUG && TRAVERSE_GATEB_NATIVE_QUALIFICATION
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import ExplorerCore
 import FileOperations
 @_spi(Qualification) import LocalStorage

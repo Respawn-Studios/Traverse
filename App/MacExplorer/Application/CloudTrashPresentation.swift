@@ -1,4 +1,5 @@
 import AppKit
+@_spi(ApplicationOwnership) import CloudStorage
 @_spi(ApplicationOwnership) import LocalStorage
 
 @MainActor enum CloudTrashPresentation {

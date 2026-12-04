@@ -1,10 +1,8 @@
 # Traverse guides
 
-Start with the [Traverse 0.5.0 guide](traverse-0.5.md) for the public build's
-workspace, connections, editor and storage changes. The [feature
-reference](features.md) covers the full app in more detail, including
-features limited to Preview or Development. The notes beside your download
-describe what's in that build.
+Start with the [feature guide](features.md) to find your way around panes,
+archives, servers, editing and storage tools. It follows current development;
+the notes beside your download tell you what's in that particular build.
 
 Want to improve a guide or show off a useful workflow? A short example with
 disposable files is a great contribution. Show the everyday path first and

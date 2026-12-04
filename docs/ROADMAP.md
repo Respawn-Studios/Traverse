@@ -27,19 +27,17 @@ Our first public releases bring the main pieces together:
   eligible local, archive or remote files without leaving Traverse.
 - **Servers that feel at home.** Remembered SFTP and SMB connections, familiar
   file and folder actions, transfers between panes, and a useful way back after
-  a disconnect. Add servers and synced folders from the Network Storage catalog.
-- **A clearer picture of your storage.** Folder charts, saved scan comparisons,
-  supported SMART readings and file-based benchmarks with latency and matched
-  comparisons.
+  a disconnect.
+- **A clearer picture of your storage.** Folder charts, saved analyses, supported
+  SMART readings and file-based benchmarks with latency and matched comparisons.
 - **The essentials around the app.** A dependable updater, local crash reports
   you can review before sharing, and a source tree contributors can find their
   way around.
 
 Traverse runs on Apple Silicon and Intel with macOS 15 or later. The
 [release notes](https://github.com/Respawn-Studios/Traverse/releases) tell you
-what's in each downloadable build. See the [0.5.0 guide](guides/traverse-0.5.md)
-for the public edition and the [feature reference](guides/features.md) for
-more detail.
+what's in each downloadable build; the [feature guide](guides/features.md) goes
+deeper into the current app.
 
 ## Next: make the good parts better
 
@@ -67,7 +65,8 @@ spend an afternoon in the same project.
 
 ### Know your drives
 
-Build on saved scan comparisons with faster refreshes, richer benchmark
+Compare saved scans in private Preview to see which files and folders grew.
+We want faster refreshes that reuse eligible earlier analysis, richer benchmark
 results, and health information for more drives and enclosures.
 
 We’re exploring clearer partition and volume maps, more useful workload choices,
@@ -78,16 +77,16 @@ to format a mounted volume or change a physical drive.
 ## Further down the trail
 
 - **Your storage, wherever you keep it.** Cloud providers alongside open-source
-  and self-hosted services, with the same familiar workspace. Public 0.5.0
-  opens iCloud Drive and supported Mac sync drives in named tabs. We’re testing
-  direct provider connections separately to bring more everyday file actions
-  into those tabs.
+  and self-hosted services, with the same familiar workspace. Private Preview
+  can open iCloud Drive and supported Mac sync drives in named tabs and shows
+  which files are online only. We’re expanding direct provider connections so
+  more everyday file actions are available in those tabs.
 - **Your devices, closer together.** Better NAS and network discovery, plus
   native iPhone, iPad and Android companion apps for easy nearby transfers.
   Something with the ease of AirDrop, across more of your devices.
 - **More power at your fingertips.** File comparison and hashes, link tools,
   useful Git context, terminal handoffs and custom actions.
-- **More hardware stories.** Intel packages join Apple Silicon in 0.2.0. We'd
+- **More hardware stories.** Intel and Apple Silicon packages are both available. We'd
   love feedback from different Macs, drives and enclosures to make the next
   round of compatibility improvements practical.
 

@@ -1,6 +1,7 @@
 import AppKit
 import FileOperations
 @_spi(Qualification) import LocalStorage
+@_spi(Qualification) import NetworkStorage
 
 @MainActor extension RemoteTextDocumentController {
     func requestClose() {

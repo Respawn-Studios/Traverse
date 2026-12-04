@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import Darwin
 import LocalStorage
@@ -227,3 +228,4 @@ private final class ControlledFolderAccessBackend: FolderAccessBackend, @uncheck
         return FolderBookmarkResolution(url: url, isStale: mode == .stale)
     }
 }
+#endif

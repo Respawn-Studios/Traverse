@@ -41,6 +41,16 @@ public struct TransferPlan: Sendable {
     internal var moveReservation: MoveRecordReservation? = nil
     internal var referenceMembers: [MoveReferenceTicket] = []
     internal var cloudAccess = OrdinaryCloudAccess(chosenCloudRoots: [])
+
+    /// Every root was skipped, so there is no new filesystem or history work.
+    /// A checked continuation may still require read-only verification.
+    @_spi(ApplicationOwnership)
+    public func skipsAllInputs(resolutions: [UUID: TransferConflictResolution]) -> Bool {
+        guard continuation == nil, groupedCopy == nil, referenceMembers.isEmpty, !entries.isEmpty,
+              entries.allSatisfy({ $0.destinationIdentity != nil && resolutions[$0.id] == .skip }) else { return false }
+        let knownConflicts = Set(conflicts.map(\.id))
+        return resolutions.keys.allSatisfy(knownConflicts.contains)
+    }
 }
 
 internal struct TransferEntry: Sendable {
@@ -76,6 +86,15 @@ public struct OperationReviewAcknowledgement: Codable, Hashable, Sendable {
     public let recordID: UUID
     let catalogOwner: UUID
     let revision: Int
+
+    @_spi(ApplicationOwnership)
+    public struct RecordKey: Hashable, Sendable {
+        let catalogOwner: UUID
+        let recordID: UUID
+    }
+
+    @_spi(ApplicationOwnership)
+    public var recordKey: RecordKey { .init(catalogOwner: catalogOwner, recordID: recordID) }
 }
 
 public struct OperationRecoveryRecord: Identifiable, Sendable {
@@ -88,6 +107,10 @@ public struct OperationRecoveryRecord: Identifiable, Sendable {
     public let locations: [URL]
     public let canUndo: Bool
     public let canRecover: Bool
+    var localUndoCatalog: LocalUndoCatalogIdentity?
+    /// The current history projection describes a finished application-private
+    /// grouped Copy. The direct Undo worker still verifies the journal and files.
+    @_spi(ApplicationOwnership) public let canUndoApplicationGroupedCopy: Bool
     /// Native archive updates with one retained-original after-image and no replacement
     /// intent. The explicit restore action still rechecks the live filesystem.
     public let canRestoreOriginalZIP: Bool
@@ -141,6 +164,10 @@ public struct OperationRecoveryRecord: Identifiable, Sendable {
                 && !renamePreparationInterrupted && !Self.settledStates.contains(state))
     }
 
+    @_spi(ApplicationOwnership) public var isSettledInHistory: Bool {
+        Self.settledStates.contains(state) && !requiresReviewAttention
+    }
+
     internal init(id: UUID, operation: String, createdAt: Date, state: String, locations: [URL],
                   canUndo: Bool, canRecover: Bool, canRestoreOriginalZIP: Bool = false,
                   requiresManualTrashReview: Bool = false,
@@ -160,9 +187,10 @@ public struct OperationRecoveryRecord: Identifiable, Sendable {
                   nativeRegularFileTrashContract: Bool = false,
                   nativeDirectoryTrashContract: Bool = false, selectedTrashRestoreEntryID: Int? = nil,
                   acknowledgement: OperationReviewAcknowledgement? = nil,
-                  locationCheck: OperationRecoveryLocationRequest? = nil) {
+                  locationCheck: OperationRecoveryLocationRequest? = nil, canUndoApplicationGroupedCopy: Bool = false) {
         self.id = id; self.operation = operation; self.createdAt = createdAt; self.state = state
         self.locations = locations; self.canUndo = canUndo; self.canRecover = canRecover
+        self.canUndoApplicationGroupedCopy = canUndoApplicationGroupedCopy
         self.canRestoreOriginalZIP = canRestoreOriginalZIP
         self.requiresManualTrashReview = requiresManualTrashReview; self.kind = kind
         self.acknowledgement = acknowledgement
@@ -208,9 +236,14 @@ public enum OperationRecoveryPage: Sendable, Equatable {
 
 @_spi(ApplicationOwnership)
 public struct OperationRecoveryReminderBatch: Sendable {
+    let catalogOwner: UUID
     public let records: Set<OperationReviewAcknowledgement>
     public let obsolete: Set<OperationReviewAcknowledgement>
     public let exceedsCapacity: Bool
+
+    public func matchesCatalog(of acknowledgement: OperationReviewAcknowledgement) -> Bool {
+        acknowledgement.catalogOwner == catalogOwner
+    }
 }
 
 public struct OperationRecoveryInspection: Sendable {
@@ -251,6 +284,8 @@ public struct RecoverableOperationResult: Sendable {
     public let continuation: TransferContinuation?
     /// A transfer whose result is known even when it left some items unchanged.
     public let transferIsSettled: Bool
+    /// The journal positively confirmed that the first transfer record was not created.
+    @_spi(ApplicationOwnership) public internal(set) var initialJournalWriteRefused = false
     /// Sparse metadata witnesses for explicitly admitted remembered members.
     /// These grant no file access or mutation and still require fresh inspection.
     public let referenceReceipts: [MoveReferenceReceipt]

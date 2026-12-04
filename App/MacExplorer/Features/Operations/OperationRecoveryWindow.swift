@@ -18,7 +18,12 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
     private let search = NSSearchField()
     private var searchTask: Task<[OperationRecoveryRecord], Never>?
     private var searchRevision = UUID()
-    private var searchSelectionID: UUID?
+    private var searchSelection: (primary: UUID?, records: Set<UUID>)?
+    private struct SearchPresentation: Equatable {
+        let section: Filter
+        let query: String
+    }
+    private var displayedSearch: SearchPresentation?
     private let detailsToggle = NSButton(checkboxWithTitle: "Details & recovery storage", target: nil, action: nil)
     private let advanced = NSStackView()
     private var allRecords: [OperationRecoveryRecord] = []
@@ -93,11 +98,12 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
     private var recordedPaths: [URL] { selected?.locations ?? (searchTerm.isEmpty ? refusedEntries : []) }
     #if DEBUG
     var revealFoundItemsForVerification: (([URL]) -> Void)?
+    var isSearchingForVerification: Bool { searchTask != nil }
     #endif
     var selectedRecordID: UUID? { selected?.id }
     var recordIDToKeepOnRefresh: UUID? {
         guard !isClosed, requestedRecordMessage == nil else { return nil }
-        return selectedRecordID ?? searchSelectionID
+        return selectedRecordID ?? searchSelection?.primary
     }
     var isShowingAttention: Bool { !isClosed && selectedFilter == .attention }
     var selectedStorageRecordID: UUID? {
@@ -310,7 +316,7 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
     }
     @objc private func changeSearch(_ sender: Any?) {
         guard !isClosed else { return }
-        let selectedID = selected?.id ?? searchSelectionID
+        let selectedID = selected?.id ?? searchSelection?.primary
         requestedRecordID = nil; requestedRecordMessage = nil
         applyFilter(preserving: selectedID)
     }
@@ -332,12 +338,18 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
         loadMoreButton.isHidden = !(section == .attention ? hasMoreAttention : hasMoreHistory)
         loadMoreButton.isEnabled = !historyNeedsRefresh
         let scoped = candidates.filter { includes($0, in: section) }
-        let preferred = selectedID ?? searchSelectionID
-        let retained = Set(selectedRecords.map(\.id))
+        let preferred = selectedID ?? searchSelection?.primary
+        let selection = Set(selectedRecords.map(\.id))
+        let retained = selection.isEmpty ? searchSelection?.records ?? [] : selection
         cancelSearch()
         let query = searchTerm
-        guard !query.isEmpty else { showRecords(scoped, preserving: preferred, retaining: retained); return }
-        searchSelectionID = preferred
+        guard !query.isEmpty else {
+            displayedSearch = nil
+            showRecords(scoped, preserving: preferred, retaining: retained)
+            return
+        }
+        searchSelection = (preferred, retained)
+        let presentation = SearchPresentation(section: section, query: query)
         let revision = searchRevision
         let task = Task.detached(priority: .userInitiated) {
             do { try await Task.sleep(for: .milliseconds(120)) }
@@ -353,17 +365,32 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
             }
         }
         searchTask = task
-        showRecords([], preserving: nil)
+        if displayedSearch == presentation {
+            // Keep existing matches visible through a refresh. Any row that
+            // stays visible uses this refresh's record and its same search text.
+            let previous = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let existingMatches = scoped.filter { record in
+                guard let old = previous[record.id] else { return false }
+                return old.operation == record.operation && old.locations == record.locations
+            }
+            showRecords(existingMatches, preserving: preferred, retaining: retained)
+        } else {
+            displayedSearch = nil
+            showRecords([], preserving: nil)
+        }
         Task { [weak self] in
             let matches = await task.value
             guard let self, !isClosed, searchRevision == revision else { return }
-            searchTask = nil
-            showRecords(matches, preserving: preferred, retaining: retained)
+            let currentSelection = Set(selectedRecords.map(\.id))
+            let currentPrimary = selectedRecordID
+            searchTask = nil; searchSelection = nil; displayedSearch = presentation
+            showRecords(matches, preserving: currentSelection.isEmpty ? preferred : currentPrimary,
+                retaining: currentSelection.isEmpty ? retained : currentSelection)
         }
     }
 
     private func cancelSearch() {
-        searchTask?.cancel(); searchTask = nil; searchRevision = UUID(); searchSelectionID = nil
+        searchTask?.cancel(); searchTask = nil; searchRevision = UUID(); searchSelection = nil
     }
 
     private func showRecords(_ visible: [OperationRecoveryRecord], preserving selectedID: UUID?, retaining: Set<UUID> = []) {
@@ -380,10 +407,20 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
         }
         updateSelection()
     }
-    func windowWillClose(_ notification: Notification) {
+    override func close() {
+        super.close()
+        // A controller reused for a hidden check may already have a closed
+        // native window. Retire the review even if AppKit sends no notification.
+        finishReview()
+    }
+
+    func windowWillClose(_ notification: Notification) { finishReview() }
+
+    private func finishReview() {
+        guard !isClosed else { return }
         isClosed = true; trashRestoreCheck = nil; resetLocationCheck()
         reminderTask?.cancel(); reminderTask = nil; reminderNotice = nil
-        cancelSearch(); search.stringValue = ""
+        cancelSearch(); displayedSearch = nil; search.stringValue = ""
         acknowledgedSelection = nil
         requestedRecordID = nil; requestedRecordMessage = nil
         storageCheck = nil

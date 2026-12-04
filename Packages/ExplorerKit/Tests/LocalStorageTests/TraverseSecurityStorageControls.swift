@@ -2,6 +2,8 @@
 // This opt-in suite uses Debug-only fault-injection hooks. Production behavior
 // remains covered by the ordinary LocalStorage tests in both configurations.
 import CryptoKit
+@_spi(ArchiveProduction) @_spi(ApplicationOwnership) @testable import ArchiveStorage
+@_spi(ArchiveProduction) @_spi(ApplicationOwnership) @_spi(Qualification) @testable import NetworkStorage
 import Darwin
 import ExplorerCore
 import FileOperations

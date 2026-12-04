@@ -168,8 +168,8 @@ enum EditorSQLOutline {
     }
 }
 
-/// A limited navigation pass for direct FROM/JOIN references in one WITH
-/// statement. It works on the draft and never consults a database.
+/// A limited navigation pass for direct CTE references in one WITH statement.
+/// It reads the draft without consulting a database.
 enum EditorSQLCTENavigation {
     private static let queryStarts: Set<String> = ["select", "values", "insert", "update", "delete"]
 
@@ -226,6 +226,37 @@ enum EditorSQLCTENavigation {
         func identifier(_ index: Int) -> Identifier? {
             guard range.contains(index) else { return nil }
             return Identifier(source, at: tokens[index])
+        }
+
+        func readsCTE(at index: Int, queryStart: Int, binding: Binding) -> Bool {
+            switch keyword(index - 1) {
+            case "from":
+                return keyword(queryStart) != "delete"
+            case "join":
+                return true
+            case "using":
+                let producer = keyword(binding.body.lowerBound)
+                return (producer == "select" || producer == "values")
+                    && isDeleteUsing(index - 1, queryStart: queryStart)
+            default:
+                return false
+            }
+        }
+
+        private func isDeleteUsing(_ clause: Int, queryStart: Int) -> Bool {
+            // Match only the first USING source after a simple DELETE target.
+            guard keyword(queryStart) == "delete", keyword(queryStart + 1) == "from",
+                  let table = identifier(queryStart + 2), table.spelling.lowercased() != "only" else { return false }
+            var end = queryStart + 3
+            if punctuation(end, 46) {
+                guard identifier(end + 1) != nil else { return false }
+                end += 2
+            }
+            if keyword(end) == "as" {
+                guard identifier(end + 1) != nil else { return false }
+                end += 2
+            }
+            return end == clause
         }
 
         func declarations() -> (bindings: [Binding], main: Int, recursive: Bool)? {
@@ -308,18 +339,25 @@ enum EditorSQLCTENavigation {
             return .unavailable("Traverse couldn’t check this SQL draft. Navigation supports up to 128 KiB.")
         }
         let tokens = syntax.filter { $0.kind != .comment }, source = draft as NSString
-        let missing = EditorDraftReferenceResult.unavailable("Place the insertion point on a CTE name immediately after FROM or JOIN.")
+        let missing = EditorDraftReferenceResult.unavailable("Place the insertion point on a direct reference to a CTE.")
         guard let index = tokens.firstIndex(where: { caret >= $0.range.location && caret <= NSMaxRange($0.range) }),
               let name = Identifier(source, at: tokens[index]),
               let statement = Statement(tokens: tokens, source: source, reference: index, cancelled: cancelled),
-              let clause = statement.keyword(index - 1), clause == "from" || clause == "join",
-              statement.keyword(index - 2) != "distinct", !statement.punctuation(index + 1, 46), !statement.punctuation(index + 1, 40),
+              let clause = statement.keyword(index - 1), clause == "from" || clause == "join" || clause == "using",
+              statement.keyword(index - 2) != "distinct", !statement.punctuation(index + 1, 46),
+              !statement.punctuation(index + 1, 40),
               let catalog = statement.declarations(), let target = catalog.bindings.firstIndex(where: { $0.name.key == name.key }) else { return missing }
+        let queryStart: Int
         if index < catalog.main {
             guard statement.depthAtReference == 1, let owner = catalog.bindings.firstIndex(where: { $0.body.contains(index) }),
                   target < owner || target == owner && catalog.recursive else { return missing }
-        } else if statement.depthAtReference != 0 { return missing }
-        guard !cancelled() else { return missing }
-        return .locations([catalog.bindings[target].spelling], named: name.spelling, in: draft)
+            queryStart = catalog.bindings[owner].body.lowerBound
+        } else {
+            guard statement.depthAtReference == 0 else { return missing }
+            queryStart = catalog.main
+        }
+        let binding = catalog.bindings[target]
+        guard statement.readsCTE(at: index, queryStart: queryStart, binding: binding), !cancelled() else { return missing }
+        return .locations([binding.spelling], named: name.spelling, in: draft)
     }
 }

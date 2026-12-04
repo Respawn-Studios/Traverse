@@ -77,8 +77,20 @@ struct PrivateTransferStorage {
 
     let root: DirectoryAnchor
     let owner: UUID
-    var externalRegistration: ExternalCopyStorage.Registration? = nil
+    let externalRegistration: ExternalCopyStorage.Registration?
+    private var localBinding: LocalBinding?
     private static let marker = ".traverse-operation-payloads-owner"
+
+    private struct LocalBinding {
+        let parent: DirectoryAnchor
+        let volume: PersistentVolumeBinding
+    }
+
+    init(root: DirectoryAnchor, owner: UUID, externalRegistration: ExternalCopyStorage.Registration? = nil) {
+        self.root = root
+        self.owner = owner
+        self.externalRegistration = externalRegistration
+    }
 
     static func url(for journal: URL) -> URL {
         journal.deletingLastPathComponent()
@@ -144,28 +156,50 @@ struct PrivateTransferStorage {
     /// Loss of this optional location leaves the established destination-side
     /// route available. No item has been staged or recorded at this point.
     static func prepare(for destination: DirectoryAnchor, journal: OperationJournal,
-                        cloud: OrdinaryCloudAccess, afterReserve: (() throws -> Void)? = nil) -> Self? {
+                        cloud: OrdinaryCloudAccess, expectedRoot: EntrySnapshot? = nil,
+                        afterReserve: (() throws -> Void)? = nil) -> Self? {
         guard destination.device == journal.anchor.device else { return nil }
         do {
             guard let volume = try PersistentVolumeBinding.qualified(in: destination),
                   try PersistentVolumeBinding.qualified(in: journal.anchor) == volume else { return nil }
             let target = url(for: journal.anchor.url)
             let parent = try DirectoryAnchor(target.deletingLastPathComponent(), resolve: false)
-            try validateName(target.lastPathComponent)
-            try cloud.requireDirectory(parent)
-            var metadata = stat()
-            guard parent.device == volume.device, fstat(parent.fd, &metadata) == 0,
-                  metadata.st_uid == geteuid(), metadata.st_mode & 0o022 == 0 else { return nil }
-
-            let location = try openOrProvisionRoot(in: parent, named: target.lastPathComponent,
-                owner: journal.owner, cloud: cloud, afterReserve: afterReserve)
+            try requireLocalParent(parent, volume: volume, cloud: cloud)
+            var location = try openOrProvisionRoot(in: parent, named: target.lastPathComponent,
+                owner: journal.owner, cloud: cloud, expectedRoot: expectedRoot, afterReserve: afterReserve)
             try journal.anchor.validate()
+            location.localBinding = .init(parent: parent, volume: volume)
             return location
         } catch { return nil }
     }
 
+    /// Reuse only in the transfer that settled this root's directory entry.
+    /// Each new area still requires the current volume, private root and owner.
+    func requireReusable(for destination: DirectoryAnchor, journal: OperationJournal, cloud: OrdinaryCloudAccess) throws {
+        guard let localBinding, owner == journal.owner,
+              OperationJournal.sameURLRepresentation(root.url, Self.url(for: journal.anchor.url)),
+              try PersistentVolumeBinding.qualified(in: destination) == localBinding.volume,
+              try PersistentVolumeBinding.qualified(in: journal.anchor) == localBinding.volume else {
+            throw FileOperationFailure.copyStorageUnavailable
+        }
+        try Self.requireLocalParent(localBinding.parent, volume: localBinding.volume, cloud: cloud)
+        try validateRoot()
+        try cloud.requireDirectory(root)
+    }
+
+    private static func requireLocalParent(_ parent: DirectoryAnchor, volume: PersistentVolumeBinding,
+                                           cloud: OrdinaryCloudAccess) throws {
+        try cloud.requireDirectory(parent)
+        var metadata = stat()
+        guard parent.device == volume.device, fstat(parent.fd, &metadata) == 0,
+              metadata.st_uid == geteuid(), metadata.st_mode & 0o022 == 0 else {
+            throw FileOperationFailure.copyStorageUnavailable
+        }
+    }
+
     static func openOrProvisionRoot(in parent: DirectoryAnchor, named name: String, owner: UUID,
                                     cloud: OrdinaryCloudAccess, reservationPrefix: String = ".traverse-private-root-",
+                                    expectedRoot: EntrySnapshot? = nil,
                                     afterReserve: (() throws -> Void)? = nil) throws -> Self {
         try validateName(name)
         try cloud.requireDirectory(parent)
@@ -175,6 +209,7 @@ struct PrivateTransferStorage {
             _ = try EntrySnapshot(parent: parent.fd, name: name)
             installed = try parent.openDescendant(target, requiringResident: true)
         } catch FileOperationFailure.notFound {
+            guard expectedRoot == nil else { throw FileOperationFailure.copyStorageUnavailable }
             // The published name must never refer to an unsealed directory.
             // An interrupted reservation remains in protected app storage.
             let temporary = reservationPrefix + UUID().uuidString
@@ -190,6 +225,9 @@ struct PrivateTransferStorage {
             try exclusiveRename(from: parent.fd, name: temporary, to: parent.fd, name: name)
             installed = try parent.openDescendant(target, requiringResident: true)
             guard installed.identity.sameObject(as: candidate.identity) else { throw FileOperationFailure.destinationChanged }
+        }
+        if let expectedRoot, !installed.identity.sameObject(as: expectedRoot) {
+            throw FileOperationFailure.copyStorageUnavailable
         }
         let storage = Self(root: installed, owner: owner)
         try storage.validateRoot()
@@ -207,6 +245,57 @@ struct PrivateTransferStorage {
         else { throw FileOperationFailure.recoveryUncertain }
     }
 
+    /// Discard an incomplete regular file created by this call in the private
+    /// local stage. Any unfamiliar object or namespace stays available for review.
+    func discardIncompleteCopy(in area: DirectoryAnchor, descriptor: Int32, created: EntrySnapshot,
+        record: JournalEditSession, cloud: OrdinaryCloudAccess) throws {
+        guard localBinding != nil, externalRegistration == nil, record.snapshot.version == 3,
+              record.snapshot.operation == "Copy", record.changed.allSatisfy(\.isEmpty),
+              let saved = record.areas.last, saved.url == area.url, saved.stagingProof == nil else {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        let name = Entry.payload.name
+        try requireEntry(.payload, parent: area, name: name, record: record)
+        try cloud.requireDirectory(area)
+        try Self.discardHeldIncompleteFile(in: area, descriptor: descriptor, created: created, keeping: [recoveryMarkerName])
+    }
+
+    /// The caller has already verified the private area and its journal binding.
+    static func discardHeldIncompleteFile(in area: DirectoryAnchor, descriptor: Int32, created: EntrySnapshot,
+                                          keeping entries: Set<String>) throws {
+        guard created.type == S_IFREG, created.size == 0, created.device == area.device else {
+            throw FileOperationFailure.recoveryUncertain
+        }
+        let name = Entry.payload.name
+        func requireFile(named name: String) throws {
+            var facts = stat()
+            guard fstat(descriptor, &facts) == 0, facts.st_uid == geteuid(), facts.st_nlink == 1,
+                  facts.st_flags == 0, facts.st_mode & 0o7777 == 0o600 else { throw FileOperationFailure.sourceChanged }
+            let held = EntrySnapshot(facts)
+            guard held.sameObject(as: created), try EntrySnapshot(parent: area.fd, name: name) == held
+            else { throw FileOperationFailure.sourceChanged }
+        }
+        let expected = entries.union([name])
+        guard try Set(OperationJournal.privateDirectoryEntries(in: area, limit: expected.count)) == expected
+        else { throw FileOperationFailure.recoveryUncertain }
+        try requireFile(named: name)
+        try area.validate()
+        let discarded = "incomplete-" + UUID().uuidString
+        // A substitution before the exclusive rename remains in the owned
+        // directory. Only the originally created and still held object is removed.
+        try exclusiveRename(from: area.fd, name: name, to: area.fd, name: discarded)
+        try requireAbsent(name, in: area.fd)
+        try area.validate()
+        try requireFile(named: discarded)
+        guard unlinkat(area.fd, discarded, 0) == 0 else { throw posixFailure() }
+        var removed = stat()
+        guard fstat(descriptor, &removed) == 0, removed.st_nlink == 0 else { throw FileOperationFailure.recoveryUncertain }
+        try syncDirectory(area)
+        try area.validate()
+        guard try Set(OperationJournal.privateDirectoryEntries(in: area, limit: expected.count)) == entries
+        else { throw FileOperationFailure.recoveryUncertain }
+    }
+
     /// This exception is confined to a particular leaf of this job's checked area.
     private func requireEntry(_ entry: Entry, parent: DirectoryAnchor, name: String, record: JournalEditSession) throws {
         try validateRoot()
@@ -216,7 +305,7 @@ struct PrivateTransferStorage {
         }
         guard name == entry.name, parent.url.deletingLastPathComponent().path.utf8.elementsEqual(root.url.path.utf8),
               parent.device == root.device, recoveryAreaID(for: parent.url.lastPathComponent) != nil,
-              let area = record.areas.first(where: { $0.url == parent.url && $0.identity.sameObject(as: parent.identity) })
+              let area = record.area(at: parent.url, matching: parent.identity)
         else { throw FileOperationFailure.operationHistoryProtected }
         if entry.requiresRecordedRoot {
             guard area.privateProductionRoot?.sameObject(as: root.identity) == true else {

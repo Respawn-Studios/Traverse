@@ -31,7 +31,13 @@ internal struct GroupedCopyRecoveryClassification: Sendable {
 /// Classification neither reads files nor supplies authority to perform an action.
 internal enum GroupedCopyRecoveryClassifier {
     static func classify(_ record: GroupedCopyRecord, observed: GroupedCopyFilesystemSnapshot) throws -> GroupedCopyRecoveryClassification {
-        try validate(record, observed: observed)
+        try classify(GroupedCopyRecord.Checked(record), observed: observed)
+    }
+
+    static func classify(_ checked: GroupedCopyRecord.Checked,
+                         observed: GroupedCopyFilesystemSnapshot) throws -> GroupedCopyRecoveryClassification {
+        let record = checked.record
+        try validateObservation(observed, for: record)
         let cleanup = record.head.undoInvalidated || [.cleanupReview, .cleaned].contains(record.head.state)
         let members = classifyMembers(record, observed: observed, ordinals: Array(record.members.indices), permitsCleanupInspection: false)
         let accounted: Set<GroupedCopyRecoveryMemberState> = [.neverDeclared, .neverStaged,
@@ -61,18 +67,18 @@ internal enum GroupedCopyRecoveryClassifier {
     /// inventory. This returns states only; job-wide action authority stays denied.
     static func classifyRetainedGroup(_ record: GroupedCopyRecord, observed: GroupedCopyFilesystemSnapshot,
                                      groupOrdinal: Int) throws -> [GroupedCopyRecoveryMemberClassification] {
-        try validate(record, observed: observed)
+        try record.validate()
+        try validateObservation(observed, for: record)
         guard record.groups.indices.contains(groupOrdinal), record.groups[groupOrdinal].cleanup.phase == "none",
               record.head.state != .cleaned else { throw FileOperationFailure.recoveryUncertain }
         return classifyMembers(record, observed: observed, ordinals: record.groups[groupOrdinal].members,
             permitsCleanupInspection: true)
     }
 
-    private static func validate(_ record: GroupedCopyRecord, observed: GroupedCopyFilesystemSnapshot) throws {
-        try record.validate()
+    private static func validateObservation(_ observed: GroupedCopyFilesystemSnapshot, for record: GroupedCopyRecord) throws {
         guard observed.owner == record.head.owner, observed.job == record.head.id,
               observed.revision == record.head.revision,
-              GroupedCopyRecord.isDigest(observed.inventoryDigest),
+              observed.recordedVolume == record.members[0].manifest.destination.volume,
               observed.groups.map(\.ordinal) == record.groups.map(\.ordinal),
               observed.members.map(\.ordinal) == record.members.map(\.ordinal),
               zip(record.members, observed.members).allSatisfy({ member, observation in
@@ -110,7 +116,7 @@ internal enum GroupedCopyRecoveryClassifier {
             if let reason = groupReasons[declaration.groupOrdinal] { return protected(reason) }
             let group = record.groups[declaration.groupOrdinal]
             if group.creationClosure == .neverCreated {
-                guard isAbsent(observation.publicSlot) else { return protected(.slots) }
+                guard canAccountForNeverStaged(observation.publicSlot, in: record) else { return protected(.slots) }
                 return .init(ordinal: member.ordinal, state: .neverStaged, protectionReason: nil)
             }
             switch member.progress {
@@ -118,7 +124,7 @@ internal enum GroupedCopyRecoveryClassifier {
             case .declared: return protected(.unsealed)
             case .neverStaged:
                 guard case .absent? = observation.area, isAbsent(observation.privateSlot),
-                      isAbsent(observation.publicSlot) else { return protected(.slots) }
+                      canAccountForNeverStaged(observation.publicSlot, in: record) else { return protected(.slots) }
                 return .init(ordinal: member.ordinal, state: .neverStaged, protectionReason: nil)
             default: break
             }
@@ -131,12 +137,13 @@ internal enum GroupedCopyRecoveryClassifier {
                   isObservable(privateSlot), isObservable(observation.publicSlot) else { return protected(.slots) }
             let expectedChildren = privateAbsent ? [] : [declaration.payloadName]
             guard children.count == expectedChildren.count, Set(children) == Set(expectedChildren) else { return protected(.inventory) }
-            let privateMatches = matches(privateSlot, seal: seal)
-            let publicMatches = matches(observation.publicSlot, seal: seal)
+            let privateMatches = privateSlot.verifiedTree(matching: seal) != nil
+            let publicMatches = observation.publicSlot.verifiedTree(matching: seal) != nil
             let state: GroupedCopyRecoveryMemberState
             switch member.progress {
             case .sealed:
-                if privateMatches && publicAbsent { state = .sealedUnpublished }
+                if privateMatches && (publicAbsent || (group.phase == .settled && record.head.privateStage?.location == .application
+                    && isUnrelatedOccupant(publicSlot: observation.publicSlot, to: seal))) { state = .sealedUnpublished }
                 else if privateAbsent && publicMatches && group.phase != .declared { state = .unconfirmedPublication }
                 else { return protected(.slots) }
             case .published:
@@ -153,6 +160,14 @@ internal enum GroupedCopyRecoveryClassifier {
             }
             return .init(ordinal: member.ordinal, state: state, protectionReason: nil)
         }
+    }
+
+    private static func isUnrelatedOccupant(publicSlot: GroupedCopyObservedSlot, to seal: GroupedCopySeal) -> Bool {
+        guard case .occupied(let entry) = publicSlot else { return false }
+        let privateObject = seal.proof.payload.identity
+        // Occupants report their live device number, including after a remount.
+        // Conservatively refuse a name that could still reach the staged object.
+        return !EntrySnapshot(entry, recordedDevice: privateObject.device).sameObject(as: privateObject)
     }
 
     private static func groupProtection(_ group: GroupedCopyGroup, record: GroupedCopyRecord,
@@ -183,6 +198,16 @@ internal enum GroupedCopyRecoveryClassifier {
         return nil
     }
 
+    private static func canAccountForNeverStaged(_ slot: GroupedCopyObservedSlot, in record: GroupedCopyRecord) -> Bool {
+        // A closed private member had no publication attempt. A later occupant
+        // cannot belong to this job. A new Copy must still prove vacancy.
+        switch slot {
+        case .absent: return true
+        case .occupied: return record.head.privateStage?.location == .application
+        default: return false
+        }
+    }
+
     private static func isAbsent(_ slot: GroupedCopyObservedSlot?) -> Bool {
         if case .absent? = slot { return true }; return false
     }
@@ -194,9 +219,5 @@ internal enum GroupedCopyRecoveryClassifier {
     }
     private static func isObservable(_ slot: GroupedCopyObservedSlot) -> Bool {
         if case .unavailable = slot { return false }; return true
-    }
-    private static func matches(_ slot: GroupedCopyObservedSlot, seal: GroupedCopySeal) -> Bool {
-        guard case .verified(let tree, let identityDigest) = slot else { return false }
-        return seal.proof.payload.matches(tree) && identityDigest == seal.proof.identityDigest
     }
 }

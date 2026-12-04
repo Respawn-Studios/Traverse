@@ -6,15 +6,15 @@ public enum KnownCloudLocation {
     private static let components: Set<String> = ["cloudstorage", "mobile documents", "fileprovider"]
 
     public static func contains(_ url: URL) -> Bool {
-        url.isFileURL && url.pathComponents.contains { components.contains($0.lowercased()) }
+        contains(url, including: [])
     }
 
     /// A chosen root extends the path hint for this action. Match whole
     /// components so a nearby local folder with a similar name stays eligible.
     public static func contains(_ url: URL, including chosenRoots: [URL]) -> Bool {
-        if contains(url) { return true }
         guard url.isFileURL else { return false }
         let path = url.pathComponents
+        if path.contains(where: { components.contains($0.lowercased()) }) { return true }
         return chosenRoots.contains { root in
             root.isFileURL && path.starts(with: root.pathComponents) {
                 $0.caseInsensitiveCompare($1) == .orderedSame

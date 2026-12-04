@@ -1,4 +1,7 @@
 import AppKit
+@_spi(ApplicationOwnership) import NetworkStorage
+@_spi(ApplicationOwnership) import CloudStorage
+import GitStorage
 import ExplorerCore
 @_spi(ApplicationOwnership) import LocalStorage
 
@@ -37,6 +40,7 @@ enum BrowserMenus {
 
     static func newFolderItem(target: BrowserViewController, named: Bool = false, shortcut: Bool = false) -> NSMenuItem {
         let needsName = named || target.isRemoteLocation || target.isArchiveLocation || target.isS3BucketLocation
+            || target.isKoofrAPILocation || target.isKDriveAPILocation
         let entry = item(needsName ? "New Folder…" : "New Folder", #selector(BrowserViewController.createFolder(_:)),
                          key: shortcut ? "n" : "", modifiers: [.command, .shift], target: target)
         if named { entry.representedObject = "named-local-folder" }
@@ -235,6 +239,9 @@ enum BrowserMenus {
                 menu.addItem(item("Copy This Folder’s Nextcloud Link", #selector(BrowserViewController.copyNextcloudFolderLink(_:)), target: target))
             }
         }
+        if target.currentPCloudAPITab != nil {
+            menu.addItem(item("pCloud Trash…", #selector(BrowserViewController.reviewPCloudTrash(_:)), target: target))
+        }
         if target.currentDropboxTab != nil {
             menu.addItem(item("Find by Name in Dropbox…", #selector(BrowserViewController.findNamesInDropbox(_:)), target: target))
             menu.addItem(item("Deleted Entries in Dropbox…", #selector(BrowserViewController.showDropboxDeletedEntries(_:)), target: target))
@@ -273,6 +280,16 @@ enum BrowserMenus {
             let entry = NSMenuItem(title: settings.title, action: nil, keyEquivalent: "")
             entry.submenu = settings
             menu.addItem(entry)
+        }
+        if target.currentS3BucketTab?.offersScalewayVersioning == true {
+            menu.addItem(item("Check Scaleway Bucket Versioning…",
+                #selector(BrowserViewController.checkScalewayBucketVersioning(_:)), target: target))
+        }
+        if target.currentS3BucketTab?.offersWasabiCompliance == true {
+            menu.addItem(item("Check Wasabi Compliance…", #selector(BrowserViewController.checkWasabiBucketCompliance(_:)), target: target))
+        }
+        if target.currentS3BucketTab?.offersBackblazeLifecycle == true {
+            menu.addItem(item("Check Backblaze B2 Lifecycle Rules…", #selector(BrowserViewController.checkBackblazeBucketLifecycle(_:)), target: target))
         }
         if target.currentS3BucketTab != nil {
             menu.addItem(item("Copy S3 Folder Address", #selector(BrowserViewController.copyS3FolderAddress(_:)), target: target))
@@ -349,6 +366,10 @@ enum BrowserMenus {
                 if target.currentWebDAVTab?.canRestoreOwnCloudSelection == true {
                     menu.addItem(item("Restore to Original Location…", #selector(BrowserViewController.restoreOwnCloudSelection(_:)), target: target))
                 }
+                if target.currentWebDAVTab?.canRestoreOwnCloudSelectionWithDifferentName == true {
+                    menu.addItem(item("Restore With a Different Name…",
+                        #selector(BrowserViewController.restoreOwnCloudSelectionWithDifferentName(_:)), target: target))
+                }
                 if target.currentWebDAVTab?.canReviewOwnCloudRestores == true {
                     menu.addItem(item("ownCloud Restore Activity…", #selector(BrowserViewController.reviewOwnCloudRestores(_:)), target: target))
                 }
@@ -360,6 +381,14 @@ enum BrowserMenus {
                 }
                 if target.currentWebDAVTab?.offersOwnCloudUploads == true {
                     menu.addItem(item("Upload File to ownCloud Server…", #selector(BrowserViewController.uploadWebDAVFileCopy(_:)), target: target))
+                }
+                if let owner = target.currentWebDAVTab, owner.root.provider == .standard {
+                    if owner.canUploadLocalFile {
+                        menu.addItem(item("Upload File to WebDAV…", #selector(BrowserViewController.uploadWebDAVFileCopy(_:)), target: target))
+                    }
+                    if owner.canReviewCopies {
+                        menu.addItem(item("WebDAV Copy Activity…", #selector(BrowserViewController.reviewNextcloudCopies(_:)), target: target))
+                    }
                 }
                 if let owner = target.currentWebDAVTab, owner.offersFileCopies || owner.offersOwnCloudUploads {
                     menu.addItem(item(owner.copyEarlierVersionTitle + "…", #selector(BrowserViewController.copyEarlierVersionOnServer(_:)), target: target))
@@ -419,6 +448,65 @@ enum BrowserMenus {
                     menu.addItem(item("Version History…", #selector(BrowserViewController.showWebDAVVersionHistory(_:)), target: target))
                 }
             }
+            if target.isPCloudAPILocation {
+                if target.currentPCloudAPITab?.canDownloadFolder == true {
+                    menu.addItem(item("Download Folder…", #selector(BrowserViewController.downloadPCloudFolder(_:)), target: target))
+                } else {
+                    menu.addItem(item("Download from pCloud…", #selector(BrowserViewController.downloadPCloudSelection(_:)), target: target))
+                }
+                if target.currentPCloudAPITab?.canCopyToPCloudPane == true {
+                    menu.addItem(item("Copy to pCloud Pane…", #selector(BrowserViewController.copyPCloudToPCloudPane(_:)), target: target))
+                }
+                if target.currentPCloudAPITab?.canCopyToNextcloudPane == true {
+                    menu.addItem(item("Copy to Nextcloud Pane…", #selector(BrowserViewController.copyPCloudToNextcloudPane(_:)), target: target))
+                }
+                menu.addItem(item("Upload Files to pCloud…", #selector(BrowserViewController.uploadPCloudFile(_:)), target: target))
+                if target.currentPCloudAPITab?.canUploadLocalFolder == true {
+                    menu.addItem(item("Upload Folder to pCloud…", #selector(BrowserViewController.uploadPCloudFolder(_:)), target: target))
+                }
+                menu.addItem(item("Version History…", #selector(BrowserViewController.showPCloudRevisionHistory(_:)), target: target))
+            }
+            if target.isKoofrAPILocation {
+                menu.addItem(item("Download from Koofr…", #selector(BrowserViewController.downloadKoofrSelection(_:)), target: target))
+                if target.currentKoofrAPITab?.canDownloadFolder == true {
+                    menu.addItem(item("Download Folder from Koofr…", #selector(BrowserViewController.downloadKoofrFolderSelection(_:)), target: target))
+                }
+                if target.currentKoofrAPITab?.canCopyToKoofrPane == true {
+                    menu.addItem(item("Copy to Koofr Pane…", #selector(BrowserViewController.copyKoofrToKoofrPane(_:)), target: target))
+                }
+                if target.currentKoofrAPITab?.canMoveToKoofrPane == true {
+                    menu.addItem(item("Move to Koofr Pane…", #selector(BrowserViewController.moveKoofrToKoofrPane(_:)), target: target))
+                }
+                if let owner = target.currentKoofrAPITab, owner.page?.canOfferFileCopies == true {
+                    menu.addItem(item(owner.uploadCommandTitle, #selector(BrowserViewController.uploadKoofrFile(_:)), target: target))
+                }
+                if target.currentKoofrAPITab?.page?.folderNames.isEmpty == true {
+                    menu.addItem(item("Koofr Activity…", #selector(BrowserViewController.reviewKoofrFileCopies(_:)), target: target))
+                }
+            }
+            if target.isKDriveAPILocation {
+                if target.currentKDriveAPITab?.canOpenFolderInNewTab == true {
+                    menu.addItem(item("Open Folder in New Tab", #selector(BrowserViewController.openKDriveFolderInNewTab(_:)), target: target))
+                }
+                if target.currentKDriveAPITab?.canDownloadFolder == true {
+                    menu.addItem(item("Download Folder…", #selector(BrowserViewController.downloadKDriveFolder(_:)), target: target))
+                }
+                menu.addItem(item("Version History…", #selector(BrowserViewController.showKDriveVersionHistory(_:)), target: target))
+                if target.currentKDriveAPITab?.canRestoreEarlierVersion == true {
+                    menu.addItem(item("Restore Earlier Version…", #selector(BrowserViewController.restoreEarlierKDriveVersion(_:)), target: target))
+                }
+                if target.currentKDriveAPITab?.page?.canOfferNewFiles == true {
+                    menu.addItem(item("Upload Files to kDrive…", #selector(BrowserViewController.uploadKDriveFile(_:)), target: target))
+                }
+                menu.addItem(item("kDrive Copy Activity…", #selector(BrowserViewController.reviewKDriveFileCopies(_:)), target: target))
+                menu.addItem(item("kDrive Trash…", #selector(BrowserViewController.reviewKDriveTrash(_:)), target: target))
+                if target.currentKDriveAPITab?.canReviewTrashActivity == true {
+                    menu.addItem(item("kDrive Trash Activity…", #selector(BrowserViewController.reviewKDriveTrashActivity(_:)), target: target))
+                }
+                if target.currentKDriveAPITab?.canReviewRenames == true {
+                    menu.addItem(item("kDrive Rename & Move Activity…", #selector(BrowserViewController.reviewKDriveRenames(_:)), target: target))
+                }
+            }
             if target.isDropboxLocation {
                 menu.addItem(item("Open Folder in New Tab", #selector(BrowserViewController.openDropboxFolderInNewTab(_:)), target: target))
                 menu.addItem(item("Download from Dropbox…", #selector(BrowserViewController.downloadDropboxSelection(_:)), target: target))
@@ -451,6 +539,9 @@ enum BrowserMenus {
                 if target.currentOneDriveTab?.canCopyEarlierVersion == true {
                     menu.addItem(item("Copy Earlier OneDrive Version…", #selector(BrowserViewController.copyEarlierOneDriveVersion(_:)), target: target))
                 }
+                if target.currentOneDriveTab?.canCopyEarlierVersionToOneDrivePane == true {
+                    menu.addItem(item("Copy Earlier Version to OneDrive Pane…", #selector(BrowserViewController.copyEarlierOneDriveVersionToPane(_:)), target: target))
+                }
                 if target.currentOneDriveTab?.canRestoreEarlierVersion == true {
                     menu.addItem(item("Restore Earlier OneDrive Version…",
                         #selector(BrowserViewController.restoreEarlierOneDriveVersion(_:)), target: target))
@@ -477,6 +568,9 @@ enum BrowserMenus {
                 if target.currentSeafileTab?.allowsServerChanges == true {
                     menu.addItem(item("Copy Earlier Seafile Version…", #selector(BrowserViewController.copyEarlierSeafileVersion(_:)), target: target))
                 }
+                if target.currentSeafileTab?.canCopyEarlierVersionToSeafilePane == true {
+                    menu.addItem(item("Copy Earlier Version to Seafile Pane…", #selector(BrowserViewController.copyEarlierSeafileVersionToPane(_:)), target: target))
+                }
                 menu.addItem(item("Upload Files to Seafile…", #selector(BrowserViewController.uploadSeafileFile(_:)), target: target))
                 menu.addItem(item("Upload Folder to Seafile…", #selector(BrowserViewController.uploadSeafileFolder(_:)), target: target))
                 menu.addItem(item("Seafile Activity…", #selector(BrowserViewController.reviewSeafileUploads(_:)), target: target))
@@ -486,11 +580,13 @@ enum BrowserMenus {
                 menu.addItem(item(folderTitle, #selector(BrowserViewController.openS3FolderInNewTab(_:)), target: target))
                 if target.currentS3BucketTab?.offersVersionHistory == true {
                     menu.addItem(item("Version History…", #selector(BrowserViewController.showS3VersionHistory(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.offersAmazonVersionHistory == true {
                     menu.addItem(item("Object Tags…", #selector(BrowserViewController.showS3ObjectTags(_:)), target: target))
                     menu.addItem(item("Object Lock Status…", #selector(BrowserViewController.showS3ObjectLockStatus(_:)), target: target))
-                    if target.currentS3BucketTab?.offersUploadCommands == true {
-                        menu.addItem(item("Copy Earlier S3 Version…", #selector(BrowserViewController.copyEarlierS3Version(_:)), target: target))
-                    }
+                }
+                if let storage = target.currentS3BucketTab, storage.offersEarlierVersionCopy {
+                    menu.addItem(item(storage.copyEarlierVersionTitle + "…", #selector(BrowserViewController.copyEarlierS3Version(_:)), target: target))
                 }
                 let title = target.currentS3BucketTab?.hasDownloadGroup == true ? "Download Selected Files from S3…" : "Download from S3…"
                 menu.addItem(item(title, #selector(BrowserViewController.downloadS3Selection(_:)), target: target))
@@ -507,13 +603,25 @@ enum BrowserMenus {
                 if target.currentS3BucketTab?.canReviewArchiveRestores == true {
                     menu.addItem(item("Archive Activity…", #selector(BrowserViewController.reviewS3ArchiveRestores(_:)), target: target))
                 }
-                if target.currentS3BucketTab?.offersUploadCommands == true {
-                    menu.addItem(item(target.currentS3BucketTab?.fileUploadTitle ?? "Upload to S3…",
-                        #selector(BrowserViewController.uploadS3File(_:)), target: target))
-                    if target.currentS3BucketTab?.offersLocalFolderUpload == true {
+                if target.currentS3BucketTab?.canReviewEarlierVersionActivity == true {
+                    menu.addItem(item("S3 Version Activity…", #selector(BrowserViewController.reviewS3EarlierVersionActivity(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.canReviewAWSOriginalSaves == true {
+                    menu.addItem(item("S3 Save Activity…", #selector(BrowserViewController.reviewAWSOriginalSaves(_:)), target: target))
+                }
+                if target.currentS3BucketTab?.canReviewR2OriginalSaves == true {
+                    menu.addItem(item("R2 Original Save Activity…", #selector(BrowserViewController.reviewR2OriginalSaves(_:)), target: target))
+                }
+                if let storage = target.currentS3BucketTab {
+                    if storage.offersFileUpload {
+                        menu.addItem(item(storage.fileUploadTitle, #selector(BrowserViewController.uploadS3File(_:)), target: target))
+                    }
+                    if storage.offersLocalFolderUpload {
                         menu.addItem(item("Upload Folder to Amazon S3…", #selector(BrowserViewController.uploadS3Folder(_:)), target: target))
                     }
-                    menu.addItem(item("S3 Activity…", #selector(BrowserViewController.reviewS3Uploads(_:)), target: target))
+                    if storage.offersUploadActivity {
+                        menu.addItem(item(storage.uploadActivityTitle + "…", #selector(BrowserViewController.reviewS3Uploads(_:)), target: target))
+                    }
                 }
             }
             if target.isGoogleDriveLocation {
@@ -562,8 +670,9 @@ enum BrowserMenus {
                 }
             }
             addDiskImageTools(to: menu, target: target)
-            let reviewsDuplicateName = target.isGoogleDriveLocation || target.isDropboxLocation || target.isOneDriveLocation || target.isS3BucketLocation
-                || target.currentWebDAVTab?.root.provider == .nextcloud
+            let reviewsDuplicateName = target.isGoogleDriveLocation || target.isDropboxLocation || target.isOneDriveLocation
+                || target.isS3BucketLocation || target.isPCloudAPILocation || target.isKoofrAPILocation || target.isKDriveAPILocation
+                || target.currentWebDAVTab?.root.provider == .nextcloud || target.iCloudDuplicateSelection != nil
             menu.addItem(item(reviewsDuplicateName ? "Duplicate…" : "Duplicate",
                 #selector(BrowserViewController.duplicateSelection(_:)), target: target))
             menu.addItem(item(target.copyToOtherPaneTitle,
@@ -839,7 +948,8 @@ enum BrowserMenus {
         group([command("Cut", #selector(BrowserViewController.cutFileURLs(_:))),
             command("Copy", #selector(BrowserViewController.copyFileURLs(_:))),
             command("Copy Path", #selector(BrowserViewController.copyPath(_:))),
-            command("Duplicate", #selector(BrowserViewController.duplicateSelection(_:))),
+            command(target.iCloudDuplicateSelection == nil ? "Duplicate" : "Duplicate…",
+                #selector(BrowserViewController.duplicateSelection(_:))),
             command("New Folder with Selection", #selector(BrowserViewController.newFolderWithSelection(_:))),
             command("Select by Name…", #selector(BrowserViewController.selectByName(_:))),
             command(target.copyToOtherPaneTitle, #selector(BrowserViewController.copyToOtherPane(_:))),

@@ -14,10 +14,10 @@ def main():
     try:
         # Compile the separate child entry without exercising other FS fixtures.
         build_log=dev.test('SFTPDownloadProtocolTests',serial=True)
-        binary=REPO/'.build/swift-tests/out/Products/Debug/LocalStorageTests.xctest/Contents/MacOS/LocalStorageTests'
-        sources=[binary,REPO/'Packages/ExplorerKit/Tests/LocalStorageTests/ReceivedFileInterruptionProcessTests.swift',
+        binary=REPO/'.build/swift-tests/out/Products/Debug/NetworkStorageTests.xctest/Contents/MacOS/NetworkStorageTests'
+        sources=[binary,REPO/'Packages/ExplorerKit/Tests/NetworkStorageTests/ReceivedFileInterruptionProcessTests.swift',
             *sorted((REPO/'Packages/ExplorerKit/Sources/FileOperations').glob('*.swift')),
-            REPO/'Packages/ExplorerKit/Sources/LocalStorage/RemoteDownloadStore.swift',REPO/'Packages/ExplorerKit/Sources/LocalStorage/DownloadedFilePublication.swift']
+            REPO/'Packages/ExplorerKit/Sources/NetworkStorage/RemoteDownloadStore.swift',REPO/'Packages/ExplorerKit/Sources/NetworkStorage/DownloadedFilePublication.swift']
         hashes={str(p.relative_to(REPO)):hashlib.sha256(p.read_bytes()).hexdigest()for p in sources}
         put(case/'inputs.json',dict(sourceSHA256=hashes,compileLog=str(build_log.relative_to(REPO)),networkConnections=0,personalFiles=0,keychainQueries=0))
         command=['/usr/bin/xcrun','swift','test','--package-path',str(REPO/'Packages/ExplorerKit'),'--configuration','debug',

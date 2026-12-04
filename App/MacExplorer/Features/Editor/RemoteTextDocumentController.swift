@@ -1,4 +1,5 @@
 import AppKit
+@_spi(Qualification) import NetworkStorage
 import FileOperations
 @_spi(Qualification) import LocalStorage
 
@@ -131,7 +132,9 @@ enum RemoteTextSaveBoundary {
             guard let self, closingWork == nil else { return }
             present()
         }
-        window.surface.onRejectedEdit = { [weak self] _ in self?.message = "Text exceeds the editor limit. Your current text is kept."; self?.refresh() }
+        window.surface.onRejectedEdit = { [weak self] failure in
+            self?.message = LocalTextDocumentController.failureMessage(failure); self?.refresh()
+        }
         window.shouldClose = { [weak self] in self?.requestClose(); return false }
         window.didClose = { [weak self] in self?.nativeDidClose = true }
         present(); refresh()
@@ -187,7 +190,7 @@ enum RemoteTextSaveBoundary {
                 }
             case .invalid(let failure):
                 if let ticket, ticket == state.pendingEdit { try? state.rejectEdit(ticket, failure: failure) }
-                message = "This text could not be validated within the editor limits. Your visible text is kept."
+                message = LocalTextDocumentController.failureMessage(failure)
             default: break
             }
         case .save(let capture, _):
@@ -203,6 +206,7 @@ enum RemoteTextSaveBoundary {
                 case .invalid(let failure): validation = .failure(failure)
                 default: validation = .failure(.invalidReceipt) }
                 do {
+                    let stopped = state.stopRequested
                     let snapshot = try state.finishCapture(capture, prepared: validation)
                     if let snapshot { startSave(snapshot) }
                     else if state.closeDisposition == .ready {
@@ -210,7 +214,9 @@ enum RemoteTextSaveBoundary {
                         message = "No changes to save · " + remote.protocolName
                     } else {
                         noteSaveBoundary(.captureFailed, generation: capture.id)
-                        message = "Save could not be prepared. Your visible text is kept."
+                        if !stopped, case .failure(let failure) = validation {
+                            message = LocalTextDocumentController.failureMessage(failure)
+                        } else { message = "Save could not be prepared. Your visible text is kept." }
                     }
                 }
                 catch {
@@ -223,7 +229,11 @@ enum RemoteTextSaveBoundary {
         case .copy(let capture, _):
             guard copying?.capture.id == capture.id else { return }
             if case .copy(let value) = result, let destination = copying?.destination { startCopy(value, capture: capture, destination: destination) }
-            else { copying = nil; copyNotice = "Text copy was not saved. Your visible text is kept." }
+            else {
+                copying = nil
+                if case .invalid(let failure) = result { copyNotice = LocalTextDocumentController.failureMessage(failure) }
+                else { copyNotice = "Text copy was not saved. Your visible text is kept." }
+            }
             present()
         }
         refresh()
