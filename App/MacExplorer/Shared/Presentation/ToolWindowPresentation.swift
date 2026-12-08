@@ -94,7 +94,7 @@ final class ToolWindowChrome: NSViewController {
         let parent = owner === window ? nil : owner
         let screen = parent?.screen ?? window.screen ?? NSScreen.main
         guard let visible = screen?.visibleFrame else { window.center(); return }
-        let anchor = parent?.frame ?? visible
+        let anchor = (parent?.screen != nil ? parent?.frame : nil) ?? visible
         let x = max(visible.minX, min(anchor.midX - window.frame.width / 2, visible.maxX - window.frame.width))
         let y = max(visible.minY, min(anchor.midY - window.frame.height / 2, visible.maxY - window.frame.height))
         window.setFrameOrigin(.init(x: x, y: y))

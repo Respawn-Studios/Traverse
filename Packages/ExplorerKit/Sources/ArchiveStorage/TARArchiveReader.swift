@@ -285,6 +285,17 @@ public final class TARArchiveReader: @unchecked Sendable {
                 }
         }
     }
+    /// Bounded raw member read (up to 24 MiB) for native Quick Look staging.
+    public func readBoundedMemberBytes(_ selection: TARTextPreviewSelection,
+        retaining lifetime: (any Sendable)? = nil) async throws -> Data {
+        try await perform(retaining: lifetime) { [self] cancellation in
+            try TARTextPreviewReader.readChecked(selection, excluding: excludedRoots, limits: limits,
+                previewLimits: .quickLook, check: cancellation.check, probe: probe) { bytes, check in
+                    try check()
+                    return bytes
+                }
+        }
+    }
     private func perform<Value:Sendable>(retaining lifetime:(any Sendable)?,
         body:@escaping @Sendable(Cancellation)throws->Value)async throws->Value {
         guard admission.withLock({ if submitted { return false };submitted=true;return true })else{throw TARArchiveFailure.busy}

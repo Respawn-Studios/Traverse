@@ -208,3 +208,70 @@ extension SMBDownloadedFile {
         }
     }
 }
+
+extension RemoteDownloadedFile {
+    func exportToStagedFile(at destinationURL: URL) async throws {
+        let lease = try claimPublicationOnWorker()
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try DownloadedFileProducer.stream(lease, to: destinationURL)
+            }.value
+            lease.release()
+            _ = await abandon()
+        } catch {
+            lease.release()
+            _ = await abandon()
+            throw error
+        }
+    }
+}
+
+extension SMBDownloadedFile {
+    func exportToStagedFile(at destinationURL: URL) async throws {
+        let lease = try claimPublicationOnWorker()
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try DownloadedFileProducer.stream(lease, to: destinationURL)
+            }.value
+            lease.release()
+            _ = await abandon()
+        } catch {
+            lease.release()
+            _ = await abandon()
+            throw error
+        }
+    }
+}
+
+private extension DownloadedFileProducer {
+    static func stream(_ source: DownloadPublicationLease, to destinationURL: URL) throws {
+        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw FileOperationFailure.ioFailure }
+        defer { Darwin.close(fd) }
+        try source.withSource(check: { try Task.checkCancellation() }) { descriptor, _ in
+            var offset: UInt64 = 0
+            var hash = SHA256()
+            while offset < source.logicalBytes {
+                try Task.checkCancellation()
+                let count = Int(min(65536, source.logicalBytes - offset))
+                var data = Data(count: count)
+                let found = data.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, count, off_t(offset)) }
+                if found < 0, errno == EINTR { continue }
+                guard found == count else { throw FileOperationFailure.sourceChanged }
+                try data.withUnsafeBytes { buffer in
+                    var at = 0
+                    while at < buffer.count {
+                        try Task.checkCancellation()
+                        let written = pwrite(fd, buffer.baseAddress!.advanced(by: at), buffer.count - at, off_t(offset) + off_t(at))
+                        if written < 0, errno == EINTR { continue }
+                        guard written > 0 else { throw FileOperationFailure.ioFailure }
+                        at += written
+                    }
+                }
+                hash.update(data: data)
+                offset += UInt64(found)
+            }
+            guard Data(hash.finalize()) == source.digest else { throw FileOperationFailure.copyContentMismatch }
+        }
+    }
+}

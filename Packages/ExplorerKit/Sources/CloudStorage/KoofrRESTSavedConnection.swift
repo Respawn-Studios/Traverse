@@ -60,22 +60,46 @@ public actor KoofrRESTSavedConnection {
         }
     }
 
-    private static let catalogue = VersionedLoginKeychainCatalogue(
-        legacyService: "com.respawnstudios.traverse.development.koofr-rest.v1")
+    enum Namespace: Sendable {
+        case development
+        case preview(profile: UUID, storage: DevelopmentReviewProfile.Storage)
+        case direct
+
+        var service: String {
+            switch self {
+            case .development: "com.respawnstudios.traverse.development.koofr-rest.v1"
+            case .preview(let profile, let storage):
+                "com.respawnstudios.traverse.preview.\(storage.rawValue).\(profile.uuidString.lowercased()).koofr-rest.v1"
+            case .direct: "com.respawnstudios.traverse.direct.koofr-rest.v1"
+            }
+        }
+    }
+
     private static let label = "Traverse Koofr API"
     private static let nicknamePrefix = label + " — "
     private static let maximumRecordBytes = 4 << 10
     private let backend: any LoginKeychainCatalogueBackend
+    private let catalogue: VersionedLoginKeychainCatalogue
     private var busy = false
 
     public static func developmentLoginKeychain() -> Self { .init(backend: LoginKeychainBackend()) }
-    init(backend: any LoginKeychainCatalogueBackend) { self.backend = backend }
+    public static func previewLoginKeychain(profile: UUID, storage: DevelopmentReviewProfile.Storage) -> Self {
+        .init(backend: LoginKeychainBackend(), namespace: .preview(profile: profile, storage: storage))
+    }
+    public static func directLoginKeychain() -> Self {
+        .init(backend: LoginKeychainBackend(), namespace: .direct)
+    }
+    init(backend: any LoginKeychainCatalogueBackend, namespace: Namespace = .development) {
+        self.backend = backend
+        self.catalogue = VersionedLoginKeychainCatalogue(legacyService: namespace.service)
+    }
 
     /// Sidebar enumeration uses Keychain attributes. Only a selected reconnect reads its password.
     public func savedShortcuts() async throws -> [SavedShortcut] {
-        try await perform { backend in
-            try Self.catalogue.metadata(in: backend)
-                .filter { $0.item.id != Self.catalogue.legacy.id }
+        let catalogue = self.catalogue
+        return try await perform { backend in
+            try catalogue.metadata(in: backend)
+                .filter { $0.item.id != catalogue.legacy.id }
                 .map { Self.shortcut($0.item, label: $0.label) }
         }
     }
@@ -83,8 +107,9 @@ public actor KoofrRESTSavedConnection {
     func remember(_ credentials: KoofrRESTCredentials, account: Data, nickname: String?) async throws -> SavedShortcut {
         let record = Record(version: 1, account: account, credentials: credentials)
         try record.validate()
+        let catalogue = self.catalogue
         return try await perform { backend in
-            let slot = try Self.catalogue.reserveNewSlot(in: backend)
+            let slot = try catalogue.reserveNewSlot(in: backend)
             let item = slot.newItem()
             let label = ConnectionNickname.normalized(nickname).map { Self.nicknamePrefix + $0 } ?? Self.label
             var bytes = try JSONEncoder().encode(record)
@@ -98,8 +123,9 @@ public actor KoofrRESTSavedConnection {
 
     public func rename(_ shortcut: SavedShortcut, to nickname: String) async throws -> SavedShortcut {
         guard let normalized = ConnectionNickname.normalized(nickname) else { throw Failure.unavailable }
+        let catalogue = self.catalogue
         return try await perform { backend in
-            let slot = try Self.slot(for: shortcut)
+            let slot = try Self.slot(for: shortcut, in: catalogue)
             let prior = try Self.requireBinding(for: shortcut, in: slot, using: backend)
             let item = slot.newItem(), label = Self.nicknamePrefix + normalized
             try Task.checkCancellation()
@@ -109,8 +135,9 @@ public actor KoofrRESTSavedConnection {
     }
 
     public func forget(matching shortcut: SavedShortcut) async throws {
+        let catalogue = self.catalogue
         try await perform { backend in
-            let slot = try Self.slot(for: shortcut)
+            let slot = try Self.slot(for: shortcut, in: catalogue)
             let item = try Self.requireBinding(for: shortcut, in: slot, using: backend)
             try Task.checkCancellation()
             try backend.removeVersioned(service: slot.service, item: item)
@@ -149,8 +176,9 @@ public actor KoofrRESTSavedConnection {
 
     private func reconnect(_ shortcut: SavedShortcut, using open: @Sendable (KoofrRESTCredentials) async throws -> KoofrRESTSession)
         async throws -> Reconnected {
+        let catalogue = self.catalogue
         let record: Record = try await perform { backend in
-            let slot = try Self.slot(for: shortcut)
+            let slot = try Self.slot(for: shortcut, in: catalogue)
             var (item, bytes) = try backend.readWithBinding(service: slot.service, id: slot.id, matching: shortcut.revision)
             defer { bytes.resetBytes(in: bytes.indices) }
             guard slot.matches(item), item.bindingDigest == shortcut.revision else { throw Failure.missing }
@@ -164,7 +192,7 @@ public actor KoofrRESTSavedConnection {
         do {
             let page = try await session.openSavedRoot(matching: record.account)
             try await perform { backend in
-                let slot = try Self.slot(for: shortcut)
+                let slot = try Self.slot(for: shortcut, in: catalogue)
                 _ = try Self.requireBinding(for: shortcut, in: slot, using: backend)
             }
             try Task.checkCancellation()
@@ -175,7 +203,7 @@ public actor KoofrRESTSavedConnection {
         }
     }
 
-    private static func slot(for shortcut: SavedShortcut) throws -> VersionedLoginKeychainSlot {
+    private static func slot(for shortcut: SavedShortcut, in catalogue: VersionedLoginKeychainCatalogue) throws -> VersionedLoginKeychainSlot {
         guard shortcut.id != catalogue.legacy.id else { throw Failure.missing }
         return catalogue.slot(for: shortcut.id)
     }

@@ -34,7 +34,7 @@ struct NativeToolPageNavigation<ID: Hashable>: NSViewRepresentable {
         scroll.autohidesScrollers = true
         let table = NSTableView()
         table.identifier = .init(identifier)
-        table.style = .sourceList
+        table.style = .inset
         table.backgroundColor = .clear
         table.wantsLayer = true
         table.headerView = nil

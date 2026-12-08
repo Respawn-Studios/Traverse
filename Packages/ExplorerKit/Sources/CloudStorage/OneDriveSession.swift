@@ -23,6 +23,12 @@ public actor OneDriveSession {
     private var connection: (id: UUID, graph: OneDriveGraph)?
     private var page: OneDrivePage?
     private var unsavedSignIn: (clientID: String, grant: OneDriveSavedGrant)?
+    private var tokenCoordinator: CloudOAuthTokenCoordinator?
+    private var automaticRefreshEnabled = true
+
+    public func setAutomaticRefreshEnabled(_ enabled: Bool) {
+        automaticRefreshEnabled = enabled
+    }
 
     private init(send: @escaping OneDriveGraph.Transport, receive: @escaping OneDriveGraph.Stream,
                  graph: OneDriveGraph, page: OneDrivePage) {
@@ -34,12 +40,12 @@ public actor OneDriveSession {
 
     public init() {
         let transport = BoundedProviderHTTPS()
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
         receive = { request, length, verify, consume in
             guard let url = request.url, OneDriveGraph.isConsumerContentURL(url), request.httpMethod == "GET", request.httpBody == nil,
                   request.value(forHTTPHeaderField: "Authorization") == nil, request.value(forHTTPHeaderField: "Cookie") == nil,
                   request.value(forHTTPHeaderField: "Range") == nil else { throw OneDriveFailure.invalidConfiguration }
             do {
-                let streaming = BoundedProviderHTTPS(resourceTimeout: length > 64 << 20 ? 300 : 120)
                 try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
                     headers: ["Content-Encoding", "Content-Range", "Content-Length"], verify: verify, consume: consume)
             } catch let failure as BoundedProviderHTTPS.Failure { throw OneDriveGraph.transportFailure(failure) }
@@ -52,7 +58,7 @@ public actor OneDriveSession {
                 statuses = [200]
                 headers = []
             } else if OneDriveGraph.isGraphURL(url), request.httpMethod == "GET", request.httpBody == nil {
-                statuses = url.path.hasSuffix("/content") ? [] : [200]
+                statuses = url.path.hasSuffix("/content") ? [] : [200, 400, 403, 404]
                 headers = ["Location"]
             } else if OneDriveGraph.isCreateFolderURL(url), request.httpMethod == "POST",
                       let body = request.httpBody, (1...4_096).contains(body.count) {
@@ -60,16 +66,19 @@ public actor OneDriveSession {
                 headers = []
             } else if OneDriveGraph.isNewUploadSessionURL(url), request.httpMethod == "POST",
                       let body = request.httpBody, (1...4_096).contains(body.count) {
-                statuses = [200, 409]
+                statuses = [200, 400, 409, 412, 423]
                 headers = []
             } else if OneDriveGraph.isCreateEmptyTextRequest(request) {
-                statuses = [201, 409]
+                statuses = [200, 201, 400, 409, 412, 423]
                 headers = []
             } else if OneDriveGraph.isRenameRequest(request) || OneDriveGraph.isMoveRequest(request) {
                 statuses = [200, 409]
                 headers = []
             } else if OneDriveGraph.isTrashRequest(request) || OneDriveGraph.isVersionRestoreRequest(request) {
                 statuses = [204]
+                headers = []
+            } else if OneDriveGraph.isCancelUploadSessionRequest(request) {
+                statuses = [200, 204, 404]
                 headers = []
             } else if let uploadStatuses = OneDriveGraph.uploadStatuses(for: request) {
                 statuses = uploadStatuses
@@ -79,8 +88,10 @@ public actor OneDriveSession {
                 statuses = [200]
                 headers = ["Content-Encoding", "Content-Range"]
             } else { throw OneDriveFailure.invalidConfiguration }
+            let isUploadPayload = OneDriveGraph.uploadStatuses(for: request) != nil
             do {
-                return try await transport.send(request, reading: statuses, limit: limit, headers: headers)
+                let client = isUploadPayload ? streaming : transport
+                return try await client.send(request, reading: statuses, limit: limit, headers: headers)
             } catch let failure as BoundedProviderHTTPS.Failure {
                 throw OneDriveGraph.transportFailure(failure)
             }
@@ -124,8 +135,10 @@ public actor OneDriveSession {
         }
         try Task.checkCancellation()
         if let refresh {
-            unsavedSignIn = (consent.clientID, .init(account: graph.account, refreshToken: refresh,
-                allowsChanges: consent.allowsChanges, nickname: listed.connectionNickname))
+            let grant = OneDriveSavedGrant(account: graph.account, refreshToken: refresh,
+                allowsChanges: consent.allowsChanges, nickname: listed.connectionNickname)
+            unsavedSignIn = (consent.clientID, grant)
+            tokenCoordinator = makeTokenCoordinator(graph: graph, grant: grant, clientID: consent.clientID, vault: nil, shortcut: nil)
         }
         connection = (root.connectionID, graph)
         page = listed
@@ -144,7 +157,7 @@ public actor OneDriveSession {
                              shortcut: OneDriveSavedSignIn.SavedShortcut? = nil, nickname: String? = nil) async throws -> OneDrivePage {
         guard connection == nil else { throw OneDriveFailure.changed }
         let root = OneDriveFolderLocation(connectionID: UUID(), segments: [])
-        let (graph, listed) = try await run { [send] in
+        let (graph, listed, rotatedGrant, savedShortcut) = try await run { [send] in
             let saved = try await vault.load(matching: shortcut)
             let grant = saved.grant
             guard expected.map({ $0.account == grant.account }) ?? true else { throw OneDriveFailure.reconnectAccountChanged }
@@ -156,9 +169,13 @@ public actor OneDriveSession {
             listed.connectionNickname = ConnectionNickname.normalized(nickname) ?? grant.nickname
             try Task.checkCancellation()
             try await vault.rotate(saved, to: refresh, nickname: listed.connectionNickname)
-            return (graph, listed)
+            let updatedGrant = OneDriveSavedGrant(account: grant.account, refreshToken: refresh,
+                allowsChanges: grant.allowsChanges, nickname: listed.connectionNickname)
+            return (graph, listed, updatedGrant, shortcut)
         }
         try Task.checkCancellation()
+        tokenCoordinator = makeTokenCoordinator(graph: graph, grant: rotatedGrant, clientID: vault.clientID,
+            vault: vault, shortcut: savedShortcut)
         connection = (root.connectionID, graph)
         page = listed
         return listed
@@ -174,6 +191,7 @@ public actor OneDriveSession {
     }
 
     public func list(_ folder: OneDriveFolderLocation) async throws -> OneDrivePage {
+        try await ensureFreshConnection()
         guard let connection, connection.id == folder.connectionID else { throw OneDriveFailure.changed }
         let result = try await run {
             if let query = folder.nameSearch {
@@ -184,6 +202,45 @@ public actor OneDriveSession {
         }
         page = result
         return result
+    }
+
+    private func makeTokenCoordinator(
+        graph: OneDriveGraph,
+        grant: OneDriveSavedGrant,
+        clientID: String,
+        vault: OneDriveSavedSignIn?,
+        shortcut: OneDriveSavedSignIn.SavedShortcut?
+    ) -> CloudOAuthTokenCoordinator {
+        let send = self.send
+        let persist: (@Sendable (String) async throws -> Void)? = if let vault {
+            { @Sendable rotated in
+                if let saved = try? await vault.load(matching: shortcut), saved.grant.account == grant.account {
+                    _ = try? await vault.rotate(saved, to: rotated, nickname: grant.nickname)
+                }
+            }
+        } else { nil }
+        return CloudOAuthTokenCoordinator(
+            initial: CloudOAuthAccessToken(accessToken: graph.bearer, expiresAt: graph.expires, refreshToken: grant.refreshToken),
+            expiredError: OneDriveFailure.disconnected,
+            refresh: { refreshToken in
+                let activeGrant = OneDriveSavedGrant(account: grant.account, refreshToken: refreshToken,
+                    allowsChanges: grant.allowsChanges, nickname: grant.nickname)
+                return try await OneDriveGraph.refreshAccessToken(grant: activeGrant, clientID: clientID, send: send)
+            },
+            persistRefreshToken: persist
+        )
+    }
+
+    /// Proactively refreshes an expiring or expired OAuth access token when a
+    /// refresh token is available and automatic refresh is enabled.
+    func ensureFreshConnection(forcingRefresh: Bool = false) async throws {
+        guard automaticRefreshEnabled, let coordinator = tokenCoordinator, let active = connection else { return }
+        let expectedGeneration = slot.generation
+        let fresh = try await coordinator.validToken(forcingRefresh: forcingRefresh)
+        guard slot.generation == expectedGeneration, let current = connection, current.id == active.id else { return }
+        if fresh.accessToken != current.graph.bearer || fresh.expiresAt != current.graph.expires {
+            connection = (current.id, current.graph.updatingToken(bearer: fresh.accessToken, expires: fresh.expiresAt))
+        }
     }
 
     public func openFolder(_ item: OneDriveItem, in expected: OneDrivePage) async throws -> OneDrivePage {
@@ -689,7 +746,7 @@ public actor OneDriveSession {
         in expected: OneDrivePage, history: OneDrivePublicationHistory,
         confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> OneDriveDraftReplacementOutcome {
         let bytes = contents.encoded
-        guard (1...Self.maximumTextBytes).contains(bytes.count) else { throw OneDriveFailure.invalidDraft }
+        guard (0...Self.maximumTextBytes).contains(bytes.count) else { throw OneDriveFailure.invalidDraft }
         let (graph, original) = try checkedFile(item, in: expected)
         let folder = expected.folder
         guard expected.canReplaceTextDraft(item), let prior = original.renameRevision, item.entry.renameRevision == prior,
@@ -808,12 +865,21 @@ public actor OneDriveSession {
         let address = try await graph.beginNewUpload(publish, in: folder)
         guard try await graph.reviewTrashState(original, in: folder) == .trashReportedDeleted,
               try await graph.replacementFileMatches(draft.prepared, contents: draft.editedContents, in: folder)
-        else { return .needsReview }
-        try await graph.validateNewItemSlot(publish.name, in: folder)
-        guard await current() else { return .needsReview }
+        else {
+            await graph.cancelUploadSession(address)
+            return .needsReview
+        }
+        if !OneDriveGraph.isSharePointUploadHost(address.url) {
+            try await graph.validateNewItemSlot(publish.name, in: folder)
+        }
+        guard await current() else {
+            await graph.cancelUploadSession(address)
+            return .needsReview
+        }
         try Task.checkCancellation()
         try await history.claimDraftSubmission(receipt)
         guard await current(), !Task.isCancelled else {
+            await graph.cancelUploadSession(address)
             // This branch still owns the claim and has not invoked the upload.
             try await Task.detached(priority: .utility) {
                 try await history.restoreUnsentDraftClaim(receipt)
@@ -1103,41 +1169,64 @@ public actor OneDriveSession {
         let intent = OneDrivePublicationIntent(account: graph.account, name: name, upload: upload, folder: folder)
         let record = try await history.add(intent)
         var submitted = false
+        var activeUploadAddress: OneDriveGraph.UploadAddress?
         do {
             try await graph.validateNewItemSlot(name, in: folder, matchingRevision: matchingFolderRevision)
             guard await current() else { throw OneDriveFailure.changed }
             try await history.revalidate(record)
             try Task.checkCancellation()
+            if bytes.isEmpty {
+                submitted = true
+                switch try await graph.submitEmptyText(intent, in: folder) {
+                case .occupied:
+                    guard try await graph.publicationState(intent, in: folder, compareBytes: false) != .nameVacant else { return .init(.needsReview) }
+                    return .init(await Self.retirePublication(record, in: history) ? .nameInUse : .stoppedWithLocalRecord)
+                case .accepted(let item):
+                    guard item.id != originalID, item.id != source.originalFile?.id else { return .init(.needsReview) }
+                    guard let verified = try await graph.verifiedNewFile(item, with: intent, bytes: bytes, in: folder)
+                    else { return .init(.needsReview) }
+                    try await source.recheckOriginal(in: folder, with: graph)
+                    try Task.checkCancellation()
+                    return .init(await Self.retirePublication(record, in: history) ? .created : .createdWithLocalRecord,
+                        verifiedItem: verified)
+                }
+            }
             let address = try await graph.beginNewUpload(intent, in: folder)
+            activeUploadAddress = address
+            let checksPostTicketVacancy = !OneDriveGraph.isSharePointUploadHost(address.url)
             switch source {
             case .local(let source, let roots):
-                try await graph.validateNewItemSlot(name, in: folder, matchingRevision: matchingFolderRevision)
+                if checksPostTicketVacancy {
+                    try await graph.validateNewItemSlot(name, in: folder, matchingRevision: matchingFolderRevision)
+                }
                 guard await current() else { throw OneDriveFailure.changed }
                 try await source.validate(excluding: roots)
             case .folderMember(let source, _, let roots):
-                try await graph.validateNewItemSlot(name, in: folder)
+                if checksPostTicketVacancy { try await graph.validateNewItemSlot(name, in: folder) }
                 guard await current() else { throw OneDriveFailure.changed }
                 try await source.validate(excluding: roots)
             case .connected(let source):
                 guard await current() else { throw OneDriveFailure.changed }
                 try await source.revalidate(confirming: current)
-                try await graph.validateNewItemSlot(name, in: folder, matchingRevision: matchingFolderRevision)
+                if checksPostTicketVacancy {
+                    try await graph.validateNewItemSlot(name, in: folder, matchingRevision: matchingFolderRevision)
+                }
                 if case .oneDrive(let pane) = source, pane.earlier != nil {
                     _ = try await pane.session.checkedFile(pane.item, in: pane.page)
                 }
             case .nextcloudFolderMember(let source, _, let deadline):
                 try await source.validate(before: deadline, confirming: current)
-                try await graph.validateNewItemSlot(name, in: folder)
+                if checksPostTicketVacancy { try await graph.validateNewItemSlot(name, in: folder) }
             case .googleDriveFolderMember(let source, _, let deadline):
                 _ = try await source.check(nil, deadline, current)
-                try await graph.validateNewItemSlot(name, in: folder)
+                if checksPostTicketVacancy { try await graph.validateNewItemSlot(name, in: folder) }
             case .oneDriveFolderMember(let source, _, let deadline):
                 _ = try await source.recheck(before: deadline, confirming: current)
-                try await graph.validateNewItemSlot(name, in: folder)
+                if checksPostTicketVacancy { try await graph.validateNewItemSlot(name, in: folder) }
             case .draft:
-                try await graph.validateNewItemSlot(name, in: folder)
+                if checksPostTicketVacancy { try await graph.validateNewItemSlot(name, in: folder) }
             case .sameFolder, .earlierVersion:
-                try await graph.validateNewItemSlot(name, in: folder)
+                if checksPostTicketVacancy { try await graph.validateNewItemSlot(name, in: folder) }
                 guard await current() else { throw OneDriveFailure.changed }
                 try await source.recheckOriginal(in: folder, with: graph)
             }
@@ -1159,6 +1248,7 @@ public actor OneDriveSession {
                     verifiedItem: verified)
             }
         } catch {
+            if !submitted, let activeUploadAddress { await graph.cancelUploadSession(activeUploadAddress) }
             if submitted { return .init(.needsReview) }
             guard await Self.retirePublication(record, in: history) else { return .init(.stoppedWithLocalRecord) }
             throw error
@@ -1174,22 +1264,26 @@ public actor OneDriveSession {
         let intent = OneDrivePublicationIntent(account: graph.account, name: name, stagedUpload: staged.fingerprint, folder: folder)
         let record = try await history.add(intent)
         var submitted = false
+        var activeUploadAddress: OneDriveGraph.UploadAddress?
         do {
             try await graph.validateNewItemSlot(name, in: folder)
             guard await current() else { throw OneDriveFailure.changed }
             try await history.revalidate(record)
             try Task.checkCancellation()
             var address = try await graph.beginNewUpload(intent, in: folder)
+            activeUploadAddress = address
+            let checksPostTicketVacancy = !OneDriveGraph.isSharePointUploadHost(address.url)
             let total = staged.body.length
             await progress?(.transmitting(0, total: total))
             for start in stride(from: 0, to: total, by: OneDriveGraph.uploadPartBytes) {
                 let end = min(start + OneDriveGraph.uploadPartBytes, total)
                 let bytes = try await staged.body.readUploadPart(start..<end, maximumBytes: OneDriveGraph.uploadPartBytes)
                 if start == 0 || end == total {
-                    do { try await graph.validateNewItemSlot(name, in: folder) }
-                    catch OneDriveFailure.nameInUse {
-                        // Neither an unused session nor a partial file can publish a new item.
-                        return await Self.retirePublication(record, in: history) ? .nameInUse : .stoppedWithLocalRecord
+                    if checksPostTicketVacancy {
+                        do { try await graph.validateNewItemSlot(name, in: folder) }
+                        catch OneDriveFailure.nameInUse {
+                            return await Self.retirePublication(record, in: history) ? .nameInUse : .stoppedWithLocalRecord
+                        }
                     }
                     try await validatingSource()
                 }
@@ -1201,6 +1295,7 @@ public actor OneDriveSession {
                 switch try await graph.sendStagedUploadPart(request, end: end, with: intent, at: address, in: folder) {
                 case .progress(let updatedAddress):
                     address = updatedAddress
+                    activeUploadAddress = updatedAddress
                     await progress?(.transmitting(end, total: total))
                 case .occupied:
                     guard try await graph.publicationState(intent, in: folder, compareBytes: false) != .nameVacant
@@ -1221,6 +1316,7 @@ public actor OneDriveSession {
             }
             return .needsReview
         } catch {
+            if !submitted, let activeUploadAddress { await graph.cancelUploadSession(activeUploadAddress) }
             if submitted { return .needsReview }
             guard await Self.retirePublication(record, in: history) else { return .stoppedWithLocalRecord }
             throw error
@@ -1469,6 +1565,40 @@ public actor OneDriveSession {
         _ = try checkedFile(item, in: expected)
         do { return try TextDocumentValue.original(bytes) }
         catch { throw OneDriveFailure.unsupportedText }
+    }
+
+    public func readPreviewBytes(_ item: OneDriveItem, in expected: OneDrivePage) async throws -> Data {
+        let (graph, file) = try checkedFile(item, in: expected)
+        guard item.canDownload else { throw OneDriveFailure.unsupportedFile }
+        return try await run {
+            try await graph.read(file, in: expected.folder, atMost: CloudDownloadProducer.maximumBufferedBytes)
+        }
+    }
+
+    public func streamDownload(_ item: OneDriveItem, in expected: OneDrivePage,
+                               consume: @escaping @Sendable (Data) async throws -> Void) async throws {
+        let (graph, file) = try checkedFile(item, in: expected)
+        guard item.canDownload else { throw OneDriveFailure.unsupportedFile }
+        if file.witness != nil {
+            let data = try await run {
+                try await graph.read(file, in: expected.folder, atMost: CloudDownloadProducer.maximumBufferedBytes)
+            }
+            try await consume(data)
+            return
+        }
+        let receive = self.receive
+        try await run {
+            try await graph.receiveCheckedFile(
+                file,
+                in: expected.folder,
+                stagedDownload: file.stagedWitness != nil,
+                receiving: receive,
+                confirming: { !Task.isCancelled },
+                progress: nil
+            ) { chunk, _ in
+                try await consume(chunk)
+            }
+        }
     }
 
     public func checkSharing(_ item: OneDriveItem, in expected: OneDrivePage) async throws -> OneDriveSharingSummary {
@@ -1764,7 +1894,7 @@ public actor OneDriveSession {
     }
 
     private static func validateFolderCopyFiles(_ files: [CloudUploadGroup.File<Int>]) throws {
-        guard files.allSatisfy({ $0.bytes > 0 }), CloudUploadGroup.valid(files, minimum: 0,
+        guard files.allSatisfy({ $0.bytes >= 0 }), CloudUploadGroup.valid(files, minimum: 0,
                 acceptsName: OneDrivePublicationIntent.validName, matches: OneDrivePublicationIntent.matches)
         else { throw OneDriveFailure.folderPaneCopyUnavailable }
     }
@@ -1875,9 +2005,12 @@ public actor OneDriveSession {
 
     public func disconnect() async {
         let stopping = slot.invalidate()
+        let coordinator = tokenCoordinator
+        tokenCoordinator = nil
         connection = nil
         page = nil
         unsavedSignIn = nil
+        await coordinator?.cancel()
         await stopping?.drain()
         slot.finishDrain(stopping)
     }

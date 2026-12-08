@@ -5,10 +5,22 @@ import AppKit
 
 @MainActor final class ApplicationKDriveAPI {
     static let shared = ApplicationKDriveAPI()
-    static var available: Bool { AppFeatureAvailability.policy.edition == .development }
+    static var available: Bool {
+        (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
+            || PreviewCloudConnections.available || DirectCloudConnections.available
+    }
 
     typealias Shortcut = KDriveSavedConnection.SavedShortcut
-    private let vault = ApplicationKDriveAPI.available ? KDriveSavedConnection.developmentLoginKeychain() : nil
+    private let vault: KDriveSavedConnection? = {
+        if AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested {
+            return .developmentLoginKeychain()
+        }
+        if DirectCloudConnections.available {
+            return .directLoginKeychain()
+        }
+        guard let profile = PreviewCloudConnections.profile else { return nil }
+        return .previewLoginKeychain(profile: profile.id, storage: profile.storage)
+    }()
     private var connections: [UUID: KDriveAPITabController] = [:]
     private let drains = CloudDrainCoordinator()
     private var connecting: Task<Void, Never>?

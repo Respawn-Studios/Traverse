@@ -7,9 +7,11 @@ import AppKit
 @MainActor final class ApplicationWebDAV {
     static let shared = ApplicationWebDAV()
     static var available: Bool {
-        (allowsServerChanges && !GeneratedArchiveDriveReview.requested) || PreviewCloudConnections.available
+        (allowsServerChanges && !GeneratedArchiveDriveReview.requested) || PreviewCloudConnections.available || DirectCloudConnections.available
     }
-    private static var allowsServerChanges: Bool { AppFeatureAvailability.policy.edition == .development }
+    private static var allowsServerChanges: Bool {
+        AppFeatureAvailability.policy.edition == .development || PreviewCloudConnections.available || DirectCloudConnections.available
+    }
     static func allowsOriginalSave(on provider: WebDAVProvider) -> Bool {
         switch provider {
         case .nextcloud: available
@@ -24,7 +26,8 @@ import AppKit
         case reconnect(UUID)
     }
     private let savedConnections: WebDAVSavedConnections? = {
-        if ApplicationWebDAV.allowsServerChanges { return .developmentLoginKeychain() }
+        if AppFeatureAvailability.policy.edition == .development { return .developmentLoginKeychain() }
+        if DirectCloudConnections.available { return .directLoginKeychain() }
         guard let profile = PreviewCloudConnections.profile else { return nil }
         return .previewLoginKeychain(profile: profile.id, storage: profile.storage)
     }()

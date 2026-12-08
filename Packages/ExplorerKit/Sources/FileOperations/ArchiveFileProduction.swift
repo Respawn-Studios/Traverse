@@ -838,7 +838,8 @@ extension RecoverableFileOperations {
                       storage.root.url.path.utf8.count + 74 < PATH_MAX {
                 privateStage = (.init(storage: storage, entry: .publicProduction), access)
             } else { privateStage = nil }
-            let area = try recoveryArea(in: privateStage?.rename.storage.root ?? target, record: record, journal: journal,
+            let stageParent = privateStage?.rename.storage.root ?? (privateStage == nil ? systemReplacementStageAnchor(near: target) : nil) ?? target
+            let area = try recoveryArea(in: stageParent, record: record, journal: journal,
                                        ordinaryCloudAccess: privateStage?.access, privateProduction: publicProduction && privateStage != nil)
             let iCloudCopy = plan.producer as? ICloudResidentCopyProducer
             let privateLocalCopy = localProducer?.ownerOnlyMode == true

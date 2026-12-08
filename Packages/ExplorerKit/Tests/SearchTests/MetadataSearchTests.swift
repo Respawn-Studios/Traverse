@@ -429,7 +429,7 @@ private func collect(_ session: SearchSession) async -> ([SearchMatch], SearchCo
         let ordinary = SpotlightFilenamePlan.expression(directory)
         let candidate = SpotlightFilenamePlan.expression(directory, directoryHint: true)
         #expect(!ordinary.contains("kMDItemContentTypeTree"))
-        #expect(candidate == "(" + ordinary + ") && (kMDItemContentTypeTree == \"public.directory\")")
+        #expect(candidate == "(" + ordinary + ") && (kMDItemContentTypeTree == \"public.directory\") && (kMDItemContentTypeTree != \"com.apple.package\")")
         #expect(MDQueryCreate(kCFAllocatorDefault, candidate as CFString, nil, nil) != nil)
         let any = try SearchRequest(filename: name)
         #expect(SpotlightFilenamePlan.expression(any, directoryHint: true) == SpotlightFilenamePlan.expression(any))

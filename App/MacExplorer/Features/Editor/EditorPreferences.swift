@@ -77,6 +77,8 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
     static let maximumOpeningRules = 256
     var wrapsLines = true
     var showsLineNumbers = true
+    var showsMinimap = true
+    var customFontFamily = ""
     var highlightsCurrentLine = true
     var showsUnsavedLineChanges = true
     var showsScrollContext = true
@@ -98,8 +100,9 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
     var indentsJSONBlocks = true
     var indentsCodeBlocks = true
     var completesJSONBrackets = true
-    var completesJSONQuotes = false
-    var completesCodeBrackets = false
+    var completesJSONQuotes = true
+    var completesCodeBrackets = true
+    var completesCodeQuotes = true
     var showsInlineNames = false
     var backspaceUnindents = true
     var detectsLanguageWithoutExtension = true
@@ -197,15 +200,18 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
         case showsLiveSyntaxIssues = "showsLiveJSONIssues"
         case basePointSize, fontFamily, palette, theme, windowArrangement, opensFileSidebar, includesGeneratedProjectFolders
         case showsWorkingGitChanges, linksComparisonScrolling, indentation, matchesFileIndentation, indentsJSONBlocks, indentsCodeBlocks
-        case completesJSONBrackets, completesJSONQuotes, completesCodeBrackets, showsInlineNames, backspaceUnindents
+        case completesJSONBrackets, completesJSONQuotes, completesCodeBrackets, completesCodeQuotes, showsInlineNames, backspaceUnindents
         case detectsLanguageWithoutExtension, openingIndicator
         case findHighlightColor, defaultLanguage, openingRules
+        case showsMinimap, customFontFamily
     }
     init() {}
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         wrapsLines = try values.decodeIfPresent(Bool.self, forKey: .wrapsLines) ?? true
         showsLineNumbers = try values.decodeIfPresent(Bool.self, forKey: .showsLineNumbers) ?? true
+        showsMinimap = try values.decodeIfPresent(Bool.self, forKey: .showsMinimap) ?? true
+        customFontFamily = try values.decodeIfPresent(String.self, forKey: .customFontFamily) ?? ""
         highlightsCurrentLine = try values.decodeIfPresent(Bool.self, forKey: .highlightsCurrentLine) ?? true
         showsUnsavedLineChanges = try values.decodeIfPresent(Bool.self, forKey: .showsUnsavedLineChanges) ?? true
         showsScrollContext = try values.decodeIfPresent(Bool.self, forKey: .showsScrollContext) ?? true
@@ -229,6 +235,7 @@ struct EditorPreferences: Equatable, Sendable, Codable, CustomStringConvertible,
         completesJSONBrackets = try values.decodeIfPresent(Bool.self, forKey: .completesJSONBrackets) ?? true
         completesJSONQuotes = try values.decodeIfPresent(Bool.self, forKey: .completesJSONQuotes) ?? false
         completesCodeBrackets = try values.decodeIfPresent(Bool.self, forKey: .completesCodeBrackets) ?? false
+        completesCodeQuotes = try values.decodeIfPresent(Bool.self, forKey: .completesCodeQuotes) ?? false
         showsInlineNames = try values.decodeIfPresent(Bool.self, forKey: .showsInlineNames) ?? false
         backspaceUnindents = try values.decodeIfPresent(Bool.self, forKey: .backspaceUnindents) ?? true
         detectsLanguageWithoutExtension = try values.decodeIfPresent(Bool.self, forKey: .detectsLanguageWithoutExtension) ?? true

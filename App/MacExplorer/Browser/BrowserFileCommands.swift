@@ -62,7 +62,7 @@ extension BrowserViewController {
             return items.allSatisfy { url in
                 guard let row = rowsByURL[url], displayedEntries.indices.contains(row) else { return false }
                 let kind = displayedEntries[row].kind
-                return kind == .file || kind == .directory
+                return kind == .file || kind == .directory || kind == .package || kind == .symbolicLink
             }
         }
     }
@@ -347,8 +347,41 @@ extension BrowserViewController {
             return
         }
         #endif
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        SystemFinderReveal.reveal(urls)
     }
+}
+
+@MainActor
+enum SystemFinderReveal {
+    private static let finderAppURL = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app", isDirectory: true)
+
+    /// Reveals items in macOS Finder even when Traverse is configured as the system `NSFileViewer`.
+    static func reveal(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let viewer = (UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["NSFileViewer"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesFinder = viewer == nil || viewer?.isEmpty == true || viewer == "com.apple.finder"
+        if usesFinder {
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+            return
+        }
+        // Explicitly open parent folder(s) in Finder.app so we never loop back into Traverse.
+        var parents: [URL] = []
+        var seen = Set<URL>()
+        for url in urls {
+            let parent = url.deletingLastPathComponent().standardizedFileURL
+            if seen.insert(parent).inserted {
+                parents.append(parent)
+            }
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.open(parents, withApplicationAt: finderAppURL, configuration: config)
+    }
+}
+
+@MainActor
+extension BrowserViewController {
 
     var canOpenContainingFolder: Bool {
         metadataSearch.showsChosenCloudResults ? metadataSearch.canOpenChosenContainingFolder : searchResultParentSelection != nil
@@ -512,11 +545,145 @@ extension BrowserViewController {
         if isOneDriveLocation { currentOneDriveTab?.moveSelectedItemToTrash(); return }
         if isPCloudAPILocation { currentPCloudAPITab?.moveSelectedFileToTrash(); return }
         if isKDriveAPILocation { currentKDriveAPITab?.moveSelectedFileToTrash(); return }
+        if isSFTPLocation, let owner = sftpTabs[activeID] { sftpFileActions.requestDelete(from: owner); return }
+        if isSMBLocation, let owner = smbTabs[activeID] { smbFileActions.request(.delete, from: owner); return }
         if isArchiveLocation {
             if canTrashCurrentSelection { currentArchive?.removeSelection() }
             return
         }
         moveLocalSelectionToTrash()
+    }
+
+    @objc func toggleFinderTag(_ sender: NSMenuItem) {
+        guard let tagName = sender.representedObject as? String else { return }
+        toggleFinderTagByName(tagName)
+    }
+
+    func toggleFinderTagByName(_ tagName: String) {
+        guard canModifyCurrentFolder, !isRemoteLocation, !isArchiveLocation, !showsComputerVolumes,
+              !orderedSelectedURLs.isEmpty else { return }
+        let urls = orderedSelectedURLs
+        guard !ordinaryOperationRequiresFinder(urls) else {
+            status.stringValue = "Finder tags for cloud-synced items are managed in Finder."
+            return
+        }
+        let tab = activeID, visit = sessionID
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let access = await self.accessLifetime(for: urls)
+            let (allHaveTag, updated) = await Task.detached(priority: .userInitiated) {
+                defer { withExtendedLifetime(access) {} }
+                let allPresent = urls.allSatisfy { LocalMetadataMutation.readFinderTags(at: $0).contains(tagName) }
+                var count = 0
+                for url in urls {
+                    var tags = LocalMetadataMutation.readFinderTags(at: url)
+                    if allPresent {
+                        tags.removeAll { $0 == tagName }
+                    } else if !tags.contains(tagName) {
+                        tags.append(tagName)
+                    }
+                    if (try? LocalMetadataMutation.setFinderTags(tags, at: url)) != nil {
+                        count += 1
+                    }
+                }
+                return (allPresent, count)
+            }.value
+            guard !self.isBrowserSuspended, self.activeID == tab, self.sessionID == visit else { return }
+            self.status.stringValue = allHaveTag
+                ? "Removed “\(tagName)” tag from \(updated) item\(updated == 1 ? "" : "s")."
+                : "Added “\(tagName)” tag to \(updated) item\(updated == 1 ? "" : "s")."
+            self.refresh(nil)
+        }
+    }
+
+    func openSidebarFinderTag(_ tagName: String) {
+        if let dir = location.directoryURL {
+            let matches = displayedEntries.filter { $0.finderTags.contains { $0.caseInsensitiveCompare(tagName) == .orderedSame } }
+            if !matches.isEmpty {
+                let urlSet = Set(matches.map(\.url))
+                if usesFileIcons {
+                    iconBrowser.setSelection(urlSet)
+                } else if usesMillerColumns {
+                    columnBrowser.setSelection(urlSet)
+                } else {
+                    let rows = IndexSet(matches.compactMap { rowsByURL[$0.url] })
+                    if !rows.isEmpty {
+                        table.selectRowIndexes(rows, byExtendingSelection: false)
+                        if let first = rows.first { table.scrollRowToVisible(first) }
+                    }
+                }
+                status.stringValue = "Tag “\(tagName)” · \(matches.count) item\(matches.count == 1 ? "" : "s") in \(dir.lastPathComponent)"
+                return
+            }
+            status.stringValue = "No items tagged “\(tagName)” in \(dir.lastPathComponent)."
+            return
+        }
+        if let home = BrowsingHome.url {
+            navigate(to: .directory(home))
+            status.stringValue = "Opened Home. Select a folder to view items tagged “\(tagName)”."
+        }
+    }
+
+    @objc func deleteSelectionPermanently(_ sender: Any?) {
+        guard canModifyCurrentFolder, !isRemoteLocation, !isArchiveLocation, !showsComputerVolumes else { return }
+        let urls = orderedSelectedURLs
+        guard !urls.isEmpty, !ordinaryOperationRequiresFinder(urls),
+              let window = view.window, window.attachedSheet == nil else { return }
+        let tab = activeID, visit = sessionID
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if urls.count == 1 {
+            alert.messageText = "Delete “\(urls[0].lastPathComponent)” permanently?"
+            alert.informativeText = "This item will be deleted immediately. You can’t undo this action."
+        } else {
+            alert.messageText = "Delete \(urls.count.formatted()) items permanently?"
+            alert.informativeText = "These items will be deleted immediately. You can’t undo this action."
+        }
+        let deleteButton = alert.addButton(withTitle: "Delete")
+        deleteButton.hasDestructiveAction = true
+        deleteButton.keyEquivalent = ""
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = cancelButton
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self,
+                  !self.isBrowserSuspended, self.activeID == tab, self.sessionID == visit,
+                  self.orderedSelectedURLs == urls else { return }
+            let token = UUID()
+            guard self.operationCoordinator.beginPreparation(owner: token) else { return }
+            self.operationPreparationID = token
+            self.operationTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.operationCoordinator.finishPreparation(owner: token)
+                    if self.operationPreparationID == token { self.operationPreparationID = nil }
+                    self.operationTask = nil
+                }
+                let access = await self.accessLifetime(for: urls)
+                let (failed, firstError): (Int, String?) = await Task.detached(priority: .userInitiated) {
+                    defer { withExtendedLifetime(access) {} }
+                    var failureCount = 0
+                    var firstMessage: String?
+                    for url in urls {
+                        do {
+                            try FileManager.default.removeItem(at: url)
+                        } catch {
+                            failureCount += 1
+                            if firstMessage == nil { firstMessage = error.localizedDescription }
+                        }
+                    }
+                    return (failureCount, firstMessage)
+                }.value
+                if failed == 0 {
+                    self.status.stringValue = urls.count == 1 ? "Deleted “\(urls[0].lastPathComponent)”." : "Deleted \(urls.count.formatted()) items."
+                } else if let firstError, urls.count == 1 {
+                    self.status.stringValue = "Could not delete “\(urls[0].lastPathComponent)”: \(firstError)"
+                } else {
+                    self.status.stringValue = "Deleted \((urls.count - failed).formatted()) of \(urls.count.formatted()) items."
+                }
+                self.refresh(nil)
+            }
+        }
     }
 
     @discardableResult
@@ -623,7 +790,7 @@ extension BrowserViewController {
         operationStopRequested = true
         operationPresentation?.phaseTitle = "Stopping"
         operationPresentation?.stopping = true
-        operationPresentation?.summary = "Stopping — finishing the current safe step. Completed changes are kept."
+        operationPresentation?.summary = "Stopping: finishing the current safe step. Completed changes are kept."
         updateOperationProgressControls()
         operationTask?.cancel()
     }
@@ -786,6 +953,7 @@ extension BrowserViewController {
         status.stringValue = description.summary
         if let presenter = operationResultPresenter { presenter(result); return }
         guard result.disposition != .succeeded, !description.canStayInFooter else { return }
+        if settings.quietOperationFeedback && description.isQuietRoutineRefusal { return }
         showOperationResultSheet(result, recoveryAction: recoveryAction, transferIsSettled: transferIsSettled)
     }
 
@@ -811,7 +979,7 @@ extension BrowserViewController {
         alert.informativeText = message
         if failure == .accessDenied {
             alert.informativeText += "\n\n" + OperationResultDescription.folderAccessExplanation
-            alert.addButton(withTitle: "Close")
+            alert.addButton(withTitle: "Close").keyEquivalent = "\u{1b}"
             alert.addButton(withTitle: "Choose Folder Access…")
             let initial = location.directoryURL
             alert.beginSheetModal(for: window) { [weak self] response in

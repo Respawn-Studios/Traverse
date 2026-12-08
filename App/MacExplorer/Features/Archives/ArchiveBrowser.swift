@@ -260,6 +260,74 @@ enum ArchiveOrderingActivation {
             && visibleItems.contains(where: { ids.contains($0.id) && $0.kind == .file })
     }
     func previewSelected() { previewSelection(selection) }
+    func quickLookSelected(in browser: BrowserViewController) {
+        guard canPreviewSelection(selection), let id = selection.first, let session, let source,
+              !browser.isBrowserSuspended else { return }
+        let token = generation, pageToken = pageGeneration
+        isPreparingSelection = true
+        notice = "Staging archive file for Quick Look…"
+        selectionWork = Task { [self, reader, weak browser] in
+            defer { selectionWork = nil; isPreparingSelection = false }
+            do {
+                let chosen = try await session.selectionForQuickLook(id)
+                guard !Task.isCancelled, !closed, !suspended, token == generation, pageToken == pageGeneration,
+                      let browser, !browser.isBrowserSuspended else { return }
+                let lifetime = await browser.accessLifetime(for: [source])
+                let data = try await reader.readBoundedMemberBytes(chosen, retaining: lifetime)
+                guard !Task.isCancelled, !closed, !suspended, token == generation, pageToken == pageGeneration else { return }
+                let cacheKey = "zip-\(source.path.hashValue)-\(chosen.displayName.hashValue)"
+                let staged = try await ManagedCloudCache.shared.stageForQuickLook(
+                    key: cacheKey,
+                    filename: chosen.displayName,
+                    fetch: { data }
+                )
+                guard !Task.isCancelled, !closed, !suspended, token == generation, pageToken == pageGeneration else { return }
+                notice = ""
+                browser.quickLook.previewStagedURL(staged)
+            } catch {
+                if !Task.isCancelled, !closed, token == generation {
+                    notice = ArchiveTextPreviewOwner.message(error, mode: .text)
+                }
+            }
+        }
+    }
+    func copySelectedToLocalPane(_ target: BrowserViewController) {
+        guard canExtractSelection(selection), let session, let source,
+              let origin = lastRequest?.browser, let directory = target.location.directoryURL,
+              let engine = target.recoverableFileOperations,
+              target.canPasteArchiveIntoLocalFolder,
+              ApplicationArchiveExtraction.shared.canAcceptPreparedSelection else { return }
+        let capturedIDs = selection
+        let token = generation, pageToken = pageGeneration
+        let targetTab = target.activeID, targetVisit = target.sessionID
+        isPreparingSelection = true
+        notice = "Preparing the selected items for copying…"
+        selectionWork = Task { [self, origin, target] in
+            defer { selectionWork = nil; isPreparingSelection = false }
+            do {
+                let chosen = try await Self.extractionSelection(capturedIDs, in: session, directRoot: capturedIDs.count == 1)
+                guard !Task.isCancelled, !closed, !suspended, token == generation, pageToken == pageGeneration else { return }
+                let sourceAccess = await origin.accessLifetime(for: [source])
+                let access = await target.accessLifetime(for: [directory])
+                let observation = try await engine.observeSelection([directory])
+                guard !Task.isCancelled, !closed, !suspended, token == generation, pageToken == pageGeneration,
+                      target.activeID == targetTab, target.sessionID == targetVisit,
+                      target.location.directoryURL == directory, target.canPasteArchiveIntoLocalFolder else {
+                    notice = "The destination folder changed. Try again."
+                    return
+                }
+                let destination = ArchiveExtractionDestination(directory: directory, observation: observation, access: access)
+                if ApplicationArchiveExtraction.shared.showSelection(source: source, from: target, selection: chosen,
+                    destination: destination, sourceAccess: sourceAccess, presentation: .paste) {
+                    notice = "Checking the copy destination…"
+                } else {
+                    notice = "Finish the open extraction review, then try again."
+                }
+            } catch {
+                if !closed, !Task.isCancelled, token == generation { notice = Self.message(error) }
+            }
+        }
+    }
     var canEditSelectedText: Bool { canEditTextSelection(selection) }
     func canEditTextSelection(_ ids: Set<ZIPItemID>) -> Bool {
         lastRequest?.browser?.canOpenZIPTextEditor == true && canPreviewSelection(ids)

@@ -64,7 +64,6 @@ enum NativeLocalProtectionPolicy {
 
     static func localTextRetirementPolicy(ordinaryHistory: Bool) -> LocalTextRetirementPolicy {
         if GeneratedSandboxReview.retainedEditorReadOnlyAdmitted { return .held }
-        if AppFeatureAvailability.policy.edition == .directPublic { return .held }
         if ordinaryHistory && (retainedEditorNativeDirectoryV5Adopted
             || GeneratedSandboxReview.retainedEditorRetirementV5Admitted) { return .nativeDirectoryV12 }
         return .legacyVerifiedPaths

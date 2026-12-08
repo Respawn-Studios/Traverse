@@ -2742,7 +2742,7 @@ import Testing
                 try await session.uploadFileCopies([small, source], in: page, excluding: [], history: history,
                     confirming: { true }, reporting: { _, _ in })
             }
-            await #expect(throws: WebDAVFailure.localUploadUnavailable) {
+            await #expect(throws: WebDAVFailure.responseLimit) {
                 try await NextcloudUploadFolder.observe(area, excluding: [], retaining: true)
             }
             #expect(await fixture.fileRequests == 0)

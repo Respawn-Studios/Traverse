@@ -174,7 +174,7 @@ extension RecoverableFileOperations {
         let reporter = OperationProgressReporter(jobID: recordID, callback: progress)
         do {
             let result = try await worker(progress: reporter) { cancellation in
-                guard self.nativeTrashPolicy == .existingVerifiedPaths else { throw FileOperationFailure.unsupported }
+                guard self.nativeTrashPolicy == .existingVerifiedPaths || self.nativeTrashPolicy == .regularFilesAndDirectories else { throw FileOperationFailure.unsupported }
                 return try self.cleanupRetainedRecord(recordID, expecting: selection, cancellation: cancellation, journalHooks: journalHooks)
             }
             reporter.finish(success: result.result.disposition == .succeeded)

@@ -88,6 +88,36 @@ final class BrowserViewController: NSViewController {
     let sftpHost = NSView()
     var isSFTPLocation: Bool { if case .sftp = location { true } else { false } }
     var isRemoteLocation: Bool { location.isRemote }
+
+    var activeRemoteTransferReceiver: (any RemoteTransferReceiver)? {
+        if let t = currentGoogleDriveTab { return t }
+        if let t = currentWebDAVTab { return t }
+        if let t = currentDropboxTab { return t }
+        if let t = currentOneDriveTab { return t }
+        if let t = currentSeafileTab { return t }
+        if let t = currentS3BucketTab { return t }
+        if let t = currentKDriveAPITab { return t }
+        if let t = currentPCloudAPITab { return t }
+        if let t = currentKoofrAPITab { return t }
+        if isSFTPLocation, let t = sftpTabs[activeID] { return t }
+        if isSMBLocation, let t = smbTabs[activeID] { return t }
+        return nil
+    }
+
+    var activeRemoteTransferSource: (any RemoteTransferSource)? {
+        if let t = currentGoogleDriveTab { return t }
+        if let t = currentWebDAVTab { return t }
+        if let t = currentDropboxTab { return t }
+        if let t = currentOneDriveTab { return t }
+        if let t = currentSeafileTab { return t }
+        if let t = currentS3BucketTab { return t }
+        if let t = currentKDriveAPITab { return t }
+        if let t = currentPCloudAPITab { return t }
+        if let t = currentKoofrAPITab { return t }
+        if isSFTPLocation, let t = sftpTabs[activeID] { return t }
+        if isSMBLocation, let t = smbTabs[activeID] { return t }
+        return nil
+    }
     var isSMBLocation: Bool { if case .smb = location { true } else { false } }
     var activeID: UUID
     /// Native editor end/selection notifications may reenter persistence while
@@ -142,12 +172,20 @@ final class BrowserViewController: NSViewController {
     lazy var commandFinder = CommandFinderController(browser: self)
     lazy var nameSelection = BrowserNameSelection(browser: self)
     lazy var gitControls = BrowserGitControls(browser: self)
+    var contentSearchWindow: ContentSearchWindowController?
+    var smartCleanupWindow: SmartCleanupWindowController?
+    lazy var sidebarCustomization: BrowserSidebarCustomizationController = BrowserSidebarCustomizationRegistry.owner(
+        for: isVerificationSession ? nil : developmentStateDirectory
+    )
+    let sidebarCustomizationWindow = SidebarCustomizationWindowController()
+    var sidebarTintView: NSView?
     let gitFooterButton = BrowserKeyboardButton()
     let outline = BrowserSidebarOutlineView()
     let table = FileTableView()
     var detailsHeader: NSTableHeaderView?
     let folderScroll = NSScrollView()
     let iconBrowser = FileIconBrowserView()
+    let columnBrowser = MillerColumnsBrowserView()
     var presentedFileViewMode = BrowserViewMode.details
     var filePresentationID = UUID()
     let volumeBrowser = VolumeBrowserView()
@@ -307,8 +345,8 @@ final class BrowserViewController: NSViewController {
     }, copyPaths: { [weak self] urls in
         _ = self?.clipboardWriter(urls.map(\.path).joined(separator: "\n"), [])
     })
-    let status = label("", size: 12, color: .secondaryLabelColor)
-    let statusContext = label("", size: 11, color: .secondaryLabelColor)
+    let status = statusBarLabel("", size: 12, color: .secondaryLabelColor)
+    let statusContext = statusBarLabel("", size: 11, color: .secondaryLabelColor)
     let statusContextMetrics = label("", size: 11, color: .secondaryLabelColor)
     let gitIndexStatus = label("", size: 11, color: .secondaryLabelColor)
     let statusStorage = BrowserStorageUsageView()
@@ -339,6 +377,30 @@ final class BrowserViewController: NSViewController {
     var statusContextContainerForVerification: NSView? { statusContextHeight?.firstItem as? NSView }
     var renderLocalStatusContextForVerification: (() -> Void)?
     #endif
+    struct StatusContextState {
+        let message: String
+        let action: StatusContextAction?
+        let progress: StatusContextProgress?
+        let storage: BrowserStorageUsage?
+        let metrics: String?
+        let isTransfer: Bool
+
+        init(message: String, action: StatusContextAction?, progress: StatusContextProgress?,
+             storage: BrowserStorageUsage?, metrics: String?, isTransfer: Bool = false) {
+            self.message = message
+            self.action = action
+            self.progress = progress
+            self.storage = storage
+            self.metrics = metrics
+            self.isTransfer = isTransfer
+        }
+
+        var isActiveTransfer: Bool {
+            !message.isEmpty && (isTransfer || progress != nil || action?.title == "Stop")
+        }
+    }
+    private(set) var ownStatusContext = StatusContextState(message: "", action: nil, progress: nil, storage: nil, metrics: nil)
+    private weak var mirroredTransferSource: BrowserViewController?
     private var showsStatusContext = false
     private static let statusContextRowHeight: CGFloat = 22
     private static let statusMetricsRowHeight: CGFloat = 18
@@ -438,6 +500,8 @@ final class BrowserViewController: NSViewController {
         buildContent()
         table.onShortcut = { [weak self] in self?.routeBrowserShortcut($0) ?? false }
         iconBrowser.collectionView.onShortcut = { [weak self] in self?.routeBrowserShortcut($0) ?? false }
+        columnBrowser.onShortcut = { [weak self] in self?.routeBrowserShortcut($0) ?? false }
+        configureMillerColumnsPresentation()
         volumeBrowser.collectionView.onShortcut = { [weak self] in self?.routeBrowserShortcut($0) ?? false }
         volumeBrowser.onLocationMenu = { [weak self] in self?.locationMenu(for: $0) }
         volumeBrowser.onDriveMenu = { [weak self] in self?.driveMenu(for: $0) }
@@ -445,37 +509,52 @@ final class BrowserViewController: NSViewController {
         volumeBrowser.connectedServers.onOpenSaved = { [weak self] in self?.openSavedServer($0) }
         volumeBrowser.connectedServers.onOpenCloud = { [weak self] route in
             guard let self, showsComputerVolumes, !isBrowserSuspended, view.window?.attachedSheet == nil else { return false }
+            let started: Bool
+            let providerTitle: String?
             switch route {
             case .live(.googleDrive(let drive)): return focusGoogleDriveLocation(drive)
             case .live(let root): return focusCloudStorageLocation(root)
             case .savedGoogleDrive(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationGoogleDrive.shared.openSaved(shortcut, from: self)
+                providerTitle = "Google Drive"
+                started = ApplicationGoogleDrive.shared.openSaved(shortcut, from: self)
             case .savedOneDrive(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationOneDrive.shared.openSaved(shortcut, from: self)
+                providerTitle = "OneDrive"
+                started = ApplicationOneDrive.shared.openSaved(shortcut, from: self)
             case .savedDropbox(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationDropbox.shared.openSaved(shortcut, from: self)
+                providerTitle = "Dropbox"
+                started = ApplicationDropbox.shared.openSaved(shortcut, from: self)
             case .savedWebDAV(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationWebDAV.shared.openSaved(shortcut, from: self)
+                providerTitle = shortcut.provider.name
+                started = ApplicationWebDAV.shared.openSaved(shortcut, from: self)
             case .savedSeafile(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationSeafile.shared.openSaved(shortcut, from: self)
+                providerTitle = "Seafile"
+                started = ApplicationSeafile.shared.openSaved(shortcut, from: self)
             case .savedS3(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationS3Bucket.shared.openSaved(shortcut, from: self)
+                providerTitle = shortcut.provider.service.name
+                started = ApplicationS3Bucket.shared.openSaved(shortcut, from: self)
             case .savedKDriveAPI(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationKDriveAPI.shared.openSaved(shortcut, from: self)
+                providerTitle = "kDrive"
+                started = ApplicationKDriveAPI.shared.openSaved(shortcut, from: self)
             case .savedPCloudAPI(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationPCloudAPI.shared.openSaved(shortcut, from: self)
+                providerTitle = "pCloud"
+                started = ApplicationPCloudAPI.shared.openSaved(shortcut, from: self)
             case .savedKoofrAPI(let shortcut):
                 workspace?.activate(self, focus: false)
-                return ApplicationKoofrAPI.shared.openSaved(shortcut, from: self)
+                providerTitle = "Koofr"
+                started = ApplicationKoofrAPI.shared.openSaved(shortcut, from: self)
             }
+            if started, let providerTitle {
+                beginCloudConnectionFeedback(providerTitle)
+            }
+            return started
         }
         volumeBrowser.connectedServers.onCloudMenu = { [weak self] route in
             switch route {
@@ -628,6 +707,7 @@ final class BrowserViewController: NSViewController {
         table.nameClickRenameEnabled = { [weak self] in self?.settings.renamesSelectedNameOnClick == true }
         table.onRename = { [weak self] in self?.renameSelection(nil) }
         table.onTrash = { [weak self] in self?.trashSelection(nil) }
+        table.onPermanentDelete = { [weak self] in self?.deleteSelectionPermanently(nil) }
         table.onQuickLook = { [weak self] in self?.showQuickLook(nil) }
         table.onUndo = { [weak self] in self?.undoFileOperation(nil) }
         table.quickLookController = quickLook
@@ -687,7 +767,7 @@ final class BrowserViewController: NSViewController {
             })
         }
         updateMaterialSurfaces()
-        for scroll in [folderScroll, iconBrowser.scrollView] {
+        for scroll in [folderScroll, iconBrowser.scrollView, columnBrowser.scrollView] {
             scroll.contentView.postsBoundsChangedNotifications = true
             browserObservers.append(BrowserNotificationObservation(name: NSView.boundsDidChangeNotification,
                 object: scroll.contentView) { [weak self, weak scroll] _ in
@@ -801,16 +881,17 @@ final class BrowserViewController: NSViewController {
         pathArea.installAddressControl(pathField)
         pathArea.onEdit = { [weak self] in self?.toggleLocationEditing(nil) }
         pathField.isHidden = true
-        let definitions: [(String, String, Selector)] = [
-            ("Back", "arrow.left", #selector(goBack(_:))),
-            ("Forward", "arrow.right", #selector(goForward(_:))),
-            ("Up", "arrow.up", #selector(goUp(_:))),
-            ("Refresh", "arrow.clockwise", #selector(refresh(_:))),
-            ("Open Terminal Here", "terminal", #selector(openTerminalHere(_:))),
-            ("Git Tools", "arrow.triangle.branch", #selector(showGitMenu(_:)))
+        let definitions: [(String, String, Selector, MicroAnimatedIconButton.MicroStyle)] = [
+            ("Back", "arrow.left", #selector(goBack(_:)), .nudgeLeft),
+            ("Forward", "arrow.right", #selector(goForward(_:)), .nudgeRight),
+            ("Up", "arrow.up", #selector(goUp(_:)), .nudgeUp),
+            ("Refresh", "arrow.clockwise", #selector(refresh(_:)), .spinClockwise),
+            ("Open Terminal Here", "terminal", #selector(openTerminalHere(_:)), .subtlePop),
+            ("Git Tools", "arrow.triangle.branch", #selector(showGitMenu(_:)), .subtlePop)
         ]
-        let navigation = definitions.map { title, icon, action -> NSButton in
-            let button = NSButton(image: symbol(icon, title) ?? NSImage(), target: self, action: action)
+        let navigation = definitions.map { title, icon, action, microStyle -> NSButton in
+            let button = MicroAnimatedIconButton(image: symbol(icon, title) ?? NSImage(), style: microStyle, target: self, action: action)
+            button.motion = settings.motion
             button.isBordered = false
             button.bezelStyle = .recessed
             button.image = button.image?.withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
@@ -839,16 +920,29 @@ final class BrowserViewController: NSViewController {
     }
 
     func buildContent() {
-        let sidebarContent = NSView()
+        let sidebarContent = SidebarBackgroundHostView()
+        sidebarContent.onEmptySpaceMenu = { [weak self] in self?.outline.onEmptySpaceMenu?() }
+        let tintOverlay = NSView()
+        tintOverlay.wantsLayer = true
+        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
+        sidebarContent.addSubview(tintOverlay)
+        NSLayoutConstraint.activate([
+            tintOverlay.leadingAnchor.constraint(equalTo: sidebarContent.leadingAnchor),
+            tintOverlay.trailingAnchor.constraint(equalTo: sidebarContent.trailingAnchor),
+            tintOverlay.topAnchor.constraint(equalTo: sidebarContent.topAnchor),
+            tintOverlay.bottomAnchor.constraint(equalTo: sidebarContent.bottomAnchor)
+        ])
+        sidebarTintView = tintOverlay
         // Keep the live outline on the window's palette while its material adapts.
         let sidebarMaterial = NavigationGlassSurface(contentView: sidebarContent, embedsContentInGlass: false,
                                                      opaqueColor: .windowBackgroundColor)
         sidebarSurface = sidebarMaterial
-        let outlineScroll = NSScrollView()
-        outlineScroll.drawsBackground = false
-        outlineScroll.hasVerticalScroller = true
-        outlineScroll.autohidesScrollers = true
+        let outlineScroll = SidebarGlassyScrollView()
         let column = NSTableColumn(identifier: .init("location"))
+        column.width = 184
+        column.minWidth = 80
+        column.resizingMask = .autoresizingMask
+        outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
         outline.headerView = nil
@@ -886,6 +980,8 @@ final class BrowserViewController: NSViewController {
         table.marquee?.onBegin = { [weak self] in guard let self else { return }; workspace?.activate(self, focus: false); folderSummary.cancel() }
         pin(iconBrowser, inside: fileContent)
         iconBrowser.isHidden = true
+        pin(columnBrowser, inside: fileContent)
+        columnBrowser.isHidden = true
         pin(volumeBrowser, inside: fileContent)
         pin(smbHost, inside: fileContent); smbHost.isHidden = true
         pin(sftpHost, inside: fileContent); sftpHost.isHidden = true
@@ -1088,6 +1184,7 @@ final class BrowserViewController: NSViewController {
         if isRemoteLocation || isArchiveLocation { return [] }
         if showsComputerVolumes { return Set(volumeBrowser.selectedURLs) }
         if usesFileIcons { return iconBrowser.selectedURLs }
+        if usesMillerColumns { return columnBrowser.selectedURLs }
         return Set(orderedSelectedURLs)
     }
 
@@ -1229,6 +1326,7 @@ final class BrowserViewController: NSViewController {
                 // selection model or retain its native grid/row snapshot.
                 table.reloadData()
                 iconBrowser.update(OrderedRows(entries: [], rowsByURL: [:]), selected: [], cut: [], showsExtensions: settings.showsFileExtensions)
+                columnBrowser.clear()
             } else { renderFilePresentation(selection: []) }
         }
         updatingSelection = false
@@ -1296,7 +1394,7 @@ final class BrowserViewController: NSViewController {
                         case .finished(let issues):
                             ApplicationDiagnostics.shared.event(.browse, issues.isEmpty ? .completed : .partial, trace: token,
                                 count: UInt64(self.rawEntries.count))
-                            self.summaryBrowsingAccess = issues.isEmpty ? FileAccessLifetimes(leases: lease.map { [$0] } ?? []) : nil
+                            self.summaryBrowsingAccess = FileAccessLifetimes(leases: lease.map { [$0] } ?? [])
                             self.pinsController.recordNavigation(to: url, successful: true)
                             if recordsExplicitVisit { self.settings.directoryVisits.record(url) }
                             self.isLoading = false
@@ -1606,12 +1704,19 @@ final class BrowserViewController: NSViewController {
         view.window?.toolbar?.validateVisibleItems()
     }
 
+    private var lastLayoutWidth: CGFloat = -1
+    private var applyingResizeLayout = false
+
     override func viewDidLayout() {
         super.viewDidLayout()
-        table.columnSizing.fit(table)
-        folderFilter.updateLayout(paneWidth: view.bounds.width)
-        addressLayout?.updateCommandVisibility()
         addressCompletion.layout()
+        let width = view.bounds.width
+        guard abs(width - lastLayoutWidth) > 0.5, !applyingResizeLayout else { return }
+        applyingResizeLayout = true
+        lastLayoutWidth = width
+        defer { applyingResizeLayout = false }
+        folderFilter.updateLayout(paneWidth: width)
+        addressLayout?.updateCommandVisibility()
     }
 
     private func openOnlineFolderInFinder() {
@@ -1749,15 +1854,76 @@ final class BrowserViewController: NSViewController {
     }
 
     func showStatusContext(_ message: String, action: StatusContextAction? = nil, progress: StatusContextProgress? = nil,
-                           storage: BrowserStorageUsage? = nil, metrics: String? = nil) {
+                           storage: BrowserStorageUsage? = nil, metrics: String? = nil, isTransfer: Bool = false) {
+        let wasActiveTransfer = ownStatusContext.isActiveTransfer
+        ownStatusContext = StatusContextState(message: message, action: action, progress: progress, storage: storage, metrics: metrics, isTransfer: isTransfer)
+        if let workspace {
+            if workspace.activeBrowser === self {
+                if !ownStatusContext.isActiveTransfer, let sibling = workspace.activeTransferSibling(for: self) {
+                    applyMirroredSiblingTransfer(sibling)
+                    return
+                }
+                mirroredTransferSource = nil
+                renderStatusContext(ownStatusContext)
+                return
+            }
+            mirroredTransferSource = nil
+            renderStatusContext(ownStatusContext)
+            if wasActiveTransfer && !ownStatusContext.isActiveTransfer {
+                let summary = status.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !summary.isEmpty, workspace.activeBrowser.isMirroringTransfer(from: self) {
+                    workspace.activeBrowser.status.stringValue = summary
+                }
+            }
+            workspace.syncSiblingTransferStatus(from: self)
+            return
+        }
+        mirroredTransferSource = nil
+        renderStatusContext(ownStatusContext)
+    }
+
+    func applyMirroredSiblingTransfer(_ sibling: BrowserViewController?) {
+        guard let sibling, sibling !== self, !ownStatusContext.isActiveTransfer, sibling.ownStatusContext.isActiveTransfer else {
+            guard mirroredTransferSource != nil else { return }
+            mirroredTransferSource = nil
+            renderStatusContext(ownStatusContext)
+            return
+        }
+        mirroredTransferSource = sibling
+        let state = sibling.ownStatusContext
+        let caption = sibling.status.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combinedMessage: String = if !caption.isEmpty, !state.message.contains(caption) {
+            caption + " · " + state.message
+        } else {
+            state.message
+        }
+        renderStatusContext(StatusContextState(
+            message: combinedMessage,
+            action: state.action,
+            progress: state.progress,
+            storage: nil,
+            metrics: state.metrics
+        ))
+    }
+
+    func isMirroringTransfer(from sibling: BrowserViewController) -> Bool {
+        mirroredTransferSource === sibling
+    }
+
+    private func renderStatusContext(_ state: StatusContextState) {
+        let message = state.message
+        let action = state.action
+        let progress = state.progress
+        let storage = state.storage
+        let metrics = state.metrics
         let isRequested = !message.isEmpty
         let showsAction = isRequested && action != nil
-        let metrics = isRequested ? metrics ?? "" : ""
-        if statusContextMetrics.stringValue != metrics {
-            statusContextMetrics.stringValue = metrics
-            statusContextMetrics.toolTip = metrics.isEmpty ? nil : metrics
-            statusContextMetrics.isHidden = metrics.isEmpty
-            statusContextMetrics.setAccessibilityHidden(metrics.isEmpty)
+        let metricsText = isRequested ? metrics ?? "" : ""
+        if statusContextMetrics.stringValue != metricsText {
+            statusContextMetrics.stringValue = metricsText
+            statusContextMetrics.toolTip = metricsText.isEmpty ? nil : metricsText
+            statusContextMetrics.isHidden = metricsText.isEmpty
+            statusContextMetrics.setAccessibilityHidden(metricsText.isEmpty)
         }
         statusStorage.show(isRequested ? storage : nil)
         if isRequested, let progress, progress.total > 0, (0...progress.total).contains(progress.completed) {
@@ -1781,7 +1947,7 @@ final class BrowserViewController: NSViewController {
         if isRequested, !showsStatusContext || statusContext.stringValue != message {
             statusContext.stringValue = message
         }
-        if isRequested { statusContext.toolTip = metrics.isEmpty ? message : message + " · " + metrics }
+        if isRequested { statusContext.toolTip = metricsText.isEmpty ? message : message + " · " + metricsText }
         let visibilityChanged = showsStatusContext != isRequested
         if visibilityChanged {
             showsStatusContext = isRequested
@@ -1809,7 +1975,9 @@ final class BrowserViewController: NSViewController {
                              perform: @escaping @MainActor (BrowserViewController) -> Void) -> StatusContextAction {
         let tab = activeID, visit = sessionID, parent = viewIfLoaded?.window
         return .init(title: title, description: description) { [weak self, weak parent] in
-            guard let self, let parent, isActiveCommandPane, !isBrowserSuspended, activeID == tab, sessionID == visit,
+            guard let self, let parent,
+                  isActiveCommandPane || (title == "Stop" && workspace?.activeBrowser.isMirroringTransfer(from: self) == true),
+                  !isBrowserSuspended, activeID == tab, sessionID == visit,
                   viewIfLoaded?.window === parent, parent.isKeyWindow, parent.attachedSheet == nil else { return }
             perform(self)
         }
@@ -1821,8 +1989,33 @@ final class BrowserViewController: NSViewController {
         return chosen || KnownCloudLocation.contains(folder) || accessDiagnostic?.kind == .onlineOnly
     }
 
+    var connectingCloudNotice: String?
+
+    func beginCloudConnectionFeedback(_ providerTitle: String) {
+        let message = "Connecting to \(providerTitle)…"
+        connectingCloudNotice = message
+        status.stringValue = message
+        loadingIndicator.show(true)
+        showStatusContext(message)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.connectingCloudNotice == message else { return }
+            self.clearCloudConnectionFeedback()
+        }
+    }
+
+    func clearCloudConnectionFeedback() {
+        guard connectingCloudNotice != nil else { return }
+        connectingCloudNotice = nil
+        loadingIndicator.show(false)
+        updateLocalStatusContext()
+        refreshStatus()
+    }
+
     func updateLocalStatusContext() {
-        guard !isRemoteLocation else { return }
+        guard !isRemoteLocation else {
+            connectingCloudNotice = nil
+            return
+        }
         if metadataSearch.renderChosenCloudStatusContextIfNeeded() { return }
         #if DEBUG
         if isVerificationSession, let renderLocalStatusContextForVerification {
@@ -1836,7 +2029,9 @@ final class BrowserViewController: NSViewController {
             return
         }
         if showsComputerVolumes {
-            if case .restoring(let reference) = tabs[activeIndex].syncedDriveState {
+            if let connectingCloudNotice {
+                showStatusContext(connectingCloudNotice)
+            } else if case .restoring(let reference) = tabs[activeIndex].syncedDriveState {
                 let saved = savedDriveStatus(reference)
                 showStatusContext(saved.message, action: saved.action)
             } else if let volume = volumeBrowser.singleSelectedVolume {
@@ -1893,21 +2088,21 @@ final class BrowserViewController: NSViewController {
         if isArchiveLocation { renderCurrentArchiveStatus(); return }
         if isSMBLocation { renderCurrentSMBStatus(); return }
         if isSFTPLocation { renderCurrentSFTPStatus(); return }
-        if isGoogleDriveLocation { renderGoogleDriveStatus(); return }
-        if isWebDAVLocation { renderWebDAVStatus(); return }
-        if isDropboxLocation { renderDropboxStatus(); return }
-        if isOneDriveLocation { renderOneDriveStatus(); return }
-        if isSeafileLocation { renderSeafileStatus(); return }
-        if isS3BucketLocation { renderS3BucketStatus(); return }
-        if isKDriveAPILocation { renderKDriveStatus(); return }
-        if isPCloudAPILocation { renderPCloudStatus(); return }
-        if isKoofrAPILocation { renderKoofrStatus(); return }
+        if isGoogleDriveLocation { connectingCloudNotice = nil; renderGoogleDriveStatus(); return }
+        if isWebDAVLocation { connectingCloudNotice = nil; renderWebDAVStatus(); return }
+        if isDropboxLocation { connectingCloudNotice = nil; renderDropboxStatus(); return }
+        if isOneDriveLocation { connectingCloudNotice = nil; renderOneDriveStatus(); return }
+        if isSeafileLocation { connectingCloudNotice = nil; renderSeafileStatus(); return }
+        if isS3BucketLocation { connectingCloudNotice = nil; renderS3BucketStatus(); return }
+        if isKDriveAPILocation { connectingCloudNotice = nil; renderKDriveStatus(); return }
+        if isPCloudAPILocation { connectingCloudNotice = nil; renderPCloudStatus(); return }
+        if isKoofrAPILocation { connectingCloudNotice = nil; renderKoofrStatus(); return }
         updateCanvasTransition()
         quickLook.selectionDidChange()
         openAndShare.selectionDidChange()
         dragDrop.selectionDidChange()
         let feedbackReady = location.directoryURL == nil || folderLoadingFeedbackReady
-        loadingIndicator.show(isLoading && loadError == nil && feedbackReady)
+        loadingIndicator.show((isLoading && loadError == nil && feedbackReady) || connectingCloudNotice != nil)
         if metadataSearch.renderStatusIfNeeded() { validateNavigationButtons(); return }
         if !isLoading && orderingTask == nil {
             folderLoadingFeedbackTask?.cancel(); folderLoadingFeedbackTask = nil
@@ -1915,7 +2110,7 @@ final class BrowserViewController: NSViewController {
         status.toolTip = nil
         if showsComputerVolumes {
             let selection = volumeBrowser.selectedCount == 0 ? "" : " · \(volumeBrowser.selectedCount) selected"
-            status.stringValue = loadError ?? (isLoading ? "Loading locations…" : "\(volumes.count) mounted volume\(volumes.count == 1 ? "" : "s")" + selection)
+            status.stringValue = connectingCloudNotice ?? loadError ?? (isLoading ? "Loading locations…" : "\(volumes.count) mounted volume\(volumes.count == 1 ? "" : "s")" + selection)
             overlay.isHidden = loadError == nil && (!volumes.isEmpty || isLoading)
             overlayTitle.stringValue = loadError == nil ? "No mounted volumes" : "Unable to load locations"
             overlayDetail.stringValue = loadError ?? "Refresh to check connected drives."

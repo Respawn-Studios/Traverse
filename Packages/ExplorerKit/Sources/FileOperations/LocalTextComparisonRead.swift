@@ -284,18 +284,88 @@ package enum LocalTextComparisonRead {
 
     /// The folder metadata worker already suppresses materialization. Retain
     /// both exact file observations until the raw-byte comparison has settled.
+    /// Streams both descriptors in 64 KiB stack buffers with immediate early
+    /// exit on the first differing chunk, and short-circuits identical-inode
+    /// hardlinks without reading bytes.
     static func contentsMatch(_ selection: FolderComparisonReport.TextSelection, maximumBytes: Int,
                               checkCancellation: () throws -> Void) throws -> Bool {
         try checkCancellation()
         let left = try selectedEndpoint(selection.leftRoot, path: selection.relativePath, expecting: selection.left)
         let right = try selectedEndpoint(selection.rightRoot, path: selection.relativePath, expecting: selection.right)
         guard let first = left.file, let second = right.file else { throw TextComparisonReadFailure.changed }
-        let a = try boundedRegularFileBytes(first.fd, maximumBytes: maximumBytes, checkCancellation: checkCancellation)
-        let b = try boundedRegularFileBytes(second.fd, maximumBytes: maximumBytes, checkCancellation: checkCancellation)
+        let expectedSize = first.observation.size
+        guard expectedSize >= 0, expectedSize <= Int64(maximumBytes),
+              second.observation.size >= 0, second.observation.size <= Int64(maximumBytes) else {
+            throw TextComparisonReadFailure.changed
+        }
+        guard expectedSize == second.observation.size else {
+            try left.validate()
+            try right.validate()
+            try checkCancellation()
+            return false
+        }
+        if first.observation.sameObject(as: second.observation) || expectedSize == 0 {
+            try left.validate()
+            try right.validate()
+            try checkCancellation()
+            return true
+        }
+        let matched = try streamCompareRegularFiles(first.fd, second.fd, expectedBytes: expectedSize,
+                                                    checkCancellation: checkCancellation)
         try left.validate()
         try right.validate()
         try checkCancellation()
-        return a == b
+        return matched
+    }
+
+    private static func streamCompareRegularFiles(_ fdA: Int32, _ fdB: Int32, expectedBytes: Int64,
+                                                  checkCancellation: () throws -> Void) throws -> Bool {
+        if expectedBytes >= 262_144 {
+            _ = fcntl(fdA, F_RDAHEAD, 1)
+            _ = fcntl(fdB, F_RDAHEAD, 1)
+        }
+        let chunkSize = Int(min(expectedBytes, 65_536))
+        return try withUnsafeTemporaryAllocation(byteCount: chunkSize, alignment: 16) { bufA in
+            try withUnsafeTemporaryAllocation(byteCount: chunkSize, alignment: 16) { bufB in
+                guard let ptrA = bufA.baseAddress, let ptrB = bufB.baseAddress else {
+                    throw TextComparisonReadFailure.changed
+                }
+                var remaining = expectedBytes
+                while remaining > 0 {
+                    try checkCancellation()
+                    let want = Int(min(remaining, Int64(chunkSize)))
+                    let readA = try readExactChunk(fdA, into: ptrA, count: want, checkCancellation: checkCancellation)
+                    let readB = try readExactChunk(fdB, into: ptrB, count: want, checkCancellation: checkCancellation)
+                    guard readA == want, readB == want else { throw TextComparisonReadFailure.changed }
+                    if memcmp(ptrA, ptrB, want) != 0 {
+                        return false
+                    }
+                    remaining -= Int64(want)
+                }
+                // Confirm both descriptors reached EOF (file did not grow mid-read).
+                var probe: UInt8 = 0
+                let extraA = Darwin.read(fdA, &probe, 1)
+                let extraB = Darwin.read(fdB, &probe, 1)
+                guard extraA == 0, extraB == 0 else { throw TextComparisonReadFailure.changed }
+                return true
+            }
+        }
+    }
+
+    private static func readExactChunk(_ fd: Int32, into base: UnsafeMutableRawPointer, count: Int,
+                                       checkCancellation: () throws -> Void) throws -> Int {
+        var filled = 0
+        while filled < count {
+            try checkCancellation()
+            let received = Darwin.read(fd, base.advanced(by: filled), count - filled)
+            if received < 0 {
+                if errno == EINTR { continue }
+                throw posixFailure()
+            }
+            if received == 0 { break }
+            filled += received
+        }
+        return filled
     }
 
     private struct ComparedEndpoint {

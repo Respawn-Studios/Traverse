@@ -40,13 +40,21 @@ import FileOperations
         return selections
     }
 
+    static func confirmsAdditiveUpload(in browser: BrowserViewController, connectionKey: String? = nil) -> Bool {
+        browser.settings.cloudPreferences.confirmsAdditiveUploads(for: connectionKey)
+    }
+
     static func review(_ names: [String], bytes: [Int], destination: String, in browser: BrowserViewController,
-                       window: NSWindow, kind: FileUploadGroupReview.Destination = .cloud) async -> Bool {
+                       window: NSWindow, kind: FileUploadGroupReview.Destination = .cloud,
+                       connectionKey: String? = nil) async -> Bool {
         #if DEBUG
         if browser.isControlledVerification, let prompt = browser.operationNamePrompt {
             return await prompt("Upload Files", destination) != nil
         }
         #endif
+        if !confirmsAdditiveUpload(in: browser, connectionKey: connectionKey) {
+            return true
+        }
         return await FileUploadGroupReview.choose(names: names, bytes: UInt64(bytes.reduce(0, +)),
             destination: destination, in: window, kind: kind)
     }
@@ -54,10 +62,14 @@ import FileOperations
     static func reviewFolder(_ suggestedName: String, names: [String], bytes: Int, title: String, destination: String,
                              in browser: BrowserViewController, window: NSWindow, copying: Bool = false,
                              sharingNotice: String? = nil, includesSubfolders: Bool = false,
+                             connectionKey: String? = nil,
                              acceptsName: @escaping (String) -> Bool) async -> String? {
         #if DEBUG
         if browser.isControlledVerification, let prompt = browser.operationNamePrompt { return await prompt(title, suggestedName) }
         #endif
+        if !confirmsAdditiveUpload(in: browser, connectionKey: connectionKey), acceptsName(suggestedName) {
+            return suggestedName
+        }
         let list = names.map { String($0.prefix(100)) }.joined(separator: "\n")
         let verb = copying ? "copy" : "upload"
         let item = includesSubfolders ? "items" : "files"
@@ -68,6 +80,37 @@ import FileOperations
         return await NativeTextInputSheet(title: title, confirmTitle: copying ? "Copy Folder" : "Upload Folder", message: message,
             initial: suggestedName, fieldLabel: "Folder name", validate: { acceptsName($0) ? nil : "Enter a valid folder name." })
             .choose(in: window)
+    }
+
+    static func resolveSingleUploadName(
+        suggestedName: String,
+        title: String,
+        detail: String,
+        fieldLabel: String,
+        confirmTitle: String,
+        in browser: BrowserViewController,
+        window: NSWindow,
+        connectionKey: String? = nil,
+        hasConflict: Bool = false,
+        invalidNameMessage: String = "Enter a valid filename.",
+        acceptsName: @escaping (String) -> Bool,
+        verificationName: String? = nil
+    ) async -> String? {
+        if let verificationName { return verificationName }
+        if let prompt = browser.operationNamePrompt {
+            return await prompt(title, suggestedName)
+        }
+        if !hasConflict, !confirmsAdditiveUpload(in: browser, connectionKey: connectionKey), acceptsName(suggestedName) {
+            return suggestedName
+        }
+        return await NativeTextInputSheet(
+            title: title,
+            confirmTitle: confirmTitle,
+            message: detail,
+            initial: suggestedName,
+            fieldLabel: fieldLabel,
+            validate: { acceptsName($0) ? nil : invalidNameMessage }
+        ).choose(in: window)
     }
 
     static func message(for report: CloudUploadGroupReport, reviewName: String, copying: Bool = false) -> (message: String, review: Bool) {

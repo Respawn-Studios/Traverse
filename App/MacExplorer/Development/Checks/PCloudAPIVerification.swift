@@ -544,8 +544,8 @@ import CryptoKit
         browser.updateSidebarVolumes()
         window.makeKey()
         browser.focusBrowserContent()
-        guard let locations = browser.sidebarRoots.first(where: { $0.title == "Locations" }),
-              let saved = locations.children?.first(where: { $0.action == .openSavedPCloudAPI(shortcut) }) else {
+        guard let network = browser.sidebarLayout.root(for: .servers) ?? browser.sidebarRoots.first(where: { $0.title == "Network" }),
+              let saved = network.children?.first(where: { $0.action == .openSavedPCloudAPI(shortcut) }) else {
             throw UIVerification.Failure(message: "The saved pCloud connection was missing from the Sidebar")
         }
         let target = BrowserCloudConnectionTile.Target.savedPCloudAPI(shortcut)

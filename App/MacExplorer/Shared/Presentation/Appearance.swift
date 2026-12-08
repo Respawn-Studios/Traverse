@@ -111,7 +111,8 @@ enum InterfaceStatusTone: CaseIterable, Sendable {
             var value = NSColor.labelColor
             appearance.performAsCurrentDrawingAppearance {
                 let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                value = tone.nativeColor.blended(withFraction: dark ? 0.18 : 0.46, of: .labelColor) ?? .labelColor
+                let lightFraction: CGFloat = (tone == .success || tone == .warning) ? 0.42 : 0.28
+                value = tone.nativeColor.blended(withFraction: dark ? 0.18 : lightFraction, of: .labelColor) ?? .labelColor
             }
             return value
         })

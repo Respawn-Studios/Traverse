@@ -286,7 +286,8 @@ extension RecoverableFileOperations {
                 estimatedBytes: 32_768 + pin.url.path.utf8.count * 8 + plan.destination.path.utf8.count * 8)
             let record = try journal.beginDownloadAdoptionEdit(); active = record
             stage = .area
-            let area = try recoveryArea(in: target, record: record, journal: journal)
+            let stageParent = systemReplacementStageAnchor(near: target) ?? target
+            let area = try recoveryArea(in: stageParent, record: record, journal: journal)
             guard let areaID = UUID(uuidString: String(area.url.lastPathComponent.dropFirst(".mac-explorer-recovery-".count))),
                   try NativeRenameVolume.qualified(in: area) == volume else { throw FileOperationFailure.unsupported }
             stage = .intent

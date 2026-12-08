@@ -299,6 +299,12 @@ public actor DropboxSession {
     private var slot = ProviderSessionSlot()
     private var connection: Connection?
     private var page: DropboxPage?
+    private var tokenCoordinator: CloudOAuthTokenCoordinator?
+    private var automaticRefreshEnabled = true
+
+    public func setAutomaticRefreshEnabled(_ enabled: Bool) {
+        automaticRefreshEnabled = enabled
+    }
 
     public init() { http = .native() }
     init(http: DropboxHTTP) { self.http = http }
@@ -331,7 +337,7 @@ public actor DropboxSession {
             var grant = authorized
             grant?.nickname = name
             page.connectionNickname = name
-            return (client, page, grant)
+            return (client, page, grant, grant)
         }
     }
 
@@ -352,7 +358,7 @@ public actor DropboxSession {
                 try await vault.requireCurrent(saved)
                 page.savedShortcut = saved.shortcut
             }
-            return (client, page, nil)
+            return (client, page, nil, saved.grant)
         }
     }
 
@@ -362,20 +368,24 @@ public actor DropboxSession {
     }
 
     private func connect(opening session: @escaping @Sendable (DropboxFolderLocation) async throws
-        -> (DropboxClient, DropboxPage, DropboxSavedGrant?))
+        -> (DropboxClient, DropboxPage, DropboxSavedGrant?, DropboxSavedGrant?))
         async throws -> DropboxPage {
         guard connection == nil else { throw DropboxFailure.changed }
         let root = DropboxFolderLocation(connectionID: UUID(), segments: [])
-        let (connected, first) = try await run {
-            let (client, page, grant) = try await session(root)
-            return (Connection(root: root, client: client, savedGrant: grant), page)
+        let (connected, first, refreshGrant) = try await run {
+            let (client, page, unsavedGrant, refreshGrant) = try await session(root)
+            return (Connection(root: root, client: client, savedGrant: unsavedGrant), page, refreshGrant)
         }
         connection = connected
+        if let refreshGrant {
+            tokenCoordinator = makeTokenCoordinator(client: connected.client, grant: refreshGrant)
+        }
         page = first
         return first
     }
 
     public func list(_ folder: DropboxFolderLocation) async throws -> DropboxPage {
+        try await ensureFreshConnection()
         guard let connection, connection.root.connectionID == folder.connectionID else { throw DropboxFailure.changed }
         let result = try await run {
             if let query = folder.nameSearch {
@@ -386,6 +396,27 @@ public actor DropboxSession {
         }
         page = result
         return result
+    }
+
+    private func makeTokenCoordinator(client: DropboxClient, grant: DropboxSavedGrant) -> CloudOAuthTokenCoordinator {
+        let http = self.http
+        return CloudOAuthTokenCoordinator(
+            initial: client.oauthAccessToken(refreshToken: grant.refreshToken),
+            expiredError: DropboxFailure.disconnected,
+            refresh: { _ in
+                try await DropboxClient.refreshAccessToken(grant, http: http)
+            }
+        )
+    }
+
+    func ensureFreshConnection(forcingRefresh: Bool = false) async throws {
+        guard automaticRefreshEnabled, let coordinator = tokenCoordinator, let active = connection else { return }
+        let expectedGeneration = slot.generation
+        let fresh = try await coordinator.validToken(forcingRefresh: forcingRefresh)
+        guard slot.generation == expectedGeneration, let current = connection,
+              current.root.connectionID == active.root.connectionID else { return }
+        let updatedClient = current.client.updatingToken(fresh.accessToken, expires: fresh.expiresAt)
+        connection = Connection(root: current.root, client: updatedClient, savedGrant: current.savedGrant)
     }
 
     public func openFolder(_ item: DropboxItem, from expected: DropboxPage) async throws -> DropboxPage {
@@ -447,6 +478,14 @@ public actor DropboxSession {
 
     public func readText(_ item: DropboxItem, in expected: DropboxPage) async throws -> TextDocumentValue {
         try await readText(item, in: expected, upTo: Self.maximumTextBytes)
+    }
+
+    public func readPreviewBytes(_ item: DropboxItem, in expected: DropboxPage) async throws -> Data {
+        let (connection, row) = try checkedFile(item, in: expected)
+        guard item.canDownload else { throw DropboxFailure.unsupportedFile }
+        return try await run {
+            try await connection.client.read(row, in: expected.folder, upTo: CloudDownloadProducer.maximumBufferedBytes)
+        }
     }
 
     public func readTextForDraftComparison(_ item: DropboxItem, in expected: DropboxPage) async throws -> TextDocumentValue {
@@ -1054,7 +1093,7 @@ public actor DropboxSession {
     public func copyFromNextcloud(_ source: WebDAVCopySource, named name: String, in expected: DropboxPage,
                                   history: DropboxPublicationHistory, confirming current: @escaping @MainActor @Sendable () -> Bool)
         async throws -> DropboxPublicationOutcome {
-        guard source.provider == .nextcloud, (1...DropboxUploadSelection.maximumBytes).contains(source.byteCount)
+        guard source.provider == .nextcloud, (0...DropboxUploadSelection.maximumBytes).contains(source.byteCount)
         else { throw DropboxFailure.unsupportedFile }
         return try await publish(.uploadedFile, name: name, source: .nextcloud(source), in: expected,
             history: history, deliveringSettlement: true, confirming: current)
@@ -1329,7 +1368,7 @@ public actor DropboxSession {
         let (client, displayed) = try checkedPage(expected)
         let personalFile: Bool
         switch (kind, source) {
-        case (.textFile, nil), (.uploadedFile, .googleDrive?):
+        case (.textFile, nil), (.uploadedFile, .googleDrive?), (.uploadedFile, .oneDrive?), (.uploadedFile, .nextcloud?):
             personalFile = displayed.canAddPersonalFiles
         case (.uploadedFile, .local(let selection, _)?) where displayed.canAddPersonalFiles:
             guard selection.byteCount <= DropboxUploadSelection.maximumBytes else { throw DropboxFailure.responseLimit }
@@ -1465,7 +1504,8 @@ public actor DropboxSession {
                         history: DropboxPublicationHistory, confirming current: @escaping @MainActor @Sendable () -> Bool)
         async throws -> DropboxPublicationOutcome {
         let (client, displayed) = try checkedPage(expected)
-        guard displayed.canCreateFiles, client.allowsNewItems else { throw DropboxFailure.newItemsUnavailable }
+        guard displayed.canCreateFiles || displayed.canAddPersonalFiles,
+              client.allowsNewItems || client.personalFileAccess.allowsNewFiles else { throw DropboxFailure.newItemsUnavailable }
         guard displayed.folder.nameSearch == nil, let row = displayed.items.first(where: { $0.id == item.id }),
               row.isFolder == (kind != .file) else { throw DropboxFailure.changed }
         let parent = displayed.nestedUploadFolder
@@ -1587,18 +1627,19 @@ public actor DropboxSession {
 
     public func moveFileToDeletedFiles(_ item: DropboxItem, in expected: DropboxPage, history: DropboxPublicationHistory,
                                        confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> CloudFileTrashOutcome {
-        let (client, displayed) = try checkedRoot(expected)
-        guard displayed.canCreateItems, client.allowsNewItems else { throw DropboxFailure.trashUnavailable }
+        let (client, displayed) = try checkedPage(expected)
+        guard displayed.canCreateFiles || displayed.canAddPersonalFiles,
+              client.allowsNewItems || client.personalFileAccess.allowsNewFiles else { throw DropboxFailure.trashUnavailable }
         let (_, row) = try checkedFile(item, in: displayed)
-        guard let source = DropboxFileVersion(row) else { throw DropboxFailure.trashUnavailable }
-        let intent = DropboxPublicationIntent(account: client.account, trash: source)
+        guard let source = DropboxFileVersion(row, in: displayed.nestedUploadFolder) else { throw DropboxFailure.trashUnavailable }
+        let intent = DropboxPublicationIntent(account: client.account, trash: source, folder: displayed.nestedUploadFolder)
         return try await run(deliveringSettlement: true) {
-            try await client.checkWritableFile(source)
+            try await client.checkWritableFile(source, in: displayed.nestedUploadFolder)
             guard await current() else { throw DropboxFailure.changed }
             let receipt = try await history.add(intent)
             var submitted = false
             do {
-                try await client.checkWritableFile(source)
+                try await client.checkWritableFile(source, in: displayed.nestedUploadFolder)
                 try await history.revalidate(receipt)
                 guard await current() else { throw DropboxFailure.changed }
                 try Task.checkCancellation()
@@ -1606,7 +1647,7 @@ public actor DropboxSession {
                 guard try await client.submitTrash(intent, source: source) else {
                     return await Self.retirePublication(receipt, in: history) ? .changed : .stoppedWithLocalRecord
                 }
-                guard try await client.trashState(source) == .trashSourceAbsent else { return .needsReview }
+                guard try await client.trashState(source, in: intent.folder) == .trashSourceAbsent else { return .needsReview }
                 return .moved(localRecordRetained: await !Self.retirePublication(receipt, in: history))
             } catch {
                 if submitted { return .needsReview }
@@ -1636,7 +1677,7 @@ public actor DropboxSession {
             if review.intent.update != nil {
                 return try await client.checkUpdate(review.intent, checkingEarlierRevisions: checkingEarlierRevisions)
             }
-            if let trash = review.intent.trash { return try await client.trashState(trash) }
+            if let trash = review.intent.trash { return try await client.trashState(trash, in: review.intent.folder) }
             if client.access == .personalDropbox, review.intent.kind != .folder {
                 guard let folder = displayed.path.first(where: { DropboxPublicationFolder($0) == review.intent.folder }) else {
                     return .folderUnconfirmed
@@ -1712,8 +1753,11 @@ public actor DropboxSession {
 
     public func disconnect() async {
         let stopping = slot.invalidate()
+        let coordinator = tokenCoordinator
+        tokenCoordinator = nil
         connection = nil
         page = nil
+        await coordinator?.cancel()
         await stopping?.drain()
         slot.finishDrain(stopping)
     }
@@ -1857,6 +1901,27 @@ struct DropboxClient: Sendable {
             personalFileAccess: saved.personalFileAccess, access: saved.access, http: http)
         guard client.account == saved.account else { throw DropboxFailure.savedAccountChanged }
         return client
+    }
+
+    func oauthAccessToken(refreshToken: String?) -> CloudOAuthAccessToken {
+        CloudOAuthAccessToken(accessToken: token, expiresAt: expires, refreshToken: refreshToken)
+    }
+
+    func updatingToken(_ accessToken: String, expires: ContinuousClock.Instant) -> Self {
+        .init(http: http, token: accessToken, expires: expires, account: account, accountDisplayName: accountDisplayName,
+              allowsNewItems: allowsNewItems, allowsPersonalFolderCreation: allowsPersonalFolderCreation,
+              personalFileAccess: personalFileAccess, allowsPersonalTextUpdates: allowsPersonalTextUpdates,
+              rootNamespace: rootNamespace)
+    }
+
+    static func refreshAccessToken(_ saved: DropboxSavedGrant, http: DropboxHTTP) async throws -> CloudOAuthAccessToken {
+        let token = try await exchange(saved.refreshRequest(), scopes: saved.requestedScopes, http: http)
+        guard token.refresh_token == nil else { throw DropboxFailure.incompleteGrant }
+        return CloudOAuthAccessToken(
+            accessToken: token.access_token,
+            expiresAt: ContinuousClock.now + .seconds(token.expires_in),
+            refreshToken: saved.refreshToken
+        )
     }
 
     private static func exchange(_ request: URLRequest, scopes expected: [String], http: DropboxHTTP) async throws -> TokenReply {
@@ -2156,7 +2221,8 @@ struct DropboxClient: Sendable {
             let personalUpload = endpoint == .upload && personalPublication.map {
                 allowsPersonalFilePublication($0) || allowsPersonalTextUpdate($0)
             } == true
-            guard allowsNewItems || personalUpload, account.count == 32 else { throw DropboxFailure.newItemsUnavailable }
+            let personalRenameOrTrash = (endpoint == .rename || endpoint == .trash) && personalFileAccess.allowsNewFiles
+            guard allowsNewItems || personalUpload || personalRenameOrTrash, account.count == 32 else { throw DropboxFailure.newItemsUnavailable }
         }
         var request = URLRequest(url: endpoint.url)
         request.httpMethod = "POST"

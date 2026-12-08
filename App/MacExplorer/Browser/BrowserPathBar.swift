@@ -21,9 +21,13 @@ class CollapsingPathControl: NSPathControl {
     var onNavigate: ((BrowserLocation) -> Void)?
     var onCopyPath: ((URL) -> Void)?
     var onLocationMenu: ((BrowserLocation) -> NSMenu)?
+    var onValidateDrop: ((NSDraggingInfo, URL) -> NSDragOperation)?
+    var onAcceptDrop: ((NSDraggingInfo, URL) -> Bool)?
+    var onDragExited: (() -> Void)?
     var navigationContext: (() -> BreadcrumbNavigationContext?)?
     private var presentation = UUID()
     private var rebuilding = false
+    private var dropHighlightRect: NSRect?
     var trailingEditFraction: CGFloat { 0 }
     #if DEBUG
     var presentAncestorMenuForVerification: ((NSMenu) -> Void)?
@@ -46,6 +50,7 @@ class CollapsingPathControl: NSPathControl {
         action = #selector(activateNativeItem(_:))
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.defaultLow, for: .horizontal)
+        registerForDraggedTypes([.fileURL, ArchiveMemberDragSource.pasteboardType, RemoteDownloadDrag.pasteboardType])
     }
     required init?(coder: NSCoder) { nil }
 
@@ -54,15 +59,42 @@ class CollapsingPathControl: NSPathControl {
         size.width = NSView.noIntrinsicMetric
         return size
     }
+    private var lastBuiltWidth: CGFloat = -1
+    private var rebuildQueued = false
+
     override func setFrameSize(_ newSize: NSSize) {
-        let changed = frame.size != newSize
+        let changed = abs(frame.size.width - newSize.width) > 0.5 || abs(frame.size.height - newSize.height) > 0.5
         super.setFrameSize(newSize)
-        if changed { rebuildPresentation() }
+        if changed {
+            presentation = UUID()
+            if SplitDividerTracking.isActive || window?.inLiveResize == true {
+                scheduleRebuildPresentation()
+            } else {
+                rebuildPresentation()
+            }
+        }
     }
     override func setBoundsSize(_ newSize: NSSize) {
-        let changed = bounds.size != newSize
+        let changed = abs(bounds.size.width - newSize.width) > 0.5 || abs(bounds.size.height - newSize.height) > 0.5
         super.setBoundsSize(newSize)
-        if changed { rebuildPresentation() }
+        if changed {
+            presentation = UUID()
+            if SplitDividerTracking.isActive || window?.inLiveResize == true {
+                scheduleRebuildPresentation()
+            } else {
+                rebuildPresentation()
+            }
+        }
+    }
+    private func scheduleRebuildPresentation() {
+        guard !rebuildQueued else { return }
+        rebuildQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.rebuildQueued = false
+            guard abs(self.bounds.width - self.lastBuiltWidth) > 0.5 else { return }
+            self.rebuildPresentation()
+        }
     }
     override var font: NSFont? { didSet { rebuildPresentation() } }
     override var controlSize: NSControl.ControlSize { didSet { rebuildPresentation() } }
@@ -121,6 +153,7 @@ class CollapsingPathControl: NSPathControl {
         guard !rebuilding else { return }
         rebuilding = true
         defer { rebuilding = false }
+        lastBuiltWidth = bounds.width
         presentation = UUID() // resize, font, appearance and visit retire old menus
         guard !logicalItems.isEmpty else {
             pathItems = []; displayedLocations = []; hiddenAncestors = []
@@ -361,6 +394,70 @@ class CollapsingPathControl: NSPathControl {
         guard let url = copiedURL(from: sender) else { return }
         onCopyPath?(url)
     }
+
+    private func dropTarget(for info: NSDraggingInfo) -> (url: URL, rect: NSRect)? {
+        guard let cell = cell as? NSPathCell, navigationContext?() != nil else { return nil }
+        let point = convert(info.draggingLocation, from: nil)
+        guard let component = cell.pathComponentCell(at: point, withFrame: bounds, in: self),
+              let index = cell.pathComponentCells.firstIndex(where: { $0 === component }),
+              displayedLocations.indices.contains(index),
+              let url = location(forDisplayedIndex: index)?.directoryURL else { return nil }
+        let rect = cell.rect(of: component, withFrame: bounds, in: self).intersection(bounds)
+        guard !rect.isNull, !rect.isEmpty else { return nil }
+        return (url, rect)
+    }
+
+    private func setDropHighlight(_ rect: NSRect?) {
+        if dropHighlightRect != rect {
+            dropHighlightRect = rect
+            needsDisplay = true
+        }
+    }
+
+    override func wantsPeriodicDraggingUpdates() -> Bool { true }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let target = dropTarget(for: sender) else {
+            setDropHighlight(nil)
+            return []
+        }
+        let op = onValidateDrop?(sender, target.url) ?? []
+        setDropHighlight(op.isEmpty ? nil : target.rect)
+        return op
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let target = dropTarget(for: sender) else { return false }
+        return !(onValidateDrop?(sender, target.url) ?? []).isEmpty
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        defer { setDropHighlight(nil); onDragExited?() }
+        guard let target = dropTarget(for: sender) else { return false }
+        return onAcceptDrop?(sender, target.url) ?? false
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        setDropHighlight(nil)
+        onDragExited?()
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        setDropHighlight(nil)
+        onDragExited?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if let rect = dropHighlightRect {
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: 4, yRadius: 4)
+            FileDropAppearance.draw(path)
+        }
+    }
 }
 
 /// Finder-style bottom path navigation/copying, using the same presentation.
@@ -389,6 +486,15 @@ extension BrowserViewController {
             }
             return BreadcrumbNavigationContext(pane: self.paneID, tab: self.activeID,
                 visit: self.sessionID, window: ObjectIdentifier(window))
+        }
+        control.onValidateDrop = { [weak self] info, url in
+            self?.dragDrop.validateDestinationDrop(info, destination: url) ?? []
+        }
+        control.onAcceptDrop = { [weak self] info, url in
+            self?.dragDrop.acceptDestinationDrop(info, destination: url) ?? false
+        }
+        control.onDragExited = { [weak self] in
+            self?.dragDrop.draggingExited()
         }
     }
     func configureAddressLayoutPreference() {

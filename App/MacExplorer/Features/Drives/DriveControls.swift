@@ -272,6 +272,43 @@ extension BrowserViewController {
               operationCoordinator.drives.volumes.contains(target.volume) else { return }
         openDrives(.volumes, volume: target.volume)
     }
+    @objc private func showContextQuickFormat(_ sender: NSMenuItem) {
+        guard !isBrowserSuspended, !isReadOnlyFileSession, let target = sender.representedObject as? DriveDetailsMenuTarget else { return }
+        let volume = target.volume
+        let coordinator = operationCoordinator.drives
+        let ownerWindow = view.window
+        let settings = settings
+        Task { @MainActor [weak self] in
+            guard let snapshot = try? await VolumeLifecycle.shared.readTopology() else { return }
+            guard let node = snapshot.nodes.first(where: {
+                (volume.mediaID != nil && $0.volume.mediaID == volume.mediaID)
+                    || (volume.volumeUUID != nil && $0.volume.volumeUUID == volume.volumeUUID)
+                    || (volume.url != nil && $0.volume.url?.standardizedFileURL == volume.url?.standardizedFileURL)
+            }) else { return }
+            let subtree = snapshot.subtree(at: node.id)
+            let subtreeMounts = subtree.compactMap { $0.volume.url }
+            let isKnownRemovableOrImage = node.volume.deviceKind == .externalDisk || node.volume.deviceKind == .diskImage
+            let isProtectedByStore = subtree.contains { coordinator.isUserProtectedForFormat($0.volume) }
+            let mutationTarget = DiskMutationTarget(
+                bsdDevice: node.deviceName,
+                isInternal: !isKnownRemovableOrImage || !node.relationshipVerified,
+                isDiskImage: node.volume.deviceKind == .diskImage,
+                isSystemOrBoot: snapshot.containsSystemStorage(node.id),
+                mountPoint: node.volume.url,
+                mountPoints: subtreeMounts,
+                isUserProtected: isProtectedByStore
+            )
+            DriveFormatAndFirstAidWindowController.present(
+                target: mutationTarget,
+                currentName: node.name,
+                settings: settings,
+                owner: ownerWindow,
+                onDidComplete: { [weak self] in
+                    self?.refresh(nil)
+                }
+            )
+        }
+    }
     func isSidebarEjectHidden(for volume: ManagedVolume) -> Bool {
         !operationCoordinator.drives.permitsRemoval(volume, action: .eject) || settings.hiddenEjectSessions.contains(volume.id)
             || volume.volumeUUID.map { settings.hiddenEjectVolumes.contains($0) } == true
@@ -366,6 +403,20 @@ extension BrowserViewController {
             if canAnalyzeContextLocation(url) { add("Analyze Storage…", #selector(analyzeContextLocation(_:))) }
             if let actions = driveMenu(for: url) {
                 menu.addItem(.separator())
+                if let volume = operationCoordinator.drives.volumes.first(where: { $0.url?.standardizedFileURL == url.standardizedFileURL }) {
+                    let quickFormat = NSMenuItem(title: "Quick Format…", action: #selector(showContextQuickFormat(_:)), keyEquivalent: "")
+                    quickFormat.target = self
+                    quickFormat.representedObject = DriveDetailsMenuTarget(volume: volume)
+                    let isProtectedSystemOrInternal = url.standardizedFileURL.path == "/"
+                        || volume.deviceKind == .internalDisk
+                        || volume.isInternal == true
+                    quickFormat.isEnabled = !isProtectedSystemOrInternal
+                        && !isBrowserSuspended && !isReadOnlyFileSession && !operationCoordinator.drives.isBusy
+                    if isProtectedSystemOrInternal {
+                        quickFormat.toolTip = "Quick Format is unavailable for Macintosh HD and internal system drives."
+                    }
+                    menu.addItem(quickFormat)
+                }
                 let item = NSMenuItem(title: "Drive", action: nil, keyEquivalent: "")
                 item.submenu = actions; menu.addItem(item)
             }

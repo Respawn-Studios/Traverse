@@ -6,10 +6,22 @@ import AppKit
 
 @MainActor final class ApplicationKoofrAPI {
     static let shared = ApplicationKoofrAPI()
-    static var available: Bool { AppFeatureAvailability.policy.edition == .development }
+    static var available: Bool {
+        (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
+            || PreviewCloudConnections.available || DirectCloudConnections.available
+    }
 
     typealias Shortcut = KoofrRESTSavedConnection.SavedShortcut
-    private let defaultVault = ApplicationKoofrAPI.available ? KoofrRESTSavedConnection.developmentLoginKeychain() : nil
+    private let defaultVault: KoofrRESTSavedConnection? = {
+        if AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested {
+            return .developmentLoginKeychain()
+        }
+        if DirectCloudConnections.available {
+            return .directLoginKeychain()
+        }
+        guard let profile = PreviewCloudConnections.profile else { return nil }
+        return .previewLoginKeychain(profile: profile.id, storage: profile.storage)
+    }()
     private var savedShortcuts: [Shortcut] = []
     private var checkedShortcuts = false
     private var savedObservation: Task<Void, Never>?

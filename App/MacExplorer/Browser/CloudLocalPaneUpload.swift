@@ -41,6 +41,9 @@ import AppKit
 
     private static func writableFolder(in browser: BrowserViewController, itemCount: Int)
         -> (Folder, (BrowserLocalCopyOffer, UUID) -> Bool)? {
+        if let tab = browser.currentGoogleDriveTab, let page = tab.page, tab.canUploadFiles {
+            return (.init(id: page.id, provider: "Google Drive", title: page.path.last ?? "Google Drive"), tab.receiveLocalPaneFiles)
+        }
         if let tab = browser.currentWebDAVTab, let page = tab.page, tab.canReceiveLocalPaneFiles(itemCount) {
             return (.init(id: page.id, provider: page.folder.provider.name, title: page.folder.name), tab.receiveLocalPaneFiles)
         }
@@ -58,7 +61,7 @@ import AppKit
             return (.init(id: page.id, provider: "Seafile", title: page.folder.name), tab.receiveLocalPaneFiles)
         }
         if let tab = browser.currentPCloudAPITab, let page = tab.page, tab.canReceiveLocalPaneFiles(itemCount) {
-            return (.init(id: page.id, provider: "pCloud", title: page.location.name), tab.receiveLocalPaneFiles)
+            return (.init(id: page.id, provider: "pCloud", title: page.location.name), { tab.receiveLocalPaneFiles($0, on: $1) })
         }
         if let tab = browser.currentKDriveAPITab, let page = tab.page, tab.canReceiveLocalPaneFiles(itemCount) {
             return (.init(id: page.id, provider: "kDrive", title: page.location.name), tab.receiveLocalPaneFiles)

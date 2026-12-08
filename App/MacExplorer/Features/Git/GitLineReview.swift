@@ -122,7 +122,8 @@ import LocalStorage
         let mapped = location.line != editorLine ? "\nMatched line \(location.line.formatted()) at \(location.commit.short)." : ""
         let boundary = origin.isBoundary ? "\n\nOldest available history for this line." : ""
         result.informativeText = "\(origin.commit.subject)\n\(revision)\n\n\(path)\(mapped)\(boundary)"
-        result.addButton(withTitle: "Done").keyEquivalent = "\u{1b}"
+        let doneButton = result.addButton(withTitle: "Done")
+        doneButton.keyEquivalent = "\r"
         if !isSnapshot || origin.commit.object != location.commit || origin.path != location.member.path || origin.line != location.line {
             result.addButton(withTitle: "Open Original Line")
         }

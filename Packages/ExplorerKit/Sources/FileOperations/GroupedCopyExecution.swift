@@ -537,7 +537,10 @@ extension RecoverableFileOperations {
             throw FileOperationFailure.recoveryUncertain
         }
         try removed.validate()
-        guard unlinkat(group.fd, discarded, AT_REMOVEDIR) == 0 else { throw posixFailure() }
+        let cleanup = TransientPOSIXRetry.retryTransient(maxAttempts: 5, retryableErrors: [EINTR, EBUSY, EAGAIN]) {
+            unlinkat(group.fd, discarded, AT_REMOVEDIR)
+        }
+        guard cleanup.succeeded else { throw posixFailure(cleanup.lastErrno) }
         try syncDirectory(group)
         try group.validate()
         try requireAbsent(name, in: group.fd); try requireAbsent(discarded, in: group.fd)

@@ -172,8 +172,13 @@ extension BrowserViewController {
                 + (record.logicalBytes.map { "\n\n\(FileSizeText.string($0)) of logical storage was verified." } ?? "")
             alert.addButton(withTitle: "Move Copies to Trash")
         }
-        alert.addButton(withTitle: "Cancel")
-        alert.window.initialFirstResponder = alert.buttons.last
+        if let actionButton = alert.buttons.first {
+            actionButton.hasDestructiveAction = true
+            actionButton.keyEquivalent = ""
+        }
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = cancelButton
         alert.beginSheetModal(for: window) { [weak self, weak controller, weak window] response in
             guard response == .alertFirstButtonReturn, let self, let controller, let window,
                   self.recoveryWindow === controller, controller.window === window,

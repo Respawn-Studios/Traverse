@@ -767,8 +767,20 @@ private struct GitFileHistoryContent: View {
                 }.help(name)
             }.width(min: 120, ideal: 245)
             TableColumn("Change") { entry in
-                Text(entry.kind == .typeChanged ? "Type changed" : entry.kind.rawValue.capitalized)
-            }.width(min: 78, ideal: 100)
+                let title = entry.kind == .typeChanged ? "Type changed" : entry.kind.rawValue.capitalized
+                let color = changeKindColor(entry.kind)
+                HStack(spacing: 6) {
+                    Circle().fill(color).frame(width: 6, height: 6)
+                    Text(title)
+                        .foregroundStyle(color)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(color.opacity(0.14)))
+                .help(title)
+            }.width(min: 86, ideal: 112)
             TableColumn("Date") { entry in
                 GitCommitDateLabel(date: entry.commit.date)
             }.width(min: 90, ideal: 128)
@@ -777,5 +789,14 @@ private struct GitFileHistoryContent: View {
         .alternatingRowBackgrounds(.disabled)
         .accessibilityLabel("Committed versions of this file")
         .disabled(model.busy)
+    }
+
+    private func changeKindColor(_ kind: GitTreeComparison.Change.Kind) -> Color {
+        switch kind {
+        case .added: InterfaceStatusTone.success.textColor
+        case .removed: InterfaceStatusTone.error.textColor
+        case .modified, .typeChanged: InterfaceStatusTone.warning.textColor
+        case .renamed, .copied: Color.accentColor
+        }
     }
 }

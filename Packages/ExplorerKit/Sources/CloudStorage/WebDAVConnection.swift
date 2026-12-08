@@ -421,6 +421,7 @@ extension WebDAVHTTP {
 
 struct WebDAVHTTPS: WebDAVHTTP {
     private let transport = BoundedProviderHTTPS()
+    private let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
     private static let bodyHeaders = ["ETag", "Content-Encoding", "Content-Range"]
 
     func send(_ request: URLRequest, reading statuses: Set<Int>, limit: Int) async throws -> WebDAVHTTPResponse {
@@ -430,14 +431,14 @@ struct WebDAVHTTPS: WebDAVHTTP {
             case "POST": ["OC-FileId", "Content-Location"]
             default: ["OC-FileId"]
             }
-            let reply = try await transport.send(request, reading: statuses, limit: limit, headers: Self.bodyHeaders + extraHeaders)
+            let client = (request.httpMethod == "PUT" || request.httpMethod == "POST") ? streaming : transport
+            let reply = try await client.send(request, reading: statuses, limit: limit, headers: Self.bodyHeaders + extraHeaders)
             return Self.project(reply)
         } catch let failure as BoundedProviderHTTPS.Failure { throw Self.map(failure) }
     }
 
     func receiveFile(_ request: URLRequest, length: Int, etag: String?,
                      consume: @Sendable (Data, Int) async throws -> Void) async throws {
-        let streaming = BoundedProviderHTTPS(resourceTimeout: length > WebDAVSession.maximumStagedDownloadBytes ? 300 : 120)
         do {
             try await streaming.receive(request, exactly: length, chunkBytes: min(length, ProviderTransferSpool.chunkBytes),
                 headers: Self.bodyHeaders, verify: { try Self.project($0).requireFullBody(tag: etag) }, consume: consume)

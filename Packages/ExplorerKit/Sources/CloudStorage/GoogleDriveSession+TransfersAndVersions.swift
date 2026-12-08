@@ -543,6 +543,41 @@ extension GoogleDriveSession {
                      workspacePDFBytes: asWorkspacePDF ? body : nil)
     }
 
+    public func readPreviewBytes(id: String, in page: GoogleDriveFolderPage? = nil, limit: Int = 25 * 1024 * 1024) async throws -> Data {
+        if let page, page.isSharedDriveBrowser {
+            let read = try beginSharedDriveItemRead(id: id, in: page)
+            defer { finishSharedDriveRead(read.scope) }
+            if read.selected.workspaceExportRevision != nil {
+                let (body, _) = try await readSharedDriveWorkspaceExport(read, as: "application/pdf", maximum: Self.maximumWorkspaceExportBytes)
+                try requireSharedDriveRead(read.scope)
+                return body
+            }
+            guard let revision = read.selected.sharedDriveDownloadRevision else { throw GoogleDriveFailure.unsupportedItem }
+            let (body, _) = try await readSharedDriveBlob(read, matching: revision)
+            try requireSharedDriveRead(read.scope)
+            return body
+        }
+        guard let captured = connection, pending == nil else { throw GoogleDriveFailure.unsupportedItem }
+        let target = try itemForRead(id: id, in: page, connection: captured)
+        let current = generation, attempt = UUID()
+        pending = attempt
+        defer { if pending == attempt { pending = nil } }
+        let connection = try await prepareConnection(captured, generation: current)
+        try await validateBrowserRoute(target.folder, connection: connection, generation: current)
+        let before = try await metadata(id, grant: connection.grant, in: target.parent)
+        try checkFolderSelection(target.folder, generation: current)
+        if target.item.canPreviewWorkspacePDF {
+            let (body, _) = try await readWorkspaceExport(before, as: "application/pdf", grant: connection.grant, maximum: Self.maximumWorkspaceExportBytes) {
+                try await observeReadItem(target, grant: connection.grant, generation: current)
+            }
+            try await validateBrowserRoute(target.folder, connection: connection, generation: current)
+            return body
+        }
+        let (body, _) = try await readBlob(before, for: target, grant: connection.grant, generation: current, maximum: limit)
+        try await validateBrowserRoute(target.folder, connection: connection, generation: current)
+        return body
+    }
+
     static func decodeDriveImage(_ body: Data, filename: String) async throws -> ArchiveImagePreview {
         let decode = Task.detached(priority: .userInitiated) {
             do { return try ArchiveImagePreview.decode(body, filename: filename, check: Task.checkCancellation) }

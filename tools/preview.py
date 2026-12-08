@@ -8,8 +8,8 @@ sys.dont_write_bytecode=True
 import development as d
 import build_storage_worker as scanner
 from distribution.artifact_files import read
-from distribution.release_candidate import (PREVIEW_CLOUD_CLIENT_KEYS, PREVIEW_GOOGLE_CLIENT_KEY,
- PREVIEW_ONEDRIVE_CLIENT_KEY, development_cloud_pilots_absent)
+from distribution.release_candidate import (PREVIEW_CLOUD_CLIENT_KEYS, PREVIEW_DROPBOX_APP_KEY,
+ PREVIEW_GOOGLE_CLIENT_KEY, PREVIEW_ONEDRIVE_CLIENT_KEY, PREVIEW_PCLOUD_CLIENT_KEY, development_cloud_pilots_absent)
 from folder_services import descriptor as folder_service_descriptor, valid as folder_services_valid
 
 IDENTIFIER='local.macexplorer.preview'
@@ -42,10 +42,22 @@ def onedrive_preview_url_types(client_id):
   raise ValueError('A valid public Microsoft application ID is required')
  return [dict(CFBundleURLName=IDENTIFIER+'.onedrive',CFBundleURLSchemes=['msauth.'+IDENTIFIER])]
 
+def dropbox_preview_url_types(app_key):
+ if not isinstance(app_key,str) or not re.fullmatch(r'[A-Za-z0-9]{8,64}',app_key):
+  raise ValueError('A valid public Dropbox app key is required')
+ return [dict(CFBundleURLName=IDENTIFIER+'.dropbox',CFBundleURLSchemes=['db-'+app_key.lower()])]
+
+def pcloud_preview_url_types(client_key):
+ if not isinstance(client_key,str) or not re.fullmatch(r'[A-Za-z0-9]{8,64}',client_key):
+  raise ValueError('A valid public pCloud client key is required')
+ return [dict(CFBundleURLName=IDENTIFIER+'.pcloud',CFBundleURLSchemes=['pclsdk-w-'+client_key.lower()])]
+
 def preview_oauth_url_types(info):
  expected=[]
  if PREVIEW_GOOGLE_CLIENT_KEY in info:expected+=google_preview_url_types(info[PREVIEW_GOOGLE_CLIENT_KEY])
  if PREVIEW_ONEDRIVE_CLIENT_KEY in info:expected+=onedrive_preview_url_types(info[PREVIEW_ONEDRIVE_CLIENT_KEY])
+ if PREVIEW_DROPBOX_APP_KEY in info:expected+=dropbox_preview_url_types(info[PREVIEW_DROPBOX_APP_KEY])
+ if PREVIEW_PCLOUD_CLIENT_KEY in info:expected+=pcloud_preview_url_types(info[PREVIEW_PCLOUD_CLIENT_KEY])
  return expected
 
 def preview_associations_valid(fields,*,folder_opening=False):
@@ -349,13 +361,15 @@ def seal_bundle(app,profile_case,build_reference,version,build,signer,team,stora
  command(['codesign','--verify','--strict','--deep',str(app)])
  return scanner_reused
 
-def package_native(configuration,version,build,profile_case,repository_profile=False,*,google_client_id=None,onedrive_client_id=None):
+def package_native(configuration,version,build,profile_case,repository_profile=False,*,google_client_id=None,onedrive_client_id=None,dropbox_app_key=None,pcloud_client_key=None):
  """Use the ordinary incremental product, without another project/source graph."""
  import dev
  if configuration not in ['Debug','Release']or not version or not build.isdecimal():
   raise ValueError('An explicit native configuration/version/build is required')
  registrations={key:value for key,value in [(PREVIEW_GOOGLE_CLIENT_KEY,google_client_id),
-  (PREVIEW_ONEDRIVE_CLIENT_KEY,onedrive_client_id)] if value is not None}
+  (PREVIEW_ONEDRIVE_CLIENT_KEY,onedrive_client_id),
+  (PREVIEW_DROPBOX_APP_KEY,dropbox_app_key),
+  (PREVIEW_PCLOUD_CLIENT_KEY,pcloud_client_key)] if value is not None}
  if registrations:
   preview_oauth_url_types(registrations)
   if configuration!='Release':raise ValueError('Native Preview sign-in requires an ordinary Release build')
@@ -414,6 +428,8 @@ def package_native(configuration,version,build,profile_case,repository_profile=F
   publicReleaseActions=0,sandboxed=False,folderOpening=True,folderServices=True,mainAppSymbols=symbols,
   nativeGoogleDriveSignIn=google_client_id is not None,
   nativeOneDriveSignIn=onedrive_client_id is not None,
+  nativeDropboxSignIn=dropbox_app_key is not None,
+  nativePCloudSignIn=pcloud_client_key is not None,
   scannerProvenance=scanner_proof is not None,scannerSignedBytesReused=scanner_reused)
  (root/'result.json').write_text(json.dumps(result,indent=2)+'\n')
  print(json.dumps({k:result[k]for k in ['passed','app','version','build','profileCase','sandboxed']}),flush=True)
@@ -434,6 +450,10 @@ def main():
         help='Opt in to native Google Drive sign-in with a file containing only the public macOS client ID.')
     parser.add_argument('--onedrive-preview-client-file', type=Path,
         help='Opt in to native OneDrive sign-in with a file containing only the public Microsoft application ID.')
+    parser.add_argument('--dropbox-preview-app-key-file', type=Path,
+        help='Opt in to native Dropbox sign-in with a file containing only the public Dropbox app key.')
+    parser.add_argument('--pcloud-preview-client-file', type=Path,
+        help='Opt in to native pCloud API sign-in with a file containing only the public pCloud client key.')
     args = parser.parse_args()
     if args.new_repository_profile and args.repository_profile:
         parser.error('--repository-profile selects an existing case; use only --new-repository-profile for a new case')
@@ -443,14 +463,23 @@ def main():
         if args.google_preview_client_file is not None else None
     onedrive_client_id = read(args.onedrive_preview_client_file.absolute(), 256).decode('ascii').strip() \
         if args.onedrive_preview_client_file is not None else None
+    dropbox_app_key = read(args.dropbox_preview_app_key_file.absolute(), 256).decode('ascii').strip() \
+        if args.dropbox_preview_app_key_file is not None else None
+    pcloud_client_key = read(args.pcloud_preview_client_file.absolute(), 256).decode('ascii').strip() \
+        if args.pcloud_preview_client_file is not None else None
     if google_client_id is not None:
         google_preview_url_types(google_client_id)
     if onedrive_client_id is not None:
         onedrive_preview_url_types(onedrive_client_id)
+    if dropbox_app_key is not None:
+        dropbox_preview_url_types(dropbox_app_key)
+    if pcloud_client_key is not None:
+        pcloud_preview_url_types(pcloud_client_key)
     profile_case = reserve_repository_profile() if args.new_repository_profile else args.profile_case
     package_native(args.native_configuration, args.version, args.build_number,
                    profile_case, args.repository_profile or args.new_repository_profile,
-                   google_client_id=google_client_id, onedrive_client_id=onedrive_client_id)
+                   google_client_id=google_client_id, onedrive_client_id=onedrive_client_id,
+                   dropbox_app_key=dropbox_app_key, pcloud_client_key=pcloud_client_key)
 
 
 if __name__ == '__main__':

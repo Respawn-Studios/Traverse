@@ -50,6 +50,16 @@ import Testing
         await #expect(throws: PCloudRESTConsentFailure.retired) { try await consent.accept(current) }
     }
 
+    @Test func acceptsTrailingRootSlashAndBearerCasing() async throws {
+        let consent = try PCloudRESTConsent(clientKey: "GeneratedTraverse91")
+        var parts = try #require(URLComponents(url: callback(consent, replacing: [.init(name: "uid", value: "47")]),
+                                                resolvingAgainstBaseURL: false))
+        parts.path = "/"
+        parts.percentEncodedFragment = parts.percentEncodedFragment?.replacingOccurrences(of: "token_type=bearer", with: "token_type=Bearer")
+        let grant = try await consent.accept(try #require(parts.url))
+        #expect(grant.region == .europe && grant.userID == 47)
+    }
+
     @Test func stopRetiresThePendingApproval() async throws {
         let consent = try PCloudRESTConsent(clientKey: "GeneratedTraverse91")
         let reply = try callback(consent, replacing: [.init(name: "uid", value: "47")])

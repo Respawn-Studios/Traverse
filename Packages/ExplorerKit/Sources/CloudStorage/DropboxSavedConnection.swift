@@ -83,10 +83,25 @@ public actor DropboxSavedConnection {
 
         init(_ keychain: VersionedLoginKeychainSlot) { self.keychain = keychain }
 
-        init(key: String, access: DropboxAccess) {
+        enum Namespace: Sendable {
+            case development
+            case preview(id: UUID, storage: DevelopmentReviewProfile.Storage)
+            case direct
+
+            var prefix: String {
+                switch self {
+                case .development: "com.respawnstudios.traverse.development.dropbox.v1."
+                case .preview(let id, let storage):
+                    "com.respawnstudios.traverse.preview.\(storage.rawValue).\(id.uuidString.lowercased()).dropbox.v1."
+                case .direct: "com.respawnstudios.traverse.direct.dropbox.v1."
+                }
+            }
+        }
+
+        init(key: String, access: DropboxAccess, namespace: Namespace = .development) {
             let domain = access == .appFolder ? "Traverse Dropbox Keychain v1" : "Traverse Dropbox Personal Keychain v1"
             let digest = Data(SHA256.hash(data: Data((domain + "\0" + key).utf8)))
-            let service = "com.respawnstudios.traverse.development.dropbox.v1." + digest.map { String(format: "%02x", $0) }.joined()
+            let service = namespace.prefix + digest.map { String(format: "%02x", $0) }.joined()
             let bytes = Array(digest)
             let id = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
@@ -133,15 +148,31 @@ public actor DropboxSavedConnection {
     private var busy = false
 
     public static func developmentLoginKeychain(for appKey: String, access: DropboxAccess = .appFolder) throws -> DropboxSavedConnection {
-        try DropboxSavedConnection(appKey: appKey, backend: LoginKeychainBackend(), access: access)
+        try DropboxSavedConnection(appKey: appKey, backend: LoginKeychainBackend(), access: access, namespace: .development)
     }
 
-    init(appKey: String, backend: any VersionedLoginKeychainBackend, access: DropboxAccess = .appFolder) throws {
+    public static func previewLoginKeychain(for appKey: String, access: DropboxAccess = .appFolder,
+                                            profile: UUID, storage: DevelopmentReviewProfile.Storage) throws -> DropboxSavedConnection {
+        try DropboxSavedConnection(appKey: appKey, backend: LoginKeychainBackend(), access: access,
+                                   namespace: .preview(id: profile, storage: storage))
+    }
+
+    public static func directLoginKeychain(for appKey: String, access: DropboxAccess = .appFolder) throws -> DropboxSavedConnection {
+        try DropboxSavedConnection(appKey: appKey, backend: LoginKeychainBackend(), access: access, namespace: .direct)
+    }
+
+    init(appKey: String, backend: any VersionedLoginKeychainBackend, access: DropboxAccess = .appFolder,
+         previewProfile: (id: UUID, storage: DevelopmentReviewProfile.Storage)? = nil) throws {
+        let ns: Slot.Namespace = previewProfile.map { .preview(id: $0.id, storage: $0.storage) } ?? .development
+        try self.init(appKey: appKey, backend: backend, access: access, namespace: ns)
+    }
+
+    private init(appKey: String, backend: any VersionedLoginKeychainBackend, access: DropboxAccess, namespace: Slot.Namespace) throws {
         guard DropboxConsent.validAppKey(appKey) else { throw DropboxFailure.invalidConfiguration }
         self.appKey = appKey
         self.backend = backend
         self.access = access
-        catalogue = VersionedLoginKeychainCatalogue(legacy: Slot(key: appKey, access: access).keychain)
+        catalogue = VersionedLoginKeychainCatalogue(legacy: Slot(key: appKey, access: access, namespace: namespace).keychain)
     }
 
     public func hasSavedConnection() async throws -> Bool {

@@ -3,7 +3,7 @@ import Foundation
 /// Raw values retain compatibility with the native app's existing settings and
 /// workspace templates. This value model imports no native UI framework.
 public enum DirectoryViewMode: String, CaseIterable, Codable, Identifiable, Sendable {
-    case details = "Details", list = "List", icons = "Icons"
+    case details = "Details", list = "List", icons = "Icons", columns = "Columns"
     public var id: Self { self }
 }
 

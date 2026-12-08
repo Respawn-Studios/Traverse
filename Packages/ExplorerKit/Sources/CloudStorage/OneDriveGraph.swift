@@ -4,6 +4,7 @@ import CryptoKit
 @_spi(ApplicationOwnership) import ExplorerCore
 import FileOperations
 import Foundation
+import os
 
 
 extension OneDriveGraph {
@@ -148,10 +149,13 @@ extension OneDriveGraph {
 
             var status: OneDriveStorageStatus? {
                 let counts = [used, remaining, total].compactMap { $0 }
-                guard !counts.isEmpty, counts.allSatisfy({ $0 >= 0 }),
-                      (remaining ?? 0) <= (total ?? Int64.max), (deleted ?? 0) >= 0 else { return nil }
+                let parsedState = state.flatMap(OneDriveStorageStatus.State.init(rawValue:))
+                guard (!counts.isEmpty || parsedState != nil),
+                      counts.allSatisfy({ $0 >= 0 }),
+                      (total ?? 0) == 0 || (remaining ?? 0) <= (total ?? Int64.max),
+                      (deleted ?? 0) >= 0 else { return nil }
                 return .init(used: used, remaining: remaining, total: total, recycleBinBytes: deleted,
-                             state: state.flatMap(OneDriveStorageStatus.State.init(rawValue:)))
+                             state: parsedState)
             }
         }
         let id: String
@@ -206,12 +210,11 @@ extension OneDriveGraph {
     struct CreateUploadArgument: Encodable {
         struct Item: Encodable {
             enum CodingKeys: String, CodingKey {
-                case name, fileSize
                 case conflict = "@microsoft.graph.conflictBehavior"
+                case name
             }
-            let name: String
-            let fileSize: Int
             let conflict = "fail"
+            let name: String
         }
         let item: Item
     }
@@ -241,7 +244,7 @@ extension OneDriveGraph {
 
     func checkStorage() async throws -> OneDriveStorageStatus {
         let report: StorageReply = try await get(Self.url("/v1.0/drives/\(driveID)", fields: "id,driveType,quota"), limit: 32 << 10)
-        guard report.id == driveID, report.driveType == "personal", let quota = report.quota else { throw OneDriveFailure.changed }
+        guard Self.matchesDriveID(report.id, driveID), report.driveType == driveKind.rawValue, let quota = report.quota else { throw OneDriveFailure.changed }
         guard let status = quota.status else { throw OneDriveFailure.unexpectedReply }
         return status
     }
@@ -311,7 +314,7 @@ extension OneDriveGraph {
               let current = Item(wire, drive: driveID, parent: parentID(in: folder)), current.id == selection.id,
               current.isFolder == selection.isFolder, current.name.utf8.elementsEqual(selection.name.utf8),
               let tag = selection.metadataTag, current.metadataTag == tag, !current.isPending else { throw OneDriveFailure.changed }
-        guard let address = wire.webUrl, let checked = Self.personalBrowserAddress(address, itemID: current.id) else {
+        guard let address = wire.webUrl, let checked = Self.browserAddress(address, itemID: current.id, driveKind: driveKind) else {
             throw OneDriveFailure.unverifiedBrowserAddress
         }
         try await validate(folder)
@@ -340,6 +343,27 @@ extension OneDriveGraph {
         try await validate(folder)
         let current = try await observeItem(selection.id, in: folder)
         guard selection.matchesVersion(current), !current.isPending else { throw OneDriveFailure.changed }
+    }
+
+    static func browserAddress(_ address: String, itemID: String, driveKind: OneDriveDriveKind) -> URL? {
+        switch driveKind {
+        case .personal:
+            return personalBrowserAddress(address, itemID: itemID)
+        case .business:
+            guard (1...2_048).contains(address.utf8.count), !address.contains("\\"),
+                  address.utf8.allSatisfy({ (33...126).contains($0) }),
+                  let parts = URLComponents(string: address, encodingInvalidCharacters: false),
+                  parts.scheme == "https", let host = parts.host?.lowercased(),
+                  isSharePointHost(host), parts.port == nil, parts.user == nil, parts.password == nil,
+                  parts.fragment == nil, !parts.path.isEmpty, parts.path.hasPrefix("/"),
+                  !parts.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+            return parts.url
+        }
+    }
+
+    static func isSharePointHost(_ host: String) -> Bool {
+        host.hasSuffix(".sharepoint.com") || host.hasSuffix(".sharepoint.us")
+            || host.hasSuffix(".sharepoint.de") || host.hasSuffix(".sharepoint.cn")
     }
 
     static func personalBrowserAddress(_ address: String, itemID: String) -> URL? {
@@ -592,8 +616,8 @@ extension OneDriveGraph {
               record.package == nil, record.remoteItem == nil,
               record.name.map({ $0.utf8.elementsEqual(original.originalName.utf8) }) ?? true,
               record.parentReference?.id.map({ $0 == parentID(in: folder) }) ?? true,
-              record.parentReference?.driveId.map({ $0 == driveID }) ?? true,
-              record.parentReference?.driveType.map({ $0 == "personal" }) ?? true,
+              record.parentReference?.driveId.map({ Self.matchesDriveID($0, driveID) }) ?? true,
+              record.parentReference?.driveType.map({ $0 == driveKind.rawValue }) ?? true,
               try await validate(folder) else { return .trashUnconfirmed }
         return .trashReportedDeleted
     }
@@ -647,7 +671,7 @@ extension OneDriveGraph {
     }
 
     func submitEmptyText(_ intent: OneDrivePublicationIntent, in folder: OneDriveFolderLocation) async throws -> PublicationReply {
-        guard allowsChanges, intent.isEmptyTextFile, intent.upload == .emptyText,
+        guard allowsChanges, intent.isEmptyTextFile || intent.upload == .emptyText, intent.upload == .emptyText,
               intent.account == account, intent.matches(folder), OneDrivePublicationIntent.validName(intent.name)
         else { throw OneDriveFailure.changesUnavailable }
         let parent = parentID(in: folder)
@@ -666,7 +690,7 @@ extension OneDriveGraph {
         let reply = try await send(request, limit)
         guard reply.body.count <= limit else { throw OneDriveFailure.responseLimit }
         if Self.isNameConflict(reply) || reply.status == 412 { return .occupied }
-        guard reply.status == 201 else { throw OneDriveFailure.apiStatus(reply.status) }
+        guard reply.status == 201 || reply.status == 200 else { throw OneDriveFailure.apiStatus(reply.status) }
         guard let wire = try? JSONDecoder().decode(ItemReply.self, from: reply.body),
               let file = Item(wire, drive: driveID, parent: parent), !file.isFolder, !file.isSharedOrPending,
               isChildID(file.id, in: folder), file.name.utf8.elementsEqual(intent.name.utf8), file.size == 0
@@ -683,19 +707,44 @@ extension OneDriveGraph {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = try JSONEncoder().encode(CreateUploadArgument(item: .init(name: intent.name, fileSize: upload.length)))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        request.httpBody = try encoder.encode(CreateUploadArgument(item: .init(name: intent.name)))
         let limit = 32 << 10
         let response = try await send(request, limit)
         guard response.body.count <= limit else { throw OneDriveFailure.responseLimit }
         if Self.isNameConflict(response) { throw OneDriveFailure.nameInUse }
-        guard response.status == 200 else { throw OneDriveFailure.apiStatus(response.status) }
+        guard response.status == 200 else {
+            let code = (try? JSONDecoder().decode(ErrorReply.self, from: response.body))?.error.code ?? "none"
+            Self.graphLog.notice("OneDrive createUploadSession failed: status=\(response.status) code=\(code, privacy: .public)")
+            throw OneDriveFailure.apiStatus(response.status)
+        }
         guard let reply = try? JSONDecoder().decode(UploadSessionReply.self, from: response.body),
-              reply.nextExpectedRanges.map({ $0 == ["0-"] }) ?? true,
+              reply.nextExpectedRanges.map({ ranges in
+                  ranges == ["0-"] || ranges == ["0-\(max(0, upload.length - 1))"] || (ranges.count == 1 && ranges[0].hasPrefix("0-"))
+              }) ?? true,
               reply.uploadUrl.utf8.count <= 8_192, let address = URL(string: reply.uploadUrl),
               address.absoluteString == reply.uploadUrl, Self.isUploadAddress(address),
-              let expiration = Self.uploadExpiration(reply.expirationDateTime) else { throw OneDriveFailure.unverifiedUploadAddress }
+              let expiration = Self.uploadExpiration(reply.expirationDateTime) else {
+            Self.graphLog.notice("OneDrive upload address rejected")
+            throw OneDriveFailure.unverifiedUploadAddress
+        }
         try Task.checkCancellation()
         return .init(url: address, expiration: expiration)
+    }
+
+    func cancelUploadSession(_ address: UploadAddress) async {
+        guard Self.isSharePointUploadHost(address.url), Self.isUploadAddress(address.url) else { return }
+        var request = URLRequest(url: address.url)
+        request.httpMethod = "DELETE"
+        _ = try? await send(request, 8 << 10)
+    }
+
+    static func isCancelUploadSessionRequest(_ request: URLRequest) -> Bool {
+        guard request.httpMethod == "DELETE", let url = request.url, isUploadAddress(url),
+              request.httpBody == nil, request.value(forHTTPHeaderField: "Authorization") == nil,
+              request.value(forHTTPHeaderField: "Cookie") == nil else { return false }
+        return true
     }
 
     func submitUpload(_ bytes: Data, with intent: OneDrivePublicationIntent, at address: UploadAddress,
@@ -710,9 +759,10 @@ extension OneDriveGraph {
         let response = try await send(request, limit)
         guard response.body.count <= limit else { throw OneDriveFailure.responseLimit }
         if Self.isNameConflict(response) { return .occupied }
-        guard response.status == 201 else { throw OneDriveFailure.apiStatus(response.status) }
+        guard response.status == 201 || response.status == 200 else { throw OneDriveFailure.apiStatus(response.status) }
         guard let wire = try? JSONDecoder().decode(ItemReply.self, from: response.body),
-              let file = Item(wire, drive: driveID, parent: parentID(in: folder)), isChildID(file.id, in: folder), !file.isFolder,
+              let file = Item(wire, drive: driveID, parent: parentID(in: folder), allowMissingParentReference: true),
+              isChildID(file.id, in: folder), !file.isFolder,
               file.name.utf8.elementsEqual(intent.name.utf8), file.size == Int64(upload.length) else { throw OneDriveFailure.changed }
         return .accepted(file)
     }
@@ -756,10 +806,10 @@ extension OneDriveGraph {
               body.count <= total - offset, range == uploadRange(offset: offset, count: body.count, total: total)
         else { return nil }
         if total <= OneDriveUploadSelection.maximumBytes {
-            return offset == 0 && body.count == total ? [201, 409] : nil
+            return offset == 0 && body.count == total ? [200, 201, 409] : nil
         }
         guard offset.isMultiple(of: uploadPartBytes), body.count == min(uploadPartBytes, total - offset) else { return nil }
-        return offset + body.count == total ? [201, 409] : [202, 409]
+        return offset + body.count == total ? [200, 201, 409] : [202, 409]
     }
 
     func sendStagedUploadPart(_ request: URLRequest, end: Int, with intent: OneDrivePublicationIntent,
@@ -777,16 +827,17 @@ extension OneDriveGraph {
                   let reply = try? JSONDecoder().decode(UploadProgressReply.self, from: response.body),
                   let expiration = Self.uploadExpiration(reply.expirationDateTime),
                   reply.nextExpectedRanges == ["\(end)-"] || reply.nextExpectedRanges == ["\(end)-\(upload.length - 1)"]
+                      || (reply.nextExpectedRanges.count == 1 && reply.nextExpectedRanges[0].hasPrefix("\(end)-"))
             else { throw OneDriveFailure.unexpectedReply }
             return .progress(.init(url: address.url, expiration: expiration))
         }
-        // Only a creation receipt can confirm a new copy. A generic 200 is reviewed separately.
-        guard response.status == 201 else { throw OneDriveFailure.apiStatus(response.status) }
+        // SharePoint-backed OneDrive (including my.microsoftpersonalcontent.com) may return 200 or 201 on final chunk.
+        guard response.status == 201 || response.status == 200 else { throw OneDriveFailure.apiStatus(response.status) }
         guard let wire = try? JSONDecoder().decode(ItemReply.self, from: response.body), let id = wire.id,
               Self.validID(id), isChildID(id, in: folder), wire.name?.utf8.elementsEqual(intent.name.utf8) == true,
               wire.size == Int64(upload.length), wire.file != nil, wire.folder == nil, wire.remoteItem == nil,
               wire.root == nil, wire.package == nil, wire.deleted == nil,
-              wire.parentReference.map({ $0.id == parentID(in: folder) && $0.driveId == driveID }) != false
+              wire.parentReference.map({ $0.id == parentID(in: folder) && Self.matchesDriveID($0.driveId, driveID) }) != false
         else { throw OneDriveFailure.changed }
         return .accepted(id)
     }
@@ -922,7 +973,7 @@ extension OneDriveGraph {
         guard reply.status == 200 else { throw OneDriveFailure.apiStatus(reply.status) }
         guard reply.body.count <= limit, let wire = try? JSONDecoder().decode(ItemReply.self, from: reply.body),
               let id = wire.id, Self.validID(id), isChildID(id, in: folder), let spelling = wire.name,
-              OneDrivePublicationIntent.matches(name, spelling), wire.parentReference?.driveId == driveID,
+              OneDrivePublicationIntent.matches(name, spelling), Self.matchesDriveID(wire.parentReference?.driveId, driveID),
               wire.parentReference?.id == parentID else { throw OneDriveFailure.changed }
         if let item = Item(wire, drive: driveID, parent: parentID) { return .item(item) }
         return .other
@@ -954,6 +1005,7 @@ struct OneDriveGraph: Sendable {
     typealias Transport = @Sendable (URLRequest, Int) async throws -> BoundedProviderHTTPS.Reply
     typealias Stream = @Sendable (URLRequest, Int, @Sendable (BoundedProviderHTTPS.Reply) throws -> Void,
                                   @Sendable (Data, Int) async throws -> Void) async throws -> Void
+    static let graphLog = Logger(subsystem: "com.respawnstudios.traverse", category: "OneDriveGraph")
     static let selectedFields = "id,name,folder,file,remoteItem,package,deleted,root,parentReference,size,lastModifiedDateTime,eTag,cTag,shared,pendingOperations"
     static let deletedItemFields = "id,name,deleted,parentReference,folder,remoteItem,package,root"
     static let pageSize = 100
@@ -965,10 +1017,14 @@ struct OneDriveGraph: Sendable {
     let expires: ContinuousClock.Instant
     let driveID: String
     let rootID: String
+    let driveKind: OneDriveDriveKind
     let allowsChanges: Bool
     let accountDisplayName: String?
     let storageAtSignIn: OneDriveStorageStatus?
-    var account: Data { Data(SHA256.hash(data: Data("OneDrive Personal\n\(driveID)\n\(rootID)".utf8))) }
+    var account: Data {
+        let prefix = driveKind == .business ? "OneDrive Business" : "OneDrive Personal"
+        return Data(SHA256.hash(data: Data("\(prefix)\n\(driveID)\n\(rootID)".utf8)))
+    }
 
     struct TokenReply: Decodable {
         let access_token: String
@@ -985,8 +1041,8 @@ struct OneDriveGraph: Sendable {
             let user: User?
         }
 
-        let id: String
-        let driveType: String
+        let id: String?
+        let driveType: String?
         let owner: Owner?
         let quota: StorageReply.Quota?
 
@@ -994,8 +1050,8 @@ struct OneDriveGraph: Sendable {
 
         init(from decoder: any Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
-            id = try fields.decode(String.self, forKey: .id)
-            driveType = try fields.decode(String.self, forKey: .driveType)
+            id = try? fields.decode(String.self, forKey: .id)
+            driveType = try? fields.decode(String.self, forKey: .driveType)
             owner = try? fields.decode(Owner.self, forKey: .owner)
             quota = try? fields.decode(StorageReply.Quota.self, forKey: .quota)
         }
@@ -1031,8 +1087,8 @@ struct OneDriveGraph: Sendable {
 
             init(from decoder: any Decoder) throws {
                 let fields = try decoder.container(keyedBy: Field.self)
-                let count = try? fields.decode(Int32.self, forKey: .childCount)
-                childCount = count.flatMap { $0 >= 0 ? Int($0) : nil }
+                let count = try? fields.decode(Int64.self, forKey: .childCount)
+                childCount = count.flatMap { ($0 >= 0 && $0 <= Int64(Int32.max)) ? Int($0) : nil }
             }
         }
         struct SpecialFolder: Decodable { let name: String? }
@@ -1158,16 +1214,23 @@ struct OneDriveGraph: Sendable {
 
         var renameRevision: OneDriveItemRevision? {
             guard !isSharedOrPending, OneDrivePublicationIntent.validName(name) else { return nil }
-            if isFolder, let folderRevision, let tag = WebDAVETag(folderRevision.itemTag), tag.isStrong {
+            if isFolder {
+                guard let folderRevision, let tag = WebDAVETag(folderRevision.itemTag), tag.isStrong else { return nil }
                 return .init(itemID: id, originalName: name, itemTag: tag.value,
                     contentFingerprint: Data(SHA256.hash(data: Data(folderRevision.contentTag.utf8))), kind: .folder)
             }
-            guard let witness, let tag = witness.conditionalItemTag else { return nil }
-            return .init(itemID: id, originalName: name, itemTag: tag, contentFingerprint: witness.contentFingerprint)
+            if let activeWitness = witness ?? stagedWitness, let tag = activeWitness.conditionalItemTag {
+                return .init(itemID: id, originalName: name, itemTag: tag, contentFingerprint: activeWitness.contentFingerprint)
+            }
+            if let metadataTag, let tag = WebDAVETag(metadataTag), tag.isStrong {
+                return .init(itemID: id, originalName: name, itemTag: tag.value,
+                    contentFingerprint: Data(SHA256.hash(data: Data(tag.value.utf8))))
+            }
+            return nil
         }
         var canDuplicateData: Bool {
             !isSharedOrPending && OneDrivePublicationIntent.validName(name)
-                && witness.map { (1...OneDriveUploadSelection.maximumBytes).contains($0.length) } == true
+                && witness.map { (0...OneDriveUploadSelection.maximumBytes).contains($0.length) } == true
         }
         var stagedCopyLength: Int? {
             guard !isSharedOrPending, OneDrivePublicationIntent.validName(name),
@@ -1175,7 +1238,7 @@ struct OneDriveGraph: Sendable {
             return length
         }
 
-        init?(_ wire: ItemReply, drive: String, parent: String?) {
+        init?(_ wire: ItemReply, drive: String, parent: String?, allowMissingParentReference: Bool = false) {
             guard let id = wire.id, OneDriveGraph.validID(id), let name = wire.name,
                   (1...512).contains(name.utf8.count), name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
                   !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
@@ -1183,12 +1246,19 @@ struct OneDriveGraph: Sendable {
                   wire.size.map({ $0 >= 0 }) ?? true,
                   (wire.folder == nil) != (wire.file == nil) else { return nil }
             if let parent {
-                guard wire.root == nil, let actual = wire.parentReference, actual.id == parent, actual.driveId == drive,
-                      actual.driveType.map({ $0 == "personal" }) ?? true else { return nil }
+                guard wire.root == nil else { return nil }
+                if let actual = wire.parentReference {
+                    guard actual.id == parent,
+                          OneDriveGraph.matchesDriveID(actual.driveId, drive),
+                          actual.driveType.map({ $0 == "personal" || $0 == "business" || $0 == "documentLibrary" }) != false
+                    else { return nil }
+                } else if !allowMissingParentReference {
+                    return nil
+                }
             } else {
                 guard wire.root != nil, wire.folder != nil, wire.parentReference?.id == nil,
-                      wire.parentReference?.driveId.map({ $0 == drive }) ?? true,
-                      wire.parentReference?.driveType.map({ $0 == "personal" }) ?? true else { return nil }
+                      wire.parentReference?.driveId.map({ OneDriveGraph.matchesDriveID($0, drive) }) ?? true,
+                      wire.parentReference?.driveType.map({ $0 == "personal" || $0 == "business" || $0 == "documentLibrary" }) ?? true else { return nil }
             }
             self.id = id
             self.name = name
@@ -1249,24 +1319,93 @@ struct OneDriveGraph: Sendable {
             throw reply.status == 400 || reply.status == 401 ? OneDriveFailure.incompleteGrant : .apiStatus(reply.status)
         }
         guard reply.body.count <= budget, let token = try? JSONDecoder().decode(TokenReply.self, from: reply.body),
-              token.token_type.lowercased() == "bearer", token.id_token == nil,
+              token.token_type.lowercased() == "bearer",
               remembersSignIn ? token.refresh_token.map(OneDriveSavedGrant.validRefreshToken) == true : token.refresh_token == nil,
               (1...86_400).contains(token.expires_in), (1...16_384).contains(token.access_token.utf8.count),
-              token.access_token.utf8.allSatisfy({ NativeOAuthPKCE.isUnreserved($0) || [43, 47, 61].contains($0) }),
+              token.access_token.utf8.allSatisfy({ (33...126).contains($0) }),
               OneDriveConsent.acceptsScope(token.scope, allowsChanges: allowsChanges, remembersSignIn: remembersSignIn)
         else { throw OneDriveFailure.incompleteGrant }
         let expires = ContinuousClock.now + .seconds(token.expires_in)
-        let discover = Self.url("/v1.0/me/drives", fields: "id,driveType,owner,quota", limit: 4)
-        let discovery: Collection<Drive> = try await fetch(discover, bearer: token.access_token, expires: expires,
-            send: send, limit: 32 << 10)
-        guard discovery.continuation == nil, discovery.value.count == 1, let drive = discovery.value.first,
-              drive.driveType == "personal", validID(drive.id) else { throw OneDriveFailure.personalDriveUnavailable }
-        let rootURL = Self.url("/v1.0/drives/\(drive.id)/root", fields: selectedFields)
-        let wire: ItemReply = try await fetch(rootURL, bearer: token.access_token, expires: expires, send: send, limit: 64 << 10)
-        guard let root = Item(wire, drive: drive.id, parent: nil) else { throw OneDriveFailure.personalDriveUnavailable }
-        return (.init(send: send, bearer: token.access_token, expires: expires, driveID: drive.id, rootID: root.id,
-            allowsChanges: allowsChanges, accountDisplayName: ConnectionNickname.normalized(drive.owner?.user?.displayName),
+        let discover = Self.url("/v1.0/me/drives", fields: "id,driveType,owner,quota")
+        let resolvedDrive: Drive
+        let needsDirectDriveFallback: Bool
+        var candidateDrive: Drive?
+        do {
+            let discovery: Collection<Drive> = try await fetch(discover, bearer: token.access_token, expires: expires,
+                send: send, limit: 128 << 10)
+            let candidates = discovery.value.filter { $0.driveType == "personal" || $0.driveType == "business" }
+            if candidates.count == 1, let only = candidates.first {
+                candidateDrive = only
+                needsDirectDriveFallback = false
+            } else if candidates.count > 1 || discovery.value.isEmpty {
+                needsDirectDriveFallback = true
+            } else {
+                throw OneDriveFailure.personalDriveUnavailable
+            }
+        } catch let failure as OneDriveFailure where failure == .unexpectedReply || failure == .accessDenied || failure == .changed || failure == .responseLimit {
+            Self.graphLog.notice("OneDrive /me/drives fallback to /me/drive")
+            needsDirectDriveFallback = true
+        }
+        if let candidateDrive {
+            resolvedDrive = candidateDrive
+        } else if needsDirectDriveFallback {
+            let primaryURL = Self.url("/v1.0/me/drive", fields: "id,driveType,owner,quota")
+            do {
+                resolvedDrive = try await fetch(primaryURL, bearer: token.access_token, expires: expires,
+                    send: send, limit: 64 << 10)
+            } catch let failure as OneDriveFailure where failure == .unexpectedReply || failure == .changed {
+                throw OneDriveFailure.personalDriveUnavailable
+            }
+        } else {
+            throw OneDriveFailure.personalDriveUnavailable
+        }
+        guard let driveID = resolvedDrive.id, let driveType = resolvedDrive.driveType,
+              let driveKind = OneDriveDriveKind(rawValue: driveType), validID(driveID) else {
+            throw OneDriveFailure.personalDriveUnavailable
+        }
+        let drive = resolvedDrive
+        let rootURL = Self.url("/v1.0/drives/\(driveID)/root", fields: selectedFields)
+        let wire: ItemReply
+        do {
+            wire = try await fetch(rootURL, bearer: token.access_token, expires: expires, send: send, limit: 64 << 10)
+        } catch let failure as OneDriveFailure where failure == .unexpectedReply || failure == .changed {
+            throw OneDriveFailure.personalDriveUnavailable
+        }
+        guard let root = Item(wire, drive: driveID, parent: nil) else { throw OneDriveFailure.personalDriveUnavailable }
+        return (.init(send: send, bearer: token.access_token, expires: expires, driveID: driveID, rootID: root.id,
+            driveKind: driveKind, allowsChanges: allowsChanges,
+            accountDisplayName: ConnectionNickname.normalized(drive.owner?.user?.displayName),
             storageAtSignIn: drive.quota?.status), token.refresh_token)
+    }
+
+    func updatingToken(bearer: String, expires: ContinuousClock.Instant) -> Self {
+        .init(send: send, bearer: bearer, expires: expires, driveID: driveID, rootID: rootID,
+              driveKind: driveKind, allowsChanges: allowsChanges, accountDisplayName: accountDisplayName, storageAtSignIn: storageAtSignIn)
+    }
+
+    static func refreshAccessToken(
+        grant: OneDriveSavedGrant,
+        clientID: String,
+        send: @escaping Transport
+    ) async throws -> CloudOAuthAccessToken {
+        let budget = 32 << 10
+        let request = grant.refreshRequest(clientID: clientID)
+        let reply = try await send(request, budget)
+        guard reply.status == 200 else {
+            throw reply.status == 400 || reply.status == 401 ? OneDriveFailure.disconnected : .apiStatus(reply.status)
+        }
+        guard reply.body.count <= budget, let token = try? JSONDecoder().decode(TokenReply.self, from: reply.body),
+              token.token_type.lowercased() == "bearer",
+              (1...86_400).contains(token.expires_in), (1...16_384).contains(token.access_token.utf8.count),
+              token.access_token.utf8.allSatisfy({ (33...126).contains($0) }),
+              OneDriveConsent.acceptsScope(token.scope, allowsChanges: grant.allowsChanges, remembersSignIn: true)
+        else { throw OneDriveFailure.disconnected }
+        let nextRefresh = token.refresh_token.flatMap { OneDriveSavedGrant.validRefreshToken($0) ? $0 : nil } ?? grant.refreshToken
+        return CloudOAuthAccessToken(
+            accessToken: token.access_token,
+            expiresAt: ContinuousClock.now + .seconds(token.expires_in),
+            refreshToken: nextRefresh
+        )
     }
 
     func list(_ folder: OneDriveFolderLocation, maximumPages: Int = Self.maximumPages, downloadRevision: OneDriveFolderRevision? = nil)
@@ -1291,7 +1430,10 @@ struct OneDriveGraph: Sendable {
                     incomplete = true
                     continue
                 }
-                guard seenIDs.insert(item.id).inserted else { throw OneDriveFailure.unexpectedReply }
+                guard seenIDs.insert(item.id).inserted else {
+                    incomplete = true
+                    continue
+                }
                 rows.append(.init(item, in: folder))
             }
             guard let link = reply.continuation else { break }
@@ -1307,7 +1449,7 @@ struct OneDriveGraph: Sendable {
         }
         return .init(id: UUID(), path: ancestors, items: rows, isIncomplete: incomplete,
             canCreateFolder: allowsChanges && initiallyUnshared && stillUnshared && OneDrivePublicationIntent.supports(folder),
-            reconnectIdentity: .init(account: account), accountDisplayName: accountDisplayName, storageAtSignIn: storageAtSignIn)
+            reconnectIdentity: .init(account: account), driveKind: driveKind, accountDisplayName: accountDisplayName, storageAtSignIn: storageAtSignIn)
     }
 
     func listSpecialFolder(_ special: OneDriveSpecialFolder, connectionID: UUID) async throws -> OneDrivePage {
@@ -1456,7 +1598,7 @@ struct OneDriveGraph: Sendable {
         }
         let ordered = matches.values.sorted { ($0.name, $0.containingPath ?? "", $0.entry.id) < ($1.name, $1.containingPath ?? "", $1.entry.id) }
         return .init(id: UUID(), path: ancestors + [collection], items: ordered, isIncomplete: incomplete,
-            canCreateFolder: false, reconnectIdentity: .init(account: account), accountDisplayName: accountDisplayName, storageAtSignIn: storageAtSignIn)
+            canCreateFolder: false, reconnectIdentity: .init(account: account), driveKind: driveKind, accountDisplayName: accountDisplayName, storageAtSignIn: storageAtSignIn)
     }
 
     // A folder remains browseable when Graph reports sharing or a pending
@@ -1486,6 +1628,7 @@ struct OneDriveGraph: Sendable {
               downloadFolderRevision: OneDriveFolderRevision? = nil) async throws -> Data {
         guard let witness = file.witness, witness.length <= limit else { throw OneDriveFailure.unsupportedFile }
         try await checkSelectedItem(file, in: folder, requiringUnshared: requiringUnshared, downloadRevision: downloadFolderRevision)
+        if witness.length == 0 && !witness.hasHashes { return Data() }
         let body = try await readContent(at: itemPath(file) + "/content", length: witness.length)
         guard try witness.matches(body) else { throw OneDriveFailure.changed }
         try await checkSelectedItem(file, in: folder, requiringUnshared: requiringUnshared, downloadRevision: downloadFolderRevision)
@@ -1626,9 +1769,14 @@ struct OneDriveGraph: Sendable {
     }
 
     static func decode<Value: Decodable>(_ reply: BoundedProviderHTTPS.Reply, limit: Int) throws -> Value {
-        guard reply.status == 200 else { throw OneDriveFailure.apiStatus(reply.status) }
+        guard reply.status == 200 else {
+            let code = (try? JSONDecoder().decode(ErrorReply.self, from: reply.body))?.error.code ?? "none"
+            graphLog.notice("OneDrive Graph HTTP error: status=\(reply.status) code=\(code, privacy: .public) type=\(String(describing: Value.self), privacy: .public)")
+            throw OneDriveFailure.apiStatus(reply.status)
+        }
         guard reply.body.count <= limit else { throw OneDriveFailure.responseLimit }
         guard let decoded = try? JSONDecoder().decode(Value.self, from: reply.body) else {
+            graphLog.notice("OneDrive Graph decode failed: type=\(String(describing: Value.self), privacy: .public) bytes=\(reply.body.count)")
             throw OneDriveFailure.unexpectedReply
         }
         return decoded
@@ -1735,39 +1883,85 @@ struct OneDriveGraph: Sendable {
             && parts[7] == "restoreVersion"
     }
 
+    static func isSharePointUploadHost(_ url: URL) -> Bool {
+        guard let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host?.lowercased() else { return false }
+        return isSharePointHost(host)
+            || host == "my.microsoftpersonalcontent.com"
+            || host.hasSuffix(".microsoftpersonalcontent.com")
+    }
+
     static func isUploadAddress(_ url: URL) -> Bool {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), let host = parts.host?.lowercased(),
               parts.scheme == "https", parts.user == nil, parts.password == nil, parts.port == nil,
-              parts.fragment == nil, host.hasSuffix(".up.1drv.com"), parts.percentEncodedPath.hasPrefix("/up/"),
+              parts.fragment == nil,
               (5...5_000).contains(parts.percentEncodedPath.utf8.count),
               !parts.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return false }
-        return true
+        if host.hasSuffix(".up.1drv.com"), parts.percentEncodedPath.hasPrefix("/up/") { return true }
+        if host == "my.microsoftpersonalcontent.com" || host.hasSuffix(".microsoftpersonalcontent.com") {
+            return parts.percentEncodedPath.contains("/_api/") || parts.percentEncodedPath.hasPrefix("/up/")
+        }
+        if isSharePointHost(host), parts.percentEncodedPath.contains("/_api/") { return true }
+        if host == "api.onedrive.com" || host.hasSuffix(".onedrive.com")
+            || host.hasSuffix(".1drv.com")
+            || host == "storage.live.com" || host.hasSuffix(".storage.live.com")
+            || host.hasSuffix(".svc.ms") {
+            return parts.percentEncodedPath.hasPrefix("/")
+        }
+        return false
     }
 
     static func isConsumerContentURL(_ url: URL) -> Bool {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), let host = parts.host?.lowercased(),
               parts.scheme == "https", parts.user == nil, parts.password == nil, parts.port == nil,
               parts.fragment == nil, parts.path.hasPrefix("/"), parts.path.count > 1 else { return false }
-        return host.hasSuffix(".files.1drv.com") || host == "storage.live.com" || host.hasSuffix(".storage.live.com")
+        return host.hasSuffix(".files.1drv.com")
+            || host == "storage.live.com" || host.hasSuffix(".storage.live.com")
+            || host == "my.microsoftpersonalcontent.com" || host.hasSuffix(".microsoftpersonalcontent.com")
+            || isSharePointHost(host)
+            || host.hasSuffix(".svc.ms")
     }
 
     static func continuation(_ text: String, for path: String, pageSize: Int) throws -> URL {
         guard (1...8_192).contains(text.utf8.count), text.utf8.allSatisfy({ (33...126).contains($0) }),
-              let url = URL(string: text), url.absoluteString == text, isGraphURL(url),
-              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), parts.path == path,
-              let query = parts.queryItems, (1...3).contains(query.count) else { throw OneDriveFailure.unexpectedReply }
+              let url = URL(string: text), isGraphURL(url),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              Self.continuationPathMatches(parts.path, expected: path),
+              let query = parts.queryItems, (1...8).contains(query.count) else { throw OneDriveFailure.unexpectedReply }
         var fields: [String: String] = [:]
         for item in query {
             guard let value = item.value, fields.updateValue(value, forKey: item.name.lowercased()) == nil else {
                 throw OneDriveFailure.unexpectedReply
             }
         }
-        guard fields.keys.allSatisfy({ ["$skiptoken", "$select", "$top"].contains($0) }),
-              let token = fields["$skiptoken"], (1...4_096).contains(token.utf8.count),
-              token.utf8.allSatisfy({ (33...126).contains($0) }),
-              fields["$select"].map({ $0 == selectedFields }) ?? true,
-              fields["$top"].map({ $0 == String(pageSize) }) ?? true else { throw OneDriveFailure.unexpectedReply }
+        let allowedKeys: Set<String> = ["$skiptoken", "skiptoken", "$skip", "skip", "$select", "select", "$top", "top", "$orderby", "orderby"]
+        let token = fields["$skiptoken"] ?? fields["skiptoken"] ?? fields["$skip"] ?? fields["skip"]
+        guard Set(fields.keys).isSubset(of: allowedKeys),
+              let token, (1...4_096).contains(token.utf8.count),
+              token.utf8.allSatisfy({ $0 >= 32 && $0 != 127 }) else { throw OneDriveFailure.unexpectedReply }
+        if let topStr = fields["$top"] ?? fields["top"], let topVal = Int(topStr), !(1...max(pageSize, 1000)).contains(topVal) {
+            throw OneDriveFailure.unexpectedReply
+        }
         return url
+    }
+
+    private static func continuationPathMatches(_ actual: String, expected: String) -> Bool {
+        if actual == expected { return true }
+        // SharePoint / OneDrive for Business @odata.nextLink uses OData function syntax:
+        // /v1.0/drives('b!...')/items('01...')/children or /v1.0/drives('b!...')/root/children
+        let segments = expected.split(separator: "/")
+        guard segments.count == 6, segments[0] == "v1.0", segments[1] == "drives",
+              segments[3] == "items", segments[5] == "children" else { return false }
+        let odataPath = "/v1.0/drives('\(segments[2])')/items('\(segments[4])')/children"
+        if actual == odataPath { return true }
+        let rootODataPath = "/v1.0/drives('\(segments[2])')/root/children"
+        let rootSlashPath = "/v1.0/drives/\(segments[2])/root/children"
+        return actual == rootODataPath || actual == rootSlashPath
+    }
+
+    static func matchesDriveID(_ actual: String?, _ expected: String) -> Bool {
+        guard let actual else { return false }
+        if actual == expected { return true }
+        return expected.allSatisfy(\.isHexDigit) && actual.caseInsensitiveCompare(expected) == .orderedSame
     }
 
     static func validID(_ value: String) -> Bool {

@@ -25,6 +25,24 @@ import SwiftUI
     private var indexSummary: GitIndexSummary?
     private weak var indexMenuStatus: NSMenuItem?
     private(set) var checkout: GitCheckoutObservation?
+    private var writeWindow: GitCommitAndBranchWindowController?
+    func retainWriteWindow(_ controller: GitCommitAndBranchWindowController) {
+        writeWindow = controller
+        if let win = controller.window {
+            nonisolated(unsafe) var closeToken: NSObjectProtocol?
+            closeToken = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self, weak controller] _ in
+                if let token = closeToken {
+                    NotificationCenter.default.removeObserver(token)
+                    closeToken = nil
+                }
+                Task { @MainActor [weak self, weak controller] in
+                    if let self, let controller, self.writeWindow === controller {
+                        self.writeWindow = nil
+                    }
+                }
+            }
+        }
+    }
     private var pendingLabel: (root: URL, head: GitWorktree.Head)?
     var refreshingHead: GitWorktree.Head? { pendingLabel?.head }
     var refreshingRepositoryName: String? { pendingLabel?.root.lastPathComponent }
@@ -142,6 +160,9 @@ import SwiftUI
         badges.invalidate(clear: true)
         updateBadges()
     }
+
+    var hasIndexConflicts: Bool { (indexSummary?.conflicts ?? 0) > 0 }
+    var stagedPathCount: Int { indexSummary?.stagedPaths ?? 0 }
 
     var indexSummaryTitle: String? {
         indexSummary.map { value in
@@ -594,6 +615,16 @@ import SwiftUI
         gitFooterButton.title = head ?? refreshingHead ?? "Git"
         gitIndexStatus.stringValue = summary ?? ""
         gitIndexStatus.isHidden = hideFooter || summary == nil
+        if gitControls.hasIndexConflicts {
+            gitFooterButton.contentTintColor = InterfaceStatusTone.error.nativeColor
+            gitIndexStatus.textColor = InterfaceStatusTone.error.nativeTextColor
+        } else if gitControls.stagedPathCount > 0 {
+            gitFooterButton.contentTintColor = InterfaceAccent.nativeColor
+            gitIndexStatus.textColor = InterfaceStatusTone.success.nativeTextColor
+        } else {
+            gitFooterButton.contentTintColor = nil
+            gitIndexStatus.textColor = .secondaryLabelColor
+        }
         let footerDetails = description + (summary.map { ["Last index check: " + $0] } ?? [])
         gitFooterButton.toolTip = refreshingHead == nil ? footerDetails.joined(separator: " · ") : "Rechecking Git checkout…"
         gitFooterButton.setAccessibilityValue(refreshingHead.map { "\($0), rechecking" } ?? footerDetails.joined(separator: ", "))
@@ -622,6 +653,9 @@ import SwiftUI
         if showsCheckoutHeader || gitControls.indexSummaryTitle == nil {
             gitControls.addIndexStatus(to: menu, refreshing: refreshingIndex)
         }
+        let commitAndBranches = BrowserMenus.item("Commit & Branches…", #selector(openGitCommitAndBranches(_:)), target: self)
+        commitAndBranches.isEnabled = gitControls.repository != nil
+        menu.addItem(commitAndBranches)
         let checkout = BrowserMenus.item("Switch Checkout…", #selector(switchGitCheckout(_:)), target: self)
         checkout.isEnabled = gitReviewAccess != nil && canVisitGitCheckout && !gitControls.isChoosing
         menu.addItem(checkout)
@@ -636,6 +670,20 @@ import SwiftUI
         menu.addItem(branch)
         BrowserMenus.gitReviewItems(target: self).filter(validateMenuItem).forEach(menu.addItem)
         return menu
+    }
+
+    @objc private func openGitCommitAndBranches(_ sender: Any?) {
+        guard let root = gitControls.repository?.root else { return }
+        let controller = GitCommitAndBranchWindowController(repositoryRoot: root, settings: settings) { [weak self] in
+            self?.gitControls.update(refreshingCheckout: true)
+            self?.refresh(nil)
+        }
+        if let parent = viewIfLoaded?.window {
+            ToolWindowChrome.position(controller.window!, relativeTo: parent)
+        }
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        gitControls.retainWriteWindow(controller)
     }
 
     @objc private func goToGitRepositoryRoot(_ sender: Any?) {

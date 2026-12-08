@@ -1,16 +1,15 @@
 {
   "schema": 1,
-  "capturedDate": "2026-11-14",
-  "applicationVersion": "0.1.6",
-  "applicationBuild": "91",
-  "sourceCommit": "320280b2504e73c8c8a0e87c8288f3e0267e29ff",
-  "platform": "macOS 27.2 (26B123), Apple Silicon",
-  "appearance": "System, shown in Dark appearance; Glass navigation/sidebar/status; opaque file content",
+  "capturedDate": "2026-12-09",
+  "applicationVersion": "0.6.0",
+  "applicationBuild": "154",
+  "platform": "macOS 27.2.1, Apple Silicon",
+  "appearance": "Dark and Light native AppKit captures",
   "interfaceSizePercent": 100,
   "motion": "Full; system accessibility preferences take priority",
-  "method": "Native macOS app-window screenshots. Unmodified JPEG captures; no reconstructed interface or AI-generated product imagery. macOS window-sharing indicator is visible.",
+  "method": "Native macOS app-window screenshots on generated demo fixtures.",
   "data": "Generated demo folders only; no personal documents or server credentials.",
-  "releaseState": "Development candidate; not a screenshot of public Build69.",
+  "releaseState": "Public 0.6.0 (154) documentation captures.",
   "assets": [
     {
       "path": "workspace-panes.jpg",
@@ -27,6 +26,54 @@
       "bytes": 86652,
       "sha256": "91b287aeabe5ea8b05e6f7a1c1dc8081623560fe710cf6651f350bebe3e34157",
       "description": "Editable address and folder-completion dropdown for an explicit generated path."
+    },
+    {
+      "path": "this-mac-dark.png",
+      "width": 1180,
+      "height": 740,
+      "bytes": 88401,
+      "sha256": "76358a92e74a8f6fe81ac8dd9b3a18a41015d1fbb17a3c9bbe59c38a353662b7",
+      "description": "This Mac overview in Dark Mode showing mounted drives, unified Network section, and Finder Color Tags sidebar."
+    },
+    {
+      "path": "this-mac-light.png",
+      "width": 1180,
+      "height": 740,
+      "bytes": 86191,
+      "sha256": "5b2a579e0c08a510b6c42b0a7a2c4b5c07dae48e6ca35c91951449bf372df3b0",
+      "description": "This Mac overview in Light Mode showing mounted drives and clean card outlines."
+    },
+    {
+      "path": "dual-pane-dark.png",
+      "width": 1180,
+      "height": 740,
+      "bytes": 103586,
+      "sha256": "26df926d71d522881adb33633b8cc418d95f7cc3ab39864e4f9984e38e9c3570",
+      "description": "Dual-pane workspace in Dark Mode with Git status footer and view mode switcher."
+    },
+    {
+      "path": "traverse-tour-dark.png",
+      "width": 640,
+      "height": 545,
+      "bytes": 62900,
+      "sha256": "10e2b2c57600f972a0d098c3c3303d529e17592e7bbb45ac7ea5dcf001fe13b7",
+      "description": "A quick look around Traverse visual walkthrough in Dark Mode."
+    },
+    {
+      "path": "editor-tour-dark.png",
+      "width": 640,
+      "height": 545,
+      "bytes": 73274,
+      "sha256": "910be84e03871742693efdf27e990a1731eb48e9e3715fa56b95ff2e399a2584",
+      "description": "Welcome to Traverse Editor visual walkthrough in Dark Mode."
+    },
+    {
+      "path": "setup-final-dark.png",
+      "width": 680,
+      "height": 610,
+      "bytes": 59910,
+      "sha256": "25859fc6bf0f0cda5dad6859a4afbf2dd298a3572910eec8e900558e8f840d41",
+      "description": "Guided Setup final screen with prominent Show Me Around and Start Browsing actions."
     }
   ]
 }

@@ -182,6 +182,11 @@ public actor GoogleDriveAccountVault {
         return try .init(clientID: clientID, service: service, backend: LoginKeychainBackend())
     }
 
+    public static func directLoginKeychain(clientID: String) throws -> GoogleDriveAccountVault {
+        try .init(clientID: clientID, service: "com.respawnstudios.traverse.direct.google-drive.refresh.v1",
+            backend: LoginKeychainBackend())
+    }
+
     init(clientID: String, service: String, backend: any LoginKeychainCatalogueBackend) throws {
         guard GoogleDriveOAuthAttempt.validClientID(clientID) else { throw GoogleDriveFailure.invalidConfiguration }
         self.clientID = clientID

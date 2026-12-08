@@ -561,8 +561,27 @@ struct StorageRefreshComparisonView: View {
                     .accessibilityIdentifier("analysis-change-direction")
             }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
-                GridRow { Text(visibleMetric.title); Text(sizes.total.sizeText).monospacedDigit() }
-                GridRow { Text("Files counted"); Text(comparison.fileCount.countText).monospacedDigit() }
+                GridRow {
+                    Text(visibleMetric.title)
+                    let totalColor = deltaColor(for: sizes.total)
+                    Text(sizes.total.sizeText)
+                        .monospacedDigit()
+                        .fontWeight(sizes.total.magnitude > 0 ? .semibold : .regular)
+                        .foregroundStyle(totalColor)
+                        .padding(.horizontal, sizes.total.magnitude > 0 ? 6 : 0)
+                        .padding(.vertical, sizes.total.magnitude > 0 ? 1 : 0)
+                        .background {
+                            if sizes.total.magnitude > 0 {
+                                Capsule().fill(totalColor.opacity(0.11))
+                            }
+                        }
+                }
+                GridRow {
+                    Text("Files counted")
+                    Text(comparison.fileCount.countText)
+                        .monospacedDigit()
+                        .foregroundStyle(deltaColor(for: comparison.fileCount))
+                }
                 if !folders.isEmpty {
                     Text(direction.rankingTitle + " in top-level folders").foregroundStyle(.secondary).gridCellColumns(2)
                     folderRows(folders, metric: visibleMetric)
@@ -578,14 +597,14 @@ struct StorageRefreshComparisonView: View {
                             if row.currentFile != nil, let onOpenFile {
                                 locationLink(row.title, kind: "file", perform: { onOpenFile(row, visibleMetric, $0) }) { Text(row.title) }
                             } else { Text(row.title).lineLimit(1).help(row.title) }
-                            Text(row.size.sizeText).monospacedDigit()
+                            Text(row.size.sizeText).monospacedDigit().foregroundStyle(deltaColor(for: row.size))
                         }
                     }
                 }
                 if !types.isEmpty {
                     Text(direction.rankingTitle + " by file type").foregroundStyle(.secondary).gridCellColumns(2)
                     ForEach(types) { row in
-                        GridRow { Text(row.id.title); Text(row.size.sizeText).monospacedDigit() }
+                        GridRow { Text(row.id.title); Text(row.size.sizeText).monospacedDigit().foregroundStyle(deltaColor(for: row.size)) }
                     }
                 }
                 if direction != .all && sizes.hasRankedChanges && folders.isEmpty && sameSizeFolders.isEmpty && files.isEmpty && types.isEmpty {
@@ -634,7 +653,9 @@ struct StorageRefreshComparisonView: View {
                         }.buttonStyle(.link).accessibilityHint("Compare recorded items in \(row.title)")
                     }
                 }
-                Text(row.size.magnitude == 0 ? "Same total" : row.size.sizeText).monospacedDigit()
+                Text(row.size.magnitude == 0 ? "Same total" : row.size.sizeText)
+                    .monospacedDigit()
+                    .foregroundStyle(deltaColor(for: row.size))
             }
             if expandedBranch == row.id, let branch, !branch.entries.isEmpty {
                 GridRow {
@@ -728,12 +749,26 @@ struct StorageRefreshComparisonView: View {
     }
 
     private func changeRow<Item: View>(_ entry: AnalysisRefreshComparison.BranchEntry, @ViewBuilder item: () -> Item) -> some View {
-        GridRow {
+        let changeColor: Color = if entry.previous == nil {
+            InterfaceStatusTone.warning.textColor
+        } else if entry.current == nil {
+            InterfaceStatusTone.success.textColor
+        } else {
+            deltaColor(for: entry.size)
+        }
+        return GridRow {
             item()
             Text(entry.previous.map(FileSizeText.unsigned) ?? "—").monospacedDigit()
             Text(entry.current.map(FileSizeText.unsigned) ?? "—").monospacedDigit()
-            Text(entry.previous == nil ? "Added" : entry.current == nil ? "Removed" : entry.size.sizeText).monospacedDigit()
+            Text(entry.previous == nil ? "Added" : entry.current == nil ? "Removed" : entry.size.sizeText)
+                .monospacedDigit()
+                .foregroundStyle(changeColor)
         }
+    }
+
+    private func deltaColor(for change: AnalysisRefreshComparison.Change) -> Color {
+        guard change.magnitude > 0 else { return .secondary }
+        return change.grew ? InterfaceStatusTone.warning.textColor : InterfaceStatusTone.success.textColor
     }
 
     @ViewBuilder private func changeItem(_ entry: AnalysisRefreshComparison.BranchEntry, in branch: Data,

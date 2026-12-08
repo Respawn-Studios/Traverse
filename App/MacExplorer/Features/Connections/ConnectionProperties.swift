@@ -162,7 +162,11 @@ extension SFTPAuthenticationChoice {
         goButton.setAccessibilityLabel("Go in This Connection")
         goButton.toolTip = "Open the entered folder using this connection."
         pinButton.setAccessibilityLabel("Pin Current Folder")
-        let actions = NSStackView(views: [routeButton, saveButton, saveGoButton]); actions.spacing = 8
+        let closeButton = NSButton(title: "Close", target: panel, action: #selector(NSWindow.performClose(_:)))
+        closeButton.bezelStyle = .rounded
+        closeButton.keyEquivalent = "\u{1b}"
+        saveButton.keyEquivalent = "\r"
+        let actions = NSStackView(views: [routeButton, saveButton, saveGoButton, closeButton]); actions.spacing = 8
         actions.detachesHiddenViews = true
         let contents: [NSView] = [heading, grid, help, notice, navigation, pinNotice, actions]
         let stack: NSStackView = NSStackView(views: contents)

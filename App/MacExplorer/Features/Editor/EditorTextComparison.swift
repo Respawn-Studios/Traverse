@@ -143,6 +143,19 @@ enum EditorComparisonWhitespace: Int, CaseIterable, Sendable {
 
 struct EditorComparisonPlan: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     enum Side: Sendable { case before, current }
+    struct DiffLineStats: Equatable, Sendable {
+        let added: Int
+        let removed: Int
+        let hunks: Int
+    }
+    var lineStats: DiffLineStats {
+        var added = 0, removed = 0
+        for change in changes {
+            added += change.currentLines.count
+            removed += change.beforeLines.count
+        }
+        return DiffLineStats(added: added, removed: removed, hunks: changes.count)
+    }
     typealias SourceEditors = (before: EditorBufferIdentity?, current: EditorBufferIdentity?)
     struct Snapshot: Sendable, Equatable {
         private let before: Data

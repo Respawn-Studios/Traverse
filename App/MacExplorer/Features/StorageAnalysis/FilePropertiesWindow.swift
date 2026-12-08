@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import Darwin
 import ExplorerCore
+import FileOperations
 import Foundation
 import SwiftUI
 @_spi(ApplicationOwnership) import LocalStorage
@@ -87,7 +88,13 @@ final class FilePropertiesWindowController: NSWindowController, NSWindowDelegate
     func confirmDiscard(in window: NSWindow, action: @escaping @MainActor () -> Void) {
         guard !choosingDiscard else { return }; choosingDiscard = true
         let alert = NSAlert(); alert.messageText = "Discard changes to names and labels?"
-        alert.informativeText = "The saved description stays unchanged."; alert.addButton(withTitle: "Discard Changes"); alert.addButton(withTitle: "Keep Editing")
+        alert.informativeText = "The saved description stays unchanged."
+        let discard = alert.addButton(withTitle: "Discard Changes")
+        discard.hasDestructiveAction = true
+        discard.keyEquivalent = ""
+        let keep = alert.addButton(withTitle: "Keep Editing")
+        keep.keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = keep
         Task { [weak self] in
             let response = await alert.beginSheetModal(for: window)
             self?.choosingDiscard = false
@@ -174,7 +181,7 @@ struct FilePropertiesView: View {
                     } else {
                         Text("No items selected.").foregroundStyle(.secondary)
                     }
-                    Text("Inspecting storage doesn’t change your files.")
+                    Text("Metadata edits apply only when changed above; storage inspection is read-only.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                         .help("Properties reads selected-item metadata. Folder scans read names and sizes. Checking a disk image reads its partition and filesystem headers. macOS privacy and file permissions can restrict access.")
                 }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
@@ -207,7 +214,9 @@ struct FilePropertiesView: View {
                         .accessibilityIdentifier("properties-check-availability")
                 }
                 Spacer()
-                Text("File details are read-only").interfaceFont(.caption).foregroundStyle(.secondary)
+                Text("Changes apply immediately to local metadata").interfaceFont(.caption).foregroundStyle(.secondary)
+                Button("Close") { NSApp.keyWindow?.performClose(nil) }
+                    .keyboardShortcut(.cancelAction)
             }.padding(16)
         }
         .frame(minWidth: 400, minHeight: 400)
@@ -501,30 +510,57 @@ struct FilePropertiesView: View {
                         readVHDXLayout: model.readVHDXLayout, hasAPFSVerificationStorage: model.hasAPFSVerificationStorage,
                         verifyAPFS: model.verifyAPFS, copyReport: model.copyText).id(source.id)
                 }
-                if item.checksumSelection != nil {
-                    FilePropertyChecksumView(model: model).id(item.url)
-                }
-                if !item.isDirectory && !item.isSymbolicLink && item.byteCount != nil {
-                    property("Size on disk",item.allocatedSizeDescription)
-                    if let unshared = item.unsharedAllocationDescription {
-                        property("Unshared allocation", unshared)
-                    }
-                    Text("Shared blocks and snapshots may remain after a file is deleted.")
-                        .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                    if let names = item.linkedNameCount,names>1 {
-                        property("Linked names","\(names) names refer to this same file")
-                    }
-                }
                 property("Created", formatted(item.createdAt))
                 property("Modified", formatted(item.modifiedAt))
-                property("Accessed", formatted(item.accessedAt))
-                property("POSIX permissions", item.permissionDescription)
-                if let owner = item.ownerID, let group = item.groupID {
-                    property("Owner / group IDs", "\(owner) / \(group)")
+                if model.urls.count == 1, !item.isSymbolicLink, item.isVolumeReadOnly != true {
+                    Divider()
+                    EditableFileMetadataView(item: item, onMetadataChanged: model.retryMetadata)
                 }
-                property("Access observations", item.accessDescription)
-                if item.isSymbolicLink {
-                    property("Symbolic link", "These observations describe the link itself. Its target is not inspected.")
+                Divider()
+                DisclosureGroup("Advanced & Storage Details") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if item.checksumSelection != nil {
+                            FilePropertyChecksumView(model: model).id(item.url)
+                        }
+                        if !item.isDirectory && !item.isSymbolicLink && item.byteCount != nil {
+                            property("Size on disk", item.allocatedSizeDescription)
+                            if let unshared = item.unsharedAllocationDescription {
+                                property("Unshared allocation", unshared)
+                            }
+                            Text("Shared blocks and snapshots may remain after a file is deleted.")
+                                .interfaceFont(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if let names = item.linkedNameCount, names > 1 {
+                                property("Linked names", "\(names) names refer to this same file")
+                            }
+                        }
+                        property("Accessed", formatted(item.accessedAt))
+                        property("POSIX permissions", item.permissionDescription)
+                        if let owner = item.ownerID, let group = item.groupID {
+                            property("Owner / group IDs", "\(owner) / \(group)")
+                        }
+                        property("Access observations", item.accessDescription)
+                        if item.isSymbolicLink {
+                            if let target = item.symlinkTarget {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("Link target").interfaceFont(.caption).foregroundStyle(.secondary)
+                                        Spacer()
+                                        if let copy = model.copyText {
+                                            Button("Copy Target") { copy(target) }
+                                                .buttonStyle(.link)
+                                                .interfaceFont(.caption)
+                                        }
+                                    }
+                                    Text(target)
+                                        .interfaceFont(.callout.monospaced())
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            property("Symbolic link", "These observations describe the link itself. Its target is not inspected.")
+                        }
+                    }
+                    .padding(.top, 8)
                 }
             }
         }
@@ -605,10 +641,11 @@ struct FilePropertyChecksumView: View {
         case .idle:
             Button("Calculate SHA-256", action: model.calculateChecksum)
                 .disabled(!model.canCalculateChecksum)
+                .help("Compute SHA-256, SHA-512, MD5, and CRC32 in one streaming pass")
         case .calculating, .stopping:
             HStack {
                 ProgressView().controlSize(.small)
-                Text(model.checksum == .stopping ? "Stopping checksum…" : "Calculating SHA-256…")
+                Text(model.checksum == .stopping ? "Stopping checksum…" : "Calculating checksums…")
                     .interfaceFont(.callout).foregroundStyle(.secondary)
                 if model.checksum == .calculating { Button("Stop", action: model.stopChecksum) }
             }
@@ -621,10 +658,51 @@ struct FilePropertyChecksumView: View {
                 }
                 Text(digest).interfaceFont(.callout.monospaced()).fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                if let report = model.checksumReport {
+                    DisclosureGroup("More Checksums (SHA-512, MD5, CRC32)") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach([FileChecksumAlgorithm.sha512, .md5, .crc32], id: \.self) { algorithm in
+                                if let value = report.digests[algorithm] {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack {
+                                            Text(algorithm.title).interfaceFont(.caption).foregroundStyle(.secondary)
+                                            Spacer()
+                                            if let copy = model.copyText {
+                                                Button("Copy") { copy(value) }
+                                                    .buttonStyle(.link)
+                                                    .interfaceFont(.caption)
+                                                    .accessibilityLabel("Copy \(algorithm.title) checksum")
+                                            }
+                                        }
+                                        Text(value)
+                                            .interfaceFont(.caption.monospaced())
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                            }
+                            if let copy = model.copyText {
+                                Button("Copy All Checksums") {
+                                    let lines = FileChecksumAlgorithm.allCases.compactMap { alg in
+                                        report.digests[alg].map { "\(alg.title): \($0)" }
+                                    }
+                                    copy(lines.joined(separator: "\n"))
+                                }
+                                .buttonStyle(.link)
+                                .interfaceFont(.caption)
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .interfaceFont(.caption)
+                }
                 TextField("Expected SHA-256", text: $expected, prompt: Text("Paste an expected SHA-256"))
                     .textFieldStyle(.roundedBorder).interfaceFont(.callout.monospaced())
+                    .help("Paste an expected SHA-256, SHA-512, MD5, or CRC32 digest to verify")
                 if let message = comparison(with: digest) {
-                    Label(message.text, systemImage: message.symbol).interfaceFont(.caption)
+                    Label(message.text, systemImage: message.symbol)
+                        .interfaceFont(.caption)
+                        .foregroundStyle(message.color)
                 }
             }
         case .unavailable:
@@ -636,15 +714,30 @@ struct FilePropertyChecksumView: View {
         }
     }
 
-    func comparison(with digest: String) -> (text: String, symbol: String)? {
-        let invalid = ("Enter 64 hexadecimal digits.", "info.circle")
+    func comparison(with digest: String) -> (text: String, symbol: String, color: Color)? {
+        if let report = model.checksumReport {
+            switch report.verify(expectedHash: expected) {
+            case .empty:
+                return nil
+            case .matched(let algorithm):
+                let text = algorithm == .sha256 ? "Checksum matches" : "\(algorithm.title) checksum matches"
+                return (text, "checkmark.circle.fill", InterfaceStatusTone.success.textColor)
+            case .mismatched(let algorithm):
+                let text = algorithm == .sha256 ? "Checksum differs" : "\(algorithm.title) checksum differs"
+                return (text, "exclamationmark.circle.fill", InterfaceStatusTone.error.textColor)
+            case .invalid:
+                return ("Enter a valid SHA-256, SHA-512, MD5, or CRC32 hex digest.", "info.circle", .secondary)
+            }
+        }
+        let invalid = ("Enter 64 hexadecimal digits.", "info.circle", Color.secondary)
         guard expected.utf8.prefix(256).count < 256 else { return invalid }
         let input = expected.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !input.isEmpty else { return nil }
         guard input.utf8.count == 64, input.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) })
         else { return invalid }
-        return input.lowercased() == digest ? ("Checksum matches", "checkmark.circle")
-                                             : ("Checksum differs", "exclamationmark.circle")
+        return input.lowercased() == digest
+            ? ("Checksum matches", "checkmark.circle.fill", InterfaceStatusTone.success.textColor)
+            : ("Checksum differs", "exclamationmark.circle.fill", InterfaceStatusTone.error.textColor)
     }
 }
 

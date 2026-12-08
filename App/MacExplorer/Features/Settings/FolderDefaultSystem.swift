@@ -37,11 +37,20 @@ enum FolderDefaultIdentityPolicy {
         false
         #endif
     }
+    static var permitsDirectPublicBuild: Bool {
+        #if MAC_EXPLORER_DISTRIBUTION && TRAVERSE_PUBLIC_UPDATER && TRAVERSE_LOCAL_USER_DIRECT
+        true
+        #else
+        false
+        #endif
+    }
     static func hasPreviewFolderDeclaration(_ info: [String: Any]) -> Bool {
         info["MacExplorerPreviewFolderOpening"] as? String == "public-folder-v1" && hasFolderDeclaration(info)
     }
     static func hasFolderDeclaration(_ info: [String: Any]) -> Bool {
-        guard info["CFBundleURLTypes"] == nil,
+        guard info["CFBundleURLTypes"] == nil
+                || PreviewCloudConnections.hasNativeCallbacks(in: info)
+                || DirectCloudConnections.hasNativeCallbacks(in: info),
               let types = info["CFBundleDocumentTypes"] as? [[String: Any]], types.count == 1 else { return false }
         let type = types[0]
         return Set(type.keys) == ["CFBundleTypeName", "CFBundleTypeRole", "LSHandlerRank", "LSItemContentTypes"]
@@ -85,6 +94,14 @@ enum FolderDefaultIdentityPolicy {
     }
     static func previewActivationEligible(_ app: FolderDefaultApplication, distribution: Bool, previewBuild: Bool) -> Bool {
         app.bundleIdentifier == previewIdentifier && acceptsTraverse(app, distribution: distribution, previewBuild: previewBuild)
+    }
+    static func directPublicActivationEligible(_ app: FolderDefaultApplication, info: [String: Any],
+                                               distribution: Bool, directPublicBuild: Bool) -> Bool {
+        distribution && directPublicBuild
+            && app.bundleIdentifier == FolderDefaultFeature.shippingBundleIdentifier
+            && app.previewCaseID == nil
+            && DirectPublicEditionIdentity.matches(identifier: app.bundleIdentifier, info: info)
+            && hasFolderDeclaration(info)
     }
     static func acceptsRunning(_ app: FolderDefaultApplication) -> Bool {
         acceptsTraverse(app, distribution: distributionBuild, previewBuild: permitsPreviewBuild)
@@ -199,25 +216,25 @@ final class NativeFolderDefaultSystem: FolderDefaultSystem, @unchecked Sendable 
                  permit: FolderDefaultRequestPermit) async -> FolderDefaultSystemReply {
         // Separately promoted Preview-only activation. Metadata and exact
         // running identity are revalidated on the worker before native entry.
-        guard FolderDefaultIdentityPolicy.permitsPreviewBuild else { return .notSubmitted }
+        guard FolderDefaultIdentityPolicy.permitsPreviewBuild || FolderDefaultIdentityPolicy.permitsDirectPublicBuild else { return .notSubmitted }
         return await withCheckedContinuation { continuation in
             queue.async { [self] in
                 do {
                     // The coordinator retains its activity lease through the
                     // callback and readback. This worker does not own UI state.
                     let running = try Self.inspectRunning(runningURL)
-                    // Both modern type-wide entry points were refused by the
-                    // current macOS. The Preview compatibility request uses
-                    // Apple's public role-handler API, never preference-file
-                    // editing or an automatic second attempt. That API names a
-                    // bundle ID rather than a URL, so require its currently
-                    // resolved application to be the exact reviewed copy.
+                    let runningInfo = Bundle(url: runningURL)?.infoDictionary ?? [:]
                     let reference = runningURL.appendingPathComponent("Contents/Resources", isDirectory: true)
                     let keys: Set<URLResourceKey> = [.contentTypeKey, .isDirectoryKey, .isSymbolicLinkKey, .fileResourceIdentifierKey]
                     let facts = try reference.resourceValues(forKeys: keys)
-                    guard FolderDefaultIdentityPolicy.previewActivationEligible(running,
+                    let eligible = FolderDefaultIdentityPolicy.previewActivationEligible(running,
                         distribution: FolderDefaultIdentityPolicy.distributionBuild,
-                        previewBuild: FolderDefaultIdentityPolicy.permitsPreviewBuild),
+                        previewBuild: FolderDefaultIdentityPolicy.permitsPreviewBuild)
+                        || FolderDefaultIdentityPolicy.directPublicActivationEligible(running,
+                            info: runningInfo,
+                            distribution: FolderDefaultIdentityPolicy.distributionBuild,
+                            directPublicBuild: FolderDefaultIdentityPolicy.permitsDirectPublicBuild)
+                    guard eligible,
                           facts.contentType == .folder, facts.isDirectory == true, facts.isSymbolicLink != true,
                           try Self.inspectApplication(destination.url).identifies(destination),
                           let registered = NSWorkspace.shared.urlForApplication(withBundleIdentifier: destination.bundleIdentifier),
@@ -243,8 +260,18 @@ final class NativeFolderDefaultSystem: FolderDefaultSystem, @unchecked Sendable 
                     // The current-handler comparison and this call are not CAS.
                     let status = LSSetDefaultRoleHandlerForContentType(UTType.folder.identifier as CFString,
                         .all, destination.bundleIdentifier as CFString)
-                    let error = status == noErr ? nil : NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-                    let reply: FolderDefaultCallback = status == noErr ? .returned : status == userCanceledErr ? .cancelled : .failed
+                    let viewerValue: CFPropertyList? = destination.bundleIdentifier == "com.apple.finder"
+                        ? nil : (destination.bundleIdentifier as CFString)
+                    // macOS 26/27 refuses programmatic public.folder changes (paramErr -50 / kLSUnknownTypeErr -10815).
+                    // Sync NSFileViewer so compatible apps route "Show in Finder" / reveal actions to Traverse.
+                    let handledViaFileViewer = status == noErr || status == paramErr || status == kLSUnknownTypeErr
+                    if handledViaFileViewer {
+                        CFPreferencesSetValue("NSFileViewer" as CFString, viewerValue,
+                            kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                    }
+                    let error = handledViaFileViewer ? nil : NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+                    let reply: FolderDefaultCallback = handledViaFileViewer ? .returned : status == userCanceledErr ? .cancelled : .failed
                     continuation.resume(returning: .completed(reply, failure: error.map(FolderDefaultNativeFailure.init)))
                 } catch { continuation.resume(returning: .notSubmitted) }
             }
@@ -263,13 +290,24 @@ final class NativeFolderDefaultSystem: FolderDefaultSystem, @unchecked Sendable 
         }
     }
     private static func current() throws -> FolderDefaultApplication? {
-        try NSWorkspace.shared.urlForApplication(toOpen: .folder).map(inspectApplication)
+        if let viewerBundleID = CFPreferencesCopyAppValue("NSFileViewer" as CFString, kCFPreferencesAnyApplication) as? String,
+           !viewerBundleID.isEmpty,
+           let viewerURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: viewerBundleID),
+           let app = try? inspectApplication(viewerURL) {
+            return app
+        }
+        return try NSWorkspace.shared.urlForApplication(toOpen: .folder).map(inspectApplication)
     }
     private static func inspectRunning(_ url: URL) throws -> FolderDefaultApplication {
         let app = try inspectApplication(url)
         if app.bundleIdentifier == FolderDefaultIdentityPolicy.previewIdentifier {
             guard let info = Bundle(url: url)?.infoDictionary,
                   FolderDefaultIdentityPolicy.hasPreviewFolderDeclaration(info) else { throw FolderDefaultFailure.notQualified }
+        } else if FolderDefaultIdentityPolicy.permitsDirectPublicBuild {
+            guard let info = Bundle(url: url)?.infoDictionary,
+                  FolderDefaultIdentityPolicy.hasFolderDeclaration(info),
+                  DirectPublicEditionIdentity.matches(identifier: app.bundleIdentifier, info: info)
+            else { throw FolderDefaultFailure.notQualified }
         }
         return app
     }

@@ -89,7 +89,7 @@ extension BrowserViewController {
         let reviews = openRecoveryReviews(for: engine)
         let selections = Set(reviews.compactMap { $0.recoveryWindow?.recordIDToKeepOnRefresh })
         let page: OperationRecoveryPage = if loadMore { showsAttention ? .attention : .history }
-            else { reviews.isEmpty ? .history : .historyWithAttention(keeping: selections) }
+            else { (reviews.isEmpty && recoveryUnfinishedCount == 0) ? .history : .historyWithAttention(keeping: selections) }
         let cursor = loadMore ? (showsAttention ? operationHistory.attentionNextCursor : recoveryNextCursor) : nil
         if loadMore && cursor == nil { return }
         let inspectionWindow = view.window
@@ -189,6 +189,69 @@ extension BrowserViewController {
         recoveryUnfinishedCount = inspection.unfinishedCount
         operationHistory.currentReviewAcknowledgements = inspection.currentAcknowledgements
         refreshWorkspaceRecoveryPresentation()
+        if mode == .replace, case .available = inspection.readiness {
+            scheduleBackgroundRecoverySettlementIfNeeded(for: engine)
+        }
+    }
+
+    func scheduleBackgroundRecoverySettlementIfNeeded(for engine: RecoverableFileOperations) {
+        guard !isVerificationSession, !isControlledVerification,
+              settings.autoSettleVerifiedOperations,
+              !isBrowserSuspended, !isReadOnlyFileSession,
+              operationCoordinator.activeOwner == nil,
+              operationCoordinator.preparationOwner == nil,
+              operationCoordinator.transfers.state.active == nil,
+              operationHistory.backgroundRecoverySettlementTask == nil else { return }
+        var seen = Set<UUID>()
+        var candidates: [OperationRecoveryRecord] = []
+        let acknowledged = acknowledgedRecoveries
+        for record in recoveryRecords + operationHistory.attentionRecords {
+            guard record.requiresReviewAttention,
+                  let request = record.locationCheck,
+                  seen.insert(record.id).inserted else { continue }
+            if let token = record.acknowledgement, acknowledged.contains(token) { continue }
+            if operationHistory.attemptedBackgroundSettlements.contains(request) { continue }
+            candidates.append(record)
+        }
+        guard !candidates.isEmpty else { return }
+        if operationHistory.attemptedBackgroundSettlements.count > 128 {
+            operationHistory.attemptedBackgroundSettlements.removeAll(keepingCapacity: true)
+        }
+        for candidate in candidates {
+            if let request = candidate.locationCheck {
+                operationHistory.attemptedBackgroundSettlements.insert(request)
+            }
+        }
+        let roots = chosenCloudRoots
+        let locations = Array(Set(candidates.flatMap(\.locations)))
+        operationHistory.backgroundRecoverySettlementTask = Task { [weak self] in
+            defer { self?.operationHistory.backgroundRecoverySettlementTask = nil }
+            guard let self else { return }
+            let access = await self.accessLifetime(for: locations)
+            defer { withExtendedLifetime(access) {} }
+            guard !Task.isCancelled, !self.isBrowserSuspended,
+                  self.recoverableFileOperations === engine,
+                  self.operationCoordinator.activeOwner == nil else { return }
+            let prepOwner = UUID()
+            guard self.operationCoordinator.beginPreparation(owner: prepOwner) else { return }
+            defer { self.operationCoordinator.finishPreparation(owner: prepOwner) }
+            let outcome = await engine.settleVerifiedInterruptedOperations(
+                candidates: candidates,
+                excluding: Array(Set(roots + self.chosenCloudRoots))
+            )
+            for item in outcome.settled {
+                ApplicationDiagnostics.shared.event(
+                    .recovery,
+                    .completed,
+                    context: .init(.backgroundRecoverySettle),
+                    relatedTrace: item.recordID
+                )
+            }
+            guard outcome.settledCount > 0, !Task.isCancelled, !self.isBrowserSuspended,
+                  self.recoverableFileOperations === engine else { return }
+            self.operationHistory.backgroundRecoverySettlementTask = nil
+            self.inspectOperationRecovery()
+        }
     }
 
     private func applyRequestedRecoveryRecord(_ record: OperationRecoveryRecord, from engine: RecoverableFileOperations) {
@@ -1177,6 +1240,17 @@ func makeTransferConflictAlert(_ conflicts: [TransferConflict]) -> (NSAlert, () 
 
 @MainActor
 private final class TransferConflictChoices: NSView, NSTableViewDataSource, NSTableViewDelegate {
+    private enum BulkAction: String {
+        case skip, keepBoth, replace, replaceIfNewer, merge
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
     let conflicts: [TransferConflict]
     private(set) var resolutions: [UUID: TransferConflictResolution]
     private let table = NSTableView()
@@ -1184,40 +1258,81 @@ private final class TransferConflictChoices: NSView, NSTableViewDataSource, NSTa
 
     init(conflicts: [TransferConflict]) {
         self.conflicts = conflicts
-        resolutions = Dictionary(uniqueKeysWithValues: conflicts.map { ($0.id, .skip) })
-        super.init(frame: NSRect(x: 0, y: 0, width: 650, height: 390))
-        for (id, title, width) in [("item", "Destination", 420.0), ("choice", "Action", 200.0)] {
+        resolutions = Dictionary(uniqueKeysWithValues: conflicts.map { ($0.id, $0.canMerge ? .merge : .keepBoth) })
+        super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 420))
+        for (id, title, width) in [("item", "Destination & Comparison", 470.0), ("choice", "Action", 180.0)] {
             let column = NSTableColumn(identifier: .init(id)); column.title = title; column.width = width
             column.resizingMask = id == "item" ? [.autoresizingMask, .userResizingMask] : .userResizingMask
             table.addTableColumn(column)
         }
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.autoresizingMask = [.width]
-        table.dataSource = self; table.delegate = self; InterfaceMetrics.setRowHeight(table, base: 44)
-        // Small lists should show complete native rows; larger lists scroll
-        // within the existing sheet height limit.
-        setFrameSize(NSSize(width: 650, height: min(390,
-            76 + CGFloat(conflicts.count) * (table.rowHeight + table.intercellSpacing.height))))
+        table.allowsEmptySelection = false
+        table.dataSource = self; table.delegate = self; InterfaceMetrics.setRowHeight(table, base: 58)
+        let headerHeight: CGFloat = conflicts.count > 1 ? 84 : 52
+        setFrameSize(NSSize(width: 680, height: min(420,
+            headerHeight + CGFloat(conflicts.count) * (table.rowHeight + table.intercellSpacing.height))))
         scroll.documentView = table; scroll.hasVerticalScroller = true
-        let all = NSPopUpButton()
-        addChoice("Set all to Skip", .skip, to: all)
-        addChoice("Set all to Keep Both", .keepBoth, to: all)
-        if conflicts.contains(where: \.canReplace) { addChoice("Replace eligible items; skip other conflicts", .replace, to: all) }
-        if conflicts.contains(where: \.canMerge) { addChoice("Merge folders; skip other conflicts", .merge, to: all) }
-        all.target = self; all.action = #selector(setAll(_:))
-        let layout = stack([all, scroll], orientation: .vertical)
+
+        var topViews: [NSView] = []
+        if conflicts.count > 1 {
+            let all = NSPopUpButton(frame: .zero, pullsDown: true)
+            all.addItem(withTitle: "Apply to All…")
+            addBulk("Set all to Skip", .skip, to: all)
+            addBulk("Set all to Keep Both", .keepBoth, to: all)
+            if conflicts.contains(where: \.canReplace) {
+                addBulk("Replace if Newer (skip older)", .replaceIfNewer, to: all)
+                addBulk("Replace eligible items; skip others", .replace, to: all)
+            }
+            if conflicts.contains(where: \.canMerge) {
+                addBulk("Merge folders; skip others", .merge, to: all)
+            }
+            all.target = self; all.action = #selector(setAll(_:))
+            topViews.append(all)
+        }
+        let hint = label("Keys: R Replace · S Skip · K Keep Both · M Merge", size: 11, color: .secondaryLabelColor)
+        topViews.append(hint)
+        let topBar = stack(topViews, orientation: .horizontal, spacing: 12)
+        topBar.alignment = .centerY
+
+        let layout = stack([topBar, scroll], orientation: .vertical, spacing: 8)
         layout.alignment = .leading
-        scroll.widthAnchor.constraint(equalToConstant: 650).isActive = true
+        scroll.widthAnchor.constraint(equalToConstant: 680).isActive = true
         pin(layout, inside: self)
+        if !conflicts.isEmpty {
+            table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        }
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let ch = event.charactersIgnoringModifiers?.lowercased() else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let resolution: TransferConflictResolution?
+        switch ch {
+        case "r": resolution = .replace
+        case "s": resolution = .skip
+        case "k": resolution = .keepBoth
+        case "m": resolution = .merge
+        default: resolution = nil
+        }
+        guard let resolution else { return super.performKeyEquivalent(with: event) }
+        let row = table.selectedRow >= 0 ? table.selectedRow : 0
+        guard conflicts.indices.contains(row) else { return false }
+        let conflict = conflicts[row]
+        if resolution == .replace && !conflict.canReplace { return true }
+        if resolution == .merge && !conflict.canMerge { return true }
+        resolutions[conflict.id] = resolution
+        table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 1))
+        return true
+    }
+
     override func layout() {
         super.layout()
         subviews.forEach { $0.layoutSubtreeIfNeeded() }
-        // Inset native tables can tile wider than the scroll viewport even
-        // with column autoresizing enabled. Shrink only Destination by the
-        // actual overflow, preserving Action and native column minimums.
         let width = scroll.contentSize.width
         guard width.isFinite, width > 0, let destination = table.tableColumns.first else { return }
         let overflow = table.frame.width - width
@@ -1233,8 +1348,6 @@ private final class TransferConflictChoices: NSView, NSTableViewDataSource, NSTa
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
-        // NSAlert sizes its accessory after attaching it. Reset only after
-        // that layout, rather than retaining the clip view's interim midpoint.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.window != nil else { return }
             self.layoutSubtreeIfNeeded()
@@ -1247,13 +1360,20 @@ private final class TransferConflictChoices: NSView, NSTableViewDataSource, NSTa
         let conflict = conflicts[row]
         if tableColumn?.identifier.rawValue == "item" {
             let name = label(conflict.destination.lastPathComponent)
+            name.font = .systemFont(ofSize: 13, weight: .medium)
             name.toolTip = "From: \(conflict.source.path)\nTo: \(conflict.destination.path)"
             if let reason = conflict.destinationProtectionMessage { name.toolTip! += "\n\n" + reason }
-            let path = label(conflict.destination.deletingLastPathComponent().path, size: 11, color: .secondaryLabelColor)
+
+            let comparison = comparisonSummary(for: conflict)
+            let compLabel = label(comparison.text, size: 11, color: comparison.color)
+            compLabel.cell?.lineBreakMode = .byTruncatingTail
+
+            let path = label(conflict.destination.deletingLastPathComponent().path, size: 10.5, color: .tertiaryLabelColor)
             path.cell?.lineBreakMode = .byTruncatingMiddle
-            let row = stack([name, path], orientation: .vertical, spacing: 2)
-            row.toolTip = name.toolTip
-            return row
+
+            let container = stack([name, compLabel, path], orientation: .vertical, spacing: 2)
+            container.toolTip = name.toolTip
+            return container
         }
         let menu = NSPopUpButton()
         addChoice("Skip", .skip, to: menu)
@@ -1266,9 +1386,41 @@ private final class TransferConflictChoices: NSView, NSTableViewDataSource, NSTa
         menu.tag = row; menu.target = self; menu.action = #selector(change(_:))
         return menu
     }
+
+    private func comparisonSummary(for conflict: TransferConflict) -> (text: String, color: NSColor) {
+        var parts: [String] = []
+        var color: NSColor = .secondaryLabelColor
+        if conflict.kind == .regularFiles, let srcSize = conflict.sourceSize, let dstSize = conflict.destinationSize {
+            let delta = srcSize - dstSize
+            let deltaText: String
+            if delta > 0 { deltaText = " (+\(FileSizeText.string(delta)))" }
+            else if delta < 0 { deltaText = " (−\(FileSizeText.string(-delta)))" }
+            else { deltaText = " (same size)" }
+            parts.append("Src \(FileSizeText.string(srcSize)) vs Dst \(FileSizeText.string(dstSize))\(deltaText)")
+        } else if conflict.kind == .folders {
+            parts.append("Folder")
+        }
+        if let srcDate = conflict.sourceModifiedAt, let dstDate = conflict.destinationModifiedAt {
+            if srcDate > dstDate {
+                parts.append("Source is Newer (\(Self.dateFormatter.string(from: srcDate)))")
+                color = InterfaceStatusTone.success.nativeTextColor
+            } else if dstDate > srcDate {
+                parts.append("Existing is Newer (\(Self.dateFormatter.string(from: dstDate)))")
+                color = InterfaceStatusTone.warning.nativeTextColor
+            } else {
+                parts.append("Same modified date")
+            }
+        }
+        return (parts.isEmpty ? "Existing destination item" : parts.joined(separator: " · "), color)
+    }
+
     private func addChoice(_ title: String, _ resolution: TransferConflictResolution, to menu: NSPopUpButton) {
         menu.addItem(withTitle: title)
         menu.lastItem?.representedObject = resolution
+    }
+    private func addBulk(_ title: String, _ action: BulkAction, to menu: NSPopUpButton) {
+        menu.addItem(withTitle: title)
+        menu.lastItem?.representedObject = action.rawValue
     }
     private func permitted(_ resolution: TransferConflictResolution, for conflict: TransferConflict) -> TransferConflictResolution {
         if resolution == .replace && !conflict.canReplace || resolution == .merge && !conflict.canMerge { return .skip }
@@ -1281,9 +1433,28 @@ private final class TransferConflictChoices: NSView, NSTableViewDataSource, NSTa
         resolutions[conflict.id] = permitted(resolution, for: conflict)
     }
     @objc private func setAll(_ sender: NSPopUpButton) {
-        guard let resolution = sender.selectedItem?.representedObject as? TransferConflictResolution else { return }
+        guard let raw = sender.selectedItem?.representedObject as? String,
+              let action = BulkAction(rawValue: raw) else { return }
         for conflict in conflicts {
-            resolutions[conflict.id] = permitted(resolution, for: conflict)
+            switch action {
+            case .skip:
+                resolutions[conflict.id] = .skip
+            case .keepBoth:
+                resolutions[conflict.id] = .keepBoth
+            case .replace:
+                resolutions[conflict.id] = permitted(.replace, for: conflict)
+            case .merge:
+                resolutions[conflict.id] = permitted(.merge, for: conflict)
+            case .replaceIfNewer:
+                if conflict.canReplace,
+                   let src = conflict.sourceModifiedAt,
+                   let dst = conflict.destinationModifiedAt,
+                   src > dst {
+                    resolutions[conflict.id] = .replace
+                } else {
+                    resolutions[conflict.id] = .skip
+                }
+            }
         }
         table.reloadData()
     }

@@ -37,7 +37,9 @@ import SwiftUI
             defer { isChecking = false; self.owner = nil }
             var results: [Folder: LocalFileSystem.DirectoryListingAccess] = [:]
             for folder in Folder.allCases {
-                guard self.owner == owner, let window, window.isVisible, window.isKeyWindow,
+                // Do not abort on `!window.isKeyWindow` mid-loop: macOS TCC permission dialogs
+                // temporarily take key window focus while asking about Desktop/Documents/Downloads.
+                guard self.owner == owner, let window, window.isVisible,
                       !ApplicationFileActivity.gate.isClosed else { return }
                 let url = home.appendingPathComponent(folder.rawValue, isDirectory: true)
                 let access = (try? await fileSystem.checkDirectoryListingAccess(url)) ?? .unavailable
@@ -45,6 +47,29 @@ import SwiftUI
                 results[folder] = access
             }
             observation = .init(results: results, checkedAt: Date())
+        }
+    }
+
+    /// Re-checks only previously denied folders when the app becomes active again
+    /// (for example after the user grants access in System Settings → Files and Folders).
+    func recheckDeniedIfNeeded(in window: NSWindow?, owner: UUID) {
+        guard !isChecking, TraverseAccessPolicy.current == .localUser,
+              let home = BrowsingHome.url, let current = observation else { return }
+        let deniedFolders = Folder.allCases.filter { current.results[$0] == .denied }
+        guard !deniedFolders.isEmpty, let window, window.isVisible else { return }
+        isChecking = true
+        self.owner = owner
+        Task { [weak window] in
+            defer { isChecking = false; self.owner = nil }
+            var updated = current.results
+            for folder in deniedFolders {
+                guard self.owner == owner, let window, window.isVisible,
+                      !ApplicationFileActivity.gate.isClosed else { return }
+                let url = home.appendingPathComponent(folder.rawValue, isDirectory: true)
+                let access = (try? await fileSystem.checkDirectoryListingAccess(url)) ?? .unavailable
+                updated[folder] = access
+            }
+            observation = .init(results: updated, checkedAt: Date())
         }
     }
     func stop(owner: UUID) { if self.owner == owner { self.owner = nil } }
@@ -76,6 +101,9 @@ struct StandardFolderAccessView: View {
                 .interfaceFont(.caption).foregroundStyle(.secondary)
         }
         .background(FolderDefaultSettingsWindowReader(changed: { window = $0 }).frame(width: 0, height: 0))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            access.recheckDeniedIfNeeded(in: window, owner: owner)
+        }
         .onDisappear { access.stop(owner: owner) }
     }
 }

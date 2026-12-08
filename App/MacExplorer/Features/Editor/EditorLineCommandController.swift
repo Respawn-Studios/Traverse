@@ -331,6 +331,9 @@ final class EditorLineCommandController {
                 let name: String
                 switch command {
                 case .duplicateSelectedLines: name = "Duplicate Lines"
+                case .duplicateSelectedLinesUp: name = "Duplicate Lines Up"
+                case .insertLineBelow: name = "Insert Line Below"
+                case .insertLineAbove: name = "Insert Line Above"
                 case .moveLinesUp: name = "Move Lines Up"
                 case .moveLinesDown: name = "Move Lines Down"
                 case .toggleLineComment: name = "Toggle Line Comment"
@@ -350,6 +353,10 @@ final class EditorLineCommandController {
                 case .sortJSONObjectProperties: name = "Sort JSON Object Keys"
                 case .sortSelectedLines(let descending): name = descending ? "Sort Lines Descending" : "Sort Lines Ascending"
                 case .removeDuplicateLines: name = "Remove Duplicate Lines"
+                case .deleteSelectedLines: name = "Delete Lines"
+                case .joinSelectedLines: name = "Join Lines"
+                case .reverseSelectedLines: name = "Reverse Selected Lines"
+                case .transformCase(let style): name = "Transform to \(style.title)"
                 case .trimTrailingWhitespace: name = "Trim Trailing Whitespace"
                 case .convertIndentation(let conversion, _, _): name = conversion.title
                 case .surroundSelection: name = "Surround Selection"

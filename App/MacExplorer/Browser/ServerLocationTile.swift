@@ -32,7 +32,12 @@ import ExplorerCore
             child.setAccessibilityElement(false); background.addSubview(child)
         }
         icon.imageScaling = .scaleProportionallyUpOrDown
-        name.lineBreakMode = .byTruncatingMiddle; detail.lineBreakMode = .byTruncatingTail
+        name.lineBreakMode = .byTruncatingMiddle
+        name.usesSingleLineMode = true
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detail.lineBreakMode = .byTruncatingTail
+        detail.usesSingleLineMode = true
+        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         activity.style = .spinning; activity.controlSize = .small
         activity.isDisplayedWhenStopped = false
         NSLayoutConstraint.activate([
@@ -56,9 +61,13 @@ import ExplorerCore
             NSAccessibilityCustomAction(name: "Open", target: self, selector: #selector(performAccessibleOpen(_:)))
         ])
         let click = NSClickGestureRecognizer(target: self, action: #selector(clicked(_:)))
-        click.numberOfClicksRequired = 1; click.buttonMask = 1
+        click.numberOfClicksRequired = 2; click.buttonMask = 1
         click.delaysPrimaryMouseButtonEvents = false; click.delegate = self
         background.addGestureRecognizer(click)
+    }
+
+    override func preferredLayoutAttributesFitting(_ layoutAttributes: NSCollectionViewLayoutAttributes) -> NSCollectionViewLayoutAttributes {
+        layoutAttributes
     }
 
     override func prepareForReuse() {
@@ -72,25 +81,25 @@ import ExplorerCore
         switch source {
         case .connected(let value):
             title = value.name; detailText = value.id.kind.rawValue + " · " + value.status; busy = false
-            help = "Open this connection’s existing tab."
+            help = "Double-click to open this connection’s existing tab."
         case .saved(let value, let progress):
             title = value.title; detailText = (value.isSFTP ? "SFTP" : "SMB") + " · " + (progress ?? "Not connected")
             busy = progress != nil
             help = busy ? "Connecting. Use the context menu to cancel."
-                : "Connect to this saved server. Traverse asks only for missing sign-in details."
+                : "Double-click to connect to this saved server. Traverse asks only for missing sign-in details."
         case .cloud(let value):
-            title = value.name; detailText = value.detail; busy = false
+            title = value.name; detailText = value.isConnecting ? "Connecting…" : value.detail; busy = value.isConnecting
             help = switch value.target {
-            case .live: value.syncedDrive == nil ? "Open this connection’s existing tab." : "Open this drive on this Mac."
-            case .savedGoogleDrive: "Open Google Drive with its saved sign-in."
-            case .savedOneDrive: "Open OneDrive with its saved sign-in."
-            case .savedDropbox: "Open Dropbox with its saved sign-in."
-            case .savedWebDAV(let shortcut): "Open \(shortcut.provider.name) with its saved sign-in."
-            case .savedSeafile: "Open Seafile with its saved sign-in."
-            case .savedS3: "Open this saved Amazon S3 bucket and prefix."
-            case .savedKDriveAPI: "Open kDrive with its saved sign-in."
-            case .savedPCloudAPI: "Open pCloud with its saved sign-in."
-            case .savedKoofrAPI: "Open Koofr with its saved sign-in."
+            case .live: value.syncedDrive == nil ? "Double-click to open this connection’s existing tab." : "Double-click to open this drive on this Mac."
+            case .savedGoogleDrive: "Double-click to open Google Drive with its saved sign-in."
+            case .savedOneDrive: "Double-click to open OneDrive with its saved sign-in."
+            case .savedDropbox: "Double-click to open Dropbox with its saved sign-in."
+            case .savedWebDAV(let shortcut): "Double-click to open \(shortcut.provider.name) with its saved sign-in."
+            case .savedSeafile: "Double-click to open Seafile with its saved sign-in."
+            case .savedS3: "Double-click to open this saved Amazon S3 bucket and prefix."
+            case .savedKDriveAPI: "Double-click to open kDrive with its saved sign-in."
+            case .savedPCloudAPI: "Double-click to open pCloud with its saved sign-in."
+            case .savedKoofrAPI: "Double-click to open Koofr with its saved sign-in."
             }
         }
         name.stringValue = title; detail.stringValue = detailText
@@ -104,7 +113,7 @@ import ExplorerCore
         let animated = busy && motion.allows(.pages) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         icon.isHidden = animated; activity.isHidden = !animated
         if case .cloud(let value) = source {
-            icon.image = value.providerMark?.image(maximumSize: 32) ?? symbol("cloud", "Cloud storage")
+            icon.image = value.providerMark?.image(maximumSize: 40) ?? symbol("cloud", "Cloud storage")
         } else {
             icon.image = symbol(busy && !animated ? "clock" : "server.rack", "Server")
         }
@@ -113,7 +122,7 @@ import ExplorerCore
     func refreshAppearance() {
         guard isViewLoaded, let background = view as? BrowserLocationTileBackground else { return }
         let selected = isSelected || highlightState == .forSelection
-        let emphasized = view.window?.isKeyWindow == true
+        let emphasized = collectionView.map { BrowserSelectionFocus.isEmphasized(in: $0) } ?? false
         background.selected = selected; background.emphasized = emphasized
         background.setAccessibilitySelected(isSelected)
         let color: NSColor = selected && emphasized ? .alternateSelectedControlTextColor

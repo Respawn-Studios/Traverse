@@ -4,6 +4,107 @@ Public Traverse releases live here. Each download also has its own notes on
 [GitHub Releases](https://github.com/Respawn-Studios/Traverse/releases).
 Earlier private-beta version numbers belong to a separate release history.
 
+## [0.6.0] - 2026-12-09
+
+Build 154 has separate signed, notarized Apple Silicon and Intel installers.
+This release unlocks 9 direct cloud storage providers, adds native Miller
+Columns and Finder Color Tags, upgrades the built-in Editor into a Mini-IDE
+with a 2-column Git Workbench, and brings full-drive Rust storage and duplicate
+analysis.
+
+### Features
+
+#### Workspace, Navigation & Finder Preset
+- **Finder vs. Explorer Experience Preset & Hybrid Customization:** Choose a
+  Finder or Explorer starting point in the redesigned 5-step Onboarding or
+  Settings → Appearance, then toggle any individual keyboard, chrome, or view
+  option freely to build your own hybrid.
+- **Prominent Finder Color Tags:** View overlapping colored tag dots right on
+  file rows, toggle tags from a Finder-style inline colored-dot bar in the
+  right-click menu, and browse tagged items from the Sidebar Tags section.
+- **Native AppKit Miller Columns (`Columns` view):** Cascading folder columns
+  with a Quick Preview panel, off-main thumbnails, keyboard navigation, and
+  Quick Look arrow-key support.
+- **Polished This Mac Screen & Sidebar:** Restored smooth hover and grid reflow
+  animations with subtle card outlines, scrollbar-invariant column layout (no
+  cards jumping down on selection), passive monochrome unfocused sidebar
+  selection, a unified **Network** category for SMB, SFTP, and Cloud drives,
+  and a full **Customize Sidebar…** window with drag-and-drop categories,
+  item duplication, custom SF Symbols, icon colors, and background tinting.
+- **Direct Public Cloud Storage & Default Folder App:** Unlocked all 9 cloud
+  storage providers (Google Drive, Microsoft OneDrive, Dropbox, pCloud, kDrive,
+  Koofr, WebDAV/Nextcloud, Seafile, and S3-compatible object storage) with
+  isolated Direct Edition Keychain storage, plus `"Make Traverse Default"`
+  (`NSFileViewer`) integration in Direct Public.
+- **Hardened Address Bar, Search & Guided Setup:** Faster, case-insensitive
+  APFS path completion, cross-drive folder suggestions without content indexing,
+  package-free Spotlight directory queries, privacy-hardened content search,
+  `?` hover help tooltips, and live interactive layout & suggestion previews
+  in Onboarding and Settings.
+- **Breadcrumb Drag-and-Drop & Keyboard Flow:** Drop files directly onto
+  ancestor breadcrumb segments, switch split panes with `Tab`, open selections
+  with `⌘O`, and batch-rename with `⌘⇧R` (multi-step regex, case, and metadata
+  templates).
+- **Dynamic Status Bar Hover Tooltips:** Hover over technical status terms such
+  as *Partial listing*, *Partial search*, *Read-only*, or *Online only* for a
+  plain-English explanation.
+
+#### Editor Mini-IDE & Git Workbench
+- **Mini-IDE Upgrades:** Live multi-cursor typing and `Option+Click` carets,
+  Git `HEAD` diff gutter bars (with CRLF/BOM and worktree support), overview
+  minimap (`Option+M`), inline Find Bar (`Aa` / `\b` / `.*` ICU regex), Quick
+  Script Runner & Console, XML/TOML/YAML formatters, and monospace font picker.
+- **2-Column Git Workbench:** Structured `porcelain-v1 -z` status, per-file
+  stage/unstage (including renames), commit/amend, branch create/checkout,
+  stash push/pop, pull/push, and WCAG AA Light/Dark semantic diff badges.
+
+#### Storage Analysis, Duplicate Finder & Drives
+- **Rust Parallel Space Analyzer & Duplicate Finder:** Fast `--analyze-tree`
+  and `--find-duplicates` scanner with interactive Treemap, multi-ring Sunburst,
+  and Smart Cleanup tray with failed-item retention.
+- **Editable Properties (`⌘I`) & Disk Management:** Edit POSIX permissions,
+  file lock, Finder tags/comments, and Per-File vs. Global Open With defaults;
+  native Quick Format & First Aid guarded against system/internal disks, also
+  accessible directly from the right-click menu on external drives in This Mac.
+- **Full-Drive Automatic Hover Summaries & Visual Walkthroughs:** Enabled
+  automatic hover summaries and Storage Analysis across all local drives
+  including Macintosh HD (while preserving privacy, credential, and cloud
+  exclusions), added a slim glassy overlay sidebar scrollbar, centered secondary
+  windows, added a prominent **Show Me Around** button in Setup, and introduced
+  the 4-page **Welcome to Traverse Editor** visual tour.
+- **Universal Remote & Cloud Transfer Engine:** Seamless zero-prompt drag and
+  drop across local folders, all 9 cloud providers, SFTP, and SMB with live
+  status-bar progress, O(1) RAM staged streaming, and 300-second streaming
+  uploads.
+
+### Bug fixes
+- Fixed Quick Format falsely reporting `"This drive is protected in Traverse Drive Protection settings."` on unprotected external drives, USBs, and disk images.
+- Fixed initial-launch sidebar column width so drive names such as `Macintosh HD` never collapse before resizing.
+- Fixed This Mac local drive cards retaining a stuck blue hover outline after closing a right-click context menu and deselecting.
+- Added left-gutter empty-space right-click and a **New** context submenu in Details view so users can always create folders and files even when a folder list fills top-to-bottom.
+- Fixed `"This workspace could not be saved safely."` when switching to Columns
+  view (`PaneWorkspaceSnapshot` now validates `Columns`).
+- Fixed split-pane divider resize `SIGABRT` crashes, cold-launch `misc/mvis`
+  reveal drops, package bundle reveals, and `Reveal in Finder` loop-backs when
+  Traverse is registered as `NSFileViewer`.
+- Eliminated `"Text and controls"` accessibility zoom opacity strobing and
+  mid-drag layout jumps, and removed the 1-frame Onboarding page-turn flash.
+- Calibrated Light Mode status contrast and switched Settings sidebar navigation
+  to `.inset` style.
+
+## [0.5.0] - 2026-12-02
+
+A clearer workspace and broader file previews. Build 134 has separate Apple
+Silicon and Intel installers.
+
+### Highlights
+- Grouped network connection catalog on This Mac, synced drive browsing,
+  resizable drive cards, and searchable Git branch comparison.
+- Broader extensionless file recognition in Editor and Preview, stacked document
+  previews on narrow windows, and full-format Find in Project.
+- Multi-select recovery dismissal and saved storage analysis comparison without
+  rescanning.
+
 ## [0.4.1] - 2026-11-21
 
 This patch makes split-pane controls easier to see and keeps the sidebar

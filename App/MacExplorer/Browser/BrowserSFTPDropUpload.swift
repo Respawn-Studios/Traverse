@@ -17,7 +17,7 @@ enum SFTPDropUploadFeature {
 /// Native drop and pane-selection admission share the same reviewed group.
 /// The existing session pump owns network commands and all work must drain.
 @MainActor final class BrowserSFTPDropUpload {
-    private enum SourceKey: Hashable { case drop(LocalFileDropKey), pane(UUID), clipboard(UUID) }
+    private enum SourceKey: Hashable { case drop(LocalFileDropKey), pane(UUID), clipboard(UUID), staged(UUID) }
     private struct Source {
         let key: SourceKey, urls: [URL], access: FileAccessLifetimes
         let isCurrent: () -> Bool
@@ -61,6 +61,19 @@ enum SFTPDropUploadFeature {
         return request(.init(key: .pane(selection.id), urls: selection.urls, access: .init(leases: []),
             isCurrent: { selection.isCurrent }, acquireAccess: { await selection.acquireAccess() },
             accepts: { selection.accepts($0) }), owner: owner)
+    }
+    @discardableResult func requestStaged(_ urls: [URL], owner: SFTPTabController, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, canRequest(from: owner) else { return false }
+        let ok = request(.init(key: .staged(UUID()), urls: urls, access: .init(leases: []),
+            isCurrent: { true }, acquireAccess: { .init(leases: []) }, accepts: { _ in true }), owner: owner)
+        if ok {
+            let activeTask = work
+            Task { @MainActor in
+                defer { onComplete() }
+                await activeTask?.value
+            }
+        }
+        return ok
     }
     func canPasteClipboard(to owner: SFTPTabController) -> Bool {
         canRequest(from: owner) && browser?.canPasteLocalCopies == true

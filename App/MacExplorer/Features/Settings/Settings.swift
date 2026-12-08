@@ -15,6 +15,7 @@ extension DirectoryViewMode {
         case .details: "tablecells"
         case .list: "list.bullet"
         case .icons: "square.grid.2x2"
+        case .columns: "rectangle.split.3x1"
         }
     }
 }
@@ -75,6 +76,41 @@ enum BrowserNewTabDestination: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+enum CloudTextOpenMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case editable = "Open directly in Edit Mode"
+    case readOnlyWithEditButton = "Start Read-Only (1-click Edit button)"
+    var id: Self { self }
+}
+
+enum BrowserExperiencePreset: String, CaseIterable, Codable, Identifiable, Sendable {
+    case finder = "Finder"
+    case explorer = "Explorer"
+    case custom = "Custom"
+    var id: Self { self }
+}
+
+enum ExternalTerminalApp: String, CaseIterable, Codable, Identifiable, Sendable {
+    case automatic = "Automatic (System Terminal)"
+    case terminal = "Terminal"
+    case iterm2 = "iTerm2"
+    case warp = "Warp"
+    case ghostty = "Ghostty"
+    case kitty = "Kitty"
+    case wezterm = "WezTerm"
+    var id: Self { self }
+
+    var bundleIdentifier: String? {
+        switch self {
+        case .automatic, .terminal: return "com.apple.Terminal"
+        case .iterm2: return "com.googlecode.iterm2"
+        case .warp: return "dev.warp.Warp-Stable"
+        case .ghostty: return "com.mitchellh.ghostty"
+        case .kitty: return "net.kovidgoyal.kitty"
+        case .wezterm: return "com.github.wez.wezterm"
+        }
+    }
+}
+
 @MainActor
 final class BrowserSettings: ObservableObject {
     nonisolated static let preferencesVersion = 22
@@ -100,6 +136,7 @@ final class BrowserSettings: ObservableObject {
     @Published var quickCompressionFormat = ArchiveCreationFormat.zip { didSet { save() } }
     @Published var alwaysReviewArchiveCopies = false { didSet { save() } }
     @Published var asksBeforeMovingToTrash = false { didSet { save() } }
+    @Published var cloudPreferences = CloudInteractionPreferences() { didSet { save() } }
     @Published private(set) var trashIndicator = TrashIndicatorPreferences() { didSet { save() } }
     func updateTrashIndicator(_ value: TrashIndicatorPreferences) {
         if value.isValid { trashIndicator = value }
@@ -201,12 +238,61 @@ final class BrowserSettings: ObservableObject {
         restoring = wasRestoring; keyboardConfigurationStatus = ""; save()
     }
     func updateCustomBehavior(_ change: (inout BrowserBehaviorPreferences) -> Void) {
-        var proposed = customBehavior; change(&proposed)
+        let base = keyboardProfile == .custom ? customBehavior : behavior
+        var proposed = base; change(&proposed)
         guard BrowserShortcutMap(behavior: proposed, preferences: shortcutPreferences).issues.isEmpty else {
             keyboardConfigurationStatus = "These behavior choices conflict with a custom shortcut. Change or clear that binding first."
             return
         }
-        customBehavior = proposed; keyboardConfigurationStatus = ""
+        let wasRestoring = restoring; restoring = true
+        customBehavior = proposed
+        if keyboardProfile != .custom { keyboardProfile = .custom }
+        restoring = wasRestoring
+        keyboardConfigurationStatus = ""
+        save()
+    }
+
+    var activeExperiencePreset: BrowserExperiencePreset {
+        let matchesFinder = keyboardProfile == .mac && showsPathBar && !showsCommandRow
+            && !foldersFirst && !showsFileExtensions && showsSidebarEject
+            && showsFinderTagDots && showsSidebarTags && newTabDestination == .home
+        if matchesFinder { return .finder }
+        let matchesExplorer = keyboardProfile == .explorer && !showsPathBar && showsCommandRow
+            && foldersFirst && showsFileExtensions && !showsSidebarEject
+            && !showsFinderTagDots && !showsSidebarTags && newTabDestination == .computer
+        if matchesExplorer { return .explorer }
+        return .custom
+    }
+
+    func applyExperiencePreset(_ preset: BrowserExperiencePreset) {
+        guard preset != .custom else { return }
+        let wasRestoring = restoring; restoring = true
+        switch preset {
+        case .finder:
+            keyboardProfile = .mac
+            showsPathBar = true
+            showsCommandRow = false
+            foldersFirst = false
+            showsFileExtensions = false
+            showsSidebarEject = true
+            showsFinderTagDots = true
+            showsSidebarTags = true
+            newTabDestination = .home
+        case .explorer:
+            keyboardProfile = .explorer
+            showsPathBar = false
+            showsCommandRow = true
+            foldersFirst = true
+            showsFileExtensions = true
+            showsSidebarEject = false
+            showsFinderTagDots = false
+            showsSidebarTags = false
+            newTabDestination = .computer
+        case .custom:
+            break
+        }
+        restoring = wasRestoring
+        save()
     }
     lazy var directoryVisits: BrowserDirectoryVisits = {
         let visits = BrowserAddressServices.visits(at: file?.deletingLastPathComponent())
@@ -228,6 +314,7 @@ final class BrowserSettings: ObservableObject {
     @Published var glassStatusBar = true { didSet { save() } }
     @Published var glassFileContent = false { didSet { save() } }
     @Published private(set) var initialSetupCompleted = false
+    @Published var editorTourCompleted = false { didSet { save() } }
     @Published var restoresSession = true {
         didSet {
             if !restoring, !updatingStartup { updatingStartup = true; startupMode = restoresSession ? .lastSession : .computer; updatingStartup = false }
@@ -247,6 +334,12 @@ final class BrowserSettings: ObservableObject {
     @Published var operationIndicatorPosition = OperationIndicatorPosition.statusBar { didSet { save() } }
     @Published var showsDockProgress = true { didSet { save() } }
     @Published var reviewsRecoveryAtStartup = true { didSet { save() } }
+    @Published var autoSettleVerifiedOperations = true { didSet { save() } }
+    @Published var quietOperationFeedback = true { didSet { save() } }
+    @Published var confirmCloudTrash = false { didSet { save() } }
+    @Published var cloudTextOpenMode = CloudTextOpenMode.editable { didSet { save() } }
+    @Published var preferredTerminalApp = ExternalTerminalApp.automatic { didSet { save() } }
+    @Published var tabSwitchesPanes = false { didSet { save() } }
     @Published private(set) var operationReviewAcknowledgements: [OperationReviewAcknowledgement] = [] { didSet { save() } }
 
     func setOperationReviewAcknowledged(_ acknowledgement: OperationReviewAcknowledgement, acknowledged: Bool) {
@@ -281,6 +374,8 @@ final class BrowserSettings: ObservableObject {
     @Published var rowDensity = BrowserRowDensity.comfortable { didSet { save() } }
     @Published var showsFileExtensions = true { didSet { save() } }
     @Published var showsFileThumbnails = true { didSet { save() } }
+    @Published var showsFinderTagDots = true { didSet { save() } }
+    @Published var showsSidebarTags = true { didSet { save() } }
     @Published var foldersFirst = true { didSet { save() } }
     @Published var showsModifiedColumn = true { didSet { save() } }
     @Published var showsKindColumn = true { didSet { save() } }
@@ -302,6 +397,7 @@ final class BrowserSettings: ObservableObject {
         var quickCompressionFormat = ArchiveCreationFormat.zip
         var alwaysReviewArchiveCopies = false
         var asksBeforeMovingToTrash = false
+        var cloudPreferences = CloudInteractionPreferences()
         var trashIndicator = TrashIndicatorPreferences()
         var interfaceSize = InterfaceSize.standard
         var previousFolderApplication: URL?
@@ -354,6 +450,7 @@ final class BrowserSettings: ObservableObject {
         var glassStatusBar = true
         var glassFileContent = false
         var initialSetupCompleted = false
+        var editorTourCompleted = false
         var restoresSession = true
         var startupMode = BrowserStartupMode.lastSession
         var startupProfileID: UUID?
@@ -361,6 +458,12 @@ final class BrowserSettings: ObservableObject {
         var operationIndicatorPosition = OperationIndicatorPosition.statusBar
         var showsDockProgress = true
         var reviewsRecoveryAtStartup = true
+        var autoSettleVerifiedOperations = true
+        var quietOperationFeedback = true
+        var confirmCloudTrash = false
+        var cloudTextOpenMode = CloudTextOpenMode.editable
+        var preferredTerminalApp = ExternalTerminalApp.automatic
+        var tabSwitchesPanes = false
         var operationReviewAcknowledgements: [OperationReviewAcknowledgement] = []
         var transferMetadata = TransferMetadataPreference.strict
         var conflictPreferences = TransferConflictPreferences()
@@ -378,6 +481,8 @@ final class BrowserSettings: ObservableObject {
         var rowDensity = BrowserRowDensity.comfortable
         var showsFileExtensions = true
         var showsFileThumbnails = true
+        var showsFinderTagDots = true
+        var showsSidebarTags = true
         var foldersFirst = true
         var showsModifiedColumn = true
         var showsKindColumn = true
@@ -388,7 +493,7 @@ final class BrowserSettings: ObservableObject {
 
         enum CodingKeys: String, CodingKey {
             case newTabDestination, interfaceSize, previousFolderApplication, editorPreferences
-            case opensArchivesInTraverse, quickCompressionFormat, alwaysReviewArchiveCopies, asksBeforeMovingToTrash, trashIndicator
+            case opensArchivesInTraverse, quickCompressionFormat, alwaysReviewArchiveCopies, asksBeforeMovingToTrash, trashIndicator, cloudPreferences
             case privateNamesSources, privateNamesAddressSuggestions, privateNamesAllowFollowing
             case analysisChartStyle
             case analysisIncludesApplicationDataByDefault, analysisLocationChoices, analysisKeepsResults
@@ -407,13 +512,13 @@ final class BrowserSettings: ObservableObject {
             case paneFocus
             case motion
             case glassNavigation, glassSidebar, glassStatusBar, glassFileContent, restoresSession, autoRefreshFolders
-            case initialSetupCompleted
+            case initialSetupCompleted, editorTourCompleted
             case startupMode, startupProfileID
-            case operationIndicatorPosition, showsDockProgress, reviewsRecoveryAtStartup, operationReviewAcknowledgements
+            case operationIndicatorPosition, showsDockProgress, reviewsRecoveryAtStartup, autoSettleVerifiedOperations, quietOperationFeedback, confirmCloudTrash, cloudTextOpenMode, preferredTerminalApp, tabSwitchesPanes, operationReviewAcknowledgements
             case transferMetadata, conflictPreferences, ejectNewWorkPolicy, groupedCopyPreview, showsSidebarEject, showsDriveStatus, renamesSelectedNameOnClick, hiddenEjectVolumes
             case showsEmptyNetworkStorage, expandsNetworkStorage
             case copyPreviewActivationReceipt, copyPreviewDisclosureAccepted
-            case viewMode, rowDensity, showsFileExtensions, showsFileThumbnails, foldersFirst
+            case viewMode, rowDensity, showsFileExtensions, showsFileThumbnails, showsFinderTagDots, showsSidebarTags, foldersFirst
             case showsModifiedColumn, showsKindColumn, showsSizeColumn
             case showsCreatedColumn, showsAccessedColumn, showsExtensionColumn
         }
@@ -430,6 +535,8 @@ final class BrowserSettings: ObservableObject {
             quickCompressionFormat = try values.decodeIfPresent(ArchiveCreationFormat.self, forKey: .quickCompressionFormat) ?? .zip
             alwaysReviewArchiveCopies = try values.decodeIfPresent(Bool.self, forKey: .alwaysReviewArchiveCopies) ?? false
             asksBeforeMovingToTrash = try values.decodeIfPresent(Bool.self, forKey: .asksBeforeMovingToTrash) ?? false
+            let decodedCloud = try values.decodeIfPresent(CloudInteractionPreferences.self, forKey: .cloudPreferences)
+            cloudPreferences = decodedCloud?.isValid == true ? decodedCloud! : CloudInteractionPreferences()
             if let indicator = try? values.decodeIfPresent(TrashIndicatorPreferences.self, forKey: .trashIndicator), indicator.isValid {
                 trashIndicator = indicator
             }
@@ -443,6 +550,7 @@ final class BrowserSettings: ObservableObject {
             }
             motion = try values.decodeIfPresent(BrowserMotionPreferences.self, forKey: .motion) ?? .init()
             initialSetupCompleted = try values.decodeIfPresent(Bool.self, forKey: .initialSetupCompleted) ?? false
+            editorTourCompleted = try values.decodeIfPresent(Bool.self, forKey: .editorTourCompleted) ?? false
             analysisChartStyle = try values.decodeIfPresent(StorageChartStyle.self, forKey: .analysisChartStyle) ?? .tilted
             analysisIncludesApplicationDataByDefault = try values.decodeIfPresent(Bool.self, forKey: .analysisIncludesApplicationDataByDefault) ?? false
             analysisKeepsResults = try values.decodeIfPresent(Bool.self, forKey: .analysisKeepsResults) ?? true
@@ -521,6 +629,12 @@ final class BrowserSettings: ObservableObject {
             operationIndicatorPosition = try values.decodeIfPresent(OperationIndicatorPosition.self, forKey: .operationIndicatorPosition) ?? .statusBar
             showsDockProgress = try values.decodeIfPresent(Bool.self, forKey: .showsDockProgress) ?? true
             reviewsRecoveryAtStartup = try values.decodeIfPresent(Bool.self, forKey: .reviewsRecoveryAtStartup) ?? true
+            autoSettleVerifiedOperations = try values.decodeIfPresent(Bool.self, forKey: .autoSettleVerifiedOperations) ?? true
+            quietOperationFeedback = try values.decodeIfPresent(Bool.self, forKey: .quietOperationFeedback) ?? true
+            confirmCloudTrash = try values.decodeIfPresent(Bool.self, forKey: .confirmCloudTrash) ?? false
+            cloudTextOpenMode = try values.decodeIfPresent(CloudTextOpenMode.self, forKey: .cloudTextOpenMode) ?? .editable
+            preferredTerminalApp = try values.decodeIfPresent(ExternalTerminalApp.self, forKey: .preferredTerminalApp) ?? .automatic
+            tabSwitchesPanes = try values.decodeIfPresent(Bool.self, forKey: .tabSwitchesPanes) ?? false
             if let stored = try? values.decode([OperationReviewAcknowledgement].self, forKey: .operationReviewAcknowledgements),
                stored.count <= OperationReviewAcknowledgement.limit {
                 operationReviewAcknowledgements = stored
@@ -544,6 +658,8 @@ final class BrowserSettings: ObservableObject {
             rowDensity = try values.decodeIfPresent(BrowserRowDensity.self, forKey: .rowDensity) ?? .comfortable
             showsFileExtensions = try values.decodeIfPresent(Bool.self, forKey: .showsFileExtensions) ?? true
             showsFileThumbnails = try values.decodeIfPresent(Bool.self, forKey: .showsFileThumbnails) ?? true
+            showsFinderTagDots = try values.decodeIfPresent(Bool.self, forKey: .showsFinderTagDots) ?? true
+            showsSidebarTags = try values.decodeIfPresent(Bool.self, forKey: .showsSidebarTags) ?? true
             foldersFirst = try values.decodeIfPresent(Bool.self, forKey: .foldersFirst) ?? true
             showsModifiedColumn = try values.decodeIfPresent(Bool.self, forKey: .showsModifiedColumn) ?? true
             showsKindColumn = try values.decodeIfPresent(Bool.self, forKey: .showsKindColumn) ?? true
@@ -562,6 +678,7 @@ final class BrowserSettings: ObservableObject {
         @MainActor init(_ settings: BrowserSettings) {
             editorPreferences = settings.editorPreferences
             initialSetupCompleted = settings.initialSetupCompleted
+            editorTourCompleted = settings.editorTourCompleted
             motion = settings.motion
             privateNamesSources = settings.privateNamesSources
             privateNamesAddressSuggestions = settings.privateNamesAddressSuggestions
@@ -617,6 +734,7 @@ final class BrowserSettings: ObservableObject {
             quickCompressionFormat = settings.quickCompressionFormat
             alwaysReviewArchiveCopies = settings.alwaysReviewArchiveCopies
             asksBeforeMovingToTrash = settings.asksBeforeMovingToTrash
+            cloudPreferences = settings.cloudPreferences
             trashIndicator = settings.trashIndicator
             interfaceSize = settings.interfaceSize
             previousFolderApplication = settings.previousFolderApplication
@@ -625,6 +743,12 @@ final class BrowserSettings: ObservableObject {
             operationIndicatorPosition = settings.operationIndicatorPosition
             showsDockProgress = settings.showsDockProgress
             reviewsRecoveryAtStartup = settings.reviewsRecoveryAtStartup
+            autoSettleVerifiedOperations = settings.autoSettleVerifiedOperations
+            quietOperationFeedback = settings.quietOperationFeedback
+            confirmCloudTrash = settings.confirmCloudTrash
+            cloudTextOpenMode = settings.cloudTextOpenMode
+            preferredTerminalApp = settings.preferredTerminalApp
+            tabSwitchesPanes = settings.tabSwitchesPanes
             operationReviewAcknowledgements = settings.operationReviewAcknowledgements
             transferMetadata = settings.transferMetadata
             conflictPreferences = settings.conflictPreferences
@@ -642,6 +766,8 @@ final class BrowserSettings: ObservableObject {
             rowDensity = settings.rowDensity
             showsFileExtensions = settings.showsFileExtensions
             showsFileThumbnails = settings.showsFileThumbnails
+            showsFinderTagDots = settings.showsFinderTagDots
+            showsSidebarTags = settings.showsSidebarTags
             foldersFirst = settings.foldersFirst
             showsModifiedColumn = settings.showsModifiedColumn
             showsKindColumn = settings.showsKindColumn
@@ -670,6 +796,7 @@ final class BrowserSettings: ObservableObject {
             restoring = true
             editorPreferences = value.editorPreferences
             initialSetupCompleted = value.initialSetupCompleted
+            editorTourCompleted = value.editorTourCompleted
             motion = value.motion
             privateNamesSources = value.privateNamesSources
             privateNamesAddressSuggestions = value.privateNamesAddressSuggestions
@@ -725,6 +852,7 @@ final class BrowserSettings: ObservableObject {
             quickCompressionFormat = value.quickCompressionFormat
             alwaysReviewArchiveCopies = value.alwaysReviewArchiveCopies
             asksBeforeMovingToTrash = value.asksBeforeMovingToTrash
+            cloudPreferences = value.cloudPreferences.isValid ? value.cloudPreferences : CloudInteractionPreferences()
             trashIndicator = value.trashIndicator
             interfaceSize = value.interfaceSize
             previousFolderApplication = value.previousFolderApplication
@@ -733,6 +861,12 @@ final class BrowserSettings: ObservableObject {
             operationIndicatorPosition = value.operationIndicatorPosition
             showsDockProgress = value.showsDockProgress
             reviewsRecoveryAtStartup = value.reviewsRecoveryAtStartup
+            autoSettleVerifiedOperations = value.autoSettleVerifiedOperations
+            quietOperationFeedback = value.quietOperationFeedback
+            confirmCloudTrash = value.confirmCloudTrash
+            cloudTextOpenMode = value.cloudTextOpenMode
+            preferredTerminalApp = value.preferredTerminalApp
+            tabSwitchesPanes = value.tabSwitchesPanes
             operationReviewAcknowledgements = value.operationReviewAcknowledgements
             transferMetadata = value.transferMetadata
             conflictPreferences = value.conflictPreferences
@@ -750,6 +884,8 @@ final class BrowserSettings: ObservableObject {
             rowDensity = value.rowDensity
             showsFileExtensions = value.showsFileExtensions
             showsFileThumbnails = value.showsFileThumbnails
+            showsFinderTagDots = value.showsFinderTagDots
+            showsSidebarTags = value.showsSidebarTags
             foldersFirst = value.foldersFirst
             showsModifiedColumn = value.showsModifiedColumn
             showsKindColumn = value.showsKindColumn
@@ -1179,9 +1315,13 @@ struct BrowserSettingsView: View {
                     settingToggle("Click a selected filename to rename", isOn: $settings.renamesSelectedNameOnClick)
                         .help("Click the selected name, pause briefly, then type. Double-click still opens the item; dragging and selection modifiers keep their usual behavior.")
                     settingToggle("Show menus in the window title bar", isOn: $settings.showsCommandRow)
-                    settingToggle("Finder-style bottom address", isOn: $settings.showsPathBar)
                     settingToggle("Show Open Terminal in the navigation bar", isOn: $settings.showsTerminalButton)
                         .help("Open Terminal at the current local folder.")
+                    settingPicker("External terminal app", selection: $settings.preferredTerminalApp) {
+                        ForEach(ExternalTerminalApp.allCases) { app in
+                            Text(app.rawValue).tag(app)
+                        }
+                    }
                     settingToggle("Show Git tools in local repositories", isOn: $settings.showsGitControls)
                     settingToggle("Show Git index counts in the footer", isOn: $settings.showsGitIndexCounts)
                         .help("Check staged changes and conflicts for the active pane's local checkout.")
@@ -1229,7 +1369,10 @@ struct BrowserSettingsView: View {
                     settingPicker("Default search sources", selection: $settings.privateNamesSources) {
                         ForEach(PrivateNameSources.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
-                    settingToggle("Suggest saved folder names in the address bar", isOn: $settings.privateNamesAddressSuggestions)
+                    HStack(spacing: 6) {
+                        settingToggle("Suggest saved folder names in the address bar", isOn: $settings.privateNamesAddressSuggestions)
+                        SettingHelpBadge(text: "Shows folders matching private nicknames or labels you have saved locally in Traverse.")
+                    }
                     if settings.privateNamesAllowFollowing {
                         Toggle("Allow document following when remembering", isOn: $settings.privateNamesAllowFollowing)
                             .settingsSearchAnchor("Document following")
@@ -1246,7 +1389,10 @@ struct BrowserSettingsView: View {
                     Text("Only explicit Remember can enable the native metadata flag. File contents are not read. Turning this off does not undo existing native flags or saved links. Names are stored locally; older backups or exports may retain them.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     if !settings.privateNamesFollowingStatus.isEmpty { Text(settings.privateNamesFollowingStatus).interfaceFont(.caption).foregroundStyle(.secondary) }
-                    settingToggle("Treat spaces, hyphens and underscores as equivalent", isOn: $settings.symbolTolerantNames)
+                    HStack(spacing: 6) {
+                        settingToggle("Treat spaces, hyphens and underscores as equivalent", isOn: $settings.symbolTolerantNames)
+                        SettingHelpBadge(text: "Lets typing 'project notes' match 'Project_Notes' or 'project-notes' in search and address suggestions.")
+                    }
                     Text("Applies to filename search and folder-name suggestions. Complete-filename matching keeps symbols literal. Search uses filenames and allowed metadata; macOS owns the Spotlight index.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingButton("Open System Settings…") {
@@ -1267,11 +1413,15 @@ struct BrowserSettingsView: View {
                     settingPicker("Show suggestions", selection: $settings.addressPresentation) {
                         ForEach(AddressSuggestionPresentation.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
+                    AddressDropdownLivePreviewView(settings: settings)
                     Stepper("Dropdown limit: \(settings.addressSuggestionLimit)", value: $settings.addressSuggestionLimit, in: 3...12)
                         .settingsSearchAnchor("Dropdown limit")
                     Text("Tab fills a suggestion; Return opens the address. Paths check one folder level; bare names also use familiar locations and Spotlight's filename index. No content search or recursive scan runs while typing.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
-                    settingToggle("Improve suggestions using folder visits", isOn: $settings.ranksAddressVisits)
+                    HStack(spacing: 6) {
+                        settingToggle("Improve suggestions using folder visits", isOn: $settings.ranksAddressVisits)
+                        SettingHelpBadge(text: "Learns which folders you visit frequently and moves them to the top of address bar suggestions. Stored only on this Mac.")
+                    }
                     Stepper("Keep up to \(settings.addressVisitEntryLimit) folders", value: $settings.addressVisitEntryLimit, in: 10...1_000, step: 10)
                         .settingsSearchAnchor("Visit history size")
                     Stepper("Forget visits after \(settings.addressVisitDays) days", value: $settings.addressVisitDays, in: 1...365)
@@ -1350,6 +1500,21 @@ struct BrowserSettingsView: View {
             let customOutline = settings.paneFocus.style == .custom
             let revealsOutline = isRevealing("Outline color")
             observedPage(Form {
+                Section("Experience preset") {
+                    settingPicker("Experience preset", selection: Binding(
+                        get: { settings.activeExperiencePreset },
+                        set: { settings.applyExperiencePreset($0) }
+                    )) {
+                        Text("Finder").tag(BrowserExperiencePreset.finder)
+                        Text("Explorer").tag(BrowserExperiencePreset.explorer)
+                        if settings.activeExperiencePreset == .custom {
+                            Text("Custom (Hybrid)").tag(BrowserExperiencePreset.custom)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Quickly match macOS Finder or Windows Explorer conventions, then tweak any individual option below to build your own hybrid.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                }
                 Section("Appearance") {
                     settingPicker("Theme", selection: $settings.appearance) {
                         ForEach(BrowserAppearance.allCases, id: \.self) { value in
@@ -1366,6 +1531,14 @@ struct BrowserSettingsView: View {
                         settingToggle("Glass file background", isOn: $settings.glassFileContent)
                     }
                     .disabled(settings.navigationStyle == .solid)
+                    settingPicker("Address bar position", selection: $settings.showsPathBar) {
+                        Text("Top (Explorer)").tag(false)
+                        Text("Bottom (Finder)").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    AddressBarLayoutPreviewView(settings: settings)
+                    Text("Places the breadcrumb address bar at the top of each pane or Finder-style along the bottom above the status bar. Option-Command-P switches layouts.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
                     Text("Reduce Transparency and Increase Contrast use solid surfaces.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                 }
@@ -1376,6 +1549,16 @@ struct BrowserSettingsView: View {
                     }
                     settingPicker("Details/List row spacing", selection: $settings.rowDensity) {
                         ForEach(BrowserRowDensity.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    settingToggle("Show Finder color tag dots", isOn: $settings.showsFinderTagDots)
+                    settingToggle("Show Tags in sidebar", isOn: $settings.showsSidebarTags)
+                    settingButton("Customize Sidebar…") {
+                        if let browser = NSApp.windows.compactMap({
+                            ($0.contentViewController as? BrowserWorkspaceController)?.activeBrowser
+                                ?? ($0.contentViewController as? BrowserViewController)
+                        }).first {
+                            browser.showSidebarCustomization(nil)
+                        }
                     }
                     Text("Right-click a Details column heading to choose columns. The View menu offers the same choices.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
@@ -1426,19 +1609,14 @@ struct BrowserSettingsView: View {
                     settingPicker("Preset", selection: $settings.keyboardProfile) {
                         ForEach(KeyboardProfile.allCases) { Text($0.rawValue).tag($0) }
                     }
-                    if settings.keyboardProfile != .custom {
-                        settingButton("Customize These Choices") { settings.customizeBehavior() }
-                    }
                     settingPicker("Return", selection: Binding(get: { settings.behavior.returnAction }, set: { value in settings.updateCustomBehavior { $0.returnAction = value } })) {
                         ForEach(BrowserReturnAction.allCases) { Text($0.rawValue).tag($0) }
-                    }.disabled(settings.keyboardProfile != .custom)
+                    }
                     settingToggle("Backspace goes back", isOn: Binding(get: { settings.behavior.backspaceGoesBack }, set: { value in settings.updateCustomBehavior { $0.backspaceGoesBack = value } }))
-                        .disabled(settings.keyboardProfile != .custom)
                     settingToggle("Control shortcut aliases", isOn: Binding(get: { settings.behavior.controlAliasesEnabled }, set: { value in settings.updateCustomBehavior { $0.controlAliasesEnabled = value } }))
                         .help("Use Control shortcuts, Control-click to add to a selection and Control-drag to copy in file listings. Text fields keep their usual editing behavior.")
-                        .disabled(settings.keyboardProfile != .custom)
                     settingToggle("Explorer function keys and Delete", isOn: Binding(get: { settings.behavior.explorerFunctionKeysEnabled }, set: { value in settings.updateCustomBehavior { $0.explorerFunctionKeysEnabled = value } }))
-                        .disabled(settings.keyboardProfile != .custom)
+                    settingToggle("Use Tab key to switch between split panes", isOn: $settings.tabSwitchesPanes)
                     if settings.keyboardProfile == .custom {
                         Menu("Reset an Action to Explorer") {
                             Button("Return") { settings.updateCustomBehavior { $0.returnAction = BrowserBehaviorPreferences.explorer.returnAction } }
@@ -1476,6 +1654,49 @@ struct BrowserSettingsView: View {
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     if TrashIndicator.isAvailable {
                         TrashIndicatorSettings(value: settings.trashIndicator, apply: settings.updateTrashIndicator)
+                    }
+                }
+                Section("Cloud & Connections") {
+                    settingToggle("Ask before uploading or copying to cloud storage",
+                                  isOn: $settings.cloudPreferences.globalDefaults.confirmAdditiveUploads)
+                    Text("When off, drag-and-drop and pasted uploads start immediately with their original names. Override per connection for sensitive drives.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                    settingToggle("Confirm before replacing conflicting cloud files",
+                                  isOn: $settings.cloudPreferences.globalDefaults.confirmOverwritesAndConflicts)
+                    settingToggle("Confirm before permanently deleting cloud items",
+                                  isOn: $settings.cloudPreferences.globalDefaults.confirmPermanentDeletions)
+                    settingToggle("Ask before moving cloud files to Trash", isOn: $settings.confirmCloudTrash)
+                    Text("When off, recoverable Trash moves on Cloud drives run immediately like Finder. Permanent deletes and non-recoverable server deletes always ask for confirmation.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                    settingPicker("Cloud text files on double-click", selection: $settings.cloudTextOpenMode) {
+                        ForEach(CloudTextOpenMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    settingToggle("Automatically refresh cloud sign-ins in the background",
+                                  isOn: $settings.cloudPreferences.globalDefaults.autoRefreshSessions)
+                    if !settings.cloudPreferences.sortedOverrides.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Per-connection overrides")
+                                .interfaceFont(.caption).foregroundStyle(.secondary)
+                            ForEach(settings.cloudPreferences.sortedOverrides) { override in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(override.displayName)
+                                        Text(override.policy.confirmAdditiveUploads
+                                             ? "Sensitive · Confirms uploads & modifications"
+                                             : "Custom · Immediate uploads")
+                                            .interfaceFont(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Reset to Global") {
+                                        settings.cloudPreferences.removeOverride(for: override.connectionKey)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        .padding(.top, 4)
                     }
                 }
                 Section("Copy and cross-volume Move") {
@@ -1561,6 +1782,12 @@ struct BrowserSettingsView: View {
                 Section("Recovery and retention") {
                     settingToggle("Show in-window recovery attention", isOn: $settings.reviewsRecoveryAtStartup)
                     Text("Interrupted work stays available in Operation Recovery. Startup never opens a review dialog or resumes operations automatically.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                    settingToggle("Automatically settle verified operations in background", isOn: $settings.autoSettleVerifiedOperations)
+                    Text("Silently checks interrupted operations read-only and records confirmed results in History and App Logs. Ambiguous or unfinished items always stay available for manual review.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                    settingToggle("Keep routine cancellations and refusals in the status bar", isOn: $settings.quietOperationFeedback)
+                    Text("Shows clean stops and pre-change refusals in the window footer instead of opening a modal alert. Partial transfers, permission prompts, and uncertain results always open for review.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingButton("Review Recovery Backups…", action: onReviewRecovery)
                     settingButton("Prepare History for Review…", action: onPrepareHistory)

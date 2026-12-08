@@ -94,6 +94,7 @@ public struct AddressSuggestionRanking: Sendable {
         let match: AddressSuggestion.Match
         if name.hasPrefix(request.component) { match = .prefix }
         else if normalized.hasPrefix(folded) { match = .foldedPrefix }
+        else if folded.count >= 2, normalized.contains(folded) { match = .contains }
         else if folded.count >= 3, folded.count <= 64, normalized.count <= 66,
                 Self.distance(folded, normalized, maximum: folded.count < 6 ? 1 : 2) != nil { match = .approximate }
         else { return nil }

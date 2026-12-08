@@ -148,6 +148,17 @@ public final class ZIPArchiveReader: @unchecked Sendable {
                 }
         }
     }
+    /// Bounded raw member read (up to 24 MiB) for native Quick Look staging.
+    public func readBoundedMemberBytes(_ selection: ZIPTextPreviewSelection,
+        retaining lifetime: (any Sendable)? = nil) async throws -> Data {
+        try await perform(retaining: lifetime) { [self] cancellation in
+            try ZIPTextPreviewReader.readChecked(selection, excluding: excludedRoots, limits: limits,
+                previewLimits: .quickLook, check: cancellation.check, probe: probe) { bytes, _, check in
+                    try check()
+                    return bytes
+                }
+        }
+    }
     private struct Output: Sendable { let storage: ZIPCatalogStorage; let report: ZIPContentReport?; let binding: ZIPSourceBinding }
     private func selectionForRebind(_ path: String, opened: Output,
         check: () throws -> Void) throws -> ZIPTextPreviewSelection {

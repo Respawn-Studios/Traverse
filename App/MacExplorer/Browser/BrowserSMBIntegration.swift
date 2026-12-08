@@ -173,7 +173,7 @@ import ExplorerCore
          #selector(moveToOtherPane(_:)),
          #selector(uploadToSFTPPane(_:)),
          #selector(createFolder(_:)), #selector(newFolderWithSelection(_:)), #selector(renameSelection(_:)), #selector(trashSelection(_:)), #selector(duplicateSelection(_:)),
-         #selector(showProperties(_:)), #selector(revealInFinder(_:)), #selector(showQuickLook(_:)), #selector(openWithSelection(_:)),
+         #selector(showProperties(_:)), #selector(revealInFinder(_:)), #selector(openWithSelection(_:)),
          #selector(shareSelection(_:)), #selector(sendViaAirDrop(_:)), #selector(browseZIP(_:)),
          #selector(extractArchive(_:)), #selector(extractArchiveDirect(_:)), #selector(createZIP(_:)), #selector(compressSelection(_:)),
          #selector(batchRenameSelection(_:)), #selector(openSelectionInNewTab(_:)), #selector(changeSort(_:)), #selector(toggleAscending(_:)), #selector(changeViewMode(_:))]

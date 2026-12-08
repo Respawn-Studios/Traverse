@@ -1,12 +1,19 @@
 import Darwin
 import Foundation
 
-/// Only nondestructive defaults can be applied without a job-specific choice.
+/// Default conflict resolution preferences captured at transfer admission.
 public enum TransferConflictDefault: String, CaseIterable, Codable, Sendable, Identifiable {
-    case ask, skip, keepBoth
+    case ask, skip, keepBoth, replaceIfNewer, replace, merge
     public var id: Self { self }
     public var title: String {
-        switch self { case .ask: "Ask"; case .skip: "Skip"; case .keepBoth: "Keep Both" }
+        switch self {
+        case .ask: "Ask"
+        case .skip: "Skip"
+        case .keepBoth: "Keep Both"
+        case .replaceIfNewer: "Replace if Newer"
+        case .replace: "Replace"
+        case .merge: "Merge Folders"
+        }
     }
 }
 
@@ -41,9 +48,32 @@ public struct TransferConflictPreferences: Codable, Equatable, Sendable {
             case .other: preference = .ask
             }
             switch preference {
-            case .ask: asking.append(conflict)
-            case .skip: automatic[conflict.id] = .skip
-            case .keepBoth: automatic[conflict.id] = .keepBoth
+            case .ask:
+                asking.append(conflict)
+            case .skip:
+                automatic[conflict.id] = .skip
+            case .keepBoth:
+                automatic[conflict.id] = .keepBoth
+            case .replaceIfNewer:
+                if conflict.canReplace,
+                   let srcDate = conflict.sourceModifiedAt,
+                   let dstDate = conflict.destinationModifiedAt {
+                    automatic[conflict.id] = srcDate > dstDate ? .replace : .skip
+                } else {
+                    asking.append(conflict)
+                }
+            case .replace:
+                if conflict.canReplace {
+                    automatic[conflict.id] = .replace
+                } else {
+                    asking.append(conflict)
+                }
+            case .merge:
+                if conflict.canMerge {
+                    automatic[conflict.id] = .merge
+                } else {
+                    asking.append(conflict)
+                }
             }
         }
         return (automatic, asking)

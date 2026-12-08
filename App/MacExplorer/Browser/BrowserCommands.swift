@@ -287,7 +287,30 @@ extension BrowserViewController {
         case .directory:
             if !openChosenCloudNeighbor(entry.url, fromSelectedRow: entry) { navigate(to: .directory(entry.url)) }
         case .symbolicLink:
-            status.stringValue = "Symbolic links are listed without following their targets in this preview."
+            let linkURL = entry.url
+            let linkName = entry.name
+            let visit = sessionID
+            let tab = activeID
+            Task { @MainActor [weak self] in
+                let outcome = await Task.detached(priority: .userInitiated) { () -> (resolved: URL, isDirectory: Bool, exists: Bool) in
+                    let resolved = linkURL.resolvingSymlinksInPath()
+                    if let values = try? resolved.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+                       values.isDirectory == true && values.isPackage != true {
+                        return (resolved, true, true)
+                    }
+                    return (resolved, false, FileManager.default.fileExists(atPath: resolved.path))
+                }.value
+                guard let self, !self.isBrowserSuspended, self.sessionID == visit, self.activeID == tab else { return }
+                if outcome.isDirectory {
+                    self.navigate(to: .directory(outcome.resolved))
+                } else if outcome.exists {
+                    if !self.handoffToDefaultApplication(outcome.resolved) {
+                        self.status.stringValue = "No application could open this link’s target."
+                    }
+                } else {
+                    self.status.stringValue = "The target of “\(linkName)” could not be found."
+                }
+            }
         case .file, .package, .other:
             openVerifiedLocalFile(entry)
         }
@@ -326,7 +349,7 @@ extension BrowserViewController {
         #if DEBUG
         if isVerificationSession { return defaultOpenForVerification?(url) ?? false }
         #endif
-        return NSWorkspace.shared.open(url)
+        return OpenWithPreferences.shared.openFile(url)
     }
 
     @objc func copyPath(_ sender: Any?) {
@@ -625,12 +648,16 @@ extension BrowserViewController {
 
     @objc func showSettings(_ sender: Any?) {
         if let workspace { workspace.showWorkspaceSettings(); return }
-        if let settingsWindow { settingsWindow.makeKeyAndOrderFront(nil); return }
+        if let settingsWindow {
+            if !settingsWindow.isVisible { ToolWindowChrome.position(settingsWindow, relativeTo: view.window) }
+            settingsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
         let window = BrowserSettingsWindow.make(makeSettingsView())
         window.title = "Traverse Settings"
         window.isReleasedWhenClosed = false
         settingsWindow = window
-        window.center()
+        ToolWindowChrome.position(window, relativeTo: view.window)
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -657,6 +684,7 @@ extension BrowserViewController {
         if isArchiveLocation || isRemoteLocation { return [] }
         if showsComputerVolumes { return volumeBrowser.selectedURLs }
         if usesFileIcons { return iconBrowser.orderedSelectedURLs }
+        if usesMillerColumns { return columnBrowser.orderedSelectedURLs }
         return table.selectedRowIndexes.compactMap { displayedEntries.indices.contains($0) ? displayedEntries[$0].url : nil }
     }
 
@@ -665,6 +693,7 @@ extension BrowserViewController {
         guard limit > 0 else { return [] }
         if showsComputerVolumes { return Array(volumeBrowser.selectedURLs.prefix(limit)) }
         if usesFileIcons { return iconBrowser.orderedSelectedURLs(upTo: limit) }
+        if usesMillerColumns { return columnBrowser.orderedSelectedURLs(upTo: limit) }
         return table.selectedRowIndexes.prefix(limit).compactMap {
             displayedEntries.indices.contains($0) ? displayedEntries[$0].url : nil
         }
@@ -673,6 +702,7 @@ extension BrowserViewController {
     var selectedItemCount: Int {
         if isRemoteLocation || isArchiveLocation { return 0 }
         if showsComputerVolumes { return volumeBrowser.selectedCount }
+        if usesMillerColumns { return columnBrowser.selectedCount }
         return usesFileIcons ? iconBrowser.selectedCount : table.numberOfSelectedRows
     }
 
@@ -682,6 +712,71 @@ extension BrowserViewController {
     }
 
     private var folderRecoveryControls: [NSView] { overlayActions.arrangedSubviews.filter(\.acceptsFirstResponder) }
+
+    @objc func openSmartStorageCleanup(_ sender: Any?) {
+        let scope = location.directoryURL ?? FileManager.default.homeDirectoryForCurrentUser
+        let controller = SmartCleanupWindowController(scopeURL: scope, settings: settings)
+        if let parent = viewIfLoaded?.window, let window = controller.window {
+            ToolWindowChrome.position(window, relativeTo: parent)
+        }
+        if let win = controller.window {
+            nonisolated(unsafe) var closeToken: NSObjectProtocol?
+            closeToken = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self, weak controller] _ in
+                if let token = closeToken {
+                    NotificationCenter.default.removeObserver(token)
+                    closeToken = nil
+                }
+                Task { @MainActor [weak self, weak controller] in
+                    if let self, let controller, self.smartCleanupWindow === controller {
+                        self.smartCleanupWindow = nil
+                    }
+                }
+            }
+        }
+        smartCleanupWindow = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func findInFolderContents(_ sender: Any?) {
+        guard let directory = location.directoryURL, directory.isFileURL else { return }
+        let controller = ContentSearchWindowController(rootURL: directory, settings: settings) { [weak self] url, line in
+            guard let self else { return }
+            let parent = url.deletingLastPathComponent()
+            if self.location.directoryURL?.standardizedFileURL != parent.standardizedFileURL {
+                self.navigate(to: .directory(parent))
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(200))
+                if let row = self.rowsByURL[url.standardizedFileURL] {
+                    self.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    self.table.scrollRowToVisible(row)
+                }
+                _ = OpenWithPreferences.shared.openFile(url)
+                self.status.stringValue = "Opened \(url.lastPathComponent) (match at line \(line))."
+            }
+        }
+        if let parent = viewIfLoaded?.window, let window = controller.window {
+            ToolWindowChrome.position(window, relativeTo: parent)
+        }
+        if let win = controller.window {
+            nonisolated(unsafe) var closeToken: NSObjectProtocol?
+            closeToken = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: win, queue: .main) { [weak self, weak controller] _ in
+                if let token = closeToken {
+                    NotificationCenter.default.removeObserver(token)
+                    closeToken = nil
+                }
+                Task { @MainActor [weak self, weak controller] in
+                    if let self, let controller, self.contentSearchWindow === controller {
+                        self.contentSearchWindow = nil
+                    }
+                }
+            }
+        }
+        contentSearchWindow = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
 
     func cycleBrowserFocus(backward: Bool, startingAt: NSView? = nil) {
         synchronizeTransferClipboard()
@@ -702,7 +797,8 @@ extension BrowserViewController {
         let previewControls = preview?.keyboardFocusTargets ?? []
         let repositoryControls: [NSView] = gitFooterButton.acceptsFirstResponder ? [gitFooterButton] : []
         let statusActions: [NSView] = [cloudAvailabilityShortcut, incompleteListingAction, statusContextButton].filter(\.acceptsFirstResponder)
-        let controls = ([sidebar, address] + filter + content + previewControls + repositoryControls + statusActions + clipboard + progress)
+        let tabControls: [NSView] = !tabStrip.isHiddenOrHasHiddenAncestor && tabStrip.addButton.acceptsFirstResponder ? [tabStrip.addButton] : []
+        let controls = ([sidebar] + tabControls + [address] + filter + content + previewControls + repositoryControls + statusActions + clipboard + progress)
             .filter { !$0.isHiddenOrHasHiddenAncestor && $0.window === view.window }
         guard !controls.isEmpty else { return }
         let responder: NSResponder? = startingAt ?? view.window?.firstResponder
@@ -947,6 +1043,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
             if action == #selector(reviewKDriveTrashActivity(_:)) { return currentKDriveAPITab?.canReviewTrashActivity == true }
             if action == #selector(trashSelection(_:)) { return currentKDriveAPITab?.canMoveSelectedFileToTrash == true }
             if action == #selector(renameSelection(_:)) { return currentKDriveAPITab?.canRenameSelectedItem == true }
+            if action == #selector(showProperties(_:)) { return currentKDriveAPITab?.canShowProperties == true }
             if action == #selector(reviewKDriveRenames(_:)) { return currentKDriveAPITab?.canReviewRenames == true }
             if action == #selector(goUp(_:)) { return location.parent != nil }
             if action == #selector(selectAllBrowserFiles(_:)) { return (currentKDriveAPITab?.table.numberOfRows ?? 0) > 0 }
@@ -984,6 +1081,7 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
         if case .koofrAPI(let location) = location {
             if action == #selector(openSelection(_:)) { return currentKoofrAPITab?.canOpenSelection == true }
             if action == #selector(renameSelection(_:)) { return currentKoofrAPITab?.canRenameFile == true }
+            if action == #selector(showProperties(_:)) { return currentKoofrAPITab?.canShowProperties == true }
             if action == #selector(duplicateSelection(_:)) { return canDuplicateSelection }
             if action == #selector(pasteFileURLs(_:)) { return currentKoofrAPITab?.canPasteLocalFile == true }
             if action == #selector(createFolder(_:)) { return currentKoofrAPITab?.canCreateFolder == true }
@@ -1416,6 +1514,10 @@ extension BrowserViewController: NSMenuItemValidation, NSToolbarItemValidation {
                 && !ordinaryOperationRequiresFinder(selectedURLs)
         case #selector(trashSelection(_:)):
             return !isArchiveLocation && canTrashCurrentSelection && !(view.window?.firstResponder is NSTextView)
+        case #selector(deleteSelectionPermanently(_:)):
+            return !isArchiveLocation && canModifyCurrentFolder && !orderedSelectedURLs.isEmpty
+                && !ordinaryOperationRequiresFinder(orderedSelectedURLs)
+                && !(view.window?.firstResponder is NSTextView)
         case #selector(pasteFileURLs(_:)):
             if chosenICloudTextFolder != nil { return canPasteLocalCopiesIntoICloud }
             return canTransferIntoCurrentLocalFolder && transferPasteboard.availableType(from: [.fileURL]) != nil
@@ -1503,7 +1605,20 @@ extension BrowserViewController: NSTextFieldDelegate, NSSearchFieldDelegate {
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
-        if notification.object as? NSTextField === pathField { addressCompletion.endedEditing() }
+        if notification.object as? NSTextField === pathField {
+            addressCompletion.endedEditing()
+            let movement = notification.userInfo?["NSTextMovement"] as? Int
+            if !pathField.isHidden, movement != NSTextMovement.return.rawValue {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.pathField.isHidden,
+                          let window = self.view.window, window.isKeyWindow else { return }
+                    if window.firstResponder !== self.pathField
+                        && window.firstResponder !== self.pathField.currentEditor() {
+                        self.cancelLocationEditing(restoringFocus: false)
+                    }
+                }
+            }
+        }
         if notification.object as? NSSearchField === folderFilter.displayedField { folderFilter.endedEditing(notification) }
         recordBrowserSession()
         consumePendingDirectoryRefresh()
@@ -1511,6 +1626,29 @@ extension BrowserViewController: NSTextFieldDelegate, NSSearchFieldDelegate {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if control === pathField && addressCompletion.handle(commandSelector, editor: textView) { return true }
+        if (control === filterField && (commandSelector == #selector(NSResponder.moveDown(_:))
+            || commandSelector == #selector(NSResponder.insertNewline(_:))))
+            || (control === metadataSearch.queryField && commandSelector == #selector(NSResponder.moveDown(_:))) {
+            folderFilter.dismiss()
+            focusBrowserContent()
+            if activeFileView === table, table.numberOfRows > 0, table.selectedRowIndexes.isEmpty {
+                table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                table.scrollRowToVisible(0)
+            } else if usesFileIcons, let first = displayedEntries.first, iconBrowser.selectedURLs.isEmpty {
+                iconBrowser.setSelection([first.url])
+                iconBrowser.reveal(first.url)
+                fileSelectionDidChange()
+            } else if usesMillerColumns, let first = displayedEntries.first, columnBrowser.selectedURLs.isEmpty {
+                columnBrowser.setSelection([first.url])
+                columnBrowser.reveal(first.url)
+                fileSelectionDidChange()
+            } else if let remoteTable = activeFileView as? RemoteFileTableView,
+                      remoteTable.numberOfRows > 0, remoteTable.selectedRowIndexes.isEmpty {
+                remoteTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                remoteTable.scrollRowToVisible(0)
+            }
+            return true
+        }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             if control === pathField {
                 cancelLocationEditing()
@@ -1523,7 +1661,12 @@ extension BrowserViewController: NSTextFieldDelegate, NSSearchFieldDelegate {
                     focusBrowserContent()
                     return true
                 }
-                if isArchiveLocation { currentArchive?.setQuery(""); folderFilter.dismiss(); return true }
+                if isArchiveLocation {
+                    currentArchive?.setQuery("")
+                    folderFilter.dismiss()
+                    focusBrowserContent()
+                    return true
+                }
                 tabs[activeIndex].filter = ""
                 folderFilter.synchronize()
                 folderFilter.dismiss()

@@ -199,7 +199,7 @@ import AppKit
         table.columnAutoresizingStyle = .noColumnAutoresizing
         for (key, title, width) in [("name", "Name", 350.0), ("modified", "Date Modified", 170.0), ("kind", "Kind", 100.0), ("size", "Size", 110.0)] {
             let column = NSTableColumn(identifier: .init(key)); column.title = title; column.width = width
-            if key != "kind" { column.sortDescriptorPrototype = NSSortDescriptor(key: key, ascending: true) }; table.addTableColumn(column)
+            column.sortDescriptorPrototype = NSSortDescriptor(key: key, ascending: true); table.addTableColumn(column)
         }
         table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
         table.headerView = FileTableHeaderView(frame: .init(x: 0, y: 0, width: 800, height: 28))
@@ -281,7 +281,7 @@ import AppKit
             revision: { [weak table] in table?.marqueeRevision ?? 0 },
             pointerBehavior: { [weak table] in table?.behavior ?? .mac },
             eligibleRows: { [weak self] proposed in guard let self, self.available else { return [] }; return IndexSet(self.loadedRows.filter { proposed.contains($0) }) })
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
         dropHighlight.isHidden = true; dropHighlight.autoresizingMask = [.width, .height]; dropHighlight.frame = bounds
         addSubview(dropHighlight)
     }

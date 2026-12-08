@@ -69,7 +69,7 @@ struct FolderViewPresetsTests {
             let legacy = Data(("\"" + mode.rawValue + "\"").utf8)
             #expect(try JSONDecoder().decode(DirectoryViewMode.self, from: legacy) == mode)
         }
-        #expect(DirectoryViewMode.allCases.map(\.rawValue) == ["Details", "List", "Icons"])
+        #expect(DirectoryViewMode.allCases.map(\.rawValue) == ["Details", "List", "Icons", "Columns"])
     }
     @Test func visitsRetainIndependentModesAndSortAndFreshNavigationIsUnresolved() {
         var tab = BrowserTab(location: .directory(URL(fileURLWithPath: "/generated/A")))

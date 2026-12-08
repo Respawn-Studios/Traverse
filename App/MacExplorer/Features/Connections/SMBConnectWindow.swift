@@ -98,7 +98,14 @@ struct SMBConnectSavedOutcome: Sendable {
     @Published var connectionProtocol = ExplorerConnectionProtocol.smb { didSet { if connectionProtocol != oldValue { choose(nil) } } }
     @Published var address = "" { didSet { addressChanged(from: oldValue) } }
     @Published var serverField = "" {
-        didSet { if !serverField.utf8.elementsEqual(oldValue.utf8) { fieldsChanged() } }
+        didSet {
+            if !serverField.utf8.elementsEqual(oldValue.utf8) {
+                fieldsChanged()
+                if !updatingAddressFields && serverField.contains("://") {
+                    acceptAddressEntry()
+                }
+            }
+        }
     }
     @Published var portField = "445" {
         didSet {
@@ -384,13 +391,37 @@ struct SMBConnectSavedOutcome: Sendable {
     /// URI paste remains optional. Normalize on explicit field submission or
     /// Connect, not in the middle of typing a host or its custom port.
     func acceptAddressEntry() {
-        let embedded = serverField.contains("://") || serverField.contains("/")
-            || serverField.contains("]:") || serverField.filter({ $0 == ":" }).count == 1
+        let trimmed = serverField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let embedded = trimmed.contains("://") || trimmed.contains("/")
+            || trimmed.contains("]:") || trimmed.filter({ $0 == ":" }).count == 1
         guard embedded else { return }
         updatingAddressFields = true; defer { updatingAddressFields = false }
-        if connectionProtocol == .sftp, let endpoint = try? SFTPConnectionAddress(serverField), !portWasEdited || String(endpoint.port) == portField {
+        var candidate = trimmed
+        let lower = candidate.lowercased()
+        if lower.hasPrefix("sftp://") {
+            if connectionProtocol != .sftp { connectionProtocol = .sftp }
+        } else if lower.hasPrefix("smb://") {
+            if connectionProtocol != .smb { connectionProtocol = .smb }
+        }
+        // Extract optional userinfo@ from sftp://user@host or smb://user@host before address parsing
+        if let schemeRange = candidate.range(of: "://") {
+            let afterScheme = candidate[schemeRange.upperBound...]
+            let authorityEnd = afterScheme.firstIndex(of: "/") ?? afterScheme.endIndex
+            let authority = afterScheme[..<authorityEnd]
+            if let atIndex = authority.lastIndex(of: "@") {
+                let userPart = String(authority[..<atIndex]).removingPercentEncoding ?? String(authority[..<atIndex])
+                if !userPart.isEmpty {
+                    let userOnly = userPart.split(separator: ":", maxSplits: 1).first.map(String.init) ?? userPart
+                    if !userOnly.isEmpty { account = userOnly }
+                }
+                let schemePrefix = candidate[..<schemeRange.upperBound]
+                let hostAndRest = candidate[authority.index(after: atIndex)...]
+                candidate = String(schemePrefix) + String(hostAndRest)
+            }
+        }
+        if connectionProtocol == .sftp, let endpoint = try? SFTPConnectionAddress(candidate), !portWasEdited || String(endpoint.port) == portField {
             address = endpoint.displayAddress; applyFields(endpoint)
-        } else if connectionProtocol == .smb, let endpoint = try? SMBConnectionAddress(serverField), !portWasEdited || String(endpoint.port) == portField {
+        } else if connectionProtocol == .smb, let endpoint = try? SMBConnectionAddress(candidate), !portWasEdited || String(endpoint.port) == portField {
             address = endpoint.displayAddress; applyFields(endpoint)
         }
     }
@@ -773,6 +804,7 @@ private extension SFTPConnectionStage {
                 Divider().frame(width: dividerWidth)
             }
             .opacity(sidebar.opacity)
+            .disabled(!sidebarAccessible)
             .allowsHitTesting(sidebarAccessible)
             .accessibilityHidden(!sidebarAccessible)
             VStack(alignment: .leading, spacing: 14) {
@@ -826,6 +858,18 @@ private extension SFTPConnectionStage {
                             }
                             if model.connectionProtocol == .sftp, model.profileFeaturesAvailable {
                                 SFTPAuthenticationEditor(model: model, profiles: model.sshProfiles)
+                                HStack(spacing: 8) {
+                                    Button("Import ~/.ssh/config…", systemImage: "doc.text.magnifyingglass") {
+                                        model.showAdvanced = true
+                                        model.sshProfiles.chooseFolder(owner: NSApp.keyWindow) {
+                                            model.showAdvanced = true
+                                        }
+                                    }
+                                    .interfaceFont(.caption)
+                                    .disabled(model.unavailable || model.sshProfiles.busy)
+                                    .accessibilityIdentifier("connectImportSSHConfigBasic")
+                                    Spacer()
+                                }
                             }
                             if model.connectionProtocol == .smb || !model.profileFeaturesAvailable || model.sftpAuthentication == .password {
                                 if model.usingSavedPassword {
@@ -921,6 +965,7 @@ private extension SFTPConnectionStage {
                             }.padding(.top, 2).fixedSize(horizontal: false, vertical: true)
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { advancedHeight = $0 }
                                 .frame(height: setup == nil ? (model.showAdvanced ? advancedHeight : 0) : nil, alignment: .top).clipped()
+                                .disabled(setup == nil && !model.showAdvanced)
                                 .allowsHitTesting(setup != nil || model.showAdvanced).accessibilityElement(children: .contain)
                                 .accessibilityHidden(setup == nil && !model.showAdvanced)
                         }

@@ -31,7 +31,7 @@ import Foundation
             if recovery?.stage == .pending || recovery?.stage == .unreadable {
                 text += " The earlier request was not confirmed. This is a new request using the current observation."
             }
-            return text + " Finder remains available. Open and Save dialogs keep their usual behavior."
+            return text + " This routes “Show in Finder” and compatible folder actions from other apps to \(destination.name). Double-clicking drives or folders directly on the Desktop is still handled by Finder (use Finder → Services → Open in Traverse, or drag onto Traverse in the Dock). Open and Save dialogs keep their usual behavior."
         }
     }
     @Published private(set) var phase = Phase.idle
@@ -105,7 +105,7 @@ import Foundation
         if recovery?.stage == .pending || recovery?.stage == .unreadable {
             return "An earlier request has an unconfirmed outcome. Refresh checks the current choice; it does not confirm that earlier request."
         }
-        return "This affects apps that use the folder default. Some apps open Finder directly. Open and Save dialogs keep their usual behavior."
+        return "Routes “Show in Finder” and compatible folder actions from other apps to Traverse. Double-clicking drives or folders on the Desktop is handled directly by macOS Finder. Use Finder → Services → Open in Traverse or drag them onto Traverse in the Dock."
     }
 
     func attach() -> UUID {

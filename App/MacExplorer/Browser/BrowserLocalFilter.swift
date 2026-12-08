@@ -456,15 +456,14 @@ final class BrowserLocalFilterController: NSObject, NSPopoverDelegate {
         removePopoverCommands()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let browser = self.browser, self.isPresented,
-                  event.window === self.field.window, self.popoverContext == self.liveContext(),
-                  browser.settings.behavior.explorerFunctionKeysEnabled else { return event }
+                  event.window === self.field.window, self.popoverContext == self.liveContext() else { return event }
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if event.keyCode == 97 && (flags.isEmpty || flags == .shift) {
                 self.dismiss()
                 browser.cycleBrowserFocus(backward: flags == .shift, startingAt: self.focusTarget)
                 return nil
             }
-            if event.keyCode == 118 && flags.isEmpty {
+            if browser.settings.behavior.explorerFunctionKeysEnabled, event.keyCode == 118 && flags.isEmpty {
                 self.dismiss(); browser.focusLocation(nil)
                 return nil
             }

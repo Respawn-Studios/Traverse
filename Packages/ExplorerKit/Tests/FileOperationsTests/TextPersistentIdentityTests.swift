@@ -2425,7 +2425,7 @@ func localBOMTextSavesAndRecoversExactBytes(_ encoding: TextDocumentFormat.Encod
     let maximum = String(repeating: "a", count: TextDocumentValue.maximumLineBytes / 2)
     #expect(try TextDocumentValue.edited(maximum, format: format).encoded.count == TextDocumentValue.maximumLineBytes + 2)
     #expect(throws: TextDocumentFailure.lineTooLong) { try TextDocumentValue.edited(maximum + "a", format: format) }
-    let oversized = String(repeating: maximum + "\n", count: 16)
+    let oversized = String(repeating: maximum + "\n", count: (TextDocumentValue.maximumBytes / TextDocumentValue.maximumLineBytes) + 1)
     #expect(throws: TextDocumentFailure.tooLarge) { try TextDocumentValue.edited(oversized, format: format) }
 }
 

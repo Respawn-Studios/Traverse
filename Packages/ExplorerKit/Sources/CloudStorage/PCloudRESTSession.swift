@@ -262,14 +262,15 @@ public actor PCloudRESTSession: CustomReflectable {
     public init(grant: PCloudRESTGrant, allowingFolderCreation: Bool = false, allowingFileUpload: Bool = false,
                 allowingNestedLocalUploads: Bool = false, allowingFileTrash: Bool = false) throws {
         let transport = BoundedProviderHTTPS()
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
         client = try .init(region: grant.region, userID: grant.userID, token: grant.token,
                            allowsFolderCreation: allowingFolderCreation, allowsFileUpload: allowingFileUpload,
                            allowsNestedLocalUploads: allowingNestedLocalUploads, allowsFileTrash: allowingFileTrash, send: { request, limit in
-            try await transport.send(request, reading: [200, 409], limit: limit, headers: ["X-Error"])
+            let client = (request.httpMethod == "POST" || request.httpMethod == "PUT") ? streaming : transport
+            return try await client.send(request, reading: [200, 409], limit: limit, headers: ["X-Error"])
         }, receive: { request, length, verify, consume in
-            let transport = BoundedProviderHTTPS(resourceTimeout: 120)
             do {
-                try await transport.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
+                try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
                     headers: ["Content-Encoding", "Content-Range", "Content-Length"], verify: verify, consume: consume)
             } catch BoundedProviderHTTPS.Failure.unavailable { throw PCloudRESTFailure.unavailable }
             catch BoundedProviderHTTPS.Failure.responseLimit { throw PCloudRESTFailure.responseLimit }
@@ -1984,6 +1985,18 @@ extension PCloudRESTSession {
         guard await current() else { throw PCloudRESTFailure.changed }
         _ = try checkedPage(shown)
         return .init(contents: contents, file: file, pageID: shown.id, location: shown.location, account: client.fileUploadAccount)
+    }
+
+    public func readPreviewBytes(id: String, in expected: PCloudRESTFolderPage,
+        confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> Data {
+        let (client, shown) = try checkedPage(expected)
+        guard let file = shown.downloadableFile(id, maximum: CloudDownloadProducer.maximumBufferedBytes) else {
+            throw PCloudRESTFailure.changed
+        }
+        return try await run {
+            guard await current() else { throw PCloudRESTFailure.changed }
+            return try await client.download(file, from: shown, maximum: CloudDownloadProducer.maximumBufferedBytes, confirming: current)
+        }
     }
 
     public func prepareFileUpload(_ source: PCloudRESTFileUploadSelection, named name: String,

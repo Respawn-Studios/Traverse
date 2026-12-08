@@ -750,11 +750,27 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         switch model { case .zip(let m, _): m.embeddedScrollOffset = offset; case .tar(let m, _): m.embeddedScrollOffset = offset; case nil: break }
     }
 
+    private var queryDebounceTask: Task<Void, Never>?
+
     func snapshot() -> ArchiveBrowseState { captureScroll(); return state }
     func setQuery(_ value: String) {
         addressWork?.cancel(); addressNotice = nil
-        switch model { case .zip(let m, _): m.filter = value; case .tar(let m, _): m.query = value; case nil: desiredState.query = value }
-        scheduleUpdate()
+        queryDebounceTask?.cancel()
+        if value.isEmpty {
+            switch model { case .zip(let m, _): m.filter = ""; case .tar(let m, _): m.query = ""; case nil: desiredState.query = "" }
+            scheduleUpdate()
+            return
+        }
+        queryDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self else { return }
+            switch self.model {
+            case .zip(let m, _): m.filter = value
+            case .tar(let m, _): m.query = value
+            case nil: self.desiredState.query = value
+            }
+            self.scheduleUpdate()
+        }
     }
     /// Check an explicit address against the exact live catalog before changing
     /// BrowserTab history. A typo retains both the current rows and field text.
@@ -955,6 +971,31 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
         }
     }
     @objc private func extractAll(_ sender: Any?) { switch model { case .zip(let m, _): m.extract(); case .tar(let m, _): m.extract(selected: false); case nil: break } }
+    var canCopyToLocalPane: Bool {
+        guard isPresented, canExtractSelected, let browser, let window = browser.viewIfLoaded?.window else { return false }
+        return localPaneCopyDestination(from: browser, in: window) != nil
+    }
+    private func localPaneCopyDestination(from browser: BrowserViewController, in window: NSWindow) -> BrowserViewController? {
+        let peers = browser.workspace?.browsers.values.filter { $0 !== browser && $0.viewIfLoaded?.window === window } ?? []
+        return peers.first { $0.location.directoryURL != nil && $0.canPasteArchiveIntoLocalFolder }
+    }
+    func copySelectionToLocalPane() {
+        guard isPresented, let browser, let window = browser.viewIfLoaded?.window,
+              let target = localPaneCopyDestination(from: browser, in: window) else { return }
+        switch model {
+        case .zip(let archive, _): archive.copySelectedToLocalPane(target)
+        case .tar(let archive, _): archive.copySelectedToLocalPane(target)
+        case nil: break
+        }
+    }
+    func quickLookSelection() {
+        guard isPresented, let browser else { return }
+        switch model {
+        case .zip(let archive, _): archive.quickLookSelected(in: browser)
+        case .tar(let archive, _): archive.quickLookSelected(in: browser)
+        case nil: break
+        }
+    }
     func previewSelection() {
         guard isPresented else { return }
         switch model { case .zip(let model, _): model.previewSelected(); case .tar(let model, _): model.previewSelected(); case nil: break }

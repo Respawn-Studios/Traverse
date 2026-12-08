@@ -15,18 +15,22 @@ import ExplorerCore
     private var marqueeOwnsMouse = false
     private(set) var marqueeRevision: UInt64 = 0
     var onOpen: (() -> Void)?, onBack: (() -> Void)?, onUp: (() -> Void)?
+    var onRename: (() -> Void)?, onTrash: (() -> Void)?, onPermanentDelete: (() -> Void)?, onQuickLook: (() -> Void)?
     var onShortcut: ((NSEvent) -> Bool)?, onFocus: (() -> Void)?
     var onPaste: (() -> Void)?, pasteAllowed: (() -> Bool)?
     var onCut: (() -> Void)?, cutAllowed: (() -> Bool)?
     var onCopy: (() -> Void)?, copyAllowed: (() -> Bool)?
+    var onUndo: (() -> Void)?, undoAllowed: (() -> Bool)?
     var contextMenuProvider: (() -> NSMenu?)?
     @objc func paste(_ sender: Any?) { if pasteAllowed?() == true { onPaste?() } }
     @objc func cut(_ sender: Any?) { if cutAllowed?() == true { onCut?() } }
     @objc func copy(_ sender: Any?) { if copyAllowed?() == true { onCopy?() } }
+    @objc func undo(_ sender: Any?) { if undoAllowed?() == true { onUndo?() } }
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(paste(_:)) { return onPaste != nil && pasteAllowed?() == true }
         if item.action == #selector(cut(_:)) { return onCut != nil && cutAllowed?() == true }
         if item.action == #selector(copy(_:)) { return onCopy != nil && copyAllowed?() == true }
+        if item.action == #selector(undo(_:)) { return onUndo != nil && undoAllowed?() == true }
         return true
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -55,12 +59,27 @@ import ExplorerCore
     override func resignFirstResponder() -> Bool { pointerSelection.cancel(); return super.resignFirstResponder() }
     override func keyDown(with event: NSEvent) {
         nameClick.cancel()
-        if onShortcut?(event) == true { return }
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if [36, 76].contains(event.keyCode), modifiers.intersection([.command, .control, .option]).isEmpty { onOpen?(); return }
+        if (event.keyCode == 51 && modifiers == [.command, .option])
+            || (event.keyCode == 117 && modifiers == .shift),
+           let onPermanentDelete { onPermanentDelete(); return }
+        if onShortcut?(event) == true { return }
+        if event.keyCode == 53, modifiers.isEmpty, allowsEmptySelection, numberOfSelectedRows > 0 {
+            deselectAll(nil); return
+        }
+        if [36, 76].contains(event.keyCode), modifiers.intersection([.command, .control, .option]).isEmpty {
+            if behavior.returnAction == .rename, let onRename { onRename(); return }
+            onOpen?(); return
+        }
         if event.keyCode == 125, modifiers.contains(.command) { onOpen?(); return }
         if event.keyCode == 126, modifiers.contains(.command) { onUp?(); return }
         if event.keyCode == 123, modifiers.contains(.option) { onBack?(); return }
+        if event.charactersIgnoringModifiers == "[", modifiers == .command { onBack?(); return }
+        if event.keyCode == 51, modifiers.isEmpty, behavior.backspaceGoesBack { onBack?(); return }
+        if event.keyCode == 120, modifiers.isEmpty, let onRename { onRename(); return }
+        if (event.keyCode == 51 && modifiers == .command) || (event.keyCode == 117 && modifiers.isEmpty),
+           let onTrash { onTrash(); return }
+        if event.keyCode == 49, modifiers.isEmpty, let onQuickLook { onQuickLook(); return }
         super.keyDown(with: event)
     }
     override func menu(for event: NSEvent) -> NSMenu? {

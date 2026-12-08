@@ -102,6 +102,27 @@ def metadata(public=False, local_user=False, direct_shipping=False, architecture
             info.update(TraverseDirectPublicUpdaterVersion=wanted['version'],
                 TraverseDirectArchitecture=arch.name,
                 TraverseDirectStorageNamespace='com.respawnstudios.traverse.direct')
+            oauth_path=REPO/'Distribution/DirectPublicOAuth.json'
+            if oauth_path.is_file():
+                oauth=json.loads(oauth_path.read_bytes())
+                allowed_oauth={'schema','googleDriveClientID','oneDriveClientID','dropboxAppKey','pCloudClientKey'}
+                if not isinstance(oauth,dict) or oauth.get('schema')!=1 or not set(oauth).issubset(allowed_oauth):
+                    raise RuntimeError('Invalid DirectPublicOAuth configuration')
+                mapping=(
+                    ('googleDriveClientID',release_candidate.SHIPPING_GOOGLE_CLIENT_KEY),
+                    ('oneDriveClientID',release_candidate.SHIPPING_ONEDRIVE_CLIENT_KEY),
+                    ('dropboxAppKey',release_candidate.SHIPPING_DROPBOX_APP_KEY),
+                    ('pCloudClientKey',release_candidate.SHIPPING_PCLOUD_CLIENT_KEY),
+                )
+                for field,plist_key in mapping:
+                    value=oauth.get(field)
+                    if value is not None:
+                        if not isinstance(value,str) or not value.strip():
+                            raise RuntimeError(f'Invalid OAuth value for {field}')
+                        info[plist_key]=value.strip()
+                url_types=release_candidate.direct_oauth_url_types(info)
+                if url_types:
+                    info['CFBundleURLTypes']=url_types
         else:
             info.update(TraversePublicUpdaterVersion=wanted['version'])
         info.update(MacExplorerFolderServices='public-folders-service-v1',

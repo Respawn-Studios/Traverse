@@ -64,10 +64,23 @@ public actor OneDriveSavedSignIn {
 
         init(_ key: VersionedLoginKeychainSlot) { self.key = key }
 
-        init(clientID: String, previewProfile: UUID?) {
+        enum Namespace: Sendable {
+            case development
+            case preview(UUID)
+            case direct
+
+            var segment: String {
+                switch self {
+                case .development: "development"
+                case .preview(let profile): "preview." + profile.uuidString.lowercased()
+                case .direct: "direct"
+                }
+            }
+        }
+
+        init(clientID: String, namespace: Namespace) {
             let digest = Data(SHA256.hash(data: Data(("Traverse OneDrive Keychain v1\0" + clientID).utf8)))
-            let namespace = previewProfile.map { "preview." + $0.uuidString.lowercased() } ?? "development"
-            let service = "com.respawnstudios.traverse.\(namespace).onedrive.v1." + digest.map { String(format: "%02x", $0) }.joined()
+            let service = "com.respawnstudios.traverse.\(namespace.segment).onedrive.v1." + digest.map { String(format: "%02x", $0) }.joined()
             let bytes = Array(digest)
             let id = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
@@ -111,18 +124,26 @@ public actor OneDriveSavedSignIn {
     private var busy = false
 
     public static func developmentLoginKeychain(for clientID: String) throws -> OneDriveSavedSignIn {
-        try OneDriveSavedSignIn(clientID: clientID, backend: LoginKeychainBackend())
+        try OneDriveSavedSignIn(clientID: clientID, namespace: .development, backend: LoginKeychainBackend())
     }
 
     public static func previewLoginKeychain(for clientID: String, profile: UUID) throws -> OneDriveSavedSignIn {
-        try OneDriveSavedSignIn(clientID: clientID, previewProfile: profile, backend: LoginKeychainBackend())
+        try OneDriveSavedSignIn(clientID: clientID, namespace: .preview(profile), backend: LoginKeychainBackend())
+    }
+
+    public static func directLoginKeychain(for clientID: String) throws -> OneDriveSavedSignIn {
+        try OneDriveSavedSignIn(clientID: clientID, namespace: .direct, backend: LoginKeychainBackend())
     }
 
     init(clientID: String, previewProfile: UUID? = nil, backend: any VersionedLoginKeychainBackend) throws {
+        try self.init(clientID: clientID, namespace: previewProfile.map { .preview($0) } ?? .development, backend: backend)
+    }
+
+    private init(clientID: String, namespace: Slot.Namespace, backend: any VersionedLoginKeychainBackend) throws {
         guard OneDriveConsent.validClientID(clientID) else { throw OneDriveFailure.invalidConfiguration }
         self.clientID = clientID.lowercased()
         self.backend = backend
-        catalogue = VersionedLoginKeychainCatalogue(legacy: Slot(clientID: self.clientID, previewProfile: previewProfile).key)
+        catalogue = VersionedLoginKeychainCatalogue(legacy: Slot(clientID: self.clientID, namespace: namespace).key)
     }
 
     public func hasSavedSignIn() async throws -> Bool {

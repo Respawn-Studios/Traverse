@@ -1,8 +1,10 @@
+import ExplorerCore
 import Foundation
 import FileOperations
 
 enum EditorLineCommand: Equatable, Sendable {
-    case duplicateSelectedLines, moveLinesUp, moveLinesDown
+    case duplicateSelectedLines, duplicateSelectedLinesUp, moveLinesUp, moveLinesDown
+    case insertLineBelow, insertLineAbove
     case toggleLineComment(EditorLineCommentStyle)
     case formatJSON(EditorJSONFormat, allowsComments: Bool = false)
     case compactJSONRecords
@@ -12,6 +14,10 @@ enum EditorLineCommand: Equatable, Sendable {
     case sortJSONObjectProperties(allowsComments: Bool)
     case sortSelectedLines(descending: Bool)
     case removeDuplicateLines
+    case deleteSelectedLines
+    case joinSelectedLines
+    case reverseSelectedLines
+    case transformCase(TextCaseStyle)
     case trimTrailingWhitespace
     case convertIndentation(EditorIndentationConversion, width: Int, language: TextSyntaxLanguage = .plain)
     case surroundSelection(EditorSurroundingPair)
@@ -62,8 +68,17 @@ extension EditorDiagnostic {
 enum EditorLineCommentStyle: String, Sendable {
     case slash = "//", hash = "#", dash = "--", semicolon = ";", doubleSemicolon = ";;", bang = "!"
     case haskell
+    case html = "<!--"
+    case cssBlock = "/*"
 
     var prefix: String { self == .haskell ? Self.dash.rawValue : rawValue }
+    var suffix: String? {
+        switch self {
+        case .html: "-->"
+        case .cssBlock: "*/"
+        default: nil
+        }
+    }
 }
 
 struct EditorCodeSnippet: Equatable, Sendable {
@@ -513,6 +528,40 @@ enum EditorLineCommands {
             }
             guard retained.count < last - first + 1 else { return .unchanged }
             return replaceLineBlock(with: retained)
+        case .deleteSelectedLines:
+            guard let plan = EditorTextTransform.deleteLineRange(in: input, selection: selection) else {
+                return .unchanged
+            }
+            return propose(range: plan.deleteRange, replacement: "", resultSelection: NSRange(location: plan.nextCaret, length: 0))
+        case .joinSelectedLines:
+            let joinEndLine: Int
+            if first == last {
+                guard first + 1 < index.starts.count else { return .unchanged }
+                joinEndLine = first + 1
+            } else {
+                joinEndLine = last
+            }
+            let blockStart = index.starts[first]
+            let blockEnd = contentEnd(joinEndLine)
+            let range = NSRange(location: blockStart, length: blockEnd - blockStart)
+            let slice = input.substring(with: range)
+            let joined = EditorTextTransform.joinLines(slice)
+            guard joined != slice else { return .unchanged }
+            return propose(range: range, replacement: joined,
+                           resultSelection: NSRange(location: blockStart, length: (joined as NSString).length))
+        case .reverseSelectedLines:
+            guard first < last else { return .unchanged }
+            let lines = (first...last).map(lineContent)
+            let reversed = Array(lines.reversed())
+            guard reversed != lines else { return .unchanged }
+            return replaceLineBlock(with: reversed)
+        case .transformCase(let style):
+            guard selection.length > 0 else { return .unchanged }
+            let slice = input.substring(with: selection)
+            let transformed = EditorTextTransform.transformCase(slice, style: style)
+            guard transformed != slice else { return .unchanged }
+            return propose(range: selection, replacement: transformed,
+                           resultSelection: NSRange(location: selection.location, length: (transformed as NSString).length))
         case .trimTrailingWhitespace:
             // This is an explicit document command, never a Save side effect.
             // Preserve newlines and nonbreaking/other Unicode whitespace.
@@ -540,6 +589,58 @@ enum EditorLineCommands {
                 resultSelection: .init(location: lower, length: upper - lower))
         case .toggleLineComment(let style):
             let prefix = style.prefix, prefixLength = prefix.utf16.count
+            if let suffix = style.suffix {
+                let suffixLength = suffix.utf16.count
+                // Block-comment style (HTML/XML <!-- ... --> or CSS /* ... */)
+                let targetRange: NSRange = selection.length > 0 ? selection : bodyRange
+                guard targetRange.location >= 0, NSMaxRange(targetRange) <= input.length else {
+                    return .refused(.invalidSelection)
+                }
+                let raw = input.substring(with: targetRange)
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix(prefix) && trimmed.hasSuffix(suffix)
+                    && trimmed.utf16.count >= prefixLength + suffixLength {
+                    // Unwrap block comment
+                    let nsRaw = raw as NSString
+                    let openLoc = nsRaw.range(of: prefix).location
+                    let closeRange = nsRaw.range(of: suffix, options: .backwards)
+                    if openLoc != NSNotFound, closeRange.location != NSNotFound, closeRange.location >= openLoc + prefixLength {
+                        var innerStart = openLoc + prefixLength
+                        if innerStart < closeRange.location && nsRaw.character(at: innerStart) == 32 { innerStart += 1 }
+                        var innerEnd = closeRange.location
+                        if innerEnd > innerStart && nsRaw.character(at: innerEnd - 1) == 32 { innerEnd -= 1 }
+                        let leading = nsRaw.substring(to: openLoc)
+                        let inner = nsRaw.substring(with: NSRange(location: innerStart, length: innerEnd - innerStart))
+                        let trailing = nsRaw.substring(from: NSMaxRange(closeRange))
+                        let replacement = leading + inner + trailing
+                        let resultSelection = selection.length == 0
+                            ? NSRange(location: max(targetRange.location, min(targetRange.location + replacement.utf16.count, selection.location - (innerStart - openLoc))), length: 0)
+                            : NSRange(location: targetRange.location, length: replacement.utf16.count)
+                        return propose(range: targetRange, replacement: replacement, resultSelection: resultSelection)
+                    }
+                }
+                let addition = prefix.utf8.count + suffix.utf8.count + 2
+                guard addition <= maximumBytes - currentBytes else { return .refused(.tooLarge) }
+                let wrapped: String
+                let resultSelection: NSRange
+                if selection.length > 0 {
+                    wrapped = "\(prefix) \(raw) \(suffix)"
+                    resultSelection = NSRange(location: targetRange.location, length: wrapped.utf16.count)
+                } else {
+                    // Preserve leading indentation when commenting a single line
+                    var indentEnd = targetRange.location
+                    while indentEnd < NSMaxRange(targetRange) && [9, 32].contains(input.character(at: indentEnd)) { indentEnd += 1 }
+                    let indentLen = indentEnd - targetRange.location
+                    let indent = input.substring(with: NSRange(location: targetRange.location, length: indentLen))
+                    let content = input.substring(with: NSRange(location: indentEnd, length: NSMaxRange(targetRange) - indentEnd))
+                    wrapped = content.isEmpty ? "\(indent)\(prefix)  \(suffix)" : "\(indent)\(prefix) \(content) \(suffix)"
+                    let caret = content.isEmpty
+                        ? indentEnd + prefixLength + 1
+                        : max(indentEnd + prefixLength + 1, min(targetRange.location + wrapped.utf16.count, selection.location + prefixLength + 1))
+                    resultSelection = NSRange(location: caret, length: 0)
+                }
+                return propose(range: targetRange, replacement: wrapped, resultSelection: resultSelection)
+            }
             struct Line {
                 let start: Int, end: Int, insertion: Int, isBlank: Bool, isCommented: Bool
             }
@@ -601,6 +702,40 @@ enum EditorLineCommands {
             let newStart = blockEnd + (terminated ? 0 : 1)
             return propose(range: .init(location: blockEnd, length: 0), replacement: inserted,
                 resultSelection: movedSelection(start: newStart, trailingLF: terminated))
+
+        case .duplicateSelectedLinesUp:
+            guard let swiftBody = Range(bodyRange, in: text) else { return .refused(.invalidSelection) }
+            let bodyBytes = text[swiftBody].utf8.count
+            let remaining = maximumBytes - currentBytes
+            guard remaining >= 1, bodyBytes <= remaining - 1 else { return .refused(.tooLarge) }
+            let body = input.substring(with: bodyRange)
+            let inserted = body + "\n"
+            return propose(range: .init(location: blockStart, length: 0), replacement: inserted,
+                resultSelection: movedSelection(start: blockStart, trailingLF: true))
+
+        case .insertLineBelow:
+            let lineStart = index.starts[last]
+            let lineContentEnd = contentEnd(last)
+            var indentEnd = lineStart
+            while indentEnd < lineContentEnd && [9, 32].contains(input.character(at: indentEnd)) { indentEnd += 1 }
+            let indent = input.substring(with: NSRange(location: lineStart, length: indentEnd - lineStart))
+            let inserted = "\n" + indent
+            guard inserted.utf8.count <= maximumBytes - currentBytes else { return .refused(.tooLarge) }
+            let caret = lineContentEnd + inserted.utf16.count
+            return propose(range: NSRange(location: lineContentEnd, length: 0), replacement: inserted,
+                resultSelection: NSRange(location: caret, length: 0))
+
+        case .insertLineAbove:
+            let lineStart = index.starts[first]
+            let lineContentEnd = contentEnd(first)
+            var indentEnd = lineStart
+            while indentEnd < lineContentEnd && [9, 32].contains(input.character(at: indentEnd)) { indentEnd += 1 }
+            let indent = input.substring(with: NSRange(location: lineStart, length: indentEnd - lineStart))
+            let inserted = indent + "\n"
+            guard inserted.utf8.count <= maximumBytes - currentBytes else { return .refused(.tooLarge) }
+            let caret = lineStart + indent.utf16.count
+            return propose(range: NSRange(location: lineStart, length: 0), replacement: inserted,
+                resultSelection: NSRange(location: caret, length: 0))
 
         case .moveLinesUp:
             guard first > 0 else { return .unchanged }

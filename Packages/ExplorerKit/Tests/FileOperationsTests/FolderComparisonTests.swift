@@ -179,7 +179,7 @@ import Testing
         #expect(complete.rows.isEmpty && complete.differenceCount == 0)
         #expect(complete.contentReview?.matches == 1 && complete.contentReview?.unchecked == 0)
 
-        let bytes = String(repeating: "x", count: (1 << 20) + 1)
+        let bytes = String(repeating: "x", count: TextDocumentValue.maximumBytes + 1)
         try folders.file("Large.txt", in: folders.left, contents: bytes)
         let later = try folders.file("Large.txt", in: folders.right, contents: bytes)
         let partial = try folders.compare(contents: true)

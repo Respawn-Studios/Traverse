@@ -72,14 +72,18 @@ def refresh_native(artifact_path,expected_build):
     fields=plistlib.loads((i.DESTINATION/'Contents/Info.plist').read_bytes())
     native_google=proof.get('nativeGoogleDriveSignIn')is True
     native_onedrive=proof.get('nativeOneDriveSignIn')is True
-    next_fields=p.ordinary_preview_info(source/'Contents/Info.plist',allowing_native_connections=native_google or native_onedrive)
+    native_dropbox=proof.get('nativeDropboxSignIn')is True
+    native_pcloud=proof.get('nativePCloudSignIn')is True
+    next_fields=p.ordinary_preview_info(source/'Contents/Info.plist',allowing_native_connections=native_google or native_onedrive or native_dropbox or native_pcloud)
     for info in [fields,next_fields]:
         if info.get('CFBundleIdentifier')!=p.IDENTIFIER or info.get('MacExplorerDistributionChannel')!=p.CHANNEL:
             raise RuntimeError('Only the separate Preview identity may be refreshed')
     if not p.preview_associations_valid(fields,folder_opening=fields.get('MacExplorerPreviewFolderOpening')=='public-folder-v1') \
         or not p.preview_associations_valid(next_fields,folder_opening=proof.get('folderOpening')is True) \
         or (p.PREVIEW_GOOGLE_CLIENT_KEY in next_fields)!=native_google \
-        or (p.PREVIEW_ONEDRIVE_CLIENT_KEY in next_fields)!=native_onedrive:
+        or (p.PREVIEW_ONEDRIVE_CLIENT_KEY in next_fields)!=native_onedrive \
+        or (p.PREVIEW_DROPBOX_APP_KEY in next_fields)!=native_dropbox \
+        or (p.PREVIEW_PCLOUD_CLIENT_KEY in next_fields)!=native_pcloud:
         raise RuntimeError('Preview folder or URL association policy mismatch')
     if fields.get('CFBundleVersion')!=expected_build or fields.get('MacExplorerReviewCase')!=proof['profileCase'] \
         or fields.get('MacExplorerReviewStorage')!=next_fields.get('MacExplorerReviewStorage'):

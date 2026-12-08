@@ -13,6 +13,9 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
     let previewReplacements = NSButton(title: "Preview", target: nil, action: nil)
     let done = NSButton(title: "Done", target: nil, action: nil)
     let options = NSPopUpButton(frame: .zero, pullsDown: true)
+    let matchCaseToggle = NSButton(title: "Aa", target: nil, action: nil)
+    let wholeWordToggle = NSButton(title: "\\b", target: nil, action: nil)
+    let regexToggle = NSButton(title: ".*", target: nil, action: nil)
     let count = NSTextField(labelWithString: "")
     let notice = NSTextField(labelWithString: "")
     let secondRow = NSStackView()
@@ -73,7 +76,23 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
         notice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         options.bezelStyle = .rounded; rebuildOptions()
         options.setAccessibilityLabel("Find options")
-        let firstRow = NSStackView(views: [query, count, previous, next, options, done])
+        for (pill, tip, label, id, action) in [
+            (matchCaseToggle, "Match Case", "Match Case", "editor-find-case", #selector(toggleMatchCase(_:))),
+            (wholeWordToggle, "Whole Words", "Whole Words", "editor-find-word", #selector(toggleWholeWord(_:))),
+            (regexToggle, "Regular Expression", "Regular Expression", "editor-find-regex", #selector(toggleRegex(_:)))
+        ] {
+            pill.bezelStyle = .rounded
+            pill.setButtonType(.pushOnPushOff)
+            pill.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+            pill.target = self
+            pill.action = action
+            pill.toolTip = tip
+            pill.setAccessibilityLabel(label)
+            pill.setAccessibilityIdentifier(id)
+            pill.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        syncOptionPills()
+        let firstRow = NSStackView(views: [query, matchCaseToggle, wholeWordToggle, regexToggle, count, previous, next, options, done])
         firstRow.orientation = .horizontal; firstRow.spacing = 6; firstRow.alignment = .centerY
         for view in [replacement, replace, replaceAll, previewReplacements, notice] { secondRow.addArrangedSubview(view) }
         secondRow.orientation = .horizontal; secondRow.spacing = 6; secondRow.alignment = .centerY
@@ -113,6 +132,9 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
         for button in [previous, next, replace, replaceAll, previewReplacements, done, options] {
             button.font = .systemFont(ofSize: 13 * scale)
         }
+        for pill in [matchCaseToggle, wholeWordToggle, regexToggle] {
+            pill.font = .monospacedSystemFont(ofSize: 11 * scale, weight: .medium)
+        }
         for button in [previous, next] {
             button.symbolConfiguration = .init(pointSize: 10 * scale, weight: .medium)
         }
@@ -137,7 +159,27 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
         }
         return false
     }
-    func setOptions(_ value: EditorFindOptions) { selectedOptions = value; rebuildOptions() }
+    override func cancelOperation(_ sender: Any?) {
+        onCommand?(.hideFindInterface)
+    }
+    func setOptions(_ value: EditorFindOptions) { selectedOptions = value; syncOptionPills(); rebuildOptions() }
+    private func syncOptionPills() {
+        matchCaseToggle.state = selectedOptions.matchesCase ? .on : .off
+        wholeWordToggle.state = selectedOptions.matchMode == .wholeWord ? .on : .off
+        regexToggle.state = selectedOptions.matchMode == .regex ? .on : .off
+    }
+    @objc private func toggleMatchCase(_ sender: NSButton) {
+        selectedOptions.matchesCase = (sender.state == .on)
+        syncOptionPills(); rebuildOptions(); onOptions?(selectedOptions)
+    }
+    @objc private func toggleWholeWord(_ sender: NSButton) {
+        selectedOptions.matchMode = (sender.state == .on) ? .wholeWord : .contains
+        syncOptionPills(); rebuildOptions(); onOptions?(selectedOptions)
+    }
+    @objc private func toggleRegex(_ sender: NSButton) {
+        selectedOptions.matchMode = (sender.state == .on) ? .regex : .contains
+        syncOptionPills(); rebuildOptions(); onOptions?(selectedOptions)
+    }
     func setScope(_ label: EditorFindScopeLabel?, canSelect: Bool) {
         guard scopeLabel != label || selectionScopeAvailable != canSelect else { return }
         scopeLabel = label
@@ -192,6 +234,6 @@ final class EditorFindBar: NSView, NSSearchFieldDelegate {
             guard EditorFindMatchMode.allCases.indices.contains(sender.tag - 10) else { return }
             selectedOptions.matchMode = EditorFindMatchMode.allCases[sender.tag - 10]
         }
-        rebuildOptions(); onOptions?(selectedOptions)
+        syncOptionPills(); rebuildOptions(); onOptions?(selectedOptions)
     }
 }

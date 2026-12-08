@@ -80,9 +80,10 @@ extension BrowserViewController {
             canvasTransition?.stageIncomingForeground()
             status.stringValue = owner.archiveCaption
                 + (owner.selectedCount > 0 ? " · \(owner.selectedCount) selected" : "")
+            status.toolTip = nil
             if filterField.currentEditor() == nil, filterField.stringValue != owner.query { filterField.stringValue = owner.query }
             if owner.current || owner.presentingPreparation { canvasTransition?.reveal() }
-        } else { status.stringValue = "Opening archive…" }
+        } else { status.stringValue = "Opening archive…"; status.toolTip = nil }
         updateLocalStatusContext()
         folderFilter.synchronize()
         validateNavigationButtons()
@@ -168,12 +169,13 @@ extension BrowserViewController {
         case #selector(copyFileURLs(_:)): return canCaptureArchiveClipboard(.copy)
         case #selector(pasteFileURLs(_:)): return canPasteLocalCopiesIntoArchive
         case #selector(extractArchiveDirect(_:)): return canExtractArchiveDirect && !(view.window?.firstResponder is NSTextView)
+        case #selector(copyToOtherPane(_:)): return canCopyToOtherPane
         case #selector(trashSelection(_:)): return canTrashCurrentSelection
         case #selector(focusFilter(_:)), #selector(chooseDirectFilter(_:)), #selector(showMetadataSearch(_:)):
             return !isBrowserSuspended
         case #selector(copyRelativePaths(_:)),
              #selector(moveCopiedFiles(_:)), #selector(pasteWithOptions(_:)), #selector(pasteIntoSelection(_:)),
-             #selector(copyToOtherPane(_:)), #selector(moveToOtherPane(_:)),
+             #selector(moveToOtherPane(_:)),
              #selector(uploadToSFTPPane(_:)), #selector(openWithSelection(_:)), #selector(shareSelection(_:)), #selector(sendViaAirDrop(_:)),
              #selector(revealInFinder(_:)),
              #selector(editPrivateNames(_:)), #selector(openSelectionInNewTab(_:)), #selector(openContainingFolder(_:)),

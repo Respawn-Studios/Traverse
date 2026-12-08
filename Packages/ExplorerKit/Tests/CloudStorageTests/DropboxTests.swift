@@ -2110,6 +2110,21 @@ private extension DropboxConsent {
         #expect(await transport.count == 0)
     }
 
+    @Test func allowsQuarantinedLocalFileForDropboxUploadWhilePreservingLocalQuarantine() async throws {
+        let fixture = try LocalStorageTestFixtures.directory()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let local = fixture.appendingPathComponent("Downloaded.txt")
+        let bytes = Data("A quarantined Dropbox upload\n".utf8)
+        try bytes.write(to: local, options: .withoutOverwriting)
+        let quarantine = "0081;6adfa9c1;sharingd;FB757FC2-E198-44DD-834F-F60F58E133FC"
+        let status = quarantine.withCString { setxattr(local.path, "com.apple.quarantine", $0, strlen($0), 0, 0) }
+        #expect(status == 0)
+        let selected = try await DropboxUploadSelection.observe(local, excluding: [], retaining: true)
+        try await selected.validate(excluding: [])
+        #expect(try await selected.read(excluding: []) == bytes)
+        #expect(getxattr(local.path, "com.apple.quarantine", nil, 0, 0, 0) > 0)
+    }
+
     @Test func moveToDeletedFilesChecksTheRevisionAndKeepsUnconfirmedActivityWithoutRetry() async throws {
         #expect(DropboxEndpoint.trash.readableStatuses.contains(409))
         let directory = try LocalStorageTestFixtures.directory()
@@ -2168,6 +2183,62 @@ private extension DropboxConsent {
         #expect(try await cold.checkPublication(record, in: page, history: history) == .trashSourceAbsent)
         #expect(await coldScript.writes == 0)
         #expect(await coldScript.count == 0)
+    }
+
+    @Test func personalDropboxDeletesRootAndNestedFilesWithoutNeedsReview() async throws {
+        let directory = try LocalStorageTestFixtures.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = DropboxPublicationHistory(stateDirectory: directory)
+        let rootRow = Self.readableFile(bytes: 24).replacingOccurrences(of: #""id":"id:note""#, with: #""id":"id:note","has_explicit_shared_members":false"#)
+        let checks = [Script.Step(.metadata, Data(rootRow.utf8), argument: ["path": "/Note.txt"], checksSharing: true),
+                      .init(.metadata, Data(rootRow.utf8), argument: ["path": "id:note"], checksSharing: true)]
+        let missing = [Script.Step(.metadata, Data(#"{"error":{".tag":"path","path":{".tag":"not_found"}}}"#.utf8), argument: ["path": "id:note"], status: 409, checksSharing: true),
+                       .init(.metadata, Data(#"{"error":{".tag":"path","path":{".tag":"not_found"}}}"#.utf8), argument: ["path": "/Note.txt"], status: 409, checksSharing: true)]
+        let submission = ["path": "id:note", "parent_rev": "0123456789abcdef"]
+        let writeScope = "account_info.read files.metadata.read files.content.read files.content.write"
+        let tokenReply = Data(#"{"access_token":"generated-bearer","token_type":"bearer","expires_in":3600,"scope":"\#(writeScope)","account_id":"dbid:generated"}"#.utf8)
+        let connectSteps: [Script.Step] = [.init(.token, tokenReply), .init(.account, Self.personalAccount())]
+        let personalConsent = try DropboxConsent.generated(access: .personalDropbox, personalFileAccess: .personalFolders)
+        let rootReply = Data("{\"metadata\":\(Self.withoutTag(rootRow))}".utf8)
+        var rootSteps = connectSteps
+        rootSteps.append(.init(.list, Self.list([rootRow])))
+        rootSteps.append(contentsOf: checks)
+        rootSteps.append(contentsOf: checks)
+        rootSteps.append(.init(.trash, rootReply, argument: submission))
+        rootSteps.append(contentsOf: missing)
+        let rootScript = Script(rootSteps, personalRoot: "1842")
+        let rootSession = Self.session(rootScript)
+        let rootPage = try await rootSession.connect(personalConsent.consent, callback: personalConsent.callback)
+        let rootItem = try #require(rootPage.items.first)
+        let rootOutcome = try await rootSession.moveFileToDeletedFiles(rootItem, in: rootPage, history: history, confirming: { true })
+        #expect(rootOutcome == .moved(localRecordRetained: false))
+        #expect(try await rootSession.pendingPublications(in: rootPage, history: history).isEmpty)
+
+        // Nested folder delete must validate metadata and absent state relative to the nested folder path.
+        let folder = #"{".tag":"folder","id":"id:reports","name":"Reports","path_lower":"/reports"}"#
+        let nestedRow = rootRow.replacingOccurrences(of: "/note.txt", with: "/reports/note.txt")
+        let observeFolder = Script.Step(.metadata, Data(folder.utf8), argument: ["path": "id:reports"])
+        let openFolder: [Script.Step] = [observeFolder, .init(.list, Self.list([nestedRow]), argument: ["path": "id:reports"]), observeFolder]
+        let nestedChecks = [Script.Step(.metadata, Data(nestedRow.utf8), argument: ["path": "/reports/Note.txt"], checksSharing: true),
+                            .init(.metadata, Data(nestedRow.utf8), argument: ["path": "id:note"], checksSharing: true)]
+        let nestedMissing = [Script.Step(.metadata, Data(#"{"error":{".tag":"path","path":{".tag":"not_found"}}}"#.utf8), argument: ["path": "id:note"], status: 409, checksSharing: true),
+                             .init(.metadata, Data(#"{"error":{".tag":"path","path":{".tag":"not_found"}}}"#.utf8), argument: ["path": "/reports/Note.txt"], status: 409, checksSharing: true)]
+        let nestedReply = Data("{\"metadata\":\(Self.withoutTag(nestedRow))}".utf8)
+        var nestedSteps = connectSteps
+        nestedSteps.append(.init(.list, Self.list([folder])))
+        nestedSteps.append(contentsOf: openFolder)
+        nestedSteps.append(contentsOf: nestedChecks)
+        nestedSteps.append(contentsOf: nestedChecks)
+        nestedSteps.append(.init(.trash, nestedReply, argument: submission))
+        nestedSteps.append(contentsOf: nestedMissing)
+        let nestedScript = Script(nestedSteps, personalRoot: "1842")
+        let nestedSession = Self.session(nestedScript)
+        let top = try await nestedSession.connect(personalConsent.consent, callback: personalConsent.callback)
+        let nestedPage = try await nestedSession.openFolder(try #require(top.items.first), from: top)
+        let nestedItem = try #require(nestedPage.items.first)
+        let nestedOutcome = try await nestedSession.moveFileToDeletedFiles(nestedItem, in: nestedPage, history: history, confirming: { true })
+        #expect(nestedOutcome == .moved(localRecordRetained: false))
+        #expect(try await nestedSession.pendingPublications(in: nestedPage, history: history).isEmpty)
     }
 
     @Test func filenameSearchIsScopedAndOpensOnlyACheckedContainingFolder() async throws {

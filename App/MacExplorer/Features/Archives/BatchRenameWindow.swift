@@ -52,6 +52,7 @@ enum BatchRenameActivation {
         guard selection.count == 1, let index = selection.first, let result, result.units.indices.contains(index) else { return nil }
         return result.units[index].outcome.recordID
     }
+    let referenceDate = Date()
     var canReview: Bool { !isRunning && selectedRecordID != nil && browser?.canRunExclusiveFileCommand == true }
     var rule: BatchRenameRule { options.rule }
     init(browser: BrowserViewController, engine: RecoverableFileOperations, sources: [URL], names: [BatchRenameName], preparation: UUID) {
@@ -77,7 +78,7 @@ enum BatchRenameActivation {
     private func rebuild() {
         guard result == nil else { return }
         do {
-            rows = try options.preview(names)
+            rows = try options.preview(names, referenceDate: referenceDate)
             validation = ""
         } catch {
             rows = names.enumerated().map { Row(id: $0.offset, before: $0.element.name, after: "—", status: "Check rule", changed: false) }
@@ -93,7 +94,7 @@ enum BatchRenameActivation {
         let work = Task { [self, browser] in
             defer { task = nil; isRunning = false; browser.finishOperationPresentation(); if closed { lifetime = nil } }
             do {
-                let plan = try await engine.prepareBatchRename(sources: sources, rule: chosen, observing: observation)
+                let plan = try await engine.prepareBatchRename(sources: sources, rule: chosen, observing: observation, referenceDate: referenceDate)
                 guard !Task.isCancelled, !closed || browser.operationTask != nil,
                       zip(plan.items, expected).allSatisfy({ $0.0.newName.utf8.elementsEqual($0.1.utf8) }) else { throw CancellationError() }
                 try await coordinator.prepareOperationState(for: engine)
@@ -237,23 +238,43 @@ private struct BatchRenameView: View {
             return
         }
         let sources = browser.orderedSelectedURLs
-        let names = sources.compactMap { url -> BatchRenameName? in
+        let tab = browser.activeID
+        let visit = browser.sessionID
+        let parentName = sources.first?.deletingLastPathComponent().lastPathComponent
+        let snapshots: [(url: URL, name: String, isDirectory: Bool, modifiedAt: Date?)] = sources.compactMap { url in
             guard let row = browser.rowsByURL[url], browser.displayedEntries.indices.contains(row) else { return nil }
             let entry = browser.displayedEntries[row]
-            return .init(name: entry.name, isDirectory: entry.kind == .directory || entry.kind == .package)
+            return (url, entry.name, entry.kind == .directory || entry.kind == .package, entry.modifiedAt)
         }
-        guard names.count == sources.count else { return }
-        let token = UUID(); guard browser.operationCoordinator.beginPreparation(owner: token) else { return }
-        let model = BatchRenameModel(browser: browser, engine: engine, sources: sources, names: names, preparation: token)
-        let created = BatchRenameWindowController(model: model)
-        created.onClose = { [weak self, weak model] in
-            guard let self, let model else { return }
-            retirement = Task { [self] in await model.closeAndDrain(); controller = nil; retirement = nil }
+        guard snapshots.count == sources.count else { return }
+        Task { @MainActor [weak self, weak browser] in
+            let names = await Task.detached(priority: .userInitiated) {
+                snapshots.map { snap in
+                    let createdAt = (try? snap.url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? snap.modifiedAt
+                    return BatchRenameName(
+                        name: snap.name,
+                        isDirectory: snap.isDirectory,
+                        modifiedAt: snap.modifiedAt,
+                        createdAt: createdAt,
+                        parentName: parentName
+                    )
+                }
+            }.value
+            guard let self, let browser, self.controller == nil, !browser.isBrowserSuspended,
+                  browser.activeID == tab, browser.sessionID == visit,
+                  browser.orderedSelectedURLs == sources else { return }
+            let token = UUID(); guard browser.operationCoordinator.beginPreparation(owner: token) else { return }
+            let model = BatchRenameModel(browser: browser, engine: engine, sources: sources, names: names, preparation: token)
+            let created = BatchRenameWindowController(model: model)
+            created.onClose = { [weak self, weak model] in
+                guard let self, let model else { return }
+                self.retirement = Task { [self] in await model.closeAndDrain(); self.controller = nil; self.retirement = nil }
+            }
+            self.controller = created
+            if browser.isControlledVerification { created.window?.setFrameOrigin(.init(x: -12000, y: -12000)) }
+            else if let window = created.window { ToolWindowChrome.position(window, relativeTo: browser.view.window) }
+            created.showWindow(nil); created.window?.makeKeyAndOrderFront(nil); model.prepare()
         }
-        controller = created
-        if browser.isControlledVerification { created.window?.setFrameOrigin(.init(x: -12000, y: -12000)) }
-        else if let window = created.window { ToolWindowChrome.position(window, relativeTo: browser.view.window) }
-        created.showWindow(nil); created.window?.makeKeyAndOrderFront(nil); model.prepare()
     }
     func closeAndDrain() async { controller?.close(); if let retirement { await retirement.value } }
     func closeIdleWindow() { if controller?.model.isRunning == false { controller?.close() } }

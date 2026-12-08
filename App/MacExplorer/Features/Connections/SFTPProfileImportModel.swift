@@ -53,6 +53,10 @@ enum SFTPAuthenticationMethod: String, CaseIterable, Identifiable {
         guard !busy else { return }
         let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false; panel.showsHiddenFiles = true
+        let defaultSSH = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+        if FileManager.default.fileExists(atPath: defaultSSH.path) {
+            panel.directoryURL = defaultSSH
+        }
         panel.title = "Import SSH Profiles"; panel.prompt = "Import Profiles"
         panel.message = "Choose your SSH settings folder (usually .ssh). Traverse reads config and included settings in this folder. Key files are selected separately."
         let completed: (NSApplication.ModalResponse) -> Void = { [weak self] response in
@@ -91,7 +95,12 @@ extension SMBConnectModel {
         panel.allowsMultipleSelection = false; panel.showsHiddenFiles = true
         panel.title = "Choose SSH Private Key"; panel.prompt = "Choose Key"
         panel.message = "Choose a private key for this connection. Traverse uses it only after you verify the server."
-        if let suggestion { panel.directoryURL = suggestion.deletingLastPathComponent() }
+        if let suggestion {
+            panel.directoryURL = suggestion.deletingLastPathComponent()
+        } else {
+            let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+            if FileManager.default.fileExists(atPath: sshDir.path) { panel.directoryURL = sshDir }
+        }
         let completed: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             self?.useSSHKey(url)
@@ -131,6 +140,9 @@ extension SMBConnectModel {
         if let suggested = sshProfiles.selected?.certificateSuggestions.first
             ?? selectedKeyURL.map({ URL(fileURLWithPath: $0.path + "-cert.pub") }) {
             panel.directoryURL = suggested.deletingLastPathComponent(); panel.nameFieldStringValue = suggested.lastPathComponent
+        } else {
+            let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+            if FileManager.default.fileExists(atPath: sshDir.path) { panel.directoryURL = sshDir }
         }
         let completed: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let url = panel.url, let self else { return }

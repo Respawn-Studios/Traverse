@@ -603,9 +603,9 @@ private final class ConnectionVerificationGate: @unchecked Sendable {
         defer { browser.savedServerLocations = earlier; browser.refreshConnectedLocations(force: true) }
         browser.presentConnectedLocations([], force: true)
         try check(browser.disconnectedServerSnapshot.count == 4 && browser.volumeBrowser.connectedServers.saved.count == 4
-            && browser.sidebarRoots.first(where: { $0.title == "Servers" })?.children?.count == 4,
+            && (browser.sidebarLayout.root(for: .servers) ?? browser.sidebarRoots.first(where: { $0.title == "Network" }))?.children?.count == 4,
             "disconnected-saved-server-rows-disappeared")
-        guard let savedNode = browser.sidebarRoots.first(where: { $0.title == "Servers" })?.children?.first(where: { $0.serverBookmark != nil }) else {
+        guard let savedNode = (browser.sidebarLayout.root(for: .servers) ?? browser.sidebarRoots.first(where: { $0.title == "Network" }))?.children?.first(where: { $0.serverBookmark != nil }) else {
             throw ConnectionQualificationFailure.stage("saved-server-sidebar-node-missing")
         }
         try check(browser.outlineView(browser.outline, shouldSelectItem: savedNode),

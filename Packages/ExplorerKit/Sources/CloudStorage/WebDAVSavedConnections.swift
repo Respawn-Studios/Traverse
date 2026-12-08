@@ -44,12 +44,14 @@ public actor WebDAVSavedConnections {
     enum Namespace: Sendable {
         case development
         case preview(profile: UUID, storage: DevelopmentReviewProfile.Storage)
+        case direct
 
         var servicePrefix: String {
             switch self {
             case .development: "com.respawnstudios.traverse.development.webdav"
             case .preview(let profile, let storage):
                 "com.respawnstudios.traverse.preview.\(storage.rawValue).\(profile.uuidString.lowercased()).webdav"
+            case .direct: "com.respawnstudios.traverse.direct.webdav"
             }
         }
     }
@@ -65,6 +67,10 @@ public actor WebDAVSavedConnections {
 
     public static func previewLoginKeychain(profile: UUID, storage: DevelopmentReviewProfile.Storage) -> WebDAVSavedConnections {
         WebDAVSavedConnections(backend: LoginKeychainBackend(), namespace: .preview(profile: profile, storage: storage))
+    }
+
+    public static func directLoginKeychain() -> WebDAVSavedConnections {
+        WebDAVSavedConnections(backend: LoginKeychainBackend(), namespace: .direct)
     }
 
     init(backend: any VersionedLoginKeychainBackend, namespace: Namespace = .development) {
@@ -131,7 +137,11 @@ public actor WebDAVSavedConnections {
         guard let credential = client.credential.appCredential else { throw WebDAVFailure.sessionNotSavable }
         if provider.usesStandardDAV, !Self.validStandardAccount(client.userID) { throw WebDAVFailure.standardPrincipalUnavailable }
         if let standardRootWriteID {
-            guard provider == .standard, standardRootWriteID.count == 32, case .development = namespace
+            let allowsStandardRootWrite: Bool = switch namespace {
+            case .development, .direct: true
+            case .preview: false
+            }
+            guard provider == .standard, standardRootWriteID.count == 32, allowsStandardRootWrite
             else { throw WebDAVFailure.sessionNotSavable }
         }
         return try await performForCatalogue(provider) { backend, catalogue in

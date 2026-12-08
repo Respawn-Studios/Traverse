@@ -3,7 +3,7 @@ import ExplorerCore
 import Foundation
 
 /// Identifies the last unresolved rename in one selected journal revision.
-public struct OperationRecoveryLocationRequest: Equatable, Sendable {
+public struct OperationRecoveryLocationRequest: Equatable, Hashable, Sendable {
     let recordID: UUID
     let owner: UUID
     let revision: Int
@@ -15,7 +15,19 @@ public struct OperationRecoveryLocationRequest: Equatable, Sendable {
 }
 
 public struct OperationRecoveryLocationReport: Equatable, Sendable {
-    public enum Verification: Equatable, Sendable { case publishedOutput, finishSaving, keepNewName, keepOriginalName }
+    public enum Verification: Equatable, Sendable {
+        case publishedOutput, finishSaving, keepNewName, keepOriginalName
+
+        /// True only for journal-only settlement proofs where the filesystem
+        /// already holds the confirmed outcome and zero user files are moved,
+        /// overwritten, created, or deleted.
+        public var isNonMutatingSettlement: Bool {
+            switch self {
+            case .publishedOutput, .keepNewName, .keepOriginalName: true
+            case .finishSaving: false
+            }
+        }
+    }
 
     public struct Location: Equatable, Sendable {
         public enum Status: Equatable, Sendable {

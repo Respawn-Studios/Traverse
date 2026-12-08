@@ -46,11 +46,11 @@ import AppKit
         self.rows = rows; self.selection = .googleDrive(selection); token = UUID()
     }
 
-    init(browser: BrowserViewController, owner: CloudLocalFileDrag, row: Int, selection: CloudLocalFileDrag.Selection) {
+    init(browser: BrowserViewController, owner: CloudLocalFileDrag, rows: IndexSet, selection: CloudLocalFileDrag.Selection) {
         self.browser = browser
         cloudOwner = owner
         table = owner.table
-        rows = .init(integer: row)
+        self.rows = rows
         self.selection = .cloudFile(selection)
         token = UUID()
     }
@@ -159,43 +159,184 @@ import AppKit
         return owner
     }
 
+    private var dropboxOwner: DropboxTabController? {
+        guard let owner = browser?.currentDropboxTab, owner.localFileDrag === cloudOwner else { return nil }
+        return owner
+    }
+
+    private var webDAVOwner: WebDAVTabController? {
+        guard let owner = browser?.currentWebDAVTab, owner.localFileDrag === cloudOwner else { return nil }
+        return owner
+    }
+
+    private var pCloudOwner: PCloudAPITabController? {
+        guard let owner = browser?.currentPCloudAPITab, owner.localFileDrag === cloudOwner else { return nil }
+        return owner
+    }
+
     func allowsOneDriveCopy(to receiver: OneDriveTabController, into child: OneDriveItem? = nil) -> Bool {
-        guard isCurrent(), case .googleDrive(let source) = selection, let driveOwner else { return false }
-        return driveOwner.allowsDraggedCopy(source, to: receiver, into: child)
+        guard isCurrent() else { return false }
+        switch selection {
+        case .googleDrive(let source):
+            return driveOwner?.allowsDraggedCopy(source, to: receiver, into: child) == true
+        case .cloudFile(let source):
+            guard child == nil else { return false }
+            if let dropboxOwner { return dropboxOwner.allowsDraggedCopy(source, to: receiver) }
+            if let oneDriveOwner { return oneDriveOwner.allowsDraggedCopy(source, to: receiver) }
+            if let webDAVOwner { return webDAVOwner.allowsDraggedCopy(source, to: receiver) }
+            if let pCloudOwner { return pCloudOwner.allowsDraggedCopy(source, to: receiver) }
+            return false
+        default: return false
+        }
     }
 
     func admitOneDriveCopy(to receiver: OneDriveTabController, into child: OneDriveItem? = nil) -> Bool {
-        guard allowsOneDriveCopy(to: receiver, into: child), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        guard allowsOneDriveCopy(to: receiver, into: child) else { return false }
         admitted = true
-        let accepted = driveOwner.copyDraggedItem(source, to: receiver, into: child)
+        let accepted: Bool
+        switch selection {
+        case .googleDrive(let source):
+            accepted = driveOwner?.copyDraggedItem(source, to: receiver, into: child) == true
+        case .cloudFile(let source):
+            if let dropboxOwner { accepted = dropboxOwner.copyDraggedItem(source, to: receiver) }
+            else if let oneDriveOwner { accepted = oneDriveOwner.copyDraggedItem(source, to: receiver) }
+            else if let webDAVOwner { accepted = webDAVOwner.copyDraggedItem(source, to: receiver) }
+            else if let pCloudOwner { accepted = pCloudOwner.copyDraggedItem(source, to: receiver) }
+            else { accepted = false }
+        default: accepted = false
+        }
         if !accepted { admitted = false }
         return accepted
     }
 
     func allowsDropboxCopy(to receiver: DropboxTabController) -> Bool {
-        guard isCurrent(), case .googleDrive(let source) = selection, let driveOwner else { return false }
-        return driveOwner.allowsDraggedCopy(source, to: receiver)
+        guard isCurrent() else { return false }
+        switch selection {
+        case .googleDrive(let source):
+            return driveOwner?.allowsDraggedCopy(source, to: receiver) == true
+        case .cloudFile(let source):
+            if let oneDriveOwner { return oneDriveOwner.allowsDraggedCopy(source, to: receiver) }
+            if let webDAVOwner { return webDAVOwner.allowsDraggedCopy(source, to: receiver) }
+            if let pCloudOwner { return pCloudOwner.allowsDraggedCopy(source, to: receiver) }
+            return false
+        default: return false
+        }
     }
 
     func admitDropboxCopy(to receiver: DropboxTabController) -> Bool {
-        guard allowsDropboxCopy(to: receiver), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        guard allowsDropboxCopy(to: receiver) else { return false }
         admitted = true
-        let accepted = driveOwner.copyDraggedItem(source, to: receiver)
+        let accepted: Bool
+        switch selection {
+        case .googleDrive(let source):
+            accepted = driveOwner?.copyDraggedItem(source, to: receiver) == true
+        case .cloudFile(let source):
+            if let oneDriveOwner { accepted = oneDriveOwner.copyDraggedItem(source, to: receiver) }
+            else if let webDAVOwner { accepted = webDAVOwner.copyDraggedItem(source, to: receiver) }
+            else if let pCloudOwner { accepted = pCloudOwner.copyDraggedItem(source, to: receiver) }
+            else { accepted = false }
+        default: accepted = false
+        }
         if !accepted { admitted = false }
         return accepted
     }
 
     func allowsNextcloudCopy(to receiver: WebDAVTabController) -> Bool {
-        guard isCurrent(), case .googleDrive(let source) = selection, let driveOwner else { return false }
-        return driveOwner.allowsDraggedCopy(source, to: receiver)
+        guard isCurrent() else { return false }
+        switch selection {
+        case .googleDrive(let source):
+            return driveOwner?.allowsDraggedCopy(source, to: receiver) == true
+        case .cloudFile(let source):
+            if let oneDriveOwner { return oneDriveOwner.allowsDraggedCopy(source, to: receiver) }
+            if let dropboxOwner { return dropboxOwner.allowsDraggedCopy(source, to: receiver) }
+            return false
+        default: return false
+        }
     }
 
     func admitNextcloudCopy(to receiver: WebDAVTabController) -> Bool {
-        guard allowsNextcloudCopy(to: receiver), case .googleDrive(let source) = selection, let driveOwner else { return false }
+        guard allowsNextcloudCopy(to: receiver) else { return false }
         admitted = true
-        let accepted = driveOwner.copyDraggedItem(source, to: receiver)
+        let accepted: Bool
+        switch selection {
+        case .googleDrive(let source):
+            accepted = driveOwner?.copyDraggedItem(source, to: receiver) == true
+        case .cloudFile(let source):
+            if let oneDriveOwner { accepted = oneDriveOwner.copyDraggedItem(source, to: receiver) }
+            else if let dropboxOwner { accepted = dropboxOwner.copyDraggedItem(source, to: receiver) }
+            else { accepted = false }
+        default: accepted = false
+        }
         if !accepted { admitted = false }
         return accepted
+    }
+
+    func allowsPCloudCopy(to receiver: PCloudAPITabController) -> Bool {
+        guard isCurrent(), receiver.canReceiveLocalFile else { return false }
+        switch selection {
+        case .cloudFile(let source):
+            if let pCloudOwner, pCloudOwner !== receiver { return pCloudOwner.allowsDraggedCopy(source, to: receiver) }
+            if let oneDriveOwner { return oneDriveOwner.canStageDraggedCopy(source) }
+            if let dropboxOwner { return dropboxOwner.canStageDraggedCopy(source) }
+            return false
+        default: return false
+        }
+    }
+
+    func admitPCloudCopy(to receiver: PCloudAPITabController) -> Bool {
+        guard allowsPCloudCopy(to: receiver) else { return false }
+        admitted = true
+        let accepted: Bool
+        switch selection {
+        case .cloudFile(let source):
+            if let pCloudOwner, pCloudOwner !== receiver { accepted = pCloudOwner.copyDraggedItem(source, to: receiver) }
+            else if let oneDriveOwner { accepted = oneDriveOwner.stageDraggedCopy(source, to: receiver) }
+            else if let dropboxOwner { accepted = dropboxOwner.stageDraggedCopy(source, to: receiver) }
+            else { accepted = false }
+        default: accepted = false
+        }
+        if !accepted { admitted = false }
+        return accepted
+    }
+
+    weak var universalSource: (any RemoteTransferSource)?
+
+    /// Resolves any participating remote/cloud tab controller that conforms to `RemoteTransferSource`.
+    var resolvedTransferSource: (any RemoteTransferSource)? {
+        if let universalSource { return universalSource }
+        if let sftp = owner { return sftp }
+        if let smb = smbOwner { return smb }
+        if let drive = driveOwner { return drive }
+        if let oneDrive = oneDriveOwner { return oneDrive }
+        if let dropbox = dropboxOwner { return dropbox }
+        if let pCloud = pCloudOwner { return pCloud }
+        if let webDAV = webDAVOwner { return webDAV }
+        if let s3 = browser?.currentS3BucketTab, s3.table === table { return s3 }
+        if let seafile = browser?.currentSeafileTab, seafile.table === table { return seafile }
+        if let kDrive = browser?.currentKDriveAPITab, kDrive.table === table { return kDrive }
+        if let koofr = browser?.currentKoofrAPITab, koofr.table === table { return koofr }
+        return nil
+    }
+
+    func allowsUniversalTransfer(to receiver: any RemoteTransferReceiver, intoFolderRow: Int? = nil) -> Bool {
+        guard isCurrent(), let source = resolvedTransferSource else { return false }
+        if (source as AnyObject) === (receiver as AnyObject) { return false }
+        return RemoteTransferBridge.shared.canTransfer(from: source, to: receiver, intoFolderRow: intoFolderRow)
+    }
+
+    func admitUniversalTransfer(
+        to receiver: any RemoteTransferReceiver,
+        intoFolderRow: Int? = nil,
+        statusHandler: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard !admitted, isCurrent(), let source = resolvedTransferSource else { return false }
+        if (source as AnyObject) === (receiver as AnyObject) { return false }
+        admitted = true
+        if RemoteTransferBridge.shared.transfer(from: source, to: receiver, intoFolderRow: intoFolderRow, statusHandler: statusHandler) {
+            return true
+        }
+        admitted = false
+        return false
     }
 
     func admit(to destination: ArchiveExtractionDestination, in receiver: BrowserViewController,

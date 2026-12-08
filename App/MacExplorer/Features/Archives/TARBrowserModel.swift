@@ -456,6 +456,77 @@ struct TARClipboardSource {
         open(source, from: browser, preparesCompressed: true)
     }
     func previewSelected(){previewSelection(selection)}
+    func quickLookSelected(in browser: BrowserViewController) {
+        guard canPreviewSelection(selection), let id = selection.first, let session, let source,
+              !browser.isBrowserSuspended else { return }
+        let currentToken = token, currentPage = pageToken
+        isPreparingPreview = true
+        notice = "Staging archive file for Quick Look…"
+        selectionWork = Task { [self, reader, weak browser] in
+            defer { selectionWork = nil; isPreparingPreview = false }
+            do {
+                let chosen = try await session.selectionForQuickLook(id)
+                guard permitsEmbeddedAction, !Task.isCancelled, !closed, !suspended,
+                      currentToken == token, currentPage == pageToken,
+                      let browser, !browser.isBrowserSuspended else { return }
+                let lifetime = await browser.accessLifetime(for: [source])
+                let data = try await reader.readBoundedMemberBytes(chosen, retaining: lifetime)
+                guard permitsEmbeddedAction, !Task.isCancelled, !closed, !suspended,
+                      currentToken == token, currentPage == pageToken else { return }
+                let cacheKey = "tar-\(source.path.hashValue)-\(chosen.displayName.hashValue)"
+                let staged = try await ManagedCloudCache.shared.stageForQuickLook(
+                    key: cacheKey,
+                    filename: chosen.displayName,
+                    fetch: { data }
+                )
+                guard permitsEmbeddedAction, !Task.isCancelled, !closed, !suspended,
+                      currentToken == token, currentPage == pageToken else { return }
+                notice = ""
+                browser.quickLook.previewStagedURL(staged)
+            } catch {
+                if !Task.isCancelled, !closed, currentToken == token {
+                    notice = ArchiveTextPreviewOwner.message(error, mode: .text)
+                }
+            }
+        }
+    }
+    func copySelectedToLocalPane(_ target: BrowserViewController) {
+        guard canExtractSelected(presentation: .extract), let session, let source,
+              let origin = browser, let directory = target.location.directoryURL,
+              let engine = target.recoverableFileOperations,
+              target.canPasteArchiveIntoLocalFolder,
+              ApplicationArchiveExtraction.shared.canAcceptPreparedSelection else { return }
+        let capturedIDs = selection
+        let currentToken = token, currentPage = pageToken
+        let targetTab = target.activeID, targetVisit = target.sessionID
+        busy = true; isPreparingDrag = true
+        notice = "Preparing the selected items for copying…"
+        selectionWork = Task { [self, origin, target] in
+            defer { selectionWork = nil; isPreparingDrag = false; if work == nil { busy = false } }
+            do {
+                let members = try await session.selectionForExtraction(capturedIDs)
+                guard !Task.isCancelled, !closed, !suspended, currentToken == token, currentPage == pageToken else { return }
+                let sourceAccess = await origin.accessLifetime(for: [source])
+                let access = await target.accessLifetime(for: [directory])
+                let observation = try await engine.observeSelection([directory])
+                guard !Task.isCancelled, !closed, !suspended, currentToken == token, currentPage == pageToken,
+                      target.activeID == targetTab, target.sessionID == targetVisit,
+                      target.location.directoryURL == directory, target.canPasteArchiveIntoLocalFolder else {
+                    notice = "The destination folder changed. Try again."
+                    return
+                }
+                let destination = ArchiveExtractionDestination(directory: directory, observation: observation, access: access)
+                if ApplicationArchiveExtraction.shared.showSelection(source: source, from: target, selection: .tar(members),
+                    destination: destination, sourceAccess: sourceAccess, presentation: .paste) {
+                    notice = "Checking the copy destination…"
+                } else {
+                    notice = "Finish the open extraction review, then try again."
+                }
+            } catch {
+                if !Task.isCancelled, !closed, currentToken == token { notice = Self.message(error) }
+            }
+        }
+    }
     func previewSelectedAsBytes(){previewSelection(selection,mode:.hexadecimal)}
     func previewSelection(_ ids:Set<TARItemID>,mode explicitMode:ArchivePreviewMode? = nil) {
         guard canPreviewSelection(ids),let id=ids.first,let session,let source,let browser,!browser.isBrowserSuspended else{return}

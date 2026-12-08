@@ -465,7 +465,10 @@ struct EditorDiffContextPlan: Sendable {
             attributes: [.font: font, .foregroundColor: NSColor.labelColor])
         if let accent {
             let tint = EditorComparisonBackground.Tint(accent, appearance: effectiveAppearance)
-            content.addAttribute(.foregroundColor, value: tint.readableForeground(accent.color), range: .init(location: 0, length: 1))
+            content.addAttribute(.foregroundColor, value: tint.signColor, range: .init(location: 0, length: 1))
+            if let boldSign = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) as NSFont? {
+                content.addAttribute(.font, value: boldSign, range: .init(location: 0, length: 1))
+            }
             if showsLineDetails, let source {
                 let details = location.side == .before ? source.beforeDetails : source.currentDetails
                 for mark in EditorTextViewport.ranges(details, overlapping: displayed.source) {

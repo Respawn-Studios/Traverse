@@ -156,7 +156,12 @@ protocol FileColumnSizingTable: AnyObject {
             // while the sidebar or pane changes the clip before this fit.
             let pixel = 1 / (table.window?.backingScaleFactor ?? 1)
             let needsScroller = columnExtent - viewport >= pixel
-            if scroll.hasHorizontalScroller != needsScroller { scroll.hasHorizontalScroller = needsScroller }
+            if scroll.hasHorizontalScroller != needsScroller {
+                DispatchQueue.main.async { [weak scroll] in
+                    guard let scroll, scroll.hasHorizontalScroller != needsScroller else { return }
+                    scroll.hasHorizontalScroller = needsScroller
+                }
+            }
         }
     }
 
@@ -232,8 +237,9 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
         }
     }
     override func layout() {
-        super.layout(); backdrop.frame = frame
-        reconcileIndicatorLayers(); updateIndicators()
+        super.layout()
+        if backdrop.frame != frame { backdrop.frame = frame }
+        reconcileIndicatorLayers(); updateIndicators(allowRelayout: false)
     }
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties(); updateIndicators(); needsDisplay = true
@@ -281,9 +287,9 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
             indicator.place(in: convertToLayer(glyph))
         }
     }
-    private func updateIndicators(strokeColor: CGColor? = nil) {
+    private func updateIndicators(strokeColor: CGColor? = nil, allowRelayout: Bool = true) {
         guard let tableView else { return }
-        guard let backingLayer = layer else { needsLayout = true; return }
+        guard let backingLayer = layer else { if allowRelayout { needsLayout = true }; return }
         if let strokeColor { indicatorStroke = strokeColor }
         let stroke = indicatorStroke ?? NSColor.labelColor.withAlphaComponent(0.85).cgColor
         let scale = window?.backingScaleFactor ?? 1
@@ -295,9 +301,12 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
             let cell = headerRect(ofColumn: index)
             let glyph = NSRect(x: cell.maxX - 18, y: cell.midY - 8, width: 16, height: 16)
             guard let indicator = indicators[column.identifier], indicator.containerLayer.superlayer === backingLayer else {
-                needsLayout = true; continue
+                if allowRelayout { needsLayout = true }; continue
             }
-            if indicator.containerLayer.frame != convertToLayer(glyph) { needsLayout = true }
+            let targetFrame = convertToLayer(glyph)
+            if indicator.containerLayer.frame != targetFrame {
+                if allowRelayout { needsLayout = true } else { indicator.place(in: targetFrame) }
+            }
             indicator.apply(strokeColor: stroke, contentsScale: scale)
             // AppKit retains previous columns as secondary descriptors. The
             // browser orders by one field, so only its primary arrow is active.
@@ -325,7 +334,7 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
         // header. Hide obsolete ink now; detach only in the next layout pass.
         for (key, indicator) in indicators where !visible.contains(key) {
             indicator.present(ascending: true, opacity: 0, motion: false, mode: .off)
-            needsLayout = true
+            if allowRelayout { needsLayout = true }
         }
     }
     #if DEBUG
@@ -337,7 +346,7 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
         guard let tableView else { return }
         // AppKit establishes the drawing appearance here. Resolve the color
         // synchronously; no actor-crossing appearance block or geometry edit.
-        updateIndicators(strokeColor: NSColor.labelColor.withAlphaComponent(0.85).cgColor)
+        updateIndicators(strokeColor: NSColor.labelColor.withAlphaComponent(0.85).cgColor, allowRelayout: false)
         // NSTableHeaderView's full draw includes an opaque floating background.
         // Draw native labels and decorative chevrons over our material instead.
         // The original header still owns tracking, geometry and accessibility.

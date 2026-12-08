@@ -12,24 +12,32 @@ come talk to us in [Discussions](https://github.com/Respawn-Studios/Traverse/dis
 
 Our first public releases bring the main pieces together:
 
-- **A workspace that stretches with you.** Tabs, up to four panes, a sidebar you
-  can rearrange or tuck away, and readable names even in a narrow pane.
-- **Everyday actions that stay out of your way.** Copy, move, rename, native
-  Trash and Undo, with useful choices when two files want the same name.
+- **A workspace that stretches with you.** Tabs, up to four panes, native
+  AppKit Miller Columns (`Columns` view), Finder Color Tags, Finder/Explorer
+  experience presets, a customizable sidebar with a glassy overlay scrollbar,
+  and readable names even in a narrow pane.
+- **Everyday actions that stay out of your way.** Copy, move, Power Batch Rename
+  (`⌘⇧R`), editable Properties (`⌘I`), native Trash and Undo, configurable
+  conflict policies (Ask, Skip, Keep Both, Replace, Merge), and default folder
+  app integration (`Make Traverse Default`).
 - **Get to the bottom of a change.** Compare folders or text side by side,
-  search across a diff, and copy missing files after a review. In a local Git
-  checkout you can browse revisions and stage or unstage a file or a block.
+  search across a diff, and use the 2-column Git Workbench to stage, unstage,
+  commit, amend, branch, stash, pull, and push.
 - **Archives you can work in.** Browse and edit supported ZIPs, make ZIP or TAR
   archives, and work with members of plain, gzip and bzip2 TARs. Open familiar
   ZIP-based packages like JARs, EPUBs, CBZs and Python wheels.
-- **A small editor with good habits.** Jump to a file or symbol, fold a long
-  block, check a JSON draft or compare your changes with a Git revision. Save
-  eligible local, archive or remote files without leaving Traverse.
-- **Servers that feel at home.** Remembered SFTP and SMB connections, familiar
-  file and folder actions, transfers between panes, and a useful way back after
-  a disconnect.
-- **A clearer picture of your storage.** Folder charts, saved analyses, supported
-  SMART readings and file-based benchmarks with latency and matched comparisons.
+- **A Mini-IDE Editor with good habits.** Live multi-cursor typing, Git `HEAD`
+  diff gutter bars, code minimap, inline regex Find Bar, Quick Script Runner,
+  JSON/XML/TOML/YAML formatters, and a 4-page visual Editor Tour. Save local,
+  archive, cloud, and server files without leaving Traverse.
+- **Cloud storage and servers that feel at home.** Direct connections for
+  Google Drive, Microsoft OneDrive, Dropbox, pCloud, kDrive, Koofr,
+  WebDAV/Nextcloud, Seafile, S3-compatible object storage, SFTP, and SMB with
+  zero-prompt cross-pane transfers and live cloud editing.
+- **A clearer picture of your storage.** Full-drive hover summaries and Storage
+  Analysis across all local drives including Macintosh HD, parallel Rust
+  Treemap/Sunburst space analysis and duplicate finding, Smart Cleanup, guarded
+  Quick Format and First Aid, SMART readings, and verified file benchmarks.
 - **The essentials around the app.** A dependable updater, local crash reports
   you can review before sharing, and a source tree contributors can find their
   way around.

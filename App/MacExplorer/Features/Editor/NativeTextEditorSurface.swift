@@ -28,6 +28,8 @@ final class EditorCodeTextView: NSTextView {
     var onAcceptInlineName: (() -> Bool)?
     var onDismissInlineName: (() -> Bool)?
     var onEndOccurrenceSelection: (() -> Bool)?
+    var onWillApplyMultiCursorEdit: (() -> Void)?
+    var onDidApplyMultiCursorEdit: (([NSRange]) -> Void)?
     var onStepArgument: ((Bool) -> Bool)?
     var onDismissArguments: (() -> Bool)?
     #if DEBUG
@@ -60,6 +62,77 @@ final class EditorCodeTextView: NSTextView {
         }
     }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        drawSecondaryCarets(in: dirtyRect)
+    }
+
+    /// AppKit's NSTextView only draws one blinking primary insertion caret.
+    /// Render crisp 1.5pt secondary carets for every additional zero-length cursor.
+    private func drawSecondaryCarets(in dirtyRect: NSRect) {
+        let ranges = selectedRanges.map(\.rangeValue)
+        guard ranges.count > 1, isEditable, !hasMarkedText(),
+              window?.isKeyWindow == true, window?.firstResponder === self,
+              let layout = layoutManager, let container = textContainer else { return }
+        let docLen = textStorage?.length ?? 0
+        let caretColor = NSColor.controlAccentColor.withAlphaComponent(0.92)
+        caretColor.setFill()
+        let origin = textContainerOrigin
+        for (idx, range) in ranges.enumerated() where idx > 0 && range.length == 0 {
+            let loc = min(max(0, range.location), docLen)
+            let rect: NSRect
+            if docLen == 0 {
+                rect = NSRect(x: origin.x + container.lineFragmentPadding, y: origin.y, width: 1.5, height: font?.boundingRectForFont.height ?? 14)
+            } else if loc == docLen, layout.extraLineFragmentTextContainer === container {
+                let extra = layout.extraLineFragmentRect
+                rect = NSRect(x: origin.x + extra.minX + container.lineFragmentPadding, y: origin.y + extra.minY + 1, width: 1.5, height: max(10, extra.height - 2))
+            } else {
+                let glyphIdx = layout.glyphIndexForCharacter(at: min(loc, max(0, docLen - 1)))
+                let lineRect = layout.lineFragmentRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+                let glyphLoc = layout.location(forGlyphAt: glyphIdx)
+                let xOffset: CGFloat
+                if loc == docLen {
+                    let used = layout.lineFragmentUsedRect(forGlyphAt: glyphIdx, effectiveRange: nil)
+                    xOffset = used.maxX
+                } else {
+                    xOffset = lineRect.minX + glyphLoc.x
+                }
+                rect = NSRect(x: origin.x + xOffset, y: origin.y + lineRect.minY + 1, width: 1.5, height: max(10, lineRect.height - 2))
+            }
+            if rect.intersects(dirtyRect) {
+                rect.fill()
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.option, .command, .control, .shift])
+        if mods == .option, isEditable, !hasMarkedText(), event.clickCount == 1 {
+            if window?.firstResponder !== self {
+                window?.makeFirstResponder(self)
+            }
+            let pt = convert(event.locationInWindow, from: nil)
+            let clickedIdx = characterIndexForInsertion(at: pt)
+            if clickedIdx != NSNotFound {
+                var current = selectedRanges.map(\.rangeValue)
+                let newRange = NSRange(location: clickedIdx, length: 0)
+                if let existingIdx = current.firstIndex(where: { $0.location == clickedIdx && $0.length == 0 }),
+                   current.count > 1 {
+                    current.remove(at: existingIdx)
+                } else if !current.contains(where: {
+                    $0.location == clickedIdx || ($0.length > 0 && clickedIdx >= $0.location && clickedIdx <= NSMaxRange($0))
+                }) {
+                    current.append(newRange)
+                    current.sort { $0.location < $1.location }
+                }
+                setSelectedRanges(current.map(NSValue.init(range:)), affinity: .downstream, stillSelecting: false)
+                needsDisplay = true
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
     var hasVisibleInlineName: Bool { inlineNameLayout() != nil }
 
     private func inlineNameLayout() -> (String, NSRect, [NSAttributedString.Key: Any])? {
@@ -81,8 +154,14 @@ final class EditorCodeTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53, onDismissArguments?() == true
-            || onDismissInlineName?() == true || onEndOccurrenceSelection?() == true { return }
+        if event.keyCode == 53 {
+            if onDismissArguments?() == true || onDismissInlineName?() == true || onEndOccurrenceSelection?() == true { return }
+            if selectedRanges.count > 1, let first = selectedRanges.first?.rangeValue {
+                setSelectedRange(NSRange(location: first.location, length: 0))
+                needsDisplay = true
+                return
+            }
+        }
         guard showsInlineNames, isEditable, !hasMarkedText(), selectedRanges.count == 1,
               event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
               let typed = event.characters, typed.utf16.count == 1, let scalar = typed.unicodeScalars.first,
@@ -147,11 +226,14 @@ final class EditorCodeTextView: NSTextView {
     var completesCodeBrackets = false {
         didSet { if oldValue != completesCodeBrackets { clearBracketPairs() } }
     }
+    var completesCodeQuotes = false {
+        didSet { if oldValue != completesCodeQuotes { clearBracketPairs() } }
+    }
     private var bracketPairingEnabled: Bool {
         EditorBracketPairing.isEnabled(in: indentationLanguage, json: completesJSONBrackets, code: completesCodeBrackets)
     }
     private var quotePairingEnabled: Bool {
-        EditorBracketPairing.isEnabled(in: indentationLanguage, json: completesJSONQuotes, code: false)
+        EditorBracketPairing.isEnabled(in: indentationLanguage, json: completesJSONQuotes, code: completesCodeQuotes)
     }
     var indentsJSONBlocks = true {
         didSet { if oldValue != indentsJSONBlocks { clearBracketPairs() } }
@@ -196,6 +278,9 @@ final class EditorCodeTextView: NSTextView {
             if !hasMarkedText() { onInputSettled?() }
             return
         }
+        if replacementRange.location == NSNotFound, selectedRanges.count > 1, isEditable, !hasMarkedText() {
+            if applyMultiCursorEdit(mode: .insert(normalized)) { return }
+        }
         if replacementRange.location == NSNotFound { _ = onEndOccurrenceSelection?() }
         guard !trackedInput, isEditable, !hasMarkedText(), selectedRanges.count == 1,
               let storage = textStorage else {
@@ -236,10 +321,10 @@ final class EditorCodeTextView: NSTextView {
             let owned = next != nil && bracketCloses[closingOffset] == next
             if range.location < EditorIndentation.lexicalInputLimit,
                EditorBracketPairing.needsContext(unit, next: next, ownsNextClose: owned,
-                    language: indentationLanguage, jsonQuotes: quotePairingEnabled) {
+                    language: indentationLanguage, jsonQuotes: completesJSONQuotes, codeQuotes: completesCodeQuotes) {
                 plan = EditorBracketPairing.plan(normalized, prefix: source.substring(to: range.location),
                     next: next, ownsNextClose: owned, language: indentationLanguage,
-                    enabled: bracketPairingEnabled, jsonQuotes: quotePairingEnabled)
+                    enabled: bracketPairingEnabled, jsonQuotes: completesJSONQuotes, codeQuotes: completesCodeQuotes)
             }
             if case .insert = plan, bracketCloses.count >= 64 { clearBracketPairs(); plan = .native }
         }
@@ -332,6 +417,10 @@ final class EditorCodeTextView: NSTextView {
     override func insertTab(_ sender: Any?) {
         if onStepArgument?(true) == true { return }
         guard onAcceptInlineName?() != true else { return }
+        if selectedRanges.count > 1, isEditable, !hasMarkedText() {
+            let tabStr = indentationPreferences.insertion == .tabs ? "\t" : String(repeating: " ", count: max(1, indentationPreferences.columns))
+            if applyMultiCursorEdit(mode: .insert(tabStr)) { return }
+        }
         _ = onEndOccurrenceSelection?()
         if !performIndentation(.indent) { super.insertTab(sender) }
     }
@@ -341,14 +430,23 @@ final class EditorCodeTextView: NSTextView {
         if !performIndentation(.outdent) { super.insertBacktab(sender) }
     }
     override func insertNewline(_ sender: Any?) {
+        if selectedRanges.count > 1, isEditable, !hasMarkedText() {
+            if applyMultiCursorEdit(mode: .insert("\n")) { return }
+        }
         _ = onEndOccurrenceSelection?()
         if !performIndentation(.newline) { super.insertNewline(sender) }
     }
     override func deleteForward(_ sender: Any?) {
+        if selectedRanges.count > 1, isEditable, !hasMarkedText() {
+            if applyMultiCursorEdit(mode: .deleteForward) { return }
+        }
         _ = onEndOccurrenceSelection?()
         super.deleteForward(sender)
     }
     override func deleteBackward(_ sender: Any?) {
+        if selectedRanges.count > 1, isEditable, !hasMarkedText() {
+            if applyMultiCursorEdit(mode: .deleteBackward) { return }
+        }
         _ = onEndOccurrenceSelection?()
         let caret = selectedRange()
         guard bracketPairingEnabled || quotePairingEnabled, isEditable, !hasMarkedText(), selectedRanges.count == 1, caret.length == 0,
@@ -374,6 +472,109 @@ final class EditorCodeTextView: NSTextView {
         breakUndoCoalescing()
         insertText("", replacementRange: .init(location: caret.location - 1, length: 2))
         breakUndoCoalescing()
+    }
+
+    private enum MultiCursorEditMode {
+        case insert(String)
+        case deleteBackward
+        case deleteForward
+    }
+
+    /// Applies a synchronized edit across all active multi-cursor ranges in a single
+    /// AppKit undo group, recalculating each caret's adjusted post-edit position.
+    private func applyMultiCursorEdit(mode: MultiCursorEditMode) -> Bool {
+        guard isEditable, !hasMarkedText(), let storage = textStorage else { return false }
+        let mapped: [NSRange] = selectedRanges.map(\.rangeValue)
+        let sorted = mapped.sorted { lhs, rhs in
+            if lhs.location != rhs.location { return lhs.location < rhs.location }
+            return lhs.length < rhs.length
+        }
+        // Deduplicate overlapping ranges so bottom-to-top replacement is always well-ordered.
+        var raw: [NSRange] = []
+        raw.reserveCapacity(sorted.count)
+        for r in sorted {
+            if let last = raw.last, r.location < NSMaxRange(last) {
+                let mergedEnd = max(NSMaxRange(last), NSMaxRange(r))
+                raw[raw.count - 1] = NSRange(location: last.location, length: mergedEnd - last.location)
+            } else if let last = raw.last, r.location == last.location && r.length == 0 && last.length == 0 {
+                continue
+            } else {
+                raw.append(r)
+            }
+        }
+        guard raw.count > 1 else { return false }
+        let source = storage.mutableString
+        let docLen = storage.length
+        var editRanges: [NSRange] = []
+        var replacements: [String] = []
+        editRanges.reserveCapacity(raw.count)
+        replacements.reserveCapacity(raw.count)
+
+        for r in raw {
+            guard r.location >= 0, r.location + r.length <= docLen else { return false }
+            switch mode {
+            case .insert(let text):
+                editRanges.append(r)
+                replacements.append(text)
+            case .deleteBackward:
+                if r.length > 0 {
+                    editRanges.append(r)
+                    replacements.append("")
+                } else if r.location > 0 {
+                    let composed = source.rangeOfComposedCharacterSequence(at: r.location - 1)
+                    editRanges.append(composed)
+                    replacements.append("")
+                } else {
+                    editRanges.append(r)
+                    replacements.append("")
+                }
+            case .deleteForward:
+                if r.length > 0 {
+                    editRanges.append(r)
+                    replacements.append("")
+                } else if r.location < docLen {
+                    let composed = source.rangeOfComposedCharacterSequence(at: r.location)
+                    editRanges.append(composed)
+                    replacements.append("")
+                } else {
+                    editRanges.append(r)
+                    replacements.append("")
+                }
+            }
+        }
+        // Ensure deletion ranges didn't become overlapping after composed-sequence expansion.
+        for idx in 1..<editRanges.count where editRanges[idx].location < NSMaxRange(editRanges[idx - 1]) {
+            return false
+        }
+        let values = editRanges.map(NSValue.init(range:))
+        guard shouldChangeText(inRanges: values, replacementStrings: replacements) else { return false }
+        clearBracketPairs()
+        onWillApplyMultiCursorEdit?()
+        storage.beginEditing()
+        // Apply bottom-to-top so earlier offsets remain exact
+        for idx in stride(from: editRanges.count - 1, through: 0, by: -1) {
+            storage.replaceCharacters(in: editRanges[idx], with: replacements[idx])
+        }
+        storage.endEditing()
+        didChangeText()
+
+        // Recompute post-edit zero-length caret ranges in ascending order
+        var delta = 0
+        var nextNSRanges: [NSRange] = []
+        nextNSRanges.reserveCapacity(editRanges.count)
+        for idx in 0..<editRanges.count {
+            let r = editRanges[idx]
+            let repLen = (replacements[idx] as NSString).length
+            let caretLoc = max(0, min(storage.length, r.location + delta + repLen))
+            nextNSRanges.append(NSRange(location: caretLoc, length: 0))
+            delta += repLen - r.length
+        }
+        onDidApplyMultiCursorEdit?(nextNSRanges)
+        selectedRanges = nextNSRanges.map(NSValue.init(range:))
+        refreshCurrentLine()
+        needsDisplay = true
+        onInputSettled?()
+        return true
     }
 
     private func performIndentation(_ command: EditorIndentationCommand) -> Bool {
@@ -480,6 +681,16 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     private var offeredInlineName: (entry: EditorDocumentOutline.Entry, request: NameCompletion)?
     private var lineBookmarks = EditorLineBookmarks()
     private var gutter: EditorLineRuler!
+    let minimap = EditorMinimapView()
+    private var minimapWidthConstraint: NSLayoutConstraint?
+    private(set) var showsMinimap = false
+    private(set) var customFontFamily = ""
+    var gitHeadLineChanges: [Int: EditorGitLineChange] = [:] {
+        didSet {
+            gutter?.needsDisplay = true
+            minimap.refreshContent(gitMarks: gitHeadLineChanges)
+        }
+    }
     private var syntaxTokens: [TextSyntaxToken] = []
     private var taskComments: EditorTaskComments?
     private var styledRange = NSRange(location: 0, length: 0)
@@ -522,6 +733,8 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let allowsMore: Bool
     }
     private var repeatedOccurrences: OccurrenceSelection?
+    private var applyingMultiCursorEdit = false
+    fileprivate var fallbackLineIndex: EditorLineIndex?
     private var argumentFields: EditorArgumentFields?
     private(set) var visibleDiagnostics = EditorDiagnostics()
     var issues: [EditorDiagnostic] { visibleDiagnostics.issues }
@@ -596,15 +809,26 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
             name: NSView.frameDidChangeNotification, object: scrollView.contentView)
         gutter = EditorLineRuler(surface: self)
+        gutter.setAccessibilityLabel("Line numbers and diff indicators")
         scrollView.hasVerticalRuler = true
         scrollView.verticalRulerView = gutter
         scrollView.rulersVisible = true
         addSubview(scrollView)
+        minimap.translatesAutoresizingMaskIntoConstraints = false
+        minimap.isHidden = true
+        minimap.attach(scrollView: scrollView, textView: textView)
+        addSubview(minimap)
+        let minimapWidth = minimap.widthAnchor.constraint(equalToConstant: 0)
+        minimapWidthConstraint = minimapWidth
         NSLayoutConstraint.activate([
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: minimap.leadingAnchor),
             scrollView.topAnchor.constraint(equalTo: find.bar.bottomAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor)
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            minimap.trailingAnchor.constraint(equalTo: trailingAnchor),
+            minimap.topAnchor.constraint(equalTo: find.bar.bottomAnchor),
+            minimap.bottomAnchor.constraint(equalTo: bottomAnchor),
+            minimapWidth
         ])
         textView.onIndentationRefusal = { [weak self] value in self?.onRejectedEdit?(value) }
         textView.onInputSettled = { [weak self] in
@@ -626,6 +850,14 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
             self?.dismissArguments()
         }
         textView.onEndOccurrenceSelection = { [weak self] in self?.endOccurrenceSelection() ?? false }
+        textView.onWillApplyMultiCursorEdit = { [weak self] in self?.applyingMultiCursorEdit = true }
+        textView.onDidApplyMultiCursorEdit = { [weak self] nextRanges in
+            guard let self else { return }
+            self.applyingMultiCursorEdit = false
+            if self.repeatedOccurrences != nil {
+                self.repeatedOccurrences = .init(generation: self.generation, ranges: nextRanges, allowsMore: false)
+            }
+        }
         textView.onTypedNameKey = { [weak self] in self?.requestInlineName() }
         textView.onAcceptInlineName = { [weak self] in self?.acceptInlineName() == true }
         textView.onDismissInlineName = { [weak self] in self?.dismissInlineName() == true }
@@ -663,23 +895,33 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         applyIndentation()
         textView.undoManager?.removeAllActions()
         lineIndex = EditorLineIndex(value.text)
+        fallbackLineIndex = lineIndex
         presentedGeneration = nil
         clearStyling()
         textView.setSelectedRange(.init(location: 0, length: 0))
         updateGutterWidth()
         gutter.needsDisplay = true
+        if showsMinimap {
+            minimap.refreshContent(gitMarks: gitHeadLineChanges)
+            minimap.refreshViewport()
+        }
         find.documentDidChange()
         publishCaret()
     }
 
     func textDidChange(_ notification: Notification) {
         guard !installing else { return }
-        repeatedOccurrences = nil
+        if !applyingMultiCursorEdit {
+            repeatedOccurrences = nil
+        }
         textView.nativeTextDidChange()
         dismissInlineName()
         lineCommands.inputDidChange()
         let historyChange = textView.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
         if historyChange { dismissArguments() }
+        if let currentIndex = lineIndex {
+            fallbackLineIndex = currentIndex
+        }
         generation = UUID(); presentedGeneration = nil; lineIndex = nil
         documentPreview?.update(nil, generation)
         jumps = .init()
@@ -689,6 +931,9 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         if outlinePresentation != nil { onOutlineChanged?() }
         clearStyling()
         gutter.needsDisplay = true
+        if showsMinimap {
+            minimap.refreshContent(gitMarks: gitHeadLineChanges)
+        }
         if historyChange && !applyingPendingPresentation {
             // Native history can restore old attributed paragraphs. Keep its
             // characters/selection, but use the user's latest presentation.
@@ -907,11 +1152,14 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         // only around the viewport. Styling must not rebuild57,000 ranges on
         // the main actor on each edit or carry them through a distant scroll.
         syntaxTokens = tokens
-        lineIndex = lines; styleRangeCount = tokens.count; presentedGeneration = expected
+        lineIndex = lines; fallbackLineIndex = lines; styleRangeCount = tokens.count; presentedGeneration = expected
         lineBookmarks.align(to: lines)
         refreshVisibleStyling()
         updateGutterWidth()
         gutter.needsDisplay = true
+        if showsMinimap {
+            minimap.refreshContent(gitMarks: gitHeadLineChanges)
+        }
         publishCaret()
         return true
     }
@@ -987,6 +1235,7 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         textView.completesJSONBrackets = value.completesJSONBrackets
         textView.completesJSONQuotes = value.completesJSONQuotes
         textView.completesCodeBrackets = value.completesCodeBrackets
+        textView.completesCodeQuotes = value.completesCodeQuotes
         textView.showsInlineNames = value.showsInlineNames
         if !value.showsInlineNames { dismissInlineName() }
         textView.backspaceUnindents = value.backspaceUnindents
@@ -1050,10 +1299,11 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         let horizontalOffset = scrollView.contentView.bounds.minX
         if let size = pointSizePending {
             pointSizePending = nil
-            let font = fontFamily.nativeFont(ofSize: size)
+            let font = resolvedFont(ofSize: size)
             if textView.font != font {
                 viewport = scrollAnchor()
                 textView.font = font
+                textView.typingAttributes[.font] = font
                 updateGutterWidth(); gutter?.needsDisplay = true; refreshVisibleStyling()
             }
         }
@@ -1719,6 +1969,54 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         return setOccurrenceSelection(ranges, showing: next, allowsMore: true)
     }
 
+    func selectAllOccurrences() -> Int? {
+        guard canSelectNextOccurrence, let source = textView.textStorage?.mutableString else { return nil }
+        let selection = occurrenceSelection?.ranges ?? [textView.selectedRange()]
+        guard let first = selection.first else { return nil }
+        let word = first.length == 0 ? textView.selectionRange(forProposedRange: first, granularity: .selectByWord) : first
+        guard word.location >= 0, word.length > 0, word.location <= source.length,
+              word.length <= source.length - word.location, word.length <= EditorFindPlan.maximumQueryBytes else { return nil }
+        let query = source.substring(with: word)
+        guard query.utf8.count <= EditorFindPlan.maximumQueryBytes,
+              query.contains(where: { !$0.isWhitespace }), query.rangeOfCharacter(from: .newlines) == nil,
+              source.rangeOfComposedCharacterSequences(for: word) == word else { return nil }
+        // Single-pass O(n) literal scan instead of repeated O(n^2) restarts.
+        var collected: [NSRange] = []
+        collected.reserveCapacity(min(64, EditorCodeNameSearch.maximumSelectedMatches))
+        var cursor = 0
+        let total = source.length
+        while cursor < total && collected.count < EditorCodeNameSearch.maximumSelectedMatches {
+            let found = source.range(of: query, options: .literal, range: NSRange(location: cursor, length: total - cursor))
+            guard found.location != NSNotFound, found.length > 0 else { break }
+            if source.rangeOfComposedCharacterSequences(for: found) == found {
+                collected.append(found)
+            }
+            cursor = NSMaxRange(found)
+        }
+        guard collected.count >= 2 else {
+            if first.length == 0 {
+                textView.setSelectedRange(word)
+                return 1
+            }
+            return nil
+        }
+        let visible = collected.contains(word) ? word : collected[0]
+        return setOccurrenceSelection(collected, showing: visible, allowsMore: collected.count < EditorCodeNameSearch.maximumSelectedMatches)
+    }
+
+    func removeLastOccurrence() -> Int? {
+        guard let current = occurrenceSelection, current.ranges.count >= 2 else { return nil }
+        let reduced = Array(current.ranges.dropLast())
+        if reduced.count == 1, let only = reduced.first {
+            repeatedOccurrences = nil
+            textView.setSelectedRange(only)
+            textView.scrollRangeToVisible(only)
+            return 1
+        }
+        guard let lastVisible = reduced.last else { return nil }
+        return setOccurrenceSelection(reduced, showing: lastVisible, allowsMore: true)
+    }
+
     func setOccurrenceSelection(_ ranges: [NSRange], showing visible: NSRange, allowsMore: Bool) -> Int? {
         guard textView.isEditable, !textView.hasMarkedText(), let source = textView.textStorage?.mutableString,
               (2...EditorCodeNameSearch.maximumSelectedMatches).contains(ranges.count), ranges.contains(visible) else { return nil }
@@ -1743,10 +2041,18 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     }
 
     private func endOccurrenceSelection() -> Bool {
-        guard let first = occurrenceSelection?.ranges.first else { return false }
-        repeatedOccurrences = nil
-        textView.setSelectedRange(first)
-        return true
+        if let first = occurrenceSelection?.ranges.first {
+            repeatedOccurrences = nil
+            textView.setSelectedRange(first)
+            return true
+        }
+        if textView.selectedRanges.count > 1, let first = textView.selectedRanges.first?.rangeValue {
+            repeatedOccurrences = nil
+            textView.setSelectedRange(NSRange(location: first.location, length: 0))
+            textView.needsDisplay = true
+            return true
+        }
+        return false
     }
 
     func applyOccurrenceReplacement(_ plan: EditorFindReplacement, matching selection: OccurrenceSelection) -> Bool {
@@ -1798,11 +2104,13 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
         installing = true
         textView.string = ""; textView.undoManager?.removeAllActions()
         installing = false
-        lineIndex = nil; presentedGeneration = nil; generation = UUID(); styleRangeCount = 0
+        lineIndex = nil; fallbackLineIndex = nil; presentedGeneration = nil; generation = UUID(); styleRangeCount = 0
         jumps = .init()
         lineChangeBaselineID = nil; unsavedLineChanges = nil
         onReviewUnsavedLine = nil; onUnsavedLineBaselineChanged = nil
         conflictMarkers = nil
+        gitHeadLineChanges = [:]
+        minimap.refreshContent(gitMarks: [:])
         gutter.needsDisplay = true
     }
     private func clearStyling() {
@@ -1918,8 +2226,37 @@ final class NativeTextEditorSurface: NSView, NSTextViewDelegate, @preconcurrency
     @objc private func viewportChanged() {
         refreshVisibleStyling()
         refreshScrollContext()
+        minimap.refreshViewport()
         onViewportChanged?()
         if unsavedLineChanges?.marks.isEmpty == false { updateChangeMarkerCursor() }
+    }
+
+    func setShowsMinimap(_ visible: Bool) {
+        showsMinimap = visible
+        minimap.isHidden = !visible
+        minimapWidthConstraint?.constant = visible ? EditorMinimapView.preferredWidth : 0
+        if visible {
+            minimap.refreshContent(gitMarks: gitHeadLineChanges)
+            minimap.refreshViewport()
+        }
+    }
+
+    private func resolvedFont(ofSize size: CGFloat) -> NSFont {
+        if !customFontFamily.isEmpty, let custom = NSFont(name: customFontFamily, size: size)
+            ?? NSFontManager.shared.font(withFamily: customFontFamily, traits: [], weight: 5, size: size) {
+            return custom
+        }
+        return fontFamily.nativeFont(ofSize: size)
+    }
+
+    func setCustomFontFamily(_ familyName: String) {
+        customFontFamily = familyName
+        let size = textView.font?.pointSize ?? requestedPointSize
+        let resolved = resolvedFont(ofSize: size)
+        textView.font = resolved
+        textView.typingAttributes[.font] = resolved
+        updateGutterWidth()
+        gutter?.needsDisplay = true
     }
 
     private func updateChangeMarkerCursor() {
@@ -2077,13 +2414,31 @@ private final class EditorLineRuler: NSRulerView {
                 bookmarkSymbol?.draw(in: marker, from: .zero,
                     operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
-            guard let mark = surface.unsavedLineChanges?.kind(at: number - 1) else { return }
-            let color = mark.interfaceTone.nativeColor
-            let height: CGFloat = mark == .removed ? 3 : min(14, line.height - 2)
-            let width: CGFloat = mark == .removed ? 5 : 2
-            let stroke = NSRect(x: ruleThickness - width - 1, y: line.minY + (line.height - height) / 2, width: width, height: height)
-            color.setFill()
-            NSBezierPath(roundedRect: stroke, xRadius: 1, yRadius: 1).fill()
+            if let mark = surface.unsavedLineChanges?.kind(at: number - 1) {
+                let color = mark.interfaceTone.nativeColor
+                let height: CGFloat = mark == .removed ? 3 : min(14, line.height - 2)
+                let width: CGFloat = mark == .removed ? 5 : 2
+                let stroke = NSRect(x: ruleThickness - width - 1, y: line.minY + (line.height - height) / 2, width: width, height: height)
+                color.setFill()
+                NSBezierPath(roundedRect: stroke, xRadius: 1, yRadius: 1).fill()
+            } else if let accent = surface.textView.comparisonAccent,
+                      !surface.textView.comparisonHighlights.isEmpty,
+                      let idx = surface.lineIndex ?? surface.fallbackLineIndex,
+                      let start = idx.start(ofLine: number) {
+                let end = idx.start(ofLine: number + 1) ?? idx.length
+                let lineRange = NSRange(location: start, length: max(1, end - start))
+                if !EditorTextViewport.ranges(surface.textView.comparisonHighlights, overlapping: lineRange).isEmpty {
+                    let stroke = NSRect(x: ruleThickness - 3.5, y: line.minY + 1, width: 3, height: max(2, line.height - 2))
+                    accent.color.withAlphaComponent(0.92).setFill()
+                    NSBezierPath(roundedRect: stroke, xRadius: 1, yRadius: 1).fill()
+                }
+            } else if let gitMark = surface.gitHeadLineChanges[number - 1] {
+                let height: CGFloat = gitMark == .deleted ? 3 : min(14, line.height - 2)
+                let width: CGFloat = gitMark == .deleted ? 5 : 2.5
+                let stroke = NSRect(x: ruleThickness - width - 1, y: line.minY + (line.height - height) / 2, width: width, height: height)
+                gitMark.color.setFill()
+                NSBezierPath(roundedRect: stroke, xRadius: 1, yRadius: 1).fill()
+            }
         }
     }
 
@@ -2130,7 +2485,8 @@ private final class EditorLineRuler: NSRulerView {
     }
 
     private func forEachVisibleLine(_ body: @escaping (Int, NSRect) -> Void) {
-        guard let surface, let index = surface.lineIndex, let layout = surface.textView.layoutManager,
+        guard let surface, let index = surface.lineIndex ?? surface.fallbackLineIndex,
+              let layout = surface.textView.layoutManager,
               let container = surface.textView.textContainer else { return }
         let text = surface.textView
         func visit(_ number: Int, _ line: NSRect) {

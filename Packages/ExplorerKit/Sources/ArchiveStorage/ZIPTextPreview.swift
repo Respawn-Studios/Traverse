@@ -44,6 +44,8 @@ internal struct ZIPTextPreviewLimits: Sendable {
 
     static let image = Self(seconds: 8, maximumBytes: ArchiveImagePreview.maximumSourceBytes,
         maximumPackedBytes: ArchiveImagePreview.maximumPackedBytes)
+    static let quickLook = Self(seconds: 10, maximumBytes: 24 * 1024 * 1024,
+        maximumPackedBytes: 24 * 1024 * 1024)
 }
 
 internal enum ZIPTextPreviewReader {

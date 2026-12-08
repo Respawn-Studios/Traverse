@@ -1003,8 +1003,8 @@ import Synchronization
         window.makeKey()
         browser.focusBrowserContent()
         let target = BrowserCloudConnectionTile.Target.savedKoofrAPI(shortcut)
-        let locations = browser.sidebarRoots.first { $0.title == "Locations" }
-        let row = locations?.children?.first { $0.action == .openSavedKoofrAPI(shortcut) }
+        let network = browser.sidebarLayout.root(for: .servers) ?? browser.sidebarRoots.first { $0.title == "Network" }
+        let row = network?.children?.first { $0.action == .openSavedKoofrAPI(shortcut) }
         try UIVerification.require(shortcut.nickname == "Generated Studio Koofr" && row?.title == shortcut.nickname
             && browser.volumeBrowser.connectedServers.onCloudMenu?(target)?.item(withTitle: "Manage Connection…") != nil,
             "Closing the original Koofr tab removed its named saved sidebar or This Mac entry")

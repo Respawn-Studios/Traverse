@@ -8,30 +8,21 @@ import AppKit
     static let shared = ApplicationS3Bucket()
     static var available: Bool {
         (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
-            || PreviewCloudConnections.available
+            || PreviewCloudConnections.available || DirectCloudConnections.available
     }
     static var allowsScalewayProjects: Bool {
-        #if DEBUG
-        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
-        #else
-        false
-        #endif
+        (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
+            || PreviewCloudConnections.available || DirectCloudConnections.available
     }
 
     static var allowsAWSVersionPromotion: Bool {
-        #if DEBUG
-        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
-        #else
-        false
-        #endif
+        (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
+            || PreviewCloudConnections.available || DirectCloudConnections.available
     }
 
     static var allowsAWSOriginalTextSave: Bool {
-        #if DEBUG
-        AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested
-        #else
-        false
-        #endif
+        (AppFeatureAvailability.policy.edition == .development && !GeneratedArchiveDriveReview.requested)
+            || PreviewCloudConnections.available || DirectCloudConnections.available
     }
 
     private static var allowsServerChanges: Bool {
@@ -39,7 +30,7 @@ import AppKit
     }
 
     static func supportsNewObjects(in edition: ProductCapabilities.Edition, localPreview: Bool) -> Bool {
-        edition == .development || (edition == .preview && localPreview)
+        edition == .development || edition == .directPublic || (edition == .preview && localPreview)
     }
 
     private enum ConnectionKey: Hashable { case new, reconnect(UUID) }
@@ -47,6 +38,9 @@ import AppKit
         let providers = S3SavedConnection.Provider.allCases
         if AppFeatureAvailability.policy.edition == .development {
             return Dictionary(uniqueKeysWithValues: providers.map { ($0, .developmentLoginKeychain(for: $0)) })
+        }
+        if DirectCloudConnections.available {
+            return Dictionary(uniqueKeysWithValues: providers.map { ($0, .directLoginKeychain(for: $0)) })
         }
         guard let profile = PreviewCloudConnections.profile else { return [:] }
         return Dictionary(uniqueKeysWithValues: providers.map {
@@ -166,9 +160,9 @@ import AppKit
                     if browser.focusCloudStorageLocation(.s3Bucket(existing.root)) { opened = true; return }
                 }
                 let session = S3BucketSession(allowingServerChanges: Self.allowsServerChanges,
-                    allowingCloudflareNewFiles: AppFeatureAvailability.policy.edition == .development,
-                    allowingArchiveRestores: AppFeatureAvailability.policy.edition == .development,
-                    allowingR2OriginalTextSave: AppFeatureAvailability.policy.edition == .development,
+                    allowingCloudflareNewFiles: Self.allowsServerChanges,
+                    allowingArchiveRestores: Self.allowsServerChanges,
+                    allowingR2OriginalTextSave: Self.allowsServerChanges,
                     allowingScalewaySingleFileCreation: Self.allowsScalewayProjects)
                 do {
                     let page = try await session.connectSaved(shortcut, from: vault, allowingScalewayProject: Self.allowsScalewayProjects)
@@ -214,9 +208,9 @@ import AppKit
             }
         } else {
             controller = S3BucketConnectionWindow(settings: browser.settings, allowingServerChanges: Self.allowsServerChanges,
-                allowingCloudflareNewFiles: AppFeatureAvailability.policy.edition == .development,
-                allowingArchiveRestores: AppFeatureAvailability.policy.edition == .development,
-                allowingR2OriginalTextSave: AppFeatureAvailability.policy.edition == .development,
+                allowingCloudflareNewFiles: Self.allowsServerChanges,
+                allowingArchiveRestores: Self.allowsServerChanges,
+                allowingR2OriginalTextSave: Self.allowsServerChanges,
                 allowingScalewayProjects: Self.allowsScalewayProjects,
                 allowingAWSVersionPromotion: Self.allowsAWSVersionPromotion,
                 allowingAWSOriginalTextSave: Self.allowsAWSOriginalTextSave, replacing: visit,

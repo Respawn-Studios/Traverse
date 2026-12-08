@@ -605,7 +605,19 @@ private struct GitComparisonContent: View {
         Table(rows, selection: $model.selectedRangeCommit) {
             TableColumn("Commit") { row in GitCommitLabel(commit: row.commit.commit) }.width(min: 180, ideal: 400)
             TableColumn("Side") { row in
-                if let side = row.side { Text(side == .left ? "Left" : "Right").foregroundStyle(.secondary) }
+                if let side = row.side {
+                    let color = side == .left ? InterfaceStatusTone.error.textColor : InterfaceStatusTone.success.textColor
+                    HStack(spacing: 5) {
+                        Circle().fill(color).frame(width: 5, height: 5)
+                        Text(side == .left ? "Left" : "Right")
+                            .foregroundStyle(color)
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(color.opacity(0.14)))
+                }
             }
                 .width(min: 68, ideal: 86, max: 105)
                 .defaultVisibility(model.mode == .folderHistory ? .hidden : .visible)
@@ -667,7 +679,7 @@ private struct GitComparisonContent: View {
             else if let path = model.selectedFolder { Button("Open Folder", systemImage: "folder") { model.enter(path) } }
             Button("Find Across Diffs", systemImage: "magnifyingglass", action: findDiffs)
                 .labelStyle(.iconOnly).help("Find Across Diffs (⇧⌘F)").disabled(!model.canFindAcrossDiffs)
-            Button("Check Contents", systemImage: "checkmark.magnifyingglass", action: model.checkWorkingContents)
+            Button("Check Contents", systemImage: "doc.text.magnifyingglass", action: model.checkWorkingContents)
                 .disabled(!model.canCheckWorkingContents)
                 .help("Check this folder’s file pairs against Git, up to 64 pairs, 1 MiB per file and 4 MiB total")
         }
@@ -697,10 +709,22 @@ private struct GitComparisonContent: View {
                         kindLabel(row.working.map { label(for: $0) })
                     }.width(kind)
                     TableColumn("Comparison") { row in
-                        let text = model.workingContents?.results[row.path].map { label(for: $0, reference: referenceInSentence) }
+                        let reviewed = model.workingContents?.results[row.path]
+                        let text = reviewed.map { label(for: $0, reference: referenceInSentence) }
                             ?? label(for: row.difference, reference: referenceInSentence)
-                        Text(text).lineLimit(1).help(text)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        let color = workingComparisonColor(difference: row.difference, reviewed: reviewed)
+                        HStack(spacing: 5) {
+                            Circle().fill(color).frame(width: 5, height: 5)
+                            Text(text)
+                                .foregroundStyle(color)
+                                .fontWeight(.medium)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(color.opacity(0.13)))
+                        .help(text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }.width(comparison)
                 }.scrollContentBackground(.hidden).alternatingRowBackgrounds(.disabled)
                     .accessibilityLabel(folder.comparesIndex ? "Working folder and Git index" : "Working folder and committed files")
@@ -742,9 +766,29 @@ private struct GitComparisonContent: View {
                     Text(folderState(folder.committedState, side: reference) + " · " + folderState(folder.workingState, side: "Disk"))
                 }
                 if !model.notice.isEmpty { Text(model.notice) }
-                else { Text("\(folder.onlyInRevision) only in \(referenceInSentence) · \(folder.onlyOnDisk) only on disk") }
+                else {
+                    HStack(spacing: 4) {
+                        Text("\(folder.onlyInRevision) only in \(referenceInSentence)")
+                            .foregroundStyle(folder.onlyInRevision > 0 ? InterfaceStatusTone.error.textColor : .secondary)
+                            .monospacedDigit()
+                        Text("·")
+                        Text("\(folder.onlyOnDisk) only on disk")
+                            .foregroundStyle(folder.onlyOnDisk > 0 ? InterfaceStatusTone.success.textColor : .secondary)
+                            .monospacedDigit()
+                    }
+                }
                 if let result = model.workingContents {
-                    Text("\(result.matching) match · \(result.differing) changed · \(result.unreadable) unavailable · \(result.unchecked) unchecked")
+                    HStack(spacing: 4) {
+                        Text("\(result.matching) match")
+                            .foregroundStyle(result.matching > 0 ? InterfaceStatusTone.success.textColor : .secondary)
+                            .monospacedDigit()
+                        Text("·")
+                        Text("\(result.differing) changed")
+                            .foregroundStyle(result.differing > 0 ? InterfaceStatusTone.warning.textColor : .secondary)
+                            .monospacedDigit()
+                        Text("· \(result.unreadable) unavailable · \(result.unchecked) unchecked")
+                            .monospacedDigit()
+                    }
                     Toggle("Hide Matching Files", isOn: Binding(get: { model.hidesMatchingFiles }, set: model.setHidesMatchingFiles))
                         .disabled(model.busy)
                         .help("Keep folders and files that still need checking")
@@ -860,8 +904,8 @@ private struct GitComparisonContent: View {
                         Label(entry.path.name, systemImage: icon(for: entry.kind))
                             .lineLimit(1).truncationMode(.middle).help(entry.path.display)
                     }.width(min: 145, ideal: 300)
-                    TableColumn("Difference") { entry in differenceLabel(differences[entry.path]) }
-                        .width(min: 90, ideal: 105)
+                    TableColumn("Difference") { entry in differenceLabel(differences[entry.path], side: side) }
+                        .width(min: 96, ideal: 112)
                 }
                 .scrollContentBackground(.hidden).alternatingRowBackgrounds(.disabled)
                 .accessibilityLabel(title + " folder contents")
@@ -911,11 +955,49 @@ private struct GitComparisonContent: View {
         }
     }
 
-    @ViewBuilder private func differenceLabel(_ difference: GitRevisionFolders.Difference?) -> some View {
+    private func workingComparisonColor(difference: GitWorkingFolder.Difference,
+                                        reviewed: GitWorkingFolder.ContentReview.Result?) -> Color {
+        if let reviewed {
+            switch reviewed {
+            case .matchesRevision: return InterfaceStatusTone.success.textColor
+            case .differs: return InterfaceStatusTone.warning.textColor
+            case .aboveLimit, .unavailable: return .secondary
+            }
+        }
         switch difference {
-        case .onlyHere: Text("Only here")
-        case .modified: Text("Changed")
-        case .typeChanged: Text("Type changed")
+        case .onlyInRevision: return InterfaceStatusTone.error.textColor
+        case .onlyOnDisk: return InterfaceStatusTone.success.textColor
+        case .differentTypes: return InterfaceStatusTone.warning.textColor
+        case .indexConflict: return InterfaceStatusTone.error.textColor
+        case .bothFolders, .contentsUnchecked, .unavailable: return .secondary
+        }
+    }
+
+    @ViewBuilder private func differenceLabel(_ difference: GitRevisionFolders.Difference?, side: GitComparisonModel.Side) -> some View {
+        switch difference {
+        case .onlyHere:
+            let isRemoved = side == .left
+            let tone: InterfaceStatusTone = isRemoved ? .error : .success
+            Text(isRemoved ? "Removed" : "Added")
+                .interfaceFont(.caption.weight(.medium))
+                .foregroundStyle(tone.textColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(tone.color.opacity(0.15)))
+        case .modified:
+            Text("Changed")
+                .interfaceFont(.caption.weight(.medium))
+                .foregroundStyle(InterfaceStatusTone.warning.textColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(InterfaceStatusTone.warning.color.opacity(0.15)))
+        case .typeChanged:
+            Text("Type changed")
+                .interfaceFont(.caption.weight(.medium))
+                .foregroundStyle(InterfaceStatusTone.error.textColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(InterfaceStatusTone.error.color.opacity(0.15)))
         case nil: EmptyView()
         }
     }
@@ -963,6 +1045,33 @@ private struct GitComparisonContent: View {
         }
     }
 
+    @ViewBuilder private func diffStatMiniBar(added: Int, removed: Int) -> some View {
+        let total = added + removed
+        if total > 0 {
+            let slots = 5
+            let greenCount = added == 0 ? 0 : (removed == 0 ? slots : max(1, min(slots - 1, Int((Double(added) / Double(total) * Double(slots)).rounded()))))
+            let redCount = removed == 0 ? 0 : (slots - greenCount)
+            HStack(spacing: 1.5) {
+                ForEach(0..<greenCount, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 1).fill(InterfaceStatusTone.success.color).frame(width: 4, height: 7)
+                }
+                ForEach(0..<redCount, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 1).fill(InterfaceStatusTone.error.color).frame(width: 4, height: 7)
+                }
+            }
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func changeKindColor(_ kind: GitTreeComparison.Change.Kind) -> Color {
+        switch kind {
+        case .added: InterfaceStatusTone.success.textColor
+        case .removed: InterfaceStatusTone.error.textColor
+        case .modified, .typeChanged: InterfaceStatusTone.warning.textColor
+        case .renamed, .copied: Color.accentColor
+        }
+    }
+
     private func changes(_ rows: [GitTreeComparison.Change]) -> some View {
         let labels = model.comparisonLabels()
         let scale = settings.interfaceSize.scale
@@ -972,13 +1081,48 @@ private struct GitComparisonContent: View {
             TableColumn(labels.right) { row in memberLabel(row.right) }.width(min: path, ideal: path + 7)
             TableColumn("Change") { row in
                 let label = GitComparisonModel.changeKindLabel(row.kind)
-                Text(label).lineLimit(1).help(label)
-            }.width(85 * scale)
+                let color = changeKindColor(row.kind)
+                HStack(spacing: 6) {
+                    Circle().fill(color).frame(width: 6, height: 6)
+                    Text(label)
+                        .foregroundStyle(color)
+                        .fontWeight(.medium)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(color.opacity(0.14)))
+                .help(label)
+            }.width(min: 96 * scale, ideal: 114 * scale)
             TableColumn("Lines") { row in
                 if let lines = row.lines {
-                    Text("+\(lines.added)  −\(lines.removed)").monospacedDigit().lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text("+\(lines.added)")
+                            .fontWeight(lines.added > 0 ? .semibold : .regular)
+                            .foregroundStyle(lines.added > 0 ? InterfaceStatusTone.success.textColor : .secondary)
+                            .padding(.horizontal, lines.added > 0 ? 5 : 0)
+                            .padding(.vertical, lines.added > 0 ? 1 : 0)
+                            .background {
+                                if lines.added > 0 {
+                                    Capsule().fill(InterfaceStatusTone.success.color.opacity(0.16))
+                                }
+                            }
+                        Text("−\(lines.removed)")
+                            .fontWeight(lines.removed > 0 ? .semibold : .regular)
+                            .foregroundStyle(lines.removed > 0 ? InterfaceStatusTone.error.textColor : .secondary)
+                            .padding(.horizontal, lines.removed > 0 ? 5 : 0)
+                            .padding(.vertical, lines.removed > 0 ? 1 : 0)
+                            .background {
+                                if lines.removed > 0 {
+                                    Capsule().fill(InterfaceStatusTone.error.color.opacity(0.16))
+                                }
+                            }
+                        diffStatMiniBar(added: lines.added, removed: lines.removed)
+                    }
+                    .monospacedDigit()
+                    .lineLimit(1)
                 } else { Text("Unavailable").foregroundStyle(.secondary).lineLimit(1) }
-            }.width(75 * scale)
+            }.width(min: 124 * scale, ideal: 150 * scale)
         }
         .scrollContentBackground(.hidden)
         .alternatingRowBackgrounds(.disabled)
@@ -1047,7 +1191,16 @@ private struct GitComparisonContent: View {
     }
 
     private func conflictStage(_ member: GitSnapshotMember?) -> some View {
-        kindLabel(member.map { label(for: $0.kind) })
+        let title = member.map { label(for: $0.kind) } ?? "Absent"
+        let tone: Color = member == nil ? .secondary : InterfaceStatusTone.warning.textColor
+        return Text(title)
+            .fontWeight(member == nil ? .regular : .medium)
+            .lineLimit(1)
+            .foregroundStyle(tone)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(member == nil ? Color.secondary.opacity(0.10) : tone.opacity(0.14)))
+            .frame(maxWidth: .infinity, alignment: .leading)
             .help(member?.object.hex ?? "No version of this file in this stage")
     }
 
@@ -1066,13 +1219,23 @@ private struct GitComparisonContent: View {
                 if model.presentation == .folders {
                     Text("Changes in \(model.folderLabel)").fontWeight(.medium).lineLimit(1)
                 }
-                Text("\(files) \(files == 1 ? "file" : "files") changed · \(folders) \(folders == 1 ? "subfolder" : "subfolders") · +\(summary.lines.added) added · −\(summary.lines.removed) removed")
-                    .help("Totals for \(model.folderLabel)")
+                HStack(spacing: 4) {
+                    Text("\(files) \(files == 1 ? "file" : "files") changed · \(folders) \(folders == 1 ? "subfolder" : "subfolders") ·")
+                    Text("+\(summary.lines.added) added")
+                        .foregroundStyle(summary.lines.added > 0 ? InterfaceStatusTone.success.textColor : .secondary)
+                        .monospacedDigit()
+                    Text("·")
+                    Text("−\(summary.lines.removed) removed")
+                        .foregroundStyle(summary.lines.removed > 0 ? InterfaceStatusTone.error.textColor : .secondary)
+                        .monospacedDigit()
+                }
+                .help("Totals for \(model.folderLabel)")
                 if missing > 0 {
                     Text("\(missing) \(missing == 1 ? "file" : "files") without line counts")
                 }
                 if let conflicts = model.staged?.conflicts, !conflicts.isEmpty {
                     Text("\(conflicts.count) unmerged \(conflicts.count == 1 ? "file" : "files")")
+                        .foregroundStyle(InterfaceStatusTone.error.textColor)
                 }
             }.interfaceFont(.caption).foregroundStyle(.secondary)
             Spacer(minLength: 4)

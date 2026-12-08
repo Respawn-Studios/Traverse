@@ -30,6 +30,7 @@ extension BrowserViewController {
         if inlinePreviewOwnsFocus, let preview = workspace?.preview {
             return preview.canEditSource(from: self) || preview.canEditLocalCopy(from: self)
         }
+        if isGoogleDriveLocation { return currentGoogleDriveTab?.canEditLocalCopy == true }
         if isWebDAVLocation { return currentWebDAVTab?.canEditLocalCopy == true }
         if isDropboxLocation { return currentDropboxTab?.canEditLocalCopy == true }
         if isOneDriveLocation { return currentOneDriveTab?.canEditLocalCopy == true }
@@ -58,6 +59,7 @@ extension BrowserViewController {
 
     @objc func editTextInTraverse(_ sender: Any?) {
         if inlinePreviewOwnsFocus { workspace?.preview.editText(from: self); return }
+        if isGoogleDriveLocation { currentGoogleDriveTab?.editLocalCopy(); return }
         if isWebDAVLocation { currentWebDAVTab?.editLocalCopy(); return }
         if isDropboxLocation { currentDropboxTab?.editLocalCopy(); return }
         if isOneDriveLocation { currentOneDriveTab?.editLocalCopy(); return }

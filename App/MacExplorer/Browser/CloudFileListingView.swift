@@ -12,7 +12,7 @@ import ExplorerCore
         var location: String? = nil
         var kindLabel: String? = nil
 
-        var kind: String { kindLabel ?? (isFolder ? "Folder" : "File") }
+        var kind: String { kindLabel ?? FileKindText.string(name: name, kind: isFolder ? "directory" : "file") }
     }
 
     let table = RemoteFileTableView()
@@ -80,10 +80,26 @@ import ExplorerCore
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        pin(scroll, inside: self)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        table.marquee = TableMarqueeSelection(table: table, scroll: scroll, parent: self,
+            revision: { [weak table] in table?.marqueeRevision ?? 0 },
+            pointerBehavior: { [weak table] in table?.behavior ?? .mac })
+        table.marquee?.onBegin = { [weak table] in table?.onFocus?() }
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        table.marquee?.layout()
+    }
 
     func show(_ rows: [Row], in location: BrowserLocation, locationTitle: String? = nil, dateTitle: String = "Date Modified") {
         if self.location != location { loadedNameQuery = "" }
@@ -246,6 +262,13 @@ import ExplorerCore
         return source
     }
 
+    private static let modifiedFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let source = sourceIndex(for: row) else { return nil }
         let item = rows[source]
@@ -253,7 +276,7 @@ import ExplorerCore
         let value: String = switch key {
         case "type": item.kind
         case "size": item.byteCount.map(FileSizeText.string) ?? "–"
-        case "modified": item.modifiedAt?.formatted(date: .abbreviated, time: .shortened) ?? "–"
+        case "modified": item.modifiedAt.map(Self.modifiedFormatter.string(from:)) ?? "–"
         case "location": item.location ?? "–"
         default: item.name
         }

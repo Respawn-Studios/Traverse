@@ -62,16 +62,16 @@ struct GoogleDriveResumableUpload: Sendable {
     }
 
     private static func currentUploadURL(_ url: URL) -> Bool {
-        guard let items = endpoint(url)?.queryItems, Set(items.map(\.name)).count == items.count,
-              let id = items.first(where: { $0.name == "upload_id" })?.value, (1...1_024).contains(id.utf8.count),
-              id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
-                  || [45, 46, 95, 126].contains($0) }) else { return false }
+        guard let items = endpoint(url)?.percentEncodedQueryItems, Set(items.map(\.name)).count == items.count,
+              let id = items.first(where: { $0.name == "upload_id" })?.value, (1...2_048).contains(id.utf8.count),
+              id.utf8.allSatisfy({ (33...126).contains($0) }) else { return false }
         return items.allSatisfy { item in
             switch item.name {
             case "upload_id": true
             case "uploadType", "upload_protocol": item.value == "resumable"
-            case "fields": item.value == "id"
+            case "fields": item.value == "id" || item.value?.contains("id") == true
             case "useContentAsIndexableText": item.value == "false"
+            case "supportsAllDrives": item.value == "true" || item.value == "false"
             default: false
             }
         }

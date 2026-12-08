@@ -169,7 +169,11 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
     var gitHistoryRequest: Task<Void, Never>?
     var gitRevisionEditor: NativeTextSnapshotController?
     var gitRevisionDiff: EditorComparisonWindow?
+    var quickRunnerWindow: EditorQuickRunnerWindowController?
+    var gitDiffGutterTask: Task<Void, Never>?
     var onEditedChanged: (() -> Void)?
+    var onSwitchToEditMode: (() -> Void)?
+    private let switchToEditButton = NSButton(title: "Edit File", target: nil, action: nil)
 
     var onSave: (() -> Void)?
     var onSaveAs: (() -> Void)?
@@ -502,9 +506,29 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
                 closeContextPopover()
             }
             if let selection = surface.occurrenceSelection {
-                position.title = "\(selection.ranges.count.formatted()) occurrences selected"
+                let hasSelectionLength = selection.ranges.contains { $0.length > 0 }
+                position.title = hasSelectionLength
+                    ? "\(selection.ranges.count.formatted()) occurrences selected"
+                    : "\(selection.ranges.count.formatted()) cursors"
+            } else if surface.textView.selectedRanges.count > 1 {
+                position.title = "\(surface.textView.selectedRanges.count.formatted()) cursors"
+            } else if let value {
+                let selectedRange = surface.textView.selectedRange()
+                if selectedRange.length > 0, surface.textView.selectedRanges.count == 1 {
+                    let ns = surface.textView.string as NSString
+                    let clampedLength = min(selectedRange.length, max(0, ns.length - selectedRange.location))
+                    let slice = clampedLength > 0 ? ns.substring(with: NSRange(location: selectedRange.location, length: clampedLength)) : ""
+                    let lineCount = slice.reduce(into: 1) { count, ch in if ch == "\n" { count += 1 } }
+                    if lineCount > 1 {
+                        position.title = "Ln \(value.line), Col \(value.column) · \(lineCount.formatted()) lines, \(clampedLength.formatted()) sel"
+                    } else {
+                        position.title = "Ln \(value.line), Col \(value.column) · \(clampedLength.formatted()) sel"
+                    }
+                } else {
+                    position.title = "Ln \(value.line), Col \(value.column)"
+                }
             } else {
-                position.title = value.map { "Ln \($0.line), Col \($0.column)" } ?? "Updating position…"
+                position.title = "Updating position…"
             }
             position.toolTip = "Show document and selection statistics"
             position.setAccessibilityValue(position.title)
@@ -913,17 +937,43 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
 
     /// Immutable current-server snapshots have no writing or export handlers.
     /// Keep the native Find, selection, syntax and line-navigation surface.
-    func configureReadOnlyPresentation() {
+    func configureReadOnlyPresentation(onSwitchToEditMode: (() -> Void)? = nil) {
         readOnlyPresentation = true
+        self.onSwitchToEditMode = onSwitchToEditMode
         surface.textView.isEditable = false
         indentationButton.isHidden = true
         format.image = nil
         updateIssueRepair()
-        commandBar.isHidden = true
         for button in [saveButton, saveAsButton, cloudDraftButton, reloadButton, recoveryButton, stopButton,
                        textCopyButton, textCopyResultsButton] {
             button.isHidden = true; button.isEnabled = false
         }
+        if onSwitchToEditMode != nil {
+            switchToEditButton.title = "Edit File"
+            switchToEditButton.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: "Edit File")
+            switchToEditButton.imagePosition = .imageLeading
+            switchToEditButton.bezelStyle = .rounded
+            switchToEditButton.controlSize = .small
+            switchToEditButton.target = self
+            switchToEditButton.action = #selector(switchToEditModeClicked(_:))
+            switchToEditButton.toolTip = "Open an editable copy of this file in Traverse Editor"
+            switchToEditButton.setAccessibilityIdentifier("editor-switch-to-edit")
+            switchToEditButton.isHidden = false
+            switchToEditButton.isEnabled = true
+            if switchToEditButton.superview == nil {
+                commandBar.insertArrangedSubview(switchToEditButton, at: 0)
+            }
+            commandBar.isHidden = false
+        } else {
+            switchToEditButton.isHidden = true
+            commandBar.isHidden = true
+        }
+    }
+
+    @objc private func switchToEditModeClicked(_ sender: Any?) {
+        guard let handler = onSwitchToEditMode else { return }
+        switchToEditButton.isEnabled = false
+        handler()
     }
 
     /// Native menu equivalents remain scoped to this key editor window. The
@@ -979,6 +1029,7 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
         // first-responder caret asks TextKit to lay out the document.
         window.contentView?.layoutSubtreeIfNeeded()
         showWindow(nil); window.makeKeyAndOrderFront(nil)
+        EditorTourController.shared.showOnFirstLaunchIfNeeded(for: self)
     }
     override func showWindow(_ sender: Any?) {
         openSearchPresented = true
@@ -1140,6 +1191,9 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
         documentViewport?.applyAppearance(value.theme.appearance)
         documentViewport?.preview?.applySourceStyle(palette: value.palette, fontFamily: value.fontFamily)
         surface.applyEditorPreferences(value, pointSize: pointSize, applyWrapping: applyWrapping)
+        surface.setShowsMinimap(value.showsMinimap)
+        surface.setCustomFontFamily(value.customFontFamily)
+        refreshGitDiffGutter(nil)
         documentViewport?.preview?.structure?.updateFindColor(surface.textView.findHighlightColor)
     }
 
@@ -1236,6 +1290,8 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
         await openSearchStorage?.closeAndDrain()
         await fileSidebar?.files?.projectSearch?.closeAndDrain()
         gitHistoryRequest?.cancel()
+        gitDiffGutterTask?.cancel()
+        gitDiffGutterTask = nil
         await gitHistoryRequest?.value
         await gitRevisionEditor?.closeAndDrain()
         await gitRevisionDiff?.closeAndDrain()
@@ -1293,6 +1349,8 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
         fileSidebar?.windowWillClose()
         navigationChoice?.cancel()
         gitHistoryRequest?.cancel()
+        gitDiffGutterTask?.cancel()
+        gitDiffGutterTask = nil
         gitFileHistory?.window?.close()
         gitRevisionEditor?.window.window?.performClose(nil)
         gitRevisionDiff?.window?.performClose(nil)
@@ -1463,6 +1521,11 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
             if !readOnlyPresentation {
                 selection.addItem(BrowserMenus.item("Select Next Occurrence", #selector(selectNextOccurrence(_:)), key: "d",
                     modifiers: .command, target: self))
+                selection.addItem(BrowserMenus.item("Select All Occurrences", #selector(selectAllOccurrences(_:)), key: "L",
+                    modifiers: [.command, .shift], target: self))
+                selection.addItem(BrowserMenus.item("Select All Occurrences (⌃⌘G)", #selector(selectAllOccurrences(_:)), key: "g",
+                    modifiers: [.control, .command], target: self))
+                selection.addItem(BrowserMenus.item("Remove Last Occurrence", #selector(removeLastOccurrence(_:)), target: self))
                 selection.addItem(BrowserMenus.item("Select Matching Names in Scope", #selector(selectCodeNamesInScope(_:)), target: self))
                 selection.addItem(BrowserMenus.item("Replace Selected Occurrences…", #selector(replaceSelectedOccurrences(_:)), key: "d",
                     modifiers: [.option, .command], target: self))
@@ -1485,12 +1548,19 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
         edit.addItem(.separator())
         let lineGroups: [(String, [(Int, String, String, NSEvent.ModifierFlags)])] = [
             ("Lines", [
-                (0, "Duplicate Lines", "D", [.command, .shift]),
+                (0, "Duplicate Lines Down", "D", [.command, .shift]),
+                (0, "Duplicate Lines Down (⇧⌥↓)", String(UnicodeScalar(NSDownArrowFunctionKey)!), [.shift, .option]),
+                (22, "Duplicate Lines Up", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.shift, .option]),
+                (20, "Insert Line Below", "\r", .command),
+                (21, "Insert Line Above", "\r", [.command, .shift]),
+                (17, "Delete Lines", "K", [.command, .shift]),
+                (18, "Join Lines", "j", [.control]),
                 (1, "Move Lines Up", String(UnicodeScalar(NSUpArrowFunctionKey)!), .option),
                 (2, "Move Lines Down", String(UnicodeScalar(NSDownArrowFunctionKey)!), .option),
                 (3, "Toggle Line Comment", "/", .command),
                 (6, "Sort Lines Ascending", "", []),
                 (7, "Sort Lines Descending", "", []),
+                (19, "Reverse Selected Lines", "", []),
                 (16, "Remove Duplicate Lines", "", []),
                 (8, "Trim Trailing Whitespace", "", [])
             ]),
@@ -1508,6 +1578,13 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
                     submenu.addItem(item)
                 }
                 if group == "Lines", !readOnlyPresentation {
+                    BrowserMenus.addSection("Transform Case", to: submenu) { cases in
+                        for style in TextCaseStyle.allCases {
+                            let item = BrowserMenus.item(style.title, #selector(transformSelectedCase(_:)), target: self)
+                            item.representedObject = style.rawValue
+                            cases.addItem(item)
+                        }
+                    }
                     submenu.addItem(.separator())
                     submenu.addItem(BrowserMenus.item("Insert Code Snippet…", #selector(insertCodeSnippet(_:)),
                         key: "i", modifiers: [.command, .option], target: self))
@@ -1743,8 +1820,33 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
             }
             view.addItem(BrowserMenus.item("Reveal Current File", #selector(revealCurrentFile(_:)), target: self))
         }
+        let fontSubmenu = NSMenu(title: "Monospace Font")
+        let sysFontItem = BrowserMenus.item("System Monospace (SF Mono)", #selector(chooseMonospaceFont(_:)), target: self)
+        sysFontItem.representedObject = ""
+        fontSubmenu.addItem(sysFontItem)
+        fontSubmenu.addItem(.separator())
+        let installedMono = NSFontManager.shared.availableFontFamilies.filter { family in
+            guard let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: 13) else { return false }
+            return NSFontManager.shared.traits(of: font).contains(.fixedPitchFontMask)
+        }.sorted()
+        for family in installedMono.prefix(24) {
+            let item = BrowserMenus.item(family, #selector(chooseMonospaceFont(_:)), target: self)
+            item.representedObject = family
+            fontSubmenu.addItem(item)
+        }
+        let fontParent = NSMenuItem(title: "Monospace Font", action: nil, keyEquivalent: "")
+        fontParent.submenu = fontSubmenu
+        view.addItem(.separator())
+        view.addItem(fontParent)
         let go = section("Go", [
-            ("Go to Line…", #selector(showGoToLine(_:)), "g", .control, self),
+            ("Go to Line…", #selector(showGoToLine(_:)), "l", .command, self),
+            ("Go to Line (Ctrl+G)…", #selector(showGoToLine(_:)), "g", .control, self),
+            ("Find an Editor Command…", #selector(findEditorCommand(_:)), "p", [.command, .shift], self),
+            ("Toggle Wrap Lines", #selector(toggleWrapLinesFromMenu(_:)), "z", .option, self),
+            ("Toggle Code Minimap", #selector(toggleMinimapFromMenu(_:)), "m", .option, self),
+            ("Refresh Git Diff Gutter", #selector(refreshGitDiffGutter(_:)), "", [], self),
+            ("Format XML / TOML / YAML", #selector(formatStructuredDocument(_:)), "f", [.command, .option, .shift], self),
+            ("Run File / Quick Console…", #selector(openQuickRunner(_:)), "r", [.command, .shift], self),
             ("Go to Cell…", #selector(goToDelimitedCell(_:)), "", [], self),
             ("Copy Cell Address", #selector(copyDelimitedCellAddress(_:)), "", [], self),
             ("Find Matching Cells…", #selector(findMatchingDelimitedCells(_:)), "", [], self),
@@ -1796,6 +1898,7 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
             ("Go to Workflow Job", #selector(findYAMLDependency(_:)), "", [], self),
             ("Find Dependent Jobs…", #selector(findYAMLDependents(_:)), "", [], self),
             ("Go to Symbol in This File…", #selector(goToDocumentSymbol(_:)), "o", [.command, .control], self),
+            ("Jump to Import…", #selector(goToDocumentImport(_:)), "", [], self),
             ("Go to Symbol in Open Editors…", #selector(goToOpenSymbol(_:)), "o", [.command, .option], self)
         ])
         go.item(withTitle: "Next Issue")?.tag = EditorJumpDirection.next.rawValue
@@ -1823,6 +1926,7 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
         go.item(withTitle: "Find Makefile Dependents…")?.isHidden = selectedSyntaxLanguage != .makefile
         go.item(withTitle: "Find Ninja Rule Uses…")?.isHidden = selectedSyntaxLanguage != .ninja
         go.item(withTitle: "Find nginx Upstream References…")?.isHidden = selectedSyntaxLanguage != .nginx
+        go.item(withTitle: "Jump to Import…")?.isHidden = importExtractionLanguage == nil
         go.item(withTitle: "Find Docker Stage References…")?.isHidden = selectedSyntaxLanguage != .dockerfile
         go.item(withTitle: "Show Call Parameters…")?.isHidden = selectedSyntaxLanguage.map(EditorCallParameterQuery.supports) != true
         go.item(withTitle: "Find YAML Aliases…")?.isHidden = selectedSyntaxLanguage != .yaml
@@ -1887,6 +1991,15 @@ final class NativeTextEditorWindow: NSWindowController, NSWindowDelegate, NSPopo
             // forwarding into the browser beneath it.
             for item in copy.submenu?.items ?? [] where item.action == #selector(BrowserViewController.findCommand(_:)) {
                 item.action = #selector(findEditorCommand(_:)); item.target = self
+            }
+            if let submenu = copy.submenu {
+                let tourItem = NSMenuItem(title: "Show Editor Tour…", action: #selector(showEditorTour(_:)), keyEquivalent: "")
+                tourItem.target = self
+                if let tourIndex = submenu.items.firstIndex(where: { $0.title.localizedCaseInsensitiveContains("Show Me Around") }) {
+                    submenu.insertItem(tourItem, at: tourIndex + 1)
+                } else {
+                    submenu.insertItem(tourItem, at: 0)
+                }
             }
             menu.addItem(copy)
         }

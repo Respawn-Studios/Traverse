@@ -10,6 +10,47 @@ func symbol(_ name: String, _ label: String) -> NSImage? {
 }
 
 @MainActor
+final class StatusBarTextField: NSTextField, NSViewToolTipOwner {
+    private var explicitToolTipValue: String?
+    private var dynamicToolTipTag: NSView.ToolTipTag?
+
+    override var toolTip: String? {
+        get { explicitToolTipValue }
+        set { explicitToolTipValue = newValue }
+    }
+
+    override func layout() {
+        super.layout()
+        refreshDynamicToolTipRect()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        refreshDynamicToolTipRect()
+    }
+
+    private func refreshDynamicToolTipRect() {
+        if let dynamicToolTipTag { removeToolTip(dynamicToolTipTag) }
+        guard bounds.width > 0, bounds.height > 0 else { dynamicToolTipTag = nil; return }
+        dynamicToolTipTag = addToolTip(bounds, owner: self, userData: nil)
+    }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        StatusTooltipCatalog.tooltip(for: stringValue, explicit: explicitToolTipValue) ?? ""
+    }
+}
+
+@MainActor
+func statusBarLabel(_ text: String, size: CGFloat = 12, color: NSColor = .secondaryLabelColor,
+                    weight: NSFont.Weight = .regular) -> StatusBarTextField {
+    let view = StatusBarTextField(labelWithString: text)
+    InterfaceMetrics.setFont(view, base: .systemFont(ofSize: size, weight: weight))
+    view.textColor = color
+    view.lineBreakMode = .byTruncatingMiddle
+    return view
+}
+
+@MainActor
 func label(_ text: String, size: CGFloat = 13, color: NSColor = .labelColor,
            weight: NSFont.Weight = .regular) -> NSTextField {
     let view = NSTextField(labelWithString: text)
@@ -44,12 +85,92 @@ func pin(_ child: NSView, inside parent: NSView, inset: CGFloat = 0, belowTitleb
 }
 
 @MainActor
+enum FinderTagPalette {
+    static let standardNames = ["Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Gray"]
+    private static var dotCache: [String: NSImage] = [:]
+
+    static func color(for name: String) -> NSColor? {
+        switch name.lowercased() {
+        case "red": .systemRed
+        case "orange": .systemOrange
+        case "yellow": .systemYellow
+        case "green": .systemGreen
+        case "blue": .systemBlue
+        case "purple": .systemPurple
+        case "gray", "grey": .systemGray
+        default: nil
+        }
+    }
+
+    static func sidebarDotImage(for name: String) -> NSImage {
+        if let cached = dotCache[name] { return cached }
+        let color = self.color(for: name) ?? .systemGray
+        let size = NSSize(width: 15, height: 15)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let rect = NSRect(x: 2.5, y: 2.5, width: 10, height: 10)
+            color.setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            NSColor.black.withAlphaComponent(0.16).setStroke()
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 0.35, dy: 0.35))
+            ring.lineWidth = 0.7
+            ring.stroke()
+            return true
+        }
+        image.isTemplate = false
+        dotCache[name] = image
+        return image
+    }
+}
+
+@MainActor
+final class FinderTagDotsView: NSView {
+    private var colors: [NSColor] = [] { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
+    private let dotSize: CGFloat = 8
+    private let overlap: CGFloat = 3
+
+    func configure(tags: [String]) {
+        let resolved = tags.compactMap(FinderTagPalette.color(for:))
+        let capped = Array(resolved.prefix(3))
+        colors = capped
+        isHidden = capped.isEmpty
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard !colors.isEmpty else { return .zero }
+        let width = dotSize + CGFloat(colors.count - 1) * (dotSize - overlap) + 2
+        return NSSize(width: width, height: dotSize + 2)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !colors.isEmpty else { return }
+        let y = (bounds.height - dotSize) / 2
+        for (index, color) in colors.enumerated() {
+            let x = 1 + CGFloat(index) * (dotSize - overlap)
+            let rect = NSRect(x: x, y: y, width: dotSize, height: dotSize)
+            if index > 0 {
+                NSColor.controlBackgroundColor.setFill()
+                NSBezierPath(ovalIn: rect.insetBy(dx: -1, dy: -1)).fill()
+            }
+            color.setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            NSColor.black.withAlphaComponent(0.18).setStroke()
+            let stroke = NSBezierPath(ovalIn: rect.insetBy(dx: 0.3, dy: 0.3))
+            stroke.lineWidth = 0.6
+            stroke.stroke()
+        }
+    }
+}
+
+@MainActor
 final class FileNameCellView: NSTableCellView {
     let cutMarker = NSImageView()
     var nameTrailing: NSLayoutConstraint?
     private var badgeLabel: NSTextField?
     private var badgeTrailing: NSLayoutConstraint?
     private var nameToBadge: NSLayoutConstraint?
+    private var tagDots: FinderTagDotsView?
+    private var tagDotsTrailing: NSLayoutConstraint?
+    private var nameToTagDots: NSLayoutConstraint?
     #if DEBUG
     private(set) static var createdCells = 0
     private(set) static var createdCutMarkers = 0
@@ -80,7 +201,7 @@ final class FileNameCellView: NSTableCellView {
         updateTrailingAccessories()
     }
 
-    func showNameBadge(_ text: String?) {
+    func showNameBadge(_ text: String?, color: NSColor? = nil) {
         guard let text else {
             if let badgeLabel, !badgeLabel.isHidden {
                 badgeLabel.isHidden = true
@@ -101,6 +222,7 @@ final class FileNameCellView: NSTableCellView {
             badgeLabel = note; badgeTrailing = trailing
             nameToBadge = textField.trailingAnchor.constraint(equalTo: note.leadingAnchor, constant: -6)
         }
+        badgeLabel?.textColor = color ?? .secondaryLabelColor
         badgeLabel?.stringValue = text
         badgeLabel?.isHidden = false
         nameTrailing?.isActive = false
@@ -108,10 +230,53 @@ final class FileNameCellView: NSTableCellView {
         updateTrailingAccessories()
     }
 
+    func showFinderTags(_ tags: [String]) {
+        let colors = tags.compactMap(FinderTagPalette.color(for:))
+        guard !colors.isEmpty else {
+            if let tagDots, !tagDots.isHidden {
+                tagDots.configure(tags: [])
+                updateTrailingAccessories()
+            }
+            return
+        }
+        if tagDots == nil, let textField {
+            let dots = FinderTagDotsView()
+            dots.translatesAutoresizingMaskIntoConstraints = false
+            dots.setAccessibilityHidden(true)
+            dots.setContentCompressionResistancePriority(.required, for: .horizontal)
+            dots.setContentHuggingPriority(.required, for: .horizontal)
+            addSubview(dots)
+            let trailing = dots.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6)
+            NSLayoutConstraint.activate([trailing, dots.centerYAnchor.constraint(equalTo: centerYAnchor)])
+            tagDots = dots
+            tagDotsTrailing = trailing
+            nameToTagDots = textField.trailingAnchor.constraint(equalTo: dots.leadingAnchor, constant: -6)
+        }
+        tagDots?.configure(tags: tags)
+        updateTrailingAccessories()
+    }
+
     private func updateTrailingAccessories() {
-        let offset: CGFloat = cutMarker.isHidden ? -6 : -23
-        nameTrailing?.constant = offset
-        badgeTrailing?.constant = offset
+        let baseOffset: CGFloat = cutMarker.isHidden ? -6 : -23
+        let hasBadge = badgeLabel?.isHidden == false
+        let hasTags = tagDots?.isHidden == false
+        badgeTrailing?.constant = baseOffset
+        if hasTags {
+            let badgeExtra: CGFloat = hasBadge ? (badgeLabel?.intrinsicContentSize.width ?? 16) + 6 : 0
+            tagDotsTrailing?.constant = baseOffset - badgeExtra
+            nameTrailing?.isActive = false
+            nameToBadge?.isActive = false
+            nameToTagDots?.isActive = true
+        } else if hasBadge {
+            nameTrailing?.isActive = false
+            nameToTagDots?.isActive = false
+            nameToBadge?.isActive = true
+        } else {
+            nameToTagDots?.isActive = false
+            nameToBadge?.isActive = false
+            nameTrailing?.constant = baseOffset
+            nameTrailing?.isActive = true
+        }
     }
 }
 
@@ -155,7 +320,7 @@ final class FileNameCellView: NSTableCellView {
         cell.imageView?.image = role.flatMap { FileOpeningSymbol.image(role: $0, appearance: opening) }
         cell.imageView?.contentTintColor = FileOpeningSymbol.tint(opening, directory: role == .directory)
         if let name = cell as? FileNameCellView {
-            name.showCutMarker(cut); name.showNameBadge(nil)
+            name.showCutMarker(cut); name.showNameBadge(nil); name.showFinderTags([])
         }
         cell.alphaValue = 1; cell.toolTip = opening.explanation; cell.setAccessibilityLabel(text)
         cell.setAccessibilityHelp(cut ? "Cut: ready to move when pasted in this connection." : opening.explanation)
@@ -199,6 +364,30 @@ class FileTableView: NSTableView, NSMenuItemValidation, FileColumnSizingTable {
         if marqueeOwnsMouseSequence { marqueeOwnsMouseSequence = false; marquee?.end(with: adapted) } else { super.mouseUp(with: adapted) }
     }
 
+    /// Returns the table's visible body rect excluding clip-view content insets and any overlapping column header.
+    func unobstructedVisibleContentRect() -> NSRect {
+        var rect = visibleRect
+        if let clip = enclosingScrollView?.contentView {
+            let insets = clip.contentInsets
+            let clipBody = NSRect(
+                x: clip.bounds.minX + insets.left,
+                y: clip.bounds.minY + insets.top,
+                width: max(0, clip.bounds.width - insets.left - insets.right),
+                height: max(0, clip.bounds.height - insets.top - insets.bottom)
+            )
+            rect = rect.intersection(convert(clipBody, from: clip))
+        }
+        if let header = headerView, !header.isHidden {
+            let headerInSelf = convert(header.bounds, from: header)
+            if rect.minY < headerInSelf.maxY {
+                let delta = headerInSelf.maxY - rect.minY
+                rect.origin.y = headerInSelf.maxY
+                rect.size.height = max(0, rect.size.height - delta)
+            }
+        }
+        return rect.isNull ? .zero : rect
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let summaryTracking { removeTrackingArea(summaryTracking) }
@@ -207,7 +396,21 @@ class FileTableView: NSTableView, NSMenuItemValidation, FileColumnSizingTable {
     }
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        onSummaryPointer?(convert(event.locationInWindow, from: nil))
+        if let hit = window?.contentView?.hitTest(event.locationInWindow),
+           !(hit === self || hit.isDescendant(of: self)) {
+            onSummaryPointer?(nil)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        guard unobstructedVisibleContentRect().contains(local) else {
+            onSummaryPointer?(nil)
+            return
+        }
+        onSummaryPointer?(local)
+    }
+    override func scrollWheel(with event: NSEvent) {
+        onSummaryPointer?(nil)
+        super.scrollWheel(with: event)
     }
     override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); onSummaryPointer?(nil) }
     override func reloadData() {
@@ -238,6 +441,7 @@ class FileTableView: NSTableView, NSMenuItemValidation, FileColumnSizingTable {
     var onPaste: (() -> Void)?
     var onRename: (() -> Void)?
     var onTrash: (() -> Void)?
+    var onPermanentDelete: (() -> Void)?
     var onQuickLook: (() -> Void)?
     var onUndo: (() -> Void)?
     weak var quickLookController: BrowserQuickLookController?
@@ -258,9 +462,25 @@ class FileTableView: NSTableView, NSMenuItemValidation, FileColumnSizingTable {
 
     override func keyDown(with event: NSEvent) {
         nameClick.cancel()
+        if event.keyCode == 53, marquee?.isArmedOrActive == true {
+            marquee?.cancel(restore: true)
+            return
+        }
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if (event.keyCode == 51 && modifiers == [.command, .option])
+            || (event.keyCode == 117 && modifiers == .shift) {
+            onPermanentDelete?()
+            return
+        }
         if let onShortcut {
             if onShortcut(event) { return }
+            if event.keyCode == 53, modifiers.isEmpty, allowsEmptySelection, numberOfSelectedRows > 0 {
+                deselectAll(nil); return
+            }
             super.keyDown(with: event); return
+        }
+        if event.keyCode == 53, modifiers.isEmpty, allowsEmptySelection, numberOfSelectedRows > 0 {
+            deselectAll(nil); return
         }
         if let action = behavior.fileAction(for: event) {
             switch action {
@@ -316,6 +536,8 @@ class FileTableView: NSTableView, NSMenuItemValidation, FileColumnSizingTable {
 @MainActor
 class ActionButton: NSButton {
     var actionHandler: (() -> Void)?
+    var microHoverScale = false
+    private var hoverTracking: NSTrackingArea?
 
     convenience init(title: String, image: NSImage? = nil, action: @escaping () -> Void) {
         self.init(frame: .zero)
@@ -326,6 +548,50 @@ class ActionButton: NSButton {
         self.target = self
         self.action = #selector(invoke(_:))
         self.actionHandler = action
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard microHoverScale else { return }
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area); hoverTracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        applyMicroScale(hovered: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        applyMicroScale(hovered: false)
+    }
+
+    private func applyMicroScale(hovered: Bool) {
+        guard microHoverScale, isEnabled else { return }
+        let motion = InterfacePresentation.shared.motion
+        let allow = motion.allows(.microAnimations) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        wantsLayer = true
+        guard let layer else { return }
+        let cx = bounds.midX, cy = bounds.midY
+        let s = (hovered && allow) ? CGFloat(1.0 + 0.08 * motion.mode.distanceScale) : 1.0
+        var target = CATransform3DMakeTranslation(cx, cy, 0)
+        target = CATransform3DConcat(CATransform3DMakeScale(s, s, 1), target)
+        target = CATransform3DConcat(CATransform3DMakeTranslation(-cx, -cy, 0), target)
+        let from = layer.presentation()?.transform ?? layer.transform
+        layer.removeAnimation(forKey: "actionMicroScale")
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layer.transform = target
+        CATransaction.commit()
+        if allow {
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = from; anim.toValue = target
+            anim.duration = 0.12 * motion.mode.durationScale
+            anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            layer.add(anim, forKey: "actionMicroScale")
+        }
     }
 
     @objc private func invoke(_ sender: Any?) { actionHandler?() }
@@ -381,9 +647,16 @@ final class AddressSurfaceView: NSView {
         ])
     }
     required init?(coder: NSCoder) { nil }
+    private var isEditingPath = false
+    private var isHovered = false
+    private var hoverTracking: NSTrackingArea?
+
     func setEditing(_ editing: Bool) {
+        isEditingPath = editing
         editPathButton.setAccessibilityLabel(editing ? "Show folder breadcrumbs" : "Edit folder path")
         editPathButton.toolTip = editing ? "Show folder breadcrumbs (Escape)" : "Edit folder path (⌘L)"
+        editPathButton.contentTintColor = editing ? InterfaceAccent.nativeColor : nil
+        needsDisplay = true
     }
     func installAddressControl(_ control: NSView) {
         control.translatesAutoresizingMaskIntoConstraints = false
@@ -395,16 +668,48 @@ final class AddressSurfaceView: NSView {
             control.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
         ])
     }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
     @objc private func editPath(_ sender: Any?) { onEdit?() }
     var isGlassEnabled = false { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
+        let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let shape = NSBezierPath(roundedRect: insetRect, xRadius: 7, yRadius: 7)
         let translucent = BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
         (translucent ? NSColor.textBackgroundColor.withAlphaComponent(0.22) : .textBackgroundColor).setFill()
         shape.fill()
-        NSColor.separatorColor.setStroke()
+        if translucent {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let topRim = NSBezierPath()
+            topRim.move(to: NSPoint(x: insetRect.minX + 7, y: insetRect.maxY - 0.5))
+            topRim.line(to: NSPoint(x: insetRect.maxX - 7, y: insetRect.maxY - 0.5))
+            NSColor.white.withAlphaComponent(dark ? 0.14 : 0.42).setStroke()
+            topRim.lineWidth = 1
+            topRim.stroke()
+        }
+        let borderColor: NSColor = if isEditingPath {
+            InterfaceAccent.nativeColor.withAlphaComponent(0.65)
+        } else if isHovered {
+            InterfaceAccent.nativeColor.withAlphaComponent(0.35)
+        } else {
+            .separatorColor
+        }
+        borderColor.setStroke()
         shape.lineWidth = 1
         shape.stroke()
     }
@@ -419,6 +724,8 @@ final class BrowserToolbarSearchField: NSSearchField {
     }
 
     private var solidChrome: (bordered: Bool, bezeled: Bool, background: Bool)?
+    private var isHovered = false
+    private var hoverTracking: NSTrackingArea?
     var isGlassEnabled = false {
         didSet {
             guard oldValue != isGlassEnabled else { return }
@@ -433,12 +740,48 @@ final class BrowserToolbarSearchField: NSSearchField {
             needsDisplay = true
         }
     }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
     override func draw(_ dirtyRect: NSRect) {
         if isGlassEnabled {
-            let capsule = glassCapsule()
-            NSColor.textBackgroundColor.withAlphaComponent(0.22).setFill()
+            let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let radius = max(0, rect.height / 2)
+            let capsule = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+            let translucent = BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
+                reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+                increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+            (translucent ? NSColor.textBackgroundColor.withAlphaComponent(0.22) : .textBackgroundColor).setFill()
             capsule.fill()
-            NSColor.separatorColor.setStroke()
+            if translucent, rect.width > 2 * radius + 2 {
+                let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                let topRim = NSBezierPath()
+                topRim.move(to: NSPoint(x: rect.minX + radius, y: rect.maxY - 0.5))
+                topRim.line(to: NSPoint(x: rect.maxX - radius, y: rect.maxY - 0.5))
+                NSColor.white.withAlphaComponent(dark ? 0.14 : 0.42).setStroke()
+                topRim.lineWidth = 1
+                topRim.stroke()
+            }
+            let borderColor: NSColor = if currentEditor() != nil {
+                InterfaceAccent.nativeColor.withAlphaComponent(0.65)
+            } else if isHovered {
+                InterfaceAccent.nativeColor.withAlphaComponent(0.35)
+            } else {
+                .separatorColor
+            }
+            borderColor.setStroke()
             capsule.lineWidth = 1
             capsule.stroke()
         }
@@ -540,6 +883,7 @@ final class BrowserAddressRow: NSView {
 final class SidebarNode: NSObject {
     enum Action: Equatable {
         case openTrash
+        case openFinderTag(String)
         case openSavedGoogleDrive(GoogleDriveAccountVault.SavedShortcut)
         case openSavedOneDrive(OneDriveSavedSignIn.SavedShortcut)
         case openSavedDropbox(DropboxSavedConnection.SavedShortcut)
@@ -561,6 +905,9 @@ final class SidebarNode: NSObject {
     let remotePin: UUID?
     let action: Action?
     let syncedDrive: MacSyncedCloudDrive?
+    var customSymbolName: String?
+    var customTintColor: NSColor?
+    var customizationKey: String?
     var children: [SidebarNode]?
     var loading = false
     var task: Task<Void, Never>?
@@ -580,6 +927,14 @@ final class SidebarNode: NSObject {
         self.syncedDrive = syncedDrive
         self.acceptsFolderPins = acceptsFolderPins
         self.children = children
+    }
+}
+
+@MainActor
+final class SidebarBackgroundHostView: NSView {
+    var onEmptySpaceMenu: (() -> NSMenu?)?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onEmptySpaceMenu?()
     }
 }
 

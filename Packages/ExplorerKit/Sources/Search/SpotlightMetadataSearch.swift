@@ -94,7 +94,7 @@ enum SpotlightFilenamePlan {
         // bracketed spelling, but parsing alone did not prove matching behavior.
         let filename = "kMDItemFSName == \"" + pattern + "\"cd"
         return directoryHint && request.kind == .directory
-            ? "(" + filename + ") && (kMDItemContentTypeTree == \"public.directory\")" : filename
+            ? "(" + filename + ") && (kMDItemContentTypeTree == \"public.directory\") && (kMDItemContentTypeTree != \"com.apple.package\")" : filename
     }
 }
 
@@ -109,6 +109,7 @@ private final class SpotlightRunner: @unchecked Sendable {
     private var query: MDQuery?
     private var roots: [URL] = []
     private var seen: Set<String> = []
+    private var processedCount = 0
     private var stopped = false
     private let activityGate: FileActivityGate?
     private var activity: FileActivityGate.Lease?
@@ -133,6 +134,9 @@ private final class SpotlightRunner: @unchecked Sendable {
         // a system-wide wildcard scan as a side effect of entering search mode.
         // Initials have no reliable literal Spotlight prefilter.
         guard !request.filename.isEmpty, request.filenameMatch != .navigation else { state.finish(.failed); stop(); return }
+        let literalFragment = FilenameMatching.indexedLiteralFragment(request.filename,
+            symbolTolerant: request.symbolTolerant && request.filenameMatch != .exact)
+        guard !literalFragment.isEmpty else { state.finish(.failed); stop(); return }
         if let selectedScope { roots = [selectedScope.root] }
         else {
         let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeIsInternalKey]
@@ -175,16 +179,20 @@ private final class SpotlightRunner: @unchecked Sendable {
         MDQueryDisableUpdates(query)
         let count = MDQueryGetResultCount(query)
         let complete = MDQueryIsGatheringComplete(query)
-        for index in 0..<min(count, state.policy.maximumResults) {
-            guard !state.isStopped else { break }
-            guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
-            let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
-            // Never enumerate an item's attributes or read relevance/snippets.
-            guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String,
-                  seen.insert(path).inserted else { continue }
-            guard state.visit() else { break }
-            IndexedResultGate.observe(URL(fileURLWithPath: path), roots: roots, request: request,
-                                      includeExternalVolumes: includeExternalVolumes, state: state, scope: selectedScope)
+        let limit = min(count, state.policy.maximumResults)
+        if processedCount < limit {
+            for index in processedCount..<limit {
+                guard !state.isStopped else { break }
+                guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
+                let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
+                // Never enumerate an item's attributes or read relevance/snippets.
+                guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String,
+                      seen.insert(path).inserted else { continue }
+                guard state.visit() else { break }
+                IndexedResultGate.observe(URL(fileURLWithPath: path), roots: roots, request: request,
+                                          includeExternalVolumes: includeExternalVolumes, state: state, scope: selectedScope)
+            }
+            processedCount = limit
         }
         MDQueryEnableUpdates(query)
         if state.isStopped { stop(); return }

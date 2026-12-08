@@ -1,0 +1,7 @@
+# Exclude vendored third-party dependencies, package tests, debug-only harnesses,
+# and local/build outputs from code line counters (tokei / octocounts).
+Vendor/
+Packages/ExplorerKit/Tests/
+App/MacExplorer/Development/
+.local/
+.build/

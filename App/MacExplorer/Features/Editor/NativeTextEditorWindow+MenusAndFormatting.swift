@@ -343,11 +343,16 @@ import UniformTypeIdentifiers
                 || Self.openSearchDocuments(preferred: self).contains { $0 !== self && $0.canCompareOpenBuffer })
         case #selector(stopDocumentWork(_:)): return !stopButton.isHidden && stopButton.isEnabled
         case #selector(findEditorCommand(_:)): return canDiscoverCommands
+        case #selector(showEditorTour(_:)): return !closing
         case #selector(findInOpenEditors(_:)), #selector(goToOpenSymbol(_:)), #selector(findOpenTaskComments(_:)),
              #selector(findOpenProblems(_:)), #selector(findCodeNameInOpenEditors(_:)):
             return canDiscoverCommands && canSearchOpenBuffer
         case #selector(goToDocumentSymbol(_:)):
             return canDiscoverCommands && canSearchOpenBuffer && surface.currentOutlineForSymbols?.value.entries.isEmpty == false
+        case #selector(goToDocumentImport(_:)):
+            let supported = importExtractionLanguage != nil
+            (item as? NSMenuItem)?.isHidden = !supported
+            return supported && canChooseNavigationTarget && surface.canGoToLine && !surface.textView.hasMarkedText()
         case #selector(showGoToLine(_:)): return surface.canGoToLine && window?.attachedSheet == nil
         case #selector(visitTextLocation(_:)):
             return EditorJumpDirection(rawValue: item.tag).map { EditorDocumentNavigation.shared.canVisit($0, from: self) } ?? false
@@ -380,8 +385,21 @@ import UniformTypeIdentifiers
             }
             return item.tag != NSTextFinder.Action.setSearchString.rawValue || surface.find.selectedQuery(allowsNewlines: true) != nil
         case #selector(findInSelection(_:)): return focusedDocumentPreview == nil && surface.find.canFindInSelection
-        case #selector(selectNextOccurrence(_:)):
+        case #selector(chooseMonospaceFont(_:)):
+            if let menuItem = item as? NSMenuItem, let family = menuItem.representedObject as? String {
+                menuItem.state = surface.customFontFamily == family ? .on : .off
+            }
+            return !closing
+        case #selector(toggleMinimapFromMenu(_:)):
+            (item as? NSMenuItem)?.state = surface.showsMinimap ? .on : .off
+            return !closing
+        case #selector(selectNextOccurrence(_:)), #selector(selectAllOccurrences(_:)):
             return !closing && !documentWorking && !readOnlyPresentation && surface.canSelectNextOccurrence
+        case #selector(removeLastOccurrence(_:)):
+            return !closing && !documentWorking && !readOnlyPresentation && (surface.occurrenceSelection?.ranges.count ?? 0) >= 2
+        case #selector(transformSelectedCase(_:)):
+            return !closing && !readOnlyPresentation && surface.lineCommands.canPerform
+                && surface.textView.selectedRange().length > 0
         case #selector(selectCodeNamesInScope(_:)):
             return !documentWorking && !readOnlyPresentation && canChooseNavigationTarget && surface.lineCommands.canSelectCodeNames
         case #selector(replaceSelectedOccurrences(_:)):
@@ -389,7 +407,7 @@ import UniformTypeIdentifiers
                 && surface.textView.isEditable && !surface.textView.hasMarkedText() && surface.occurrenceSelection != nil
         case #selector(previewFindReplacements(_:)): return focusedDocumentPreview == nil && surface.find.canPreviewReplacements
         case #selector(performLineCommand(_:)):
-            if item.tag == 16 {
+            if item.tag == 16 || item.tag == 19 {
                 return !closing && surface.lineCommands.canPerform && surface.textView.selectedRange().length > 0
             }
             if item.tag == 5 {
@@ -661,6 +679,133 @@ import UniformTypeIdentifiers
         }
     }
     @objc func findEditorCommand(_ sender: Any?) { if !closing { commandFinder.present() } }
+
+    @objc func showEditorTour(_ sender: Any?) {
+        guard !closing else { return }
+        EditorTourController.shared.show(settings: commandDiscoverySettings, owner: window)
+    }
+
+    @objc func toggleWrapLinesFromMenu(_ sender: Any?) {
+        guard !closing else { return }
+        wrapping.state = wrapping.state == .on ? .off : .on
+        toggleWrap(wrapping)
+    }
+
+    @objc func toggleMinimapFromMenu(_ sender: Any?) {
+        guard !closing else { return }
+        let next = !surface.showsMinimap
+        surface.setShowsMinimap(next)
+        if let settings = keyboardSettings {
+            var prefs = settings.editorPreferences
+            prefs.showsMinimap = next
+            settings.updateEditorPreferences(prefs)
+        }
+        status.stringValue = next ? "Code minimap shown." : "Code minimap hidden."
+    }
+
+    @objc func chooseMonospaceFont(_ sender: NSMenuItem) {
+        guard !closing, let family = sender.representedObject as? String else { return }
+        surface.setCustomFontFamily(family)
+        if let settings = keyboardSettings {
+            var prefs = settings.editorPreferences
+            prefs.customFontFamily = family
+            settings.updateEditorPreferences(prefs)
+        }
+        status.stringValue = family.isEmpty ? "Font: System Monospace." : "Font: \(family)."
+    }
+
+    @objc func refreshGitDiffGutter(_ sender: Any?) {
+        refreshGitDiffGutter(force: sender != nil)
+    }
+
+    func refreshGitDiffGutter(force: Bool = false, debounceMilliseconds: UInt64 = 0) {
+        guard !closing,
+              let fileURL = window?.representedURL ?? diskComparisonSource?()?.localURL,
+              fileURL.isFileURL else {
+            gitDiffGutterTask?.cancel()
+            gitDiffGutterTask = nil
+            surface.gitHeadLineChanges = [:]
+            return
+        }
+        gitDiffGutterTask?.cancel()
+        gitDiffGutterTask = Task { [weak self] in
+            if debounceMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+                guard !Task.isCancelled else { return }
+            }
+            guard let self, !self.closing else { return }
+            let text = self.surface.textView.string
+            let marks = await EditorGitDiffGutter.compute(for: fileURL, currentText: text, forceRefresh: force)
+            guard !Task.isCancelled, !self.closing else { return }
+            self.surface.gitHeadLineChanges = marks
+        }
+    }
+
+    @objc func openQuickRunner(_ sender: Any?) {
+        guard !closing else { return }
+        let fileURL: URL?
+        let workingDir: URL
+        if let path = window?.representedURL ?? diskComparisonSource?()?.localURL, path.isFileURL {
+            fileURL = path
+            workingDir = path.deletingLastPathComponent()
+        } else {
+            fileURL = nil
+            workingDir = FileManager.default.homeDirectoryForCurrentUser
+        }
+        let controller = EditorQuickRunnerWindowController(fileURL: fileURL, workingDirectory: workingDir, settings: keyboardSettings)
+        if let parent = window, let runnerWindow = controller.window {
+            ToolWindowChrome.position(runnerWindow, relativeTo: parent)
+            nonisolated(unsafe) var closeToken: NSObjectProtocol?
+            closeToken = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: runnerWindow, queue: .main) { [weak self, weak controller] _ in
+                if let token = closeToken {
+                    NotificationCenter.default.removeObserver(token)
+                    closeToken = nil
+                }
+                Task { @MainActor [weak self, weak controller] in
+                    if let self, let controller, self.quickRunnerWindow === controller {
+                        self.quickRunnerWindow = nil
+                    }
+                }
+            }
+        }
+        quickRunnerWindow = controller
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+        if controller.model.detectedInterpreter != nil {
+            controller.model.runCurrentFile()
+        }
+    }
+
+    @objc func formatStructuredDocument(_ sender: Any?) {
+        guard !closing, surface.textView.isEditable else { return }
+        let current = surface.textView.string
+        let formatted: String
+        switch selectedSyntaxLanguage {
+        case .xml:
+            guard let xml = try? EditorStructuredFormatters.formatXML(current) else {
+                status.stringValue = "XML could not be formatted. Check for unclosed tags."
+                return
+            }
+            formatted = xml
+        case .toml:
+            formatted = EditorStructuredFormatters.formatTOML(current)
+        case .yaml:
+            formatted = EditorStructuredFormatters.formatYAML(current)
+        default:
+            status.stringValue = "Built-in structured formatter supports XML, TOML, and YAML."
+            return
+        }
+        guard formatted != current else {
+            status.stringValue = "Already formatted."
+            return
+        }
+        let full = NSRange(location: 0, length: (current as NSString).length)
+        if surface.textView.shouldChangeText(in: full, replacementString: formatted) {
+            surface.textView.replaceCharacters(in: full, with: formatted)
+            surface.textView.didChangeText()
+            status.stringValue = "Formatted \(selectedSyntaxLanguage?.title ?? "document")."
+        }
+    }
     @objc func findInOpenEditors(_ sender: Any?) { if !closing { openSearch.present() } }
     @objc func findCodeNameInOpenEditors(_ sender: Any?) { if !closing { openSearch.present(.codeNames) } }
     @objc func goToOpenSymbol(_ sender: Any?) { if !closing { openSearch.present(.symbols) } }
@@ -879,6 +1024,9 @@ import UniformTypeIdentifiers
         let command: EditorLineCommand
         switch sender.tag {
         case 0: command = .duplicateSelectedLines
+        case 22: command = .duplicateSelectedLinesUp
+        case 20: command = .insertLineBelow
+        case 21: command = .insertLineAbove
         case 1: command = .moveLinesUp
         case 2: command = .moveLinesDown
         case 3:
@@ -901,6 +1049,11 @@ import UniformTypeIdentifiers
         case 16:
             guard surface.textView.selectedRange().length > 0 else { return }
             command = .removeDuplicateLines
+        case 17: command = .deleteSelectedLines
+        case 18: command = .joinSelectedLines
+        case 19:
+            guard surface.textView.selectedRange().length > 0 else { return }
+            command = .reverseSelectedLines
         case 10, 14:
             guard validateUserInterfaceItem(sender), let repair = surface.issues.first?.jsonRepair else { return }
             let allowsComments = selectedSyntaxLanguage == .jsonc
@@ -915,6 +1068,13 @@ import UniformTypeIdentifiers
         default: return
         }
         surface.lineCommands.perform(command)
+    }
+    @objc func transformSelectedCase(_ sender: NSMenuItem) {
+        guard !closing, !readOnlyPresentation, surface.lineCommands.canPerform,
+              surface.textView.selectedRange().length > 0,
+              let raw = sender.representedObject as? String,
+              let style = TextCaseStyle(rawValue: raw) else { return }
+        surface.lineCommands.perform(.transformCase(style))
     }
     var selectedSyntaxLanguage: TextSyntaxLanguage? {
         let languages = TextSyntaxLanguage.allCases

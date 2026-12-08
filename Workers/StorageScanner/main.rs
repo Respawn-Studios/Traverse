@@ -4,6 +4,8 @@
 //! counts every relative path component, including a final non-directory name.
 //! Descriptor anchoring is not process confinement or filesystem permission.
 mod policy;
+mod duplicates;
+mod tree;
 #[cfg_attr(b06_reference_index,allow(dead_code))]
 mod catalog;
 mod result;
@@ -510,6 +512,16 @@ fn main() {
         match result::generated_classification(&args){Ok(())=>return,Err(code)=>{eprintln!("classification_fixture_{code}");std::process::exit(2);}}
     }
     if args==["--self-test"]{if self_test().is_err(){eprintln!("selftest_failed");std::process::exit(2);}return;}
+    if args.first().map(String::as_str)==Some("--find-duplicates") {
+        unsafe{let flags=fcntl(1,3);if flags>=0{let _=fcntl(1,4,flags&!4);}}
+        let code=match duplicates::run(&args){Ok(())=>0,Err(reason)=>{eprintln!("duplicates_{reason}");2}};
+        std::process::exit(code);
+    }
+    if args.first().map(String::as_str)==Some("--analyze-tree") {
+        unsafe{let flags=fcntl(1,3);if flags>=0{let _=fcntl(1,4,flags&!4);}}
+        let code=match tree::run(&args){Ok(())=>0,Err(reason)=>{eprintln!("tree_{reason}");2}};
+        std::process::exit(code);
+    }
     if args.first().map(String::as_str)==Some("--startup-result") {
         std::process::exit(if std::thread::spawn(move||startup::run(&args)).join().unwrap_or(false){0}else{2});
     }

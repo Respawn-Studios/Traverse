@@ -261,7 +261,7 @@ public final class StorageScanner: @unchecked Sendable {
         var metadata = stat(), filesystem = statfs()
         guard fstat(original, &metadata) == 0, fstatfs(original, &filesystem) == 0 else { throw StorageScanFailure.unavailable }
         guard metadata.st_mode & S_IFMT == S_IFDIR,
-              metadata.st_flags & UInt32(SF_DATALESS | SF_RESTRICTED) == 0,
+              metadata.st_flags & UInt32(SF_DATALESS) == 0,
               filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else { throw StorageScanFailure.unsupportedLocation }
         let duplicate = fcntl(original, F_DUPFD_CLOEXEC, 10)
         guard duplicate >= 0 else { throw StorageScanFailure.unavailable }

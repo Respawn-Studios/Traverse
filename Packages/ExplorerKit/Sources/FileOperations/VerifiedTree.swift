@@ -308,7 +308,12 @@ internal func verifiedTree(parent: Int32, name: String, cancellation: OperationC
             copyComparison?.appendContent(linkGroup)
             append(linkGroup, relative: relative, family: .linkStructure)
             var content = SHA256()
-            let capacity = Int(min(max(before.size, 4_096), 262_144))
+            if before.size >= 1_048_576 {
+                _ = fcntl(fd, F_RDAHEAD, 1)
+            }
+            let capacity = before.size >= 1_048_576
+                ? 1_048_576
+                : Int(min(max(before.size, 4_096), 262_144))
             if readBuffer.count < capacity {
                 readBuffer = [UInt8](repeating: 0, count: capacity)
             }

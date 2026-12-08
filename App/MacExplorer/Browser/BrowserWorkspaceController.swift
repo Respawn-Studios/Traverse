@@ -33,6 +33,7 @@ final class BrowserWorkspaceController: NSViewController {
                 textComparisonWindow?.window?.close()
                 gitComparisonWindow?.window?.close()
                 gitFileHistoryWindow?.window?.close()
+                launchProfilesWindow?.close()
                 folderNavigation.close()
                 paneTransition?.finish(); paneTransition = nil
                 dividerControls.dismiss(animated: false)
@@ -442,6 +443,7 @@ final class BrowserWorkspaceController: NSViewController {
             previouslyActive.gitControls.updateIndexSummaryAvailability()
             browser.updateGitButton()
             installSharedViews()
+            updateOperationProgress(from: operationBrowser ?? browser)
             for (index, id) in layout.paneIDs.enumerated() {
                 paneHosts[id]?.isSplit = layout.paneIDs.count > 1
                 paneHosts[id]?.isActive = id == activePaneID
@@ -871,6 +873,10 @@ final class BrowserWorkspaceController: NSViewController {
         // Close Pane retains its tabs and their live connection owners. Move
         // ownership before retirement, which closes any owners still left.
         for tab in source.tabs { transferTabOwners(tab.id, from: source, to: target) }
+        if !source.closedTabs.isEmpty {
+            target.closedTabs.append(contentsOf: source.closedTabs)
+            if target.closedTabs.count > 10 { target.closedTabs.removeFirst(target.closedTabs.count - 10) }
+        }
         removePane(source)
         rebuildPaneTree()
         activate(target)
@@ -892,6 +898,10 @@ final class BrowserWorkspaceController: NSViewController {
         preparePaneTransition(retiringPane: source.paneID)
         source.saveViewState()
         target.rememberClosedTab(source.tabs[0], syncedVisit: source.savedSyncedCloudVisits[source.tabs[0].id])
+        if !source.closedTabs.isEmpty {
+            target.closedTabs.insert(contentsOf: source.closedTabs, at: 0)
+            if target.closedTabs.count > 10 { target.closedTabs.removeFirst(target.closedTabs.count - 10) }
+        }
         removePane(source)
         rebuildPaneTree()
         activate(target)
@@ -1027,7 +1037,9 @@ final class BrowserWorkspaceController: NSViewController {
     private func transferTabOwners(_ id: UUID, from source: BrowserViewController, to target: BrowserViewController) {
         target.savedSyncedCloudVisits[id] = source.savedSyncedCloudVisits.removeValue(forKey: id)
         target.smbTabs[id] = source.smbTabs.removeValue(forKey: id)
+        target.smbTabs[id]?.rebind(to: target)
         target.sftpTabs[id] = source.sftpTabs.removeValue(forKey: id)
+        target.sftpTabs[id]?.rebind(to: target)
         target.googleDriveTabs[id] = source.googleDriveTabs.removeValue(forKey: id)
         target.googleDriveTabs[id]?.rebind(to: target)
         target.webDAVTabs[id] = source.webDAVTabs.removeValue(forKey: id)
@@ -1360,8 +1372,6 @@ final class BrowserWorkspaceController: NSViewController {
 
     private func installSharedViews() {
         guard isViewLoaded else { return }
-        if let oldRow = operationButton.superview as? NSStackView { oldRow.removeArrangedSubview(operationButton) }
-        operationButton.removeFromSuperview()
         if let oldRow = sidebarRestoreButton.superview as? NSStackView { oldRow.removeArrangedSubview(sidebarRestoreButton) }
         sidebarRestoreButton.removeFromSuperview()
         for host in [activeFooterHost, pathHost] { host.subviews.forEach { $0.removeFromSuperview() } }
@@ -1371,11 +1381,25 @@ final class BrowserWorkspaceController: NSViewController {
         updateSidebarRestorePresentation()
         if let row = activeBrowser.statusRow,
            let index = row.arrangedSubviews.firstIndex(of: activeBrowser.viewModeControl) {
-            row.insertArrangedSubview(operationButton, at: index)
+            if operationButton.superview !== row {
+                if let oldRow = operationButton.superview as? NSStackView { oldRow.removeArrangedSubview(operationButton) }
+                operationButton.removeFromSuperview()
+                row.insertArrangedSubview(operationButton, at: index)
+            }
         }
         pathHost.isHidden = true
         activeBrowser.footerOperationButton.isHidden = true
+        activeBrowser.applyMirroredSiblingTransfer(activeTransferSibling(for: activeBrowser))
         layoutSharedStatusFooter()
+    }
+
+    func activeTransferSibling(for browser: BrowserViewController) -> BrowserViewController? {
+        browsers.values.first { $0 !== browser && $0.ownStatusContext.isActiveTransfer }
+    }
+
+    func syncSiblingTransferStatus(from sibling: BrowserViewController) {
+        guard activeBrowser !== sibling else { return }
+        activeBrowser.applyMirroredSiblingTransfer(activeTransferSibling(for: activeBrowser))
     }
 
     func settleStatusFooter() {
@@ -1429,11 +1453,12 @@ final class BrowserWorkspaceController: NSViewController {
         view.layoutSubtreeIfNeeded()
         let minimum = minimumSize(for: proposed.rootID, in: proposed)
         if let window = view.window, let screen = window.screen {
+            let screenFrame = window.styleMask.contains(.fullScreen) ? screen.frame : screen.visibleFrame
             let chromeHeight = window.frame.height - window.contentLayoutRect.height
             guard Self.fits(minimum: NSSize(width: minimum.width + sidebarReservation + (preview.isEnabled ? 301 : 0),
                                            height: minimum.height + InterfaceMetrics.points(BrowserViewController.maximumStatusHeight
                                                + (primaryBrowser.settings.showsPathBar ? 26 : 0)) + chromeHeight),
-                            in: screen.visibleFrame.size) else { return false }
+                            in: screenFrame.size) else { return false }
         }
         return Self.fits(minimum: minimum, in: paneTreeHost.bounds.size)
     }
@@ -1464,17 +1489,20 @@ final class BrowserWorkspaceController: NSViewController {
     }
     private func enforceWindowMinimum(grow: Bool) {
         guard let window = view.window else { return }
+        let isFullScreen = window.styleMask.contains(.fullScreen)
         let minimum = minimumWorkspaceSize
         let chromeHeight = window.frame.height - window.contentLayoutRect.height
-        if let screen = window.screen,
-           minimum.width > screen.visibleFrame.width || minimum.height + chromeHeight > screen.visibleFrame.height {
-            activeBrowser.status.stringValue = "This pane layout needs more screen space. Close a pane or hide Preview."
-            return
+        if let screen = window.screen {
+            let screenFrame = isFullScreen ? screen.frame : screen.visibleFrame
+            if minimum.width > screenFrame.width || minimum.height + chromeHeight > screenFrame.height {
+                activeBrowser.status.stringValue = "This pane layout needs more screen space. Close a pane or hide Preview."
+                return
+            }
         }
         let inset = max(0, (window.contentView?.bounds.height ?? window.contentLayoutRect.height) - window.contentLayoutRect.height)
         let contentMinimum = NSSize(width: minimum.width, height: minimum.height + inset)
         window.contentMinSize = contentMinimum
-        if grow, let content = window.contentView, content.bounds.width < contentMinimum.width || content.bounds.height < contentMinimum.height {
+        if !isFullScreen, grow, let content = window.contentView, content.bounds.width < contentMinimum.width || content.bounds.height < contentMinimum.height {
             window.setContentSize(NSSize(width: max(content.bounds.width, contentMinimum.width), height: max(content.bounds.height, contentMinimum.height)))
             if let screen = window.screen {
                 var frame = window.frame
@@ -1505,6 +1533,11 @@ final class BrowserWorkspaceController: NSViewController {
         axis == .columns ? NSSize(width: first.width + second.width + 1, height: max(first.height, second.height))
             : NSSize(width: max(first.width, second.width), height: first.height + second.height + 1)
     }
+}
+
+@MainActor
+enum SplitDividerTracking {
+    static var isActive = false
 }
 
 @MainActor
@@ -1568,16 +1601,33 @@ private final class WorkspaceSplitView: NSSplitView, NSSplitViewDelegate {
         }
     }
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(proposedMinimumPosition, firstMinimumLength)
+        let available = max(0, availableLength)
+        let totalMin = firstMinimumLength + secondMinimumLength
+        let effectiveFirst = (totalMin > 0 && available < totalMin)
+            ? floor(available * (firstMinimumLength / totalMin))
+            : min(firstMinimumLength, available)
+        return max(proposedMinimumPosition, effectiveFirst)
     }
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        min(proposedMaximumPosition, availableLength - secondMinimumLength)
+        let available = max(0, availableLength)
+        let totalMin = firstMinimumLength + secondMinimumLength
+        let effectiveSecond = (totalMin > 0 && available < totalMin)
+            ? floor(available * (secondMinimumLength / totalMin))
+            : min(secondMinimumLength, available)
+        let effectiveFirst = (totalMin > 0 && available < totalMin)
+            ? floor(available * (firstMinimumLength / totalMin))
+            : min(firstMinimumLength, available)
+        return max(effectiveFirst, min(proposedMaximumPosition, available - effectiveSecond))
     }
     override func mouseDown(with event: NSEvent) {
         let previous = displayedFraction
         trackingDivider = true
+        SplitDividerTracking.isActive = true
+        defer {
+            trackingDivider = false
+            SplitDividerTracking.isActive = false
+        }
         super.mouseDown(with: event)
-        trackingDivider = false
         recordDividerPosition(after: previous)
     }
     override func setPosition(_ position: CGFloat, ofDividerAt dividerIndex: Int) {

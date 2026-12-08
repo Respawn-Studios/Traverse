@@ -8,6 +8,7 @@ import LocalStorage
 extension BrowserViewController {
     private static let iconThumbnailReader = LocalFileSystem(maximumConcurrentReads: 2, activityGate: ApplicationFileActivity.gate)
     var usesFileIcons: Bool { presentedFileViewMode == .icons }
+    var usesMillerColumns: Bool { presentedFileViewMode == .columns }
     var remoteTable: RemoteFileTableView? {
         if isGoogleDriveLocation { return currentGoogleDriveTab?.table }
         if isWebDAVLocation { return currentWebDAVTab?.table }
@@ -46,13 +47,15 @@ extension BrowserViewController {
             if isKoofrAPILocation { return koofrAPIHost }
             return isGoogleDriveLocation ? googleDriveHost : isSFTPLocation ? sftpHost : smbHost
         }
+        if usesMillerColumns { return columnBrowser.activeTableView }
         return usesFileIcons ? iconBrowser.collectionView : table
     }
-    var activeFileScrollView: NSScrollView { if isArchiveLocation { return currentArchive?.scroll ?? folderScroll }; if isRemoteLocation { return remoteScroll ?? folderScroll }; return usesFileIcons ? iconBrowser.scrollView : folderScroll }
+    var activeFileScrollView: NSScrollView { if isArchiveLocation { return currentArchive?.scroll ?? folderScroll }; if isRemoteLocation { return remoteScroll ?? folderScroll }; if usesMillerColumns { return columnBrowser.scrollView }; return usesFileIcons ? iconBrowser.scrollView : folderScroll }
     var visibleFileEntries: [FileEntry] {
         guard !isRemoteLocation, !isArchiveLocation else { return [] }
         guard !showsComputerVolumes else { return [] }
         if usesFileIcons { return iconBrowser.visibleEntries }
+        if usesMillerColumns { return columnBrowser.visibleEntries }
         let range = table.rows(in: table.visibleRect)
         guard range.location != NSNotFound, range.length > 0 else { return [] }
         let lower = min(displayedEntries.count, max(0, range.location))
@@ -62,6 +65,54 @@ extension BrowserViewController {
     var activeFileScrollOffset: Double {
         let clip = activeFileScrollView.contentView
         return max(0, clip.bounds.origin.y + clip.contentInsets.top)
+    }
+
+    func configureMillerColumnsPresentation() {
+        columnBrowser.gitBadgeForEntry = { [weak self] entry in self?.gitControls.badge(for: entry) }
+        columnBrowser.childDirectoryLoader = { [weak self] folderURL in
+            guard let self, !self.isBrowserSuspended else { return nil }
+            let sort = self.tabs[self.activeIndex].sort
+            let includeHidden = self.settings.showsHiddenFiles
+            let fs = self.fileSystem
+            let ordering = self.ordering
+            let access = await self.accessLifetime(for: [folderURL])
+            var collected: [FileEntry] = []
+            do {
+                for try await event in fs.entries(in: folderURL, showHidden: includeHidden, retaining: access) {
+                    if Task.isCancelled { return nil }
+                    if case .batch(let batch) = event {
+                        collected.append(contentsOf: batch)
+                        if collected.count >= 2_000 { break }
+                    }
+                }
+                return try await ordering.order(collected, sort: sort, filter: "", availability: .all).entries
+            } catch {
+                return nil
+            }
+        }
+        columnBrowser.onSelectionChange = { [weak self] in
+            guard let self, self.usesMillerColumns, !self.showsComputerVolumes else { return }
+            self.fileSelectionDidChange()
+        }
+        columnBrowser.onOpen = { [weak self] in self?.openSelection(nil) }
+        columnBrowser.onNavigateToDirectory = { [weak self] url in self?.navigate(to: .directory(url)) }
+        columnBrowser.onQuickLook = { [weak self] in self?.showQuickLook(nil) }
+        columnBrowser.onProperties = { [weak self] in self?.showProperties(nil) }
+        columnBrowser.onCopy = { [weak self] in self?.copyFileURLs(nil) }
+        columnBrowser.onCut = { [weak self] in self?.cutFileURLs(nil) }
+        columnBrowser.onPaste = { [weak self] in self?.pasteFileURLs(nil) }
+        columnBrowser.onUndo = { [weak self] in self?.undoFileOperation(nil) }
+        columnBrowser.commandValidation = { [weak self] action in
+            guard let self, let action else { return false }
+            let dummy = NSMenuItem(title: "", action: action, keyEquivalent: "")
+            return self.validateMenuItem(dummy)
+        }
+        columnBrowser.onTrash = { [weak self] in self?.trashSelection(nil) }
+        columnBrowser.onRename = { [weak self] in self?.renameSelection(nil) }
+        columnBrowser.onContextMenu = { [weak self] in
+            guard let self else { return nil }
+            return BrowserMenus.fileContextMenu(target: self)
+        }
     }
 
     func configureFileIconPresentation() {
@@ -93,6 +144,7 @@ extension BrowserViewController {
         collection.nameClickRenameEnabled = { [weak self] in self?.settings.renamesSelectedNameOnClick == true }
         collection.onRename = { [weak self] in self?.renameSelection(nil) }
         collection.onTrash = { [weak self] in self?.trashSelection(nil) }
+        collection.onPermanentDelete = { [weak self] in self?.deleteSelectionPermanently(nil) }
         collection.onQuickLook = { [weak self] in self?.showQuickLook(nil) }
         collection.onUndo = { [weak self] in self?.undoFileOperation(nil) }
         collection.quickLookController = quickLook
@@ -156,11 +208,12 @@ extension BrowserViewController {
         seafileHost.isHidden = !isSeafileLocation
         s3BucketHost.isHidden = !isS3BucketLocation
         smbHost.isHidden = !isSMBLocation; sftpHost.isHidden = !isSFTPLocation
-        if isRemoteLocation || isArchiveLocation { folderScroll.isHidden = true; table.marquee?.setVisible(false); iconBrowser.isHidden = true; volumeBrowser.isHidden = true; canvasTransition?.stageIncomingForeground(); return }
+        if isRemoteLocation || isArchiveLocation { folderScroll.isHidden = true; table.marquee?.setVisible(false); iconBrowser.isHidden = true; columnBrowser.isHidden = true; volumeBrowser.isHidden = true; canvasTransition?.stageIncomingForeground(); return }
         let folder = !showsComputerVolumes
-        folderScroll.isHidden = !folder || usesFileIcons
+        folderScroll.isHidden = !folder || usesFileIcons || usesMillerColumns
         table.marquee?.setVisible(!folderScroll.isHidden)
         iconBrowser.isHidden = !folder || !usesFileIcons
+        columnBrowser.isHidden = !folder || !usesMillerColumns
         volumeBrowser.isHidden = folder
         canvasTransition?.stageIncomingForeground()
     }
@@ -182,6 +235,9 @@ extension BrowserViewController {
             iconBrowser.showsFullPathsInTooltips = metadataSearch.isShowingResults
             iconBrowser.update(OrderedRows(entries: displayedEntries, rowsByURL: rowsByURL), selected: selection, cut: cutURLs,
                                showsExtensions: settings.showsFileExtensions)
+        } else if usesMillerColumns {
+            columnBrowser.update(rootDirectory: location.directoryURL, entries: displayedEntries, selected: selection, cut: cutURLs,
+                                 showsExtensions: settings.showsFileExtensions, showsHidden: settings.showsHiddenFiles)
         } else {
             table.reloadData()
             table.selectRowIndexes(IndexSet(selection.compactMap { rowsByURL[$0] }), byExtendingSelection: false)
@@ -194,6 +250,10 @@ extension BrowserViewController {
     func refreshFilePresentation(selection: Set<URL>, scrollOffset: Double? = nil) {
         guard !isArchiveLocation else { return }
         guard usesFileIcons else {
+            if usesMillerColumns {
+                columnBrowser.refreshBadgesAndAppearance(cut: cutURLs, showsExtensions: settings.showsFileExtensions)
+                return
+            }
             renderFilePresentation(selection: selection, scrollOffset: scrollOffset)
             return
         }
@@ -222,11 +282,17 @@ extension BrowserViewController {
     func setFileSelection(_ urls: Set<URL>) {
         guard !isArchiveLocation, !isRemoteLocation else { return }
         if usesFileIcons { iconBrowser.setSelection(urls) }
+        else if usesMillerColumns { columnBrowser.setSelection(urls) }
         else { table.selectRowIndexes(IndexSet(urls.compactMap { rowsByURL[$0] }), byExtendingSelection: false) }
     }
 
     func selectAllFiles() {
         if isArchiveLocation { currentArchive?.selectAll(); return }
+        if usesMillerColumns {
+            columnBrowser.selectAll()
+            fileSelectionDidChange()
+            return
+        }
         setFileSelection(Set(displayedEntries.map(\.url)))
         if usesFileIcons { fileSelectionDidChange() }
     }
@@ -242,6 +308,7 @@ extension BrowserViewController {
 
     func revealFile(_ url: URL) {
         if usesFileIcons { iconBrowser.reveal(url) }
+        else if usesMillerColumns { columnBrowser.reveal(url) }
         else if let row = rowsByURL[url] { table.scrollRowToVisible(row) }
     }
 

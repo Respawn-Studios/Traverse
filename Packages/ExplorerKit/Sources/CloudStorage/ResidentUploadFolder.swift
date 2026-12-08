@@ -61,7 +61,7 @@ struct ResidentUploadFolder: Sendable {
                     guard remainingFiles > 0 else { throw Failure.invalidGroup }
                     let observed = try ResidentLocalFileSource.observe(item, maximumBytes: CloudUploadGroupReport.maximumFileBytes,
                         excluding: roots, matchingParent: folder.identity, matchingLeaf: EntrySnapshot(metadata), check: check)
-                    try observed.validate(check: check)
+                    try observed.validate(requiresUnquarantinedSource: false, check: check)
                     guard allowsEmptyFiles || observed.byteCount > 0 else { throw Failure.invalidGroup }
                     files.append(.init(name: name, bytes: observed.byteCount, source: observed))
                     remainingFiles -= 1
@@ -86,7 +86,7 @@ struct ResidentUploadFolder: Sendable {
 
     private func validate(in anchor: DirectoryAnchor, excluding roots: [URL], checking check: () throws -> Void) throws {
         try checkNames(in: anchor, checking: check)
-        for file in files { try file.source.validate(excluding: roots, check: check) }
+        for file in files { try file.source.validate(excluding: roots, requiresUnquarantinedSource: false, check: check) }
         for subfolder in subfolders {
             try check()
             guard !KnownCloudLocation.contains(subfolder.url, including: roots) else { throw Failure.unavailable }
@@ -101,7 +101,7 @@ struct ResidentUploadFolder: Sendable {
         defer { withExtendedLifetime(access) {} }
         let anchor = try Self.residentDirectory(url, excluding: exclusions + roots)
         try checkNames(in: anchor)
-        let body = try file.read(excluding: roots, check: { try Task.checkCancellation() })
+        let body = try file.read(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         try checkNames(in: anchor)
         return body
     }

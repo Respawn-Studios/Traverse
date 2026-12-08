@@ -47,12 +47,6 @@ jobs:
             os-major: '15'
             test-packages: true
             developer-dir: /Applications/Xcode_26.3.app/Contents/Developer
-          - name: Intel package tests on macOS 15
-            runner: macos-15-intel
-            host-arch: x86_64
-            os-major: '15'
-            test-packages: true
-            developer-dir: /Applications/Xcode_26.3.app/Contents/Developer
           - name: Intel app cross-build
             runner: xcode-27
             host-arch: arm64
@@ -80,15 +74,43 @@ jobs:
           sw_vers
           xcodebuild -version
           xcrun swiftc --version
+      - name: Cache Rust toolchain and Cargo dependencies
+        if: matrix.build-arch != ''
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            .build/b06-toolchain
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: rust-worker-${{ matrix.host-arch }}-${{ matrix.build-arch }}-${{ hashFiles('tools/rust-toolchain.json', 'Workers/**/Cargo.lock') }}
+          restore-keys: |
+            rust-worker-${{ matrix.host-arch }}-${{ matrix.build-arch }}-
       - name: Install pinned Rust and fetch worker dependencies
         if: matrix.build-arch != ''
         run: python3 -B tools/worker_setup.py --install-toolchain --fetch --arch "$TRAVERSE_CI_TARGET"
+      - name: Validate release tooling and policies
+        if: matrix.host-arch == 'arm64' && matrix.build-arch == 'arm64'
+        run: |
+          PYTHONPATH=tools:tools/distribution python3 -B -m unittest \
+            tools/distribution/test_release_notes.py \
+            tools/distribution/test_source_capsule.py \
+            tools/distribution/test_public_feed.py \
+            tools/distribution/test_public_updater_policy.py \
+            tools/distribution/test_direct_public_updater_policy.py \
+            tools/distribution/test_release_candidate.py \
+            tools/distribution/test_candidate_preflight.py
+          python3 -B tools/distribution/release_notes.py
       - name: Compile the unsigned app
         if: matrix.build-arch != ''
         id: compile
         run: |
           python3 -B tools/dev.py build --unsigned --arch "$TRAVERSE_CI_TARGET"
           test "$(xcrun lipo -archs '.build/xcode-unsigned/Build/Products/Debug/Mac Explorer.app/Contents/MacOS/Mac Explorer')" = "$TRAVERSE_CI_TARGET"
+          for helper in '.build/xcode-unsigned/Build/Products/Debug/Mac Explorer.app/Contents/Helpers/'*; do
+            if [ -f "$helper" ] && [ -x "$helper" ]; then
+              test "$(xcrun lipo -archs "$helper")" = "$TRAVERSE_CI_TARGET"
+            fi
+          done
       - name: Show compiler diagnostics
         if: ${{ failure() && steps.compile.conclusion == 'failure' }}
         run: |

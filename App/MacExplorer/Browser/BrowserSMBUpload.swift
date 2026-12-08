@@ -149,6 +149,22 @@ import ExplorerCore
         if acceptedDrops.count > 64 { acceptedDrops.removeFirst(acceptedDrops.count - 64) }
         return true
     }
+    @discardableResult func requestStaged(_ urls: [URL], owner: SMBTabController, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, (1...SMBUploadFeature.selectionLimit).contains(urls.count),
+              canRequest(from: owner),
+              acceptsFolders(from: owner) || urls.allSatisfy({ !$0.hasDirectoryPath }) else { return false }
+        let offer = SourceOffer(urls: urls, retainedAccess: .init(leases: []), isCurrent: { true },
+            acquireAccess: { .init(leases: []) }, accepts: { _ in true })
+        let ok = beginRequest(from: owner, sourceOffer: offer)
+        if ok {
+            let activeTask = work
+            Task { @MainActor in
+                defer { onComplete() }
+                await activeTask?.value
+            }
+        }
+        return ok
+    }
     func canPasteClipboard(to owner: SMBTabController) -> Bool {
         SMBUploadFeature.pasteAvailable && canRequest(from: owner) && browser?.canPasteLocalCopies == true
     }

@@ -74,6 +74,7 @@ public actor S3BucketSession {
         #endif
         allowsR2OriginalTextSave = observesR2Metadata
         let transport = BoundedProviderHTTPS()
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 180)
         send = { request, limit, staged, projection in
             do {
                 let reading: Set<Int>
@@ -84,7 +85,7 @@ public actor S3BucketSession {
                     URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "restore" }) == true {
                     reading = [200, 202]
                 } else { reading = [200] }
-                let connection = staged == nil ? transport : BoundedProviderHTTPS(resourceTimeout: 120)
+                let connection = (staged != nil || request.httpMethod == "PUT") ? streaming : transport
                 var headers = S3BucketClient.replyHeaders
                 if observesR2Metadata { headers += S3BucketClient.r2MetadataHeaders }
                 if projection == .earlierTextMetadata || projection == .awsOriginalTextMetadata {
@@ -100,7 +101,6 @@ public actor S3BucketSession {
             }
         }
         receive = { request, length, verify, consume in
-            let streaming = BoundedProviderHTTPS(resourceTimeout: 120)
             do {
                 try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
                     headers: S3BucketClient.replyHeaders, verify: verify, consume: consume)
@@ -549,6 +549,13 @@ public actor S3BucketSession {
         }
         _ = try checkedObject(item, in: expected)
         return snapshot
+    }
+
+    public func readPreviewBytes(_ item: S3BucketItem, in expected: S3BucketPage, limit: Int = 25 * 1024 * 1024) async throws -> Data {
+        let (client, selected) = try checkedObject(item, in: expected)
+        let bytes = try await run { try await client.read(selected, within: limit) }
+        _ = try checkedObject(item, in: expected)
+        return bytes
     }
 
     public func nextcloudCopySource(_ item: S3BucketItem, in expected: S3BucketPage) async throws -> S3NextcloudCopySource {

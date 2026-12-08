@@ -122,7 +122,7 @@ private struct PreferenceFixture {
         #expect(captured.files == .skip)
         #expect(try JSONDecoder().decode(TransferConflictPreferences.self, from: JSONEncoder().encode(captured)) == captured)
         #expect(throws: (any Error).self) {
-            try JSONDecoder().decode(TransferConflictPreferences.self, from: Data(#"{"files":"replace","folders":"ask"}"#.utf8))
+            try JSONDecoder().decode(TransferConflictPreferences.self, from: Data(#"{"files":"overwriteAll","folders":"ask"}"#.utf8))
         }
     }
 }

@@ -36,18 +36,31 @@ extension EditorUnsavedLineChanges.Kind {
             // views can keep hue in the text when its luminance is sufficient.
             switch (dark, accent) {
             case (true, .removed):
-                row = .init(srgbRed: 0.39, green: 0.21, blue: 0.24, alpha: 1)
-                inline = .init(srgbRed: 0.50, green: 0.20, blue: 0.25, alpha: 1)
+                row = .init(srgbRed: 0.31, green: 0.13, blue: 0.16, alpha: 1)
+                inline = .init(srgbRed: 0.48, green: 0.16, blue: 0.21, alpha: 1)
             case (true, .inserted):
-                row = .init(srgbRed: 0.17, green: 0.29, blue: 0.21, alpha: 1)
-                inline = .init(srgbRed: 0.20, green: 0.41, blue: 0.28, alpha: 1)
+                row = .init(srgbRed: 0.12, green: 0.25, blue: 0.16, alpha: 1)
+                inline = .init(srgbRed: 0.16, green: 0.39, blue: 0.24, alpha: 1)
             case (false, .removed):
-                row = .init(srgbRed: 0.98, green: 0.87, blue: 0.88, alpha: 1)
-                inline = .init(srgbRed: 0.98, green: 0.79, blue: 0.81, alpha: 1)
+                row = .init(srgbRed: 0.99, green: 0.91, blue: 0.92, alpha: 1)
+                inline = .init(srgbRed: 0.98, green: 0.78, blue: 0.80, alpha: 1)
             case (false, .inserted):
-                row = .init(srgbRed: 0.84, green: 0.95, blue: 0.87, alpha: 1)
-                inline = .init(srgbRed: 0.76, green: 0.92, blue: 0.80, alpha: 1)
+                row = .init(srgbRed: 0.89, green: 0.97, blue: 0.91, alpha: 1)
+                inline = .init(srgbRed: 0.72, green: 0.92, blue: 0.78, alpha: 1)
             }
+        }
+
+        /// High-contrast vivid `+`/`−` sign color tuned for both Dark and Light diff tints.
+        var signColor: NSColor {
+            let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let vivid: NSColor
+            switch (dark, accent) {
+            case (true, .removed):  vivid = .init(srgbRed: 1.00, green: 0.48, blue: 0.50, alpha: 1)
+            case (true, .inserted): vivid = .init(srgbRed: 0.38, green: 0.90, blue: 0.52, alpha: 1)
+            case (false, .removed): vivid = .init(srgbRed: 0.76, green: 0.11, blue: 0.16, alpha: 1)
+            case (false, .inserted): vivid = .init(srgbRed: 0.08, green: 0.45, blue: 0.18, alpha: 1)
+            }
+            return readableForeground(vivid)
         }
 
         func readableForeground(_ preferred: NSColor) -> NSColor {
@@ -68,7 +81,7 @@ extension EditorUnsavedLineChanges.Kind {
     static func draw(_ ranges: [NSRange], details: [NSRange], accent: Accent?, text: NSTextView, dirtyRect: NSRect) {
         guard let accent, !ranges.isEmpty, let viewport = EditorTextViewport(text, drawing: dirtyRect) else { return }
         let tint = Tint(accent, appearance: text.effectiveAppearance)
-        let sign = tint.readableForeground(.labelColor)
+        let sign = tint.signColor
         func shade(_ fragment: NSRect) {
             let line = NSRect(x: 0, y: viewport.origin.y + fragment.minY, width: text.bounds.width, height: max(1, fragment.height))
             guard line.intersects(dirtyRect) else { return }
@@ -86,6 +99,38 @@ extension EditorUnsavedLineChanges.Kind {
             let glyphs = viewport.visibleGlyphs(for: range)
             guard glyphs.length > 0 else { continue }
             viewport.layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, _, _, _, _ in shade(fragment) }
+        }
+        // Render 2pt opposite-pane gap hairlines for pure insertion/deletion 0-length anchors
+        let totalLength = (text.string as NSString).length
+        let hairlineColor = tint.accent.color.withAlphaComponent(0.65)
+        for range in ranges where range.length == 0 && range.location <= totalLength {
+            let boundaryY: CGFloat?
+            if range.location == totalLength {
+                let extra = viewport.layout.extraLineFragmentRect
+                if extra.height > 0 {
+                    boundaryY = viewport.origin.y + extra.minY
+                } else if viewport.layout.numberOfGlyphs > 0 {
+                    let lastFragment = viewport.layout.lineFragmentRect(forGlyphAt: viewport.layout.numberOfGlyphs - 1, effectiveRange: nil)
+                    boundaryY = viewport.origin.y + lastFragment.maxY
+                } else {
+                    boundaryY = viewport.origin.y
+                }
+            } else {
+                let glyphIndex = viewport.layout.glyphIndexForCharacter(at: range.location)
+                if glyphIndex < viewport.layout.numberOfGlyphs {
+                    let fragment = viewport.layout.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                    boundaryY = viewport.origin.y + fragment.minY
+                } else {
+                    boundaryY = nil
+                }
+            }
+            if let y = boundaryY {
+                let hairline = NSRect(x: 0, y: max(0, floor(y) - 1), width: text.bounds.width, height: 2)
+                if hairline.intersects(dirtyRect) {
+                    hairlineColor.setFill()
+                    hairline.intersection(dirtyRect).fill()
+                }
+            }
         }
         tint.inline.setFill()
         for range in viewport.visibleRanges(in: details) {

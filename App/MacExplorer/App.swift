@@ -136,6 +136,7 @@ enum MacExplorerApplication {
 @MainActor
 final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private let folderDefaults: ApplicationFolderDefaults
+    private var pendingRevealURLs: [URL] = []
     #if DEBUG
     private var folderTerminationEventForVerification: (@MainActor () -> Void)?
     #endif
@@ -224,6 +225,20 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         return true
     }
     #endif
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let args = ProcessInfo.processInfo.arguments
+        let isVerification = args.contains("--verify-ui") || args.contains("--native-check")
+            || args.contains("--check-analysis-session-reuse")
+        if !isVerification && !GeneratedDriveImageReview.requested {
+            NSAppleEventManager.shared().setEventHandler(
+                self,
+                andSelector: #selector(handleRevealAppleEvent(_:withReplyEvent:)),
+                forEventClass: AEEventClass(0x6d697363), // 'misc'
+                andEventID: AEEventID(0x6d766973)        // 'mvis' (activateFileViewerSelecting)
+            )
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if TRAVERSE_DRIVE_IMAGE_QA && MAC_EXPLORER_DISTRIBUTION && !DEBUG
@@ -815,6 +830,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             ApplicationCrashReports.shared.start(settings: settings, browser: controller.browser)
         }
         incomingFolders.attach(controller)
+        if !pendingRevealURLs.isEmpty {
+            let queued = pendingRevealURLs
+            pendingRevealURLs = []
+            performReveal(urls: queued, in: controller)
+        }
         if !verification, IncomingFolderService.available {
             let service = IncomingFolderService { [weak self] urls in
                 guard let self else { return }
@@ -915,10 +935,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
     func application(_ application:NSApplication, open urls:[URL]) {
         if GeneratedDriveImageReview.requested { return }
+        let fileURLs = urls.filter { !DirectCloudConnections.isRegisteredOAuthCallbackURL($0) }
+        guard !fileURLs.isEmpty else { return }
         #if DEBUG
         if !didFinishForIncomingVerification { incomingBeforeDidFinishForVerification = true }
         #endif
-        incomingFolders.receive(urls)
+        incomingFolders.receive(fileURLs)
     }
     func applicationDidBecomeActive(_ notification: Notification) {
         if GeneratedDriveImageReview.requested { return }
@@ -943,6 +965,87 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         guard let browser = browsers.first(where: { $0.recoverableFileOperations === engine }) else { return nil }
         controller.showWindow(nil); controller.resumeBrowsing()
         return browser.isBrowserSuspended ? nil : browser
+    }
+
+    @objc private func handleRevealAppleEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
+        guard let direct = event.paramDescriptor(forKeyword: keyDirectObject) else { return }
+        var urls: [URL] = []
+        let maximum = IncomingFolderURLs.maximumBatch
+        if direct.descriptorType == typeAEList {
+            let count = min(direct.numberOfItems, maximum)
+            guard count > 0 else { return }
+            for index in 1...count {
+                if let item = direct.atIndex(index)?.coerce(toDescriptorType: typeFileURL),
+                   let data = item.data as Data?,
+                   let raw = String(data: data, encoding: .utf8),
+                   let url = URL(string: raw), url.isFileURL {
+                    urls.append(url.standardizedFileURL)
+                }
+            }
+        } else if let coerced = direct.coerce(toDescriptorType: typeFileURL),
+                  let data = coerced.data as Data?,
+                  let raw = String(data: data, encoding: .utf8),
+                  let url = URL(string: raw), url.isFileURL {
+            urls.append(url.standardizedFileURL)
+        }
+        guard !urls.isEmpty else { return }
+        if let controller = browserWindow {
+            performReveal(urls: urls, in: controller)
+        } else {
+            for url in urls where !pendingRevealURLs.contains(url) && pendingRevealURLs.count < maximum {
+                pendingRevealURLs.append(url)
+            }
+        }
+    }
+
+    private func performReveal(urls: [URL], in controller: BrowserWindowController) {
+        guard let first = urls.first else { return }
+        controller.workspace.hasIncomingFolderRequest = true
+        Task { @MainActor in
+            let isDirectory: Bool = await Task.detached(priority: .userInitiated) {
+                let values = try? first.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+                return values?.isDirectory == true && values?.isPackage != true
+            }.value
+            let folder = isDirectory ? first : first.deletingLastPathComponent()
+            let revealTargets = isDirectory ? [] : urls
+            await controller.workspace.startupTask?.value
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            controller.showWindow(nil)
+            if controller.workspace.isClosing { controller.resumeBrowsing() }
+            controller.window?.makeKeyAndOrderFront(nil)
+            let browser = controller.workspace.activeBrowser
+            let targetLocation = BrowserLocation.directory(folder)
+            if let existing = browser.tabs.first(where: { $0.location == targetLocation }) {
+                browser.selectTab(existing.id)
+            } else if browser.location == .computer {
+                browser.navigate(to: targetLocation)
+            } else if browser.location != targetLocation {
+                browser.saveViewState()
+                let fresh = BrowserTab(location: targetLocation)
+                browser.tabs.append(fresh)
+                browser.activeID = fresh.id
+                browser.loadLocation(animatingTab: true)
+            }
+            browser.focusBrowserContent()
+            guard !revealTargets.isEmpty else { return }
+            for _ in 0..<60 {
+                if browser.location == targetLocation && !browser.isLoading { break }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            guard browser.location == targetLocation else { return }
+            let targetSet = Set(revealTargets)
+            if !browser.iconBrowser.isHidden {
+                browser.iconBrowser.setSelection(targetSet)
+            } else if !browser.columnBrowser.isHidden {
+                browser.columnBrowser.setSelection(targetSet)
+            } else {
+                let indexes = IndexSet(revealTargets.compactMap { browser.rowsByURL[$0] })
+                if !indexes.isEmpty {
+                    browser.table.selectRowIndexes(indexes, byExtendingSelection: false)
+                    if let firstRow = indexes.first { browser.table.scrollRowToVisible(firstRow) }
+                }
+            }
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -1085,14 +1188,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         if let pending = folderDefaultTerminationReply(sender) { return pending }
         let controller = browserWindow
-        let pendingFileWork = controller?.browser.hasPendingFileOperationForTermination
-            ?? ApplicationOperationCoordinator.shared.transfers.hasUnfinishedWork
+        let busyTerminationPane = controller?.workspace.browsers.values.first(where: \.hasPendingFileOperationForTermination)
+        let pendingFileWork = busyTerminationPane != nil
+            || (controller?.browser.hasPendingFileOperationForTermination ?? false)
+            || ApplicationOperationCoordinator.shared.transfers.hasUnfinishedWork
         if pendingFileWork {
             ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
             resumeTerminationPreparations()
             ApplicationDiagnostics.shared.event(.shutdown,.blocked)
             controller?.showWindow(nil)
-            controller?.browser.explainPendingOperation()
+            (busyTerminationPane ?? controller?.browser)?.explainPendingOperation()
             return .terminateCancel
         }
         guard let controller else { return .terminateNow }
@@ -1181,7 +1286,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             if DriveManagementFeature.ordinaryEnabled { await ApplicationDriveManagement.shared.closeAndDrain() }
             await browser.operationCoordinator.drives.drainProtection()
             await controller.flushSession()
-            if browser.hasPendingFileOperationForTermination {
+            if let busyPane = controller.workspace.browsers.values.first(where: \.hasPendingFileOperationForTermination)
+                ?? (browser.hasPendingFileOperationForTermination ? browser : nil) {
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
                 resumeTerminationPreparations()
                 isFlushingForTermination = false
@@ -1189,7 +1295,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
                 incomingFolders.resume()
                 controller.resumeBrowsing()
-                browser.explainPendingOperation()
+                busyPane.explainPendingOperation()
             } else {
                 guard await ApplicationUpdates.shared.closeAndDrain() else {
                     ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
@@ -1254,7 +1360,22 @@ final class BrowserWindow: NSWindow {
     weak var workspace: BrowserWorkspaceController?
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 48,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+           attachedSheet == nil, !(firstResponder is NSTextView),
+           let workspace, workspace.browsers.count > 1,
+           workspace.activeBrowser.settings.tabSwitchesPanes,
+           workspace.activeBrowser.routeBrowserShortcut(event) {
+            return
+        }
         if event.type == .mouseMoved, isKeyWindow { workspace?.updatePaneDividerHover(at: event.locationInWindow) }
+        if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown || event.type == .scrollWheel {
+            if let workspace {
+                for pane in workspace.browsers.values { pane.folderSummary.cancel(reason: event.type == .scrollWheel ? .scrolled : nil) }
+            } else {
+                browser?.folderSummary.cancel(reason: event.type == .scrollWheel ? .scrolled : nil)
+            }
+        }
         if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .scrollWheel {
             workspace?.settlePaneRearrangementBeforePointerInput()
         }
@@ -1265,7 +1386,6 @@ final class BrowserWindow: NSWindow {
             }
             workspace?.dismissPaneDividerControls()
             workspace?.activatePane(at: event.locationInWindow)
-            (workspace?.activeBrowser ?? browser)?.folderSummary.cancel()
         }
         super.sendEvent(event)
     }
@@ -1328,6 +1448,7 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
             || arguments.contains("--check-inline-archives")
             || arguments.contains("--check-inline-archive-motion")
             || arguments.contains("--check-tar-preview-native")
+            || arguments.contains("--visual-qa-manifest")
             || arguments.contains("--check-tar-archive")
             || arguments.contains("--check-selection-group-native")
             || arguments.contains("--check-airdrop-native")
@@ -1462,6 +1583,10 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if let busyPane = workspace.browsers.values.first(where: \.hasPendingFileOperation) {
+            busyPane.explainPendingOperation()
+            return false
+        }
         guard !browser.hasPendingFileOperation else {
             browser.explainPendingOperation()
             return false
@@ -1470,6 +1595,12 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
     }
 
     func windowWillClose(_ notification: Notification) { suspendBrowsing() }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        for pane in workspace.browsers.values {
+            pane.tabStrip.refreshManagementAvailability()
+        }
+    }
 
     func windowDidResignKey(_ notification: Notification) {
         workspace.dismissPaneDividerControls()

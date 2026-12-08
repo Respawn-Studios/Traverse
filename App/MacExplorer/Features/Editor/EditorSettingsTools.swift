@@ -1,9 +1,16 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 /// Native forms use the existing full-heading TraverseDisclosureStyle. No
 /// browsing, body reads, application launch or LaunchServices writes occur here.
 struct EditorSettingsTools: View {
+    private static let installedMonospaceFamilies: [String] = {
+        NSFontManager.shared.availableFontFamilies.filter { family in
+            guard let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: 13) else { return false }
+            return NSFontManager.shared.traits(of: font).contains(.fixedPitchFontMask)
+        }.sorted()
+    }()
     @ObservedObject var settings: BrowserSettings
     @State private var defaultsExpanded = true
     @State private var syntaxExpanded = true
@@ -117,6 +124,18 @@ struct EditorSettingsTools: View {
             }
             Section {
                 DisclosureGroup(isExpanded: expanded($defaultsExpanded, for: "Editor Defaults")) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Editor Walkthrough")
+                                .interfaceFont(.body)
+                            Text("Review syntax highlighting, project sidebar, Git diff, and cloud editing.")
+                                .interfaceFont(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Show Editor Tour…") {
+                            EditorTourController.shared.show(settings: settings, owner: NSApp.keyWindow ?? NSApp.mainWindow)
+                        }
+                    }
                     settingPicker("Open documents in", selection: preferences.windowArrangement) {
                         ForEach(EditorWindowArrangement.allCases) { Text($0.title).tag($0) }
                     }
@@ -141,9 +160,17 @@ struct EditorSettingsTools: View {
                     settingToggle("Mark unsaved lines", isOn: preferences.showsUnsavedLineChanges)
                     settingToggle("Show scope while scrolling", isOn: preferences.showsScrollContext)
                         .help("Show the active heading or supported code block beside the file path.")
+                    settingToggle("Show code minimap", isOn: preferences.showsMinimap)
+                        .help("Show a compact code-overview strip along the trailing edge of the editor.")
                     settingToggle("Link scrolling in new text comparisons", isOn: preferences.linksComparisonScrolling)
                     settingPicker("Editor font", selection: preferences.fontFamily) {
                         ForEach(EditorFontFamily.allCases) { Text($0.title).tag($0) }
+                    }
+                    settingPicker("Custom monospace font", selection: preferences.customFontFamily) {
+                        Text("Use Editor Font Setting").tag("")
+                        ForEach(Self.installedMonospaceFamilies, id: \.self) { family in
+                            Text(family).tag(family)
+                        }
                     }
                     settingPicker("Text size", selection: preferences.basePointSize) {
                         ForEach(11...22, id: \.self) { Text("\($0) pt").tag($0) }
@@ -167,6 +194,8 @@ struct EditorSettingsTools: View {
                         .help("Pair double quotes in JSON and JSON with Comments. Type a closing quote to move past a pair Traverse inserted.")
                     settingToggle("Complete code brackets", isOn: preferences.completesCodeBrackets)
                         .help("Complete parentheses, brackets and braces in supported code when the editor can identify the context.")
+                    settingToggle("Complete code quotes", isOn: preferences.completesCodeQuotes)
+                        .help("Pair quotes in supported code languages when the editor can identify code context. Type a closing quote to move past a pair Traverse inserted.")
                     settingToggle("Suggest local names inline", isOn: preferences.showsInlineNames)
                         .help("Preview one matching name from this file. Press Tab to accept it or Escape to dismiss it.")
                     Text("Existing tabs use the chosen width. Continue line indentation keeps the current line’s spaces and tabs. JSON block indentation independently adds an inner line after a JSON or JSONC brace or bracket.")

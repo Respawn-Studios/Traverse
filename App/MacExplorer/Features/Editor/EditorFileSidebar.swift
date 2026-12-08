@@ -66,7 +66,7 @@ struct EditorSidebarVisit {
 
     let view = NSView()
     let outline = EditorFilesOutline()
-    private let scroll = NSScrollView()
+    private let scroll = SidebarGlassyScrollView()
     let modeControl = NSSegmentedControl(labels: EditorSidebarMode.allCases.map(\.title), trackingMode: .selectOne, target: nil, action: nil)
     let compactModeControl = NSPopUpButton(frame: .zero, pullsDown: false)
     private let folderLabel = NSTextField(labelWithString: "")
@@ -206,9 +206,10 @@ struct EditorSidebarVisit {
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         outline.autoresizingMask = [.width]
         column.resizingMask = .autoresizingMask
+        column.width = 184
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
-        column.minWidth = 90
+        column.minWidth = 80
         outline.dataSource = self
         outline.delegate = self
         outline.target = self

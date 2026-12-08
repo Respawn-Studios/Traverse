@@ -415,6 +415,13 @@ final class ApplicationTransferQueue: ObservableObject {
     }
 
     @discardableResult
+    func moveWaitingToFront(_ ids: [UUID], expectedOrder: [UUID]) -> Bool {
+        guard ids.allSatisfy({ jobs[$0] != nil }), queue.moveWaitingToFront(ids, expectedOrder: expectedOrder) else { return false }
+        retireObsoleteQueueHolds()
+        changed(); startIfPossible(); return true
+    }
+
+    @discardableResult
     func resume(expectedPauseID: UUID) -> Bool {
         guard state.isPaused, pauseID == expectedPauseID else { return false }
         return resumeCurrentPause()
@@ -451,7 +458,7 @@ final class ApplicationTransferQueue: ObservableObject {
         ApplicationDiagnostics.shared.event(.queue, .draining, trace: jobs[id]?.diagnosticTrace)
         activePresentation?.stopping = true
         activePresentation?.phaseTitle = "Stopping"
-        activePresentation?.summary = "Stopping — finishing the current safe step. The queue is paused."
+        activePresentation?.summary = "Stopping: finishing the current safe step. The queue is paused."
         changed()
         jobs[id]?.prompt.cancel()
         worker?.cancel()

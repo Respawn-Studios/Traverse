@@ -1,0 +1,41 @@
+name: Intel macOS 15 compatibility checks
+
+on:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intel-sequoia-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  intel-sequoia-tests:
+    name: Intel package tests on macOS 15
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      TRAVERSE_CI_HOST: x86_64
+      TRAVERSE_CI_OS_MAJOR: '15'
+      TRAVERSE_TEST_HOSTED_INTEL_SEQUOIA: 'true'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the toolchain
+        run: |
+          test "$(uname -m)" = "$TRAVERSE_CI_HOST"
+          version="$(sw_vers -productVersion)"
+          test "${version%%.*}" = "$TRAVERSE_CI_OS_MAJOR"
+          sw_vers
+          xcodebuild -version
+          xcrun swiftc --version
+      - name: Run ExplorerKit tests
+        run: |
+          df -h .
+          exec python3 -B tools/dev.py test --serial

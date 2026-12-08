@@ -270,9 +270,11 @@ struct APFSVolumeFormatView: View {
                         .keyboardShortcut(.cancelAction)
                     if model.plan != nil, model.result?.submitted != true {
                         Button("Format Volume", action: model.format).buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
                             .disabled(!model.canSubmit)
                     } else if model.result == nil {
                         Button("Review…", action: model.review).buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
                             .disabled(!model.canReview)
                     }
                 }

@@ -78,9 +78,9 @@ struct GoogleDriveOAuthAttempt: Sendable, CustomStringConvertible, CustomDebugSt
         guard url.absoluteString.utf8.count <= 8_192,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let expected = URLComponents(url: redirectURL, resolvingAgainstBaseURL: false),
-              parts.scheme == expected.scheme, parts.host == expected.host, parts.port == expected.port,
+              parts.scheme?.lowercased() == expected.scheme?.lowercased(), parts.host == expected.host, parts.port == expected.port,
               parts.percentEncodedPath == expected.percentEncodedPath, parts.user == nil, parts.password == nil,
-              parts.fragment == nil, let items = parts.queryItems, items.count <= 12 else { throw GoogleDriveFailure.invalidCallback }
+              parts.fragment == nil || parts.fragment?.isEmpty == true, let items = parts.queryItems, items.count <= 12 else { throw GoogleDriveFailure.invalidCallback }
         var values: [String: String] = [:]
         for item in items {
             guard let value = item.value, values.updateValue(value, forKey: item.name) == nil else {

@@ -4,7 +4,7 @@ import AppKit
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-@MainActor final class OneDriveTabController: NSView {
+@MainActor final class OneDriveTabController: NSView, RemoteTransferSource, RemoteTransferReceiver {
     let root: OneDriveFolderLocation
     let reconnectIdentity: OneDriveReconnectIdentity
     let listing = CloudFileListingView()
@@ -180,7 +180,7 @@ import FileOperations
         guard canShowProperties, selected?.canCopyToDropbox == true, let browser = currentBrowser,
               browser.isActiveCommandPane, !browser.isReadOnlyFileSession, let window = browser.viewIfLoaded?.window,
               !(window.firstResponder is NSTextView), canPresent(in: window) else { return false }
-        return !DropboxTabController.copyDestinations(from: browser, in: window).isEmpty
+        return !DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true).isEmpty
     }
     var copyToNextcloudPaneTitle: String { selected?.isFolder == true ? "Copy Folder to Nextcloud Pane…" : "Copy to Nextcloud Pane…" }
     var canCopyToNextcloudPane: Bool {
@@ -212,7 +212,15 @@ import FileOperations
             }, read: { [session] in try await session.readText(selected, in: page) },
             validate: { [session] in try await session.validateTextSelection(selected, in: page) })
     }
-    var canMoveSelectedItemToTrash: Bool { canRenameSelectedItem }
+    private var selectedTrashableItems: [OneDriveItem] {
+        guard canCreateFolder, let page, currentBrowser?.isActiveCommandPane == true else { return [] }
+        return listing.selectedSourceIndices.compactMap { index -> OneDriveItem? in
+            guard page.items.indices.contains(index) else { return nil }
+            let item = page.items[index]
+            return item.canRename ? item : nil
+        }
+    }
+    var canMoveSelectedItemToTrash: Bool { !selectedTrashableItems.isEmpty }
     var canPasteLocalFile: Bool { canUploadLocalFile && currentBrowser?.canPasteLocalCopies == true }
     var canRenameSelectedItem: Bool {
         canCreateFolder && selected?.canRename == true && currentBrowser?.isActiveCommandPane == true
@@ -269,6 +277,10 @@ import FileOperations
         table.onOpen = { [weak self] in self?.activateSelection() }
         table.onBack = { [weak self] in self?.browser?.goBack(nil) }
         table.onUp = { [weak self] in self?.browser?.goUp(nil) }
+        table.onRename = { [weak self] in self?.renameSelectedItem() }
+        table.onTrash = { [weak self] in self?.moveSelectedItemToTrash() }
+        table.onPermanentDelete = { [weak self] in self?.moveSelectedItemToTrash() }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         table.nameClickRenameEnabled = { [weak self] in
             guard let self else { return false }
             return canRenameSelectedItem && currentBrowser?.settings.renamesSelectedNameOnClick == true
@@ -308,10 +320,28 @@ import FileOperations
                 guard let self, isConnected, let page, page.folder.nameSearch == nil, let selected,
                       selected.canDownload || selected.isFolder && canDownloadFolder else { return nil }
                 return .init(page: page.id, item: selected.id, name: selected.name, isFolder: selected.isFolder)
+            }, selectedItems: { [weak self] in
+                guard let self, isConnected, let page, page.folder.nameSearch == nil else { return [] }
+                let rows = table.selectedRowIndexes.compactMap { row -> OneDriveItem? in
+                    guard let source = listing.sourceIndex(for: row), page.items.indices.contains(source) else { return nil }
+                    return page.items[source]
+                }
+                guard !rows.isEmpty else { return [] }
+                if rows.count == 1 {
+                    let only = rows[0]
+                    guard only.canDownload || (only.isFolder && canDownloadFolder) else { return [] }
+                    return [.init(page: page.id, item: only.id, name: only.name, isFolder: only.isFolder)]
+                }
+                guard rows.allSatisfy({ !$0.isFolder && $0.canDownload }) else { return [] }
+                return rows.map { .init(page: page.id, item: $0.id, name: $0.name, isFolder: false) }
             }, isIdle: { [weak self] in
                 guard let self else { return false }
                 return request == nil && draftCopy == nil && !hasFailure
-            }, hasConnectedDestination: { [weak self] in self?.canCopyToGoogleDrivePane == true },
+            }, hasConnectedDestination: { [weak self] in
+                guard let self, let browser = currentBrowser, let window = browser.viewIfLoaded?.window else { return false }
+                if canCopyToGoogleDrivePane || canCopyToDropboxPane || canCopyToOneDrivePane || canCopyToNextcloudPane { return true }
+                return table.numberOfSelectedRows > 1 && !DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true).isEmpty
+            },
             submit: { [weak self] file, observed, publish in
                 guard let self, let page, let selected, page.id == file.page, selected.id == file.item else { return false }
                 read(message: "Copying to the local pane…", deliveringAfterStop: true,
@@ -327,6 +357,32 @@ import FileOperations
             }, submitFolder: { [weak self] folder, peer, drop in
                 guard let self, page?.id == folder.page, selected?.id == folder.item else { return false }
                 return publishFolderSelection(copyToPane: true, to: peer, dropping: drop)
+            }, submitBatch: { [weak self] items, peer, drop in
+                guard let self, let page, let browser = currentBrowser, let window = browser.viewIfLoaded?.window else { return false }
+                let chosen = items.compactMap { dragItem in page.items.first { $0.id == dragItem.item && !$0.isFolder && $0.canDownload } }
+                guard chosen.count == items.count, !chosen.isEmpty else { return false }
+                let initialRoots = browser.chosenCloudRoots
+                read(message: "Copying \(chosen.count) files to the local pane…", deliveringAfterStop: true,
+                    { [weak self, weak browser, weak window, session] current -> String? in
+                        guard let self, let browser, let window else { return nil }
+                        var copied = 0
+                        for (idx, item) in chosen.enumerated() {
+                            guard current() else { break }
+                            uploadProgress = .init(completed: idx, total: chosen.count)
+                            notice = "Copying \(idx + 1) of \(chosen.count) to the local pane…"
+                            browser.renderOneDriveStatus()
+                            let result = try await CloudDownloadPresentation.copyToPane(named: item.name, from: browser, in: window,
+                                destinations: [peer], initialCloudRoots: initialRoots, current: current, dropping: idx == 0 ? drop : nil) {
+                                    url, operations, roots, access in
+                                    try await session.prepareDownload(item, in: page, to: url, using: operations,
+                                        chosenCloudRoots: roots, retaining: access, observing: idx == 0 ? drop.observation : nil, confirming: current)
+                                }
+                            if result != nil { copied += 1 } else { break }
+                        }
+                        uploadProgress = nil
+                        return copied == chosen.count ? "Copied \(copied) files to the local pane." : "Copied \(copied) of \(chosen.count) files."
+                    }) { [weak self] message, _ in self?.notice = message }
+                return true
             })
     }
 
@@ -474,7 +530,7 @@ import FileOperations
                     retaining: FileAccessLifetimes(leases: (offer?.access.leases ?? []) + [lease]), matching: offer?.observation)
                 guard admit() else { throw OneDriveFailure.changed }
                 guard let name = await CloudUploadPresentation.reviewFolder(source.name, names: source.fileNames, bytes: source.byteCount,
-                    title: "Upload Folder to OneDrive", destination: "“\(page.folder.name)” in OneDrive Personal",
+                    title: "Upload Folder to OneDrive", destination: "“\(page.folder.name)” in \(page.driveKind.label)",
                     in: browser, window: window, acceptsName: OneDriveSession.acceptsName) else { return nil }
                 guard admit() else { throw OneDriveFailure.changed }
                 notice = "Creating the new OneDrive folder…"
@@ -520,7 +576,7 @@ import FileOperations
                 let suggestion = source.name + " Copy"
                 let initial = OneDriveSession.acceptsName(suggestion) ? suggestion : "Folder Copy"
                 guard let name = await CloudUploadPresentation.reviewFolder(initial, names: source.fileNames, bytes: source.byteCount,
-                    title: "Duplicate Folder in OneDrive", destination: "“\(page.folder.name)” in OneDrive Personal",
+                    title: "Duplicate Folder in OneDrive", destination: "“\(page.folder.name)” in \(page.driveKind.label)",
                     in: browser, window: window, copying: true, acceptsName: OneDriveSession.acceptsName) else { return nil }
                 guard admit() else { throw OneDriveFailure.changed }
                 notice = "Copying the selected OneDrive folder…"
@@ -586,17 +642,31 @@ import FileOperations
         }
     }
 
+    private let inlineRename = RemoteInlineRenameController()
+
     @objc func renameSelectedItem() {
         guard canRenameSelectedItem, let selected, let page, let history = publicationHistory,
               let browser = currentBrowser, let window = browser.viewIfLoaded?.window, canPresent(in: window),
               !(window.firstResponder is NSTextView) else { return }
+        if browser.operationNamePrompt == nil, table.selectedRow >= 0 {
+            let started = inlineRename.begin(in: table, row: table.selectedRow, currentName: selected.name, isFolder: selected.isFolder) { [weak self] proposed in
+                guard let self else { return }
+                guard OneDriveSession.acceptsRename(proposed, from: selected.name) else {
+                    self.notice = "Enter a valid name that differs by more than capitalization."
+                    self.currentBrowser?.renderOneDriveStatus()
+                    return
+                }
+                self.submitRename(selected, to: proposed, in: page, history: history, window: window)
+            }
+            if started { return }
+        }
         read(selectedID: selected.id, message: "Preparing a OneDrive rename…", tracksRename: true, deliveringAfterStop: true,
              { [weak self, weak browser, weak window, session] current in
             guard let self, let browser, let window else { throw OneDriveFailure.changed }
             let proposed: String?
             if let prompt = browser.operationNamePrompt { proposed = await prompt("Rename in OneDrive", selected.name) }
             else {
-                let folder = page.folder.isRoot ? "OneDrive Personal" : "“\(page.folder.name)” in OneDrive"
+                let folder = page.folder.isRoot ? page.driveKind.label : "“\(page.folder.name)” in OneDrive"
                 let type = selected.isFolder ? "folder" : "file"
                 proposed = await NativeTextInputSheet(title: "Rename in OneDrive", confirmTitle: "Rename",
                     message: "Rename this \(type) in \(folder).", initial: selected.name,
@@ -646,10 +716,212 @@ import FileOperations
         }
     }
 
+    private func submitRename(_ selected: OneDriveItem, to proposed: String, in page: OneDrivePage,
+                              history: OneDrivePublicationHistory, window: NSWindow) {
+        read(selectedID: selected.id, message: "Renaming in OneDrive…", tracksRename: true, deliveringAfterStop: true,
+             { [weak self, weak window, session] current in
+            guard let self, let window, current(), canPresent(in: window), self.page?.id == page.id else { throw OneDriveFailure.changed }
+            let stillCurrent: @MainActor @Sendable () -> Bool = {
+                current() && self.canPresent(in: window) && self.page?.id == page.id
+            }
+            let outcome = if selected.isFolder {
+                try await session.renameFolder(selected, to: proposed, in: page, history: history, confirming: stillCurrent)
+            } else {
+                try await session.renameFile(selected, to: proposed, in: page, history: history, confirming: stillCurrent)
+            }
+            let renamed = outcome == .renamed || outcome == .renamedWithLocalRecord
+            let refreshed = renamed && current() ? try? await session.list(page.folder) : nil
+            return (outcome, refreshed, proposed)
+        }) { [weak self] result, _ in
+            guard let self else { return }
+            let (outcome, refreshed, proposed) = result
+            if let refreshed {
+                show(refreshed)
+                if let index = refreshed.items.firstIndex(where: {
+                    $0.name.utf8.elementsEqual(proposed.utf8) && $0.matchesRenamedItem(from: selected)
+                }) {
+                    listing.selectSourceIndex(index)
+                }
+            }
+            switch outcome {
+            case .renamed: notice = "Renamed to “\(proposed)”."
+            case .renamedWithLocalRecord:
+                hasPublicationActivity = true
+                notice = "Renamed to “\(proposed)”. A local record remains in OneDrive Activity."
+            case .changed: notice = OneDriveFailure.changed.userMessage
+            case .nameInUse: notice = OneDriveFailure.nameInUse.userMessage
+            case .needsReview, .stoppedWithLocalRecord:
+                hasPublicationActivity = true
+                notice = "Check OneDrive Activity for the rename."
+            }
+        }
+    }
+
+    var canReceiveExternalStagedFile: Bool { canUploadLocalFile }
+
+    func uploadStagedExternalFiles(_ urls: [URL], into child: OneDriveItem? = nil, fromStagedTransfer: Bool = false) -> Bool {
+        guard canUploadLocalFile, !urls.isEmpty else { return false }
+        if let browser = currentBrowser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        return requestUpload(offer: offer, into: child, fromStagedTransfer: fromStagedTransfer)
+    }
+
+    func canStageDraggedCopy(_ source: CloudLocalFileDrag.Selection) -> Bool {
+        guard let page, source.items.allSatisfy({ $0.page == page.id }) else { return false }
+        return source.items.allSatisfy { item in
+            guard let id = item.item, let row = page.items.first(where: { $0.id == id }) else { return false }
+            return !row.isFolder && row.canDownload
+        }
+    }
+
+    func stageDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: PCloudAPITabController) -> Bool {
+        guard canStageDraggedCopy(source), let page else { return false }
+        let items = source.items.compactMap { item in item.item.flatMap { id in page.items.first(where: { $0.id == id }) } }
+        guard !items.isEmpty else { return false }
+        let jobID = UUID()
+        read(selectedID: items.first?.id, message: "Staging \(items.count) OneDrive file(s) for pCloud…", { [session] _ in
+            var staged: [URL] = []
+            for item in items {
+                let data = try await session.readPreviewBytes(item, in: page)
+                let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { handle in
+                    try handle.write(contentsOf: data)
+                }
+                staged.append(url)
+            }
+            return staged
+        }) { [weak receiver] urls, _ in
+            guard let receiver, receiver.uploadStagedExternalFiles(urls) else {
+                Task { await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID) }
+                return
+            }
+        }
+        return true
+    }
+
+    @objc func quickLookSelection() {
+        guard let selected, !selected.isFolder, selected.canDownload, let page, let browser = currentBrowser else {
+            if selected?.isFolder == false { activateSelection() }
+            return
+        }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        let key = "onedrive:\(root.connectionID.uuidString):\(selected.id.uuidString):\(selected.modifiedAt?.timeIntervalSince1970 ?? 0)"
+        read(selectedID: selected.id, message: "Preparing Quick Look for “\(selected.name)”…", { [session] _ in
+            try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: selected.name) {
+                try await session.readPreviewBytes(selected, in: page)
+            }
+        }) { [weak browser] url, _ in
+            guard let browser else { return }
+            browser.quickLook.previewStagedURL(url)
+        }
+    }
+
+    var transferProviderID: String { "onedrive:\(root.connectionID.uuidString)" }
+    var transferProviderName: String { "OneDrive" }
+    var transferHostBrowser: BrowserViewController? { currentBrowser }
+    func clearTransferNotice() {
+        notice = nil
+        currentBrowser?.renderOneDriveStatus()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard let page else { return nil }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder && $0.canDownload }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let page else { return [] }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder && $0.canDownload }
+        var staged: [URL] = []
+        for item in items {
+            progress("Staging “\(item.name)” from OneDrive…")
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { [session] handle in
+                try await session.streamDownload(item, in: page) { chunk in
+                    try handle.write(contentsOf: chunk)
+                }
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        guard fileCount > 0, !includesFolders, canUploadLocalFile else { return false }
+        if let intoFolderRow {
+            guard fileCount == 1, listing.loadedNameQuery.isEmpty, let page,
+                  page.items.indices.contains(intoFolderRow),
+                  page.canUploadIntoFolder(page.items[intoFolderRow]) else { return false }
+        }
+        return true
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        let child: OneDriveItem?
+        if let intoFolderRow, let page, page.items.indices.contains(intoFolderRow),
+           page.canUploadIntoFolder(page.items[intoFolderRow]) {
+            child = page.items[intoFolderRow]
+        } else {
+            child = nil
+        }
+        guard uploadStagedExternalFiles(urls, into: child, fromStagedTransfer: true) else { return false }
+        let activeTask = request?.task
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
     @objc func moveSelectedItemToTrash() {
-        guard canMoveSelectedItemToTrash, let selected, let page, let browser = currentBrowser, let history = publicationHistory,
+        let items = selectedTrashableItems
+        guard !items.isEmpty, let page, let browser = currentBrowser, let history = publicationHistory,
               let window = browser.viewIfLoaded?.window, !(window.firstResponder is NSTextView), canPresent(in: window) else { return }
         let destination = "the OneDrive Recycle Bin"
+        if items.count > 1 {
+            let includesFolders = items.contains(where: \.isFolder)
+            let label = "\(items.count) selected items"
+            read(selectedID: nil, message: "Moving \(items.count) items to \(destination)…", deliveringAfterStop: true,
+                 { [weak self, weak browser, weak window, session] current in
+                guard let self, let browser, let window, current(), canPresent(in: window) else { throw OneDriveFailure.changed }
+                guard await CloudTrashPresentation.confirm(file: label, destination: destination,
+                    includesContents: includesFolders, from: browser, in: window)
+                else { return nil as (Int, Int, OneDrivePage?)? }
+                guard current(), canPresent(in: window), self.page?.id == page.id else { throw OneDriveFailure.changed }
+                var moved = 0, failed = 0
+                let confirm: @MainActor @Sendable () -> Bool = { current() && self.canPresent(in: window) }
+                for item in items {
+                    guard current() else { break }
+                    notice = "Moving “\(item.name)” to \(destination) (\(moved + 1) of \(items.count))…"
+                    browser.renderOneDriveStatus()
+                    do {
+                        let outcome = if item.isFolder {
+                            try await session.moveFolderToRecycleBin(item, in: page, history: history, confirming: confirm)
+                        } else {
+                            try await session.moveFileToRecycleBin(item, in: page, history: history, confirming: confirm)
+                        }
+                        if case .moved = outcome { moved += 1 } else { failed += 1 }
+                    } catch { failed += 1 }
+                }
+                let refreshed = moved > 0 && current() ? try? await session.list(page.folder) : nil
+                return (moved, failed, refreshed)
+            }) { [weak self] result, _ in
+                guard let self, let (moved, failed, refreshed) = result else { return }
+                if let refreshed { show(refreshed) }
+                notice = failed == 0
+                    ? "Moved \(moved) items to \(destination)."
+                    : "Moved \(moved) of \(moved + failed) items to \(destination)."
+            }
+            return
+        }
+        guard let selected = items.first else { return }
         read(selectedID: selected.id, message: "Checking the selected OneDrive item…", deliveringAfterStop: true,
              { [weak self, weak browser, weak window, session] current in
             guard let self, let browser, let window, current(), canPresent(in: window) else { throw OneDriveFailure.changed }
@@ -709,9 +981,11 @@ import FileOperations
         checkedChildDrop = nil
         if let remote = RemoteDownloadDrag.capture(info) {
             guard allowsCopyDrop(info) else { return false }
-            guard let index else { return remote.allowsOneDriveCopy(to: self) }
+            guard let index else {
+                return remote.allowsUniversalTransfer(to: self, intoFolderRow: nil)
+            }
             guard listing.loadedNameQuery.isEmpty, let page, page.items.indices.contains(index),
-                  remote.allowsOneDriveCopy(to: self, into: page.items[index]) else { return false }
+                  remote.allowsUniversalTransfer(to: self, intoFolderRow: index) else { return false }
             checkedChildDrop = .init(source: .googleDrive(remote.token), page: page.id, item: page.items[index].id)
             return true
         }
@@ -729,9 +1003,15 @@ import FileOperations
         checkedChildDrop = nil
         if let remote = RemoteDownloadDrag.capture(info) {
             guard allowsCopyDrop(info) else { return false }
-            guard let index else { return proposal == nil && remote.admitOneDriveCopy(to: self) }
-            guard let child = checkedDropChild(proposal, source: .googleDrive(remote.token), at: index) else { return false }
-            return remote.admitOneDriveCopy(to: self, into: child)
+            if let index {
+                guard checkedDropChild(proposal, source: .googleDrive(remote.token), at: index) != nil else { return false }
+            } else {
+                guard proposal == nil else { return false }
+            }
+            return remote.admitUniversalTransfer(to: self, intoFolderRow: index) { [weak self] msg in
+                self?.notice = msg
+                self?.currentBrowser?.renderOneDriveStatus()
+            }
         }
         guard let source = checkedDrop(info), let browser = currentBrowser else { return false }
         let child: OneDriveItem?
@@ -759,9 +1039,14 @@ import FileOperations
         return page.items[index]
     }
 
-    @discardableResult private func requestUpload(offer: BrowserLocalCopyOffer? = nil, into child: OneDriveItem? = nil) -> Bool {
+    @discardableResult private func requestUpload(offer: BrowserLocalCopyOffer? = nil, into child: OneDriveItem? = nil,
+                                                  fromStagedTransfer: Bool = false) -> Bool {
         guard canUploadLocalFile, let page, let browser = currentBrowser, let history = publicationHistory,
-              browser.isActiveCommandPane, let window = browser.viewIfLoaded?.window, canPresent(in: window) else { return false }
+              browser.isActiveCommandPane, let window = browser.viewIfLoaded?.window else { return false }
+        let presentable = fromStagedTransfer
+            ? (!browser.isBrowserSuspended && window.attachedSheet == nil)
+            : canPresent(in: window)
+        guard presentable else { return false }
         if let child {
             guard offer?.urls.count == 1, listing.loadedNameQuery.isEmpty, page.canUploadIntoFolder(child) else { return false }
         }
@@ -780,24 +1065,27 @@ import FileOperations
             guard (1...CloudUploadGroupReport.maximumFiles).contains(files.count), Set(files).count == files.count
             else { throw OneDriveFailure.invalidUploadGroup }
             let hasCurrentVisit: @MainActor @Sendable () -> Bool = {
-                current() && browser.isActiveCommandPane && self.canPresent(in: window) && self.page?.id == page.id
+                current() && browser.isActiveCommandPane
+                    && (fromStagedTransfer ? (!browser.isBrowserSuspended && window.attachedSheet == nil) : self.canPresent(in: window))
+                    && self.page?.id == page.id
                     && offer?.isCurrent != false
                     && (child == nil || self.listing.loadedNameQuery.isEmpty)
             }
             let canSubmit: @MainActor @Sendable () -> Bool = {
                 hasCurrentVisit() && !files.contains(where: { KnownCloudLocation.contains($0, including: browser.chosenCloudRoots) })
             }
-            let allowsStagedFile = child == nil && files.count == 1
+            let allowsStagedFile = files.count == 1
             let selections = try await CloudUploadPresentation.observe(files, from: offer, in: browser,
                 excluding: initialRoots, whileCurrent: hasCurrentVisit) { file, roots, access, observed, row in
                     try await OneDriveUploadSelection.observe(file, excluding: roots, retaining: access, matching: observed,
                         listedRow: row, allowsStagedFile: allowsStagedFile)
             }
             let destinationPath = child.map { (page.path.map(\.name) + [$0.name]).joined(separator: " › ") } ?? page.folder.name
-            let destination = "“\(destinationPath)” in OneDrive Personal"
+            let destination = "“\(destinationPath)” in \(page.driveKind.label)"
+            let connectionKey = "onedrive:" + (page.accountDisplayName ?? root.connectionID.uuidString)
             if selections.count > 1 {
                 guard await CloudUploadPresentation.review(selections.map(\.name), bytes: selections.map(\.byteCount),
-                    destination: destination, in: browser, window: window) else { return nil }
+                    destination: destination, in: browser, window: window, connectionKey: connectionKey) else { return nil }
                 try offer?.requireCurrent()
                 guard canSubmit() else { throw OneDriveFailure.changed }
                 let roots = Array(Set(initialRoots + browser.chosenCloudRoots))
@@ -812,15 +1100,19 @@ import FileOperations
                 return .group(report, refreshed)
             }
             guard let source = selections.first else { return nil }
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt("Upload to OneDrive", source.name) }
-            else {
-                name = await NativeTextInputSheet(title: "Upload to OneDrive", confirmTitle: "Upload Copy",
-                    message: "Upload a new \(FileSizeText.string(Int64(source.byteCount))) copy to \(destination). Anyone with access to the folder may see the copy.",
-                    initial: source.name, fieldLabel: "Name in OneDrive") { name in
-                        OneDriveSession.acceptsName(name) ? nil : "Enter a valid filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = child == nil && page.items.contains { $0.name.caseInsensitiveCompare(source.name) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: source.name,
+                title: "Upload to OneDrive",
+                detail: "Upload a new \(FileSizeText.string(Int64(source.byteCount))) copy to \(destination). Anyone with access to the folder may see the copy.",
+                fieldLabel: "Name in OneDrive",
+                confirmTitle: "Upload Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionKey,
+                hasConflict: hasConflict,
+                acceptsName: OneDriveSession.acceptsName
+            )
             guard let name else { return nil }
             try offer?.requireCurrent()
             guard canSubmit() else { throw OneDriveFailure.changed }
@@ -1099,14 +1391,36 @@ import FileOperations
     }
 
     @objc func copyToOneDrivePane() {
+        _ = beginCopyToOneDrivePane()
+    }
+
+    private func oneDriveCopyDestination(_ source: CloudLocalFileDrag.Selection, in receiver: OneDriveTabController)
+        -> CopyDestination? {
+        guard localFileDrag.isCurrent(source), canCopyToOneDrivePane, let selected, let page, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window else { return nil }
+        return Self.copyDestinations(from: browser, in: window, accepting: {
+            selected.isFolder ? $0.canReceiveFolderCopy(selected, from: page) : $0.canReceiveFileCopy(from: page)
+        }).first { Self.copyReceiver($0, from: browser, in: window) === receiver }
+    }
+
+    func allowsDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: OneDriveTabController) -> Bool {
+        oneDriveCopyDestination(source, in: receiver) != nil
+    }
+
+    func copyDraggedItem(_ source: CloudLocalFileDrag.Selection, to receiver: OneDriveTabController) -> Bool {
+        guard let destination = oneDriveCopyDestination(source, in: receiver) else { return false }
+        return beginCopyToOneDrivePane(dropping: destination)
+    }
+
+    private func beginCopyToOneDrivePane(dropping into: CopyDestination? = nil) -> Bool {
         guard canCopyToOneDrivePane, let selected, let page, let browser = currentBrowser,
-              let window = browser.viewIfLoaded?.window else { return }
+              let window = browser.viewIfLoaded?.window else { return false }
         if selected.isFolder {
-            copyFolderBetweenOneDrivePanes(selected, in: page, from: browser, window: window)
-            return
+            copyFolderBetweenOneDrivePanes(selected, in: page, from: browser, window: window, dropping: into)
+            return true
         }
         let title = "Copy to OneDrive Pane"
-        let destinations = Self.copyDestinations(from: browser, in: window, accepting: { $0.canReceiveFileCopy(from: page) })
+        let destinations = into.map { [$0] } ?? Self.copyDestinations(from: browser, in: window, accepting: { $0.canReceiveFileCopy(from: page) })
         let selectionIsCurrent = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == selected.id
         }
@@ -1118,15 +1432,19 @@ import FileOperations
             }
             guard let destination = await CopyDestination.choose(destinations, title: title, in: window) else { return nil }
             guard stillSelected(), Self.copyReceiver(destination, from: browser, in: window) != nil else { throw OneDriveFailure.changed }
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt(title, selected.name) }
-            else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: "Create Copy",
-                    message: "Copy the contents of “\(selected.name)” to \(destination.title) using an unused name. The original stays in place.",
-                    initial: selected.name, fieldLabel: "Name in OneDrive") {
-                        OneDriveSession.acceptsName($0) ? nil : "Enter a valid OneDrive filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = destination.page.items.contains { $0.name.caseInsensitiveCompare(selected.name) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: selected.name,
+                title: title,
+                detail: "Copy the contents of “\(selected.name)” to \(destination.title) using an unused name. The original stays in place.",
+                fieldLabel: "Name in OneDrive",
+                confirmTitle: "Create Copy",
+                in: browser,
+                window: window,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid OneDrive filename.",
+                acceptsName: OneDriveSession.acceptsName
+            )
             guard let name else { return nil }
             guard stillSelected(), let receiver = Self.copyReceiver(destination, from: browser, in: window) else {
                 throw OneDriveFailure.changed
@@ -1145,11 +1463,12 @@ import FileOperations
             case .needsReview, .stoppedWithLocalRecord: "Check the receiving pane’s OneDrive Activity before trying this name again."
             }
         }) { [weak self] message, _ in self?.notice = message }
+        return true
     }
 
     private func copyFolderBetweenOneDrivePanes(_ item: OneDriveItem, in page: OneDrivePage,
-        from browser: BrowserViewController, window: NSWindow) {
-        let destinations = Self.copyDestinations(from: browser, in: window, accepting: { $0.canReceiveFolderCopy(item, from: page) })
+        from browser: BrowserViewController, window: NSWindow, dropping into: CopyDestination? = nil) {
+        let destinations = into.map { [$0] } ?? Self.copyDestinations(from: browser, in: window, accepting: { $0.canReceiveFolderCopy(item, from: page) })
         let selection = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == item.id
         }
@@ -1180,33 +1499,100 @@ import FileOperations
     }
 
     @objc func copyToDropboxPane() {
+        _ = beginCopyToDropboxPane()
+    }
+
+    private func dropboxCopyDestination(_ source: CloudLocalFileDrag.Selection, in receiver: DropboxTabController)
+        -> DropboxTabController.CopyDestination? {
+        guard localFileDrag.isCurrent(source), let page, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, !browser.isReadOnlyFileSession, canPresent(in: window) else { return nil }
+        let items = source.items.compactMap { dragItem in page.items.first { $0.id == dragItem.item && $0.canCopyToDropbox } }
+        guard items.count == source.items.count, !items.isEmpty else { return nil }
+        return DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true)
+            .first { DropboxTabController.copyReceiver($0, from: browser, in: window, includingPersonalFiles: true) === receiver }
+    }
+
+    func allowsDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: DropboxTabController) -> Bool {
+        dropboxCopyDestination(source, in: receiver) != nil
+    }
+
+    func copyDraggedItem(_ source: CloudLocalFileDrag.Selection, to receiver: DropboxTabController) -> Bool {
+        guard let destination = dropboxCopyDestination(source, in: receiver) else { return false }
+        if source.items.count > 1 {
+            return beginBatchCopyToDropboxPane(source.items, dropping: destination)
+        }
+        return beginCopyToDropboxPane(dropping: destination)
+    }
+
+    private func beginBatchCopyToDropboxPane(_ dragItems: [CloudLocalFileDrag.Item],
+                                             dropping destination: DropboxTabController.CopyDestination) -> Bool {
+        guard let page, let browser = currentBrowser, let window = browser.viewIfLoaded?.window else { return false }
+        let items = dragItems.compactMap { d in page.items.first { $0.id == d.item && $0.canCopyToDropbox } }
+        guard items.count == dragItems.count, !items.isEmpty else { return false }
+        read(message: "Copying \(items.count) files to Dropbox…", deliveringAfterStop: true,
+             { [weak self, weak browser, weak window, session] current -> String? in
+            guard let self, let browser, let window else { throw OneDriveFailure.changed }
+            var copied = 0
+            for (idx, item) in items.enumerated() {
+                guard current(), canPresent(in: window),
+                      let receiver = DropboxTabController.copyReceiver(destination, from: browser, in: window, includingPersonalFiles: true),
+                      let targetPage = receiver.page else { break }
+                uploadProgress = .init(completed: idx, total: items.count)
+                notice = "Copying \(idx + 1) of \(items.count) to Dropbox…"
+                browser.renderOneDriveStatus()
+                let initial = DropboxSession.acceptsNewName(item.name, kind: .uploadedFile) ? item.name : "OneDrive Copy"
+                let hasConflict = targetPage.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+                guard let name = await CloudUploadPresentation.resolveSingleUploadName(
+                    suggestedName: initial, title: "Copy to Dropbox",
+                    detail: "Copy \(item.name) to \(destination.title).",
+                    fieldLabel: "Name in Dropbox", confirmTitle: "Create Copy",
+                    in: browser, window: window, hasConflict: hasConflict,
+                    invalidNameMessage: "Enter a valid Dropbox filename.",
+                    acceptsName: { DropboxSession.acceptsNewName($0, kind: .uploadedFile) }) else { continue }
+                let source = try await session.dropboxCopySource(item, in: page)
+                let outcome = try await receiver.receiveOneDriveCopy(source, named: name, in: targetPage, whileSourceIsCurrent: current)
+                if case .created = outcome { copied += 1 }
+                else if case .createdWithLocalRecord = outcome { copied += 1 }
+            }
+            uploadProgress = nil
+            return copied == items.count ? "Copied \(copied) files to Dropbox." : "Copied \(copied) of \(items.count) files to Dropbox."
+        }) { [weak self] message, _ in self?.notice = message }
+        return true
+    }
+
+    private func beginCopyToDropboxPane(dropping into: DropboxTabController.CopyDestination? = nil) -> Bool {
         guard canCopyToDropboxPane, let selected, let page, let browser = currentBrowser,
-              let window = browser.viewIfLoaded?.window else { return }
-        let destinations = DropboxTabController.copyDestinations(from: browser, in: window)
-        guard !destinations.isEmpty else { return }
+              let window = browser.viewIfLoaded?.window else { return false }
+        let destinations = into.map { [$0] } ?? DropboxTabController.copyDestinations(from: browser, in: window, includingPersonalFiles: true)
+        guard !destinations.isEmpty else { return false }
         read(selectedID: selected.id, message: "Preparing a copy to Dropbox…",
              { [weak self, weak browser, weak window, session] current in
             guard let self, let browser, let window, current(), canPresent(in: window) else { throw OneDriveFailure.changed }
             guard let destination = await DropboxTabController.CopyDestination.choose(destinations, title: "Copy to Dropbox", in: window)
             else { return nil as String? }
-            guard current(), canPresent(in: window), DropboxTabController.copyReceiver(destination, from: browser, in: window) != nil else {
+            guard current(), canPresent(in: window),
+                  DropboxTabController.copyReceiver(destination, from: browser, in: window, includingPersonalFiles: true) != nil else {
                 return "The receiving Dropbox folder changed. Choose it again."
             }
             let initial = DropboxSession.acceptsNewName(selected.name, kind: .uploadedFile) ? selected.name : "OneDrive Copy"
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt("Copy to Dropbox", initial) }
-            else {
-                name = await NativeTextInputSheet(title: "Copy to Dropbox", confirmTitle: "Create Copy",
-                    message: "Copy \(selected.name) to \(destination.title). Anyone with access to that folder may see the copy.",
-                    initial: initial, fieldLabel: "Name in Dropbox") { name in
-                        DropboxSession.acceptsNewName(name, kind: .uploadedFile) ? nil : "Enter a valid Dropbox filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = destination.page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: "Copy to Dropbox",
+                detail: "Copy \(selected.name) to \(destination.title). Anyone with access to that folder may see the copy.",
+                fieldLabel: "Name in Dropbox",
+                confirmTitle: "Create Copy",
+                in: browser,
+                window: window,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid Dropbox filename.",
+                acceptsName: { DropboxSession.acceptsNewName($0, kind: .uploadedFile) }
+            )
             guard let name else { return nil }
             guard current(), canPresent(in: window) else { throw OneDriveFailure.changed }
             let source = try await session.dropboxCopySource(selected, in: page)
             guard current(), canPresent(in: window),
-                  let receiver = DropboxTabController.copyReceiver(destination, from: browser, in: window) else {
+                  let receiver = DropboxTabController.copyReceiver(destination, from: browser, in: window, includingPersonalFiles: true) else {
                 return "The receiving Dropbox folder changed. Choose it again."
             }
             notice = "Copying from OneDrive to Dropbox…"
@@ -1224,16 +1610,38 @@ import FileOperations
         }) { [weak self] message, _ in
             self?.notice = message
         }
+        return true
     }
 
     @objc func copyToNextcloudPane() {
+        _ = beginCopyToNextcloudPane()
+    }
+
+    private func nextcloudCopyDestination(_ source: CloudLocalFileDrag.Selection, in receiver: WebDAVTabController)
+        -> WebDAVTabController.CopyDestination? {
+        guard localFileDrag.isCurrent(source), canCopyToNextcloudPane, let selected, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window else { return nil }
+        return WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window, requiringFolder: selected.isFolder)
+            .first { WebDAVTabController.nextcloudCopyReceiver($0, from: browser, in: window) === receiver }
+    }
+
+    func allowsDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: WebDAVTabController) -> Bool {
+        nextcloudCopyDestination(source, in: receiver) != nil
+    }
+
+    func copyDraggedItem(_ source: CloudLocalFileDrag.Selection, to receiver: WebDAVTabController) -> Bool {
+        guard let destination = nextcloudCopyDestination(source, in: receiver) else { return false }
+        return beginCopyToNextcloudPane(dropping: destination)
+    }
+
+    private func beginCopyToNextcloudPane(dropping into: WebDAVTabController.CopyDestination? = nil) -> Bool {
         guard canCopyToNextcloudPane, let selected, let page, let browser = currentBrowser,
-              let window = browser.viewIfLoaded?.window else { return }
+              let window = browser.viewIfLoaded?.window else { return false }
         if selected.isFolder {
-            copyFolderToNextcloudPane(selected, in: page, from: browser, window: window)
-            return
+            copyFolderToNextcloudPane(selected, in: page, from: browser, window: window, dropping: into)
+            return true
         }
-        let destinations = WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window)
+        let destinations = into.map { [$0] } ?? WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window)
         read(selectedID: selected.id, message: "Preparing a copy to Nextcloud…",
              { [weak self, weak browser, weak window, session] current -> String? in
             guard let self, let browser, let window, current(), canPresent(in: window) else { throw OneDriveFailure.changed }
@@ -1243,15 +1651,19 @@ import FileOperations
             guard current(), canPresent(in: window), WebDAVTabController.nextcloudCopyReceiver(destination, from: browser, in: window) != nil
             else { throw WebDAVFailure.changed }
             let initial = WebDAVSession.acceptsFileCopyName(selected.name) ? selected.name : "OneDrive Copy"
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
-            else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: "Create Copy",
-                    message: "Copy the contents of “\(selected.name)” to \(destination.title) using an unused name.",
-                    initial: initial, fieldLabel: "Name in Nextcloud") {
-                        WebDAVSession.acceptsFileCopyName($0) ? nil : "Enter a valid Nextcloud filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = destination.page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: title,
+                detail: "Copy the contents of “\(selected.name)” to \(destination.title) using an unused name.",
+                fieldLabel: "Name in Nextcloud",
+                confirmTitle: "Create Copy",
+                in: browser,
+                window: window,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid Nextcloud filename.",
+                acceptsName: WebDAVSession.acceptsFileCopyName
+            )
             guard let name else { return nil }
             guard current(), canPresent(in: window),
                   let receiver = WebDAVTabController.nextcloudCopyReceiver(destination, from: browser, in: window) else {
@@ -1267,11 +1679,13 @@ import FileOperations
                 return WebDAVTabController.paneCopyMessage(outcome, from: "OneDrive")
             } catch let issue as WebDAVFailure { return issue.userMessage }
         }) { [weak self] message, _ in self?.notice = message }
+        return true
     }
 
     private func copyFolderToNextcloudPane(_ item: OneDriveItem, in page: OneDrivePage,
-                                           from browser: BrowserViewController, window: NSWindow) {
-        let destinations = WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window, requiringFolder: true)
+                                           from browser: BrowserViewController, window: NSWindow,
+                                           dropping into: WebDAVTabController.CopyDestination? = nil) {
+        let destinations = into.map { [$0] } ?? WebDAVTabController.nextcloudCopyDestinations(from: browser, in: window, requiringFolder: true)
         let selection = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == page.id && self?.selected?.id == item.id
         }
@@ -1349,13 +1763,20 @@ import FileOperations
                         title: title, destination: destination.title, in: browser, window: window, copying: true,
                         sharingNotice: "The copy uses the destination folder’s sharing settings.",
                         includesSubfolders: source.containsSubfolders, acceptsName: GoogleDriveCopyHistory.validName)
-                } else if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
-                else {
-                    name = await NativeTextInputSheet(title: title, confirmTitle: "Create Copy",
-                        message: "Create a copy in \(location). The copy uses the destination folder’s sharing settings.",
-                        initial: initial, fieldLabel: "Name in Google Drive") {
-                            GoogleDriveCopyHistory.validName($0) ? nil : "Enter a valid Google Drive filename."
-                        }.choose(in: window)
+                } else {
+                    let hasConflict = child == nil && destination.page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+                    name = await CloudUploadPresentation.resolveSingleUploadName(
+                        suggestedName: initial,
+                        title: title,
+                        detail: "Create a copy in \(location). The copy uses the destination folder’s sharing settings.",
+                        fieldLabel: "Name in Google Drive",
+                        confirmTitle: "Create Copy",
+                        in: browser,
+                        window: window,
+                        hasConflict: hasConflict,
+                        invalidNameMessage: "Enter a valid Google Drive filename.",
+                        acceptsName: GoogleDriveCopyHistory.validName
+                    )
                 }
                 guard let name else { return nil }
                 guard present(), let receiver = Receiver.connectedCopyReceiver(destination, from: browser, in: window)
@@ -1571,6 +1992,8 @@ import FileOperations
                     guard let parent else { return }
                     self?.rasters.present(snapshot, named: selected.name, provider: "OneDrive", thumbnail: thumbnail, in: parent, from: browser)
                 }
+        } else if canEditLocalCopy, currentBrowser?.settings.cloudTextOpenMode == .editable {
+            editLocalCopy()
         } else {
             read(selectedID: selected.id, message: "Opening a checked OneDrive snapshot…",
                  { [session] _ in try await session.readText(selected, in: page) }) { [weak self] text, browser in
@@ -2246,10 +2669,12 @@ import FileOperations
 
     private func showSnapshot(_ text: TextDocumentValue, named name: String, from browser: BrowserViewController, savedAt: Date? = nil) {
         let date = savedAt?.formatted(date: .abbreviated, time: .shortened)
+        let switchToEdit: (() -> Void)? = (savedAt == nil && canEditLocalCopy) ? { [weak self] in self?.editLocalCopy() } : nil
         let document = NativeTextSnapshotController(contents: text, filename: name,
             title: date == nil ? nil : name + " — Saved Version",
             location: .remoteSnapshot(server: "OneDrive", path: name, captured: .now),
-            status: ["Read-only snapshot · OneDrive", date].compactMap { $0 }.joined(separator: " · "), settings: browser.settings)
+            status: ["Read-only snapshot · OneDrive", date].compactMap { $0 }.joined(separator: " · "), settings: browser.settings,
+            onSwitchToEditMode: switchToEdit)
         snapshots[document.id] = document
         document.didClose = { [weak self] id in
             self?.snapshots.removeValue(forKey: id)
@@ -2617,7 +3042,9 @@ import FileOperations
         if canDuplicateSelectedFile { menu.addItem(BrowserMenus.item("Duplicate…", #selector(duplicateSelectedFile), target: self)) }
         if canDuplicateSelectedFolder { menu.addItem(BrowserMenus.item("Duplicate Folder…", #selector(duplicateSelectedFolder), target: self)) }
         if canMoveSelectedItemToTrash {
-            menu.addItem(BrowserMenus.item("Move to OneDrive Recycle Bin…", #selector(moveSelectedItemToTrash), target: self))
+            let count = selectedTrashableItems.count
+            let title = count > 1 ? "Move \(count) Items to OneDrive Recycle Bin…" : "Move to OneDrive Recycle Bin…"
+            menu.addItem(BrowserMenus.item(title, #selector(moveSelectedItemToTrash), target: self))
         }
         if canEditLocalCopy { menu.addItem(BrowserMenus.item("Edit a Local Copy…", #selector(editLocalCopy), target: self)) }
         if canShowProperties { menu.addItem(BrowserMenus.item("Get Info", #selector(showProperties), target: self)) }
@@ -2636,12 +3063,26 @@ import FileOperations
             if canPasteLocalFile { menu.addItem(BrowserMenus.item("Paste Local File…", #selector(pasteLocalCopy), target: self)) }
             if canReviewActivity { menu.addItem(BrowserMenus.item("OneDrive Activity…", #selector(reviewActivity), target: self)) }
             if canCheckStorage { menu.addItem(BrowserMenus.item("Check OneDrive Storage", #selector(checkStorage), target: self)) }
+            menu.addItem(BrowserMenus.item("Connection Preferences…", #selector(openConnectionPreferences), target: self))
             menu.addItem(BrowserMenus.item("Refresh", #selector(refresh), target: self))
             menu.addItem(BrowserMenus.item("Disconnect This Tab", #selector(disconnectHere), target: self))
         } else if currentBrowser?.canConnectOneDrive == true {
             menu.addItem(BrowserMenus.item("Reconnect…", #selector(reconnectHere), target: self))
         }
         return menu
+    }
+
+    @objc private func openConnectionPreferences() {
+        guard let browser = currentBrowser, let window = browser.viewIfLoaded?.window else { return }
+        let label = page?.connectionNickname ?? page?.accountDisplayName ?? page?.driveKind.label ?? "OneDrive"
+        let key = "onedrive:" + (page?.accountDisplayName ?? root.connectionID.uuidString)
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: key,
+            displayName: label,
+            providerMark: .oneDrive,
+            settings: browser.settings,
+            in: window
+        )
     }
 
     #if DEBUG
@@ -2776,7 +3217,7 @@ struct OneDriveReconnectVisit: Equatable {
             currentStatusAction(title: "Refresh", description: "Refresh the OneDrive folder") { $0.currentOneDriveTab?.refresh() }
         }
         let detail = if let query = owner?.page?.folder.nameSearch { "Name Search · “\(query)”" }
-            else { "Personal drive" }
+            else { owner?.page?.driveKind == .business ? "Work / School drive" : "Personal drive" }
         let activity = owner?.activityUnavailable == true ? " · Activity unavailable" : ""
         let report = owner?.storageStatus ?? owner?.page?.storageAtSignIn
         let quota = report.flatMap { report -> BrowserStorageUsage? in

@@ -28,7 +28,7 @@ public struct NextcloudUploadSource: Sendable, CustomReflectable {
         guard byteCount <= Self.maximumBytes else { throw WebDAVFailure.responseLimit }
         return try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: roots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -36,14 +36,14 @@ public struct NextcloudUploadSource: Sendable, CustomReflectable {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
             let check: () throws -> Void = { try Task.checkCancellation() }
-            return try source.withRegularFile(excluding: roots, check: check) { fd in try spool.capture(fd, check: check) }
+            return try source.withRegularFile(excluding: roots, requiresUnquarantinedSource: false, check: check) { fd in try spool.capture(fd, check: check) }
         }
     }
 
     func validate(excluding roots: [URL]) async throws {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            try source.validate(excluding: roots, check: { try Task.checkCancellation() })
+            try source.validate(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -51,6 +51,7 @@ public struct NextcloudUploadSource: Sendable, CustomReflectable {
         let worker = Task.detached(priority: .utility) {
             do { return try DatalessFilePolicy.withoutMaterialization { try read() } }
             catch ResidentLocalFileSource.Failure.changed { throw WebDAVFailure.changed }
+            catch ResidentLocalFileSource.Failure.tooLarge { throw WebDAVFailure.responseLimit }
             catch ResidentUploadFolder.Failure.changed { throw WebDAVFailure.changed }
             catch ResidentUploadFolder.Failure.invalidGroup { throw WebDAVFailure.invalidUploadGroup }
             catch let failure as WebDAVFailure { throw failure }

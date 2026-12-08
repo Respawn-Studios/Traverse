@@ -66,6 +66,7 @@ internal struct TARTextPreviewLimits: Sendable {
     var seconds: Double = 5
     var maximumBytes = TARTextPreview.maximumUTF8Bytes
     static let image = Self(seconds: 8, maximumBytes: ArchiveImagePreview.maximumSourceBytes)
+    static let quickLook = Self(seconds: 10, maximumBytes: 24 * 1024 * 1024)
 }
 
 internal enum TARTextPreviewReader {

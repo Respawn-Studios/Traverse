@@ -387,7 +387,8 @@ extension RecoverableFileOperations {
                longestPath >= 0, longestPath < Int(PATH_MAX) - storage.root.url.path.utf8.count - 74 {
                 privateStage = storage
             } else { privateStage = nil }
-            let area = try recoveryArea(in: privateStage?.root ?? target, record: record, journal: journal,
+            let stageParent = privateStage?.root ?? (privateStage == nil ? systemReplacementStageAnchor(near: target) : nil) ?? target
+            let area = try recoveryArea(in: stageParent, record: record, journal: journal,
                 ordinaryCloudAccess: privateStage == nil ? nil : plan.ordinaryArchiveAccess, privateProduction: privateStage != nil)
             guard mkdirat(area.fd, "payload", 0o700) == 0 else { throw posixFailure() }
             let payload = area.url.appendingPathComponent("payload", isDirectory: true)

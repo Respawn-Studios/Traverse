@@ -492,7 +492,7 @@ final class AnalysisPickerTable: NSObject, NSTableViewDataSource, NSTableViewDel
         InterfaceMetrics.setRowHeight(table, base: 27); table.target = self; table.doubleAction = #selector(open)
         table.allowsMultipleSelection = false; table.allowsEmptySelection = true
         if !details { table.headerView = nil }
-        table.setAccessibilityLabel(details ? "Choose a folder — details" : "Choose a folder — column")
+        table.setAccessibilityLabel(details ? "Choose a folder (details)" : "Choose a folder (column)")
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = details
         if let selected, let row = entries.firstIndex(where: { $0.url == selected }) { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
     }

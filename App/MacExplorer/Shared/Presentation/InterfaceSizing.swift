@@ -41,16 +41,14 @@ final class InterfacePresentation: ObservableObject {
         }
         observation = settings.$interfaceSize.removeDuplicates().sink { [weak self] value in
             guard let self, self.size != value else { return }
-            // Reveal the current layout once per window without retaining an
-            // outgoing layout picture. Fonts keep their exact requested size.
-            for window in self.registeredWindows where window.isVisible {
-                ToolContentMotion.finishContentMotion(in: window)
-                if let content = (window.contentViewController as? ToolWindowChrome)?.contentHost ?? window.contentView {
-                    ToolContentMotion.reveal(content, movesContent: false)
+            NSAnimationContext.runAnimationGroup { context in
+                context.allowsImplicitAnimation = false
+                for window in self.registeredWindows where window.isVisible {
+                    ToolContentMotion.finishContentMotion(in: window)
                 }
+                self.size = value
+                for root in self.roots.allObjects { self.apply(in: root) }
             }
-            self.size = value
-            for root in self.roots.allObjects { self.apply(in: root) }
             NotificationCenter.default.post(name: Self.didChange, object: self)
         }
     }
@@ -83,7 +81,7 @@ final class InterfacePresentation: ObservableObject {
             let stored = objc_getAssociatedObject(control, &InterfaceAssociation.controlSize) as? NSNumber
             let base = stored.flatMap { NSControl.ControlSize(rawValue: $0.uintValue) } ?? control.controlSize
             objc_setAssociatedObject(control, &InterfaceAssociation.controlSize, NSNumber(value: base.rawValue), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-            let large = size.percent >= 130
+            let large = size.percent >= 140
             switch base {
             case .mini: control.controlSize = large ? .small : .mini
             case .small: control.controlSize = large ? .regular : .small

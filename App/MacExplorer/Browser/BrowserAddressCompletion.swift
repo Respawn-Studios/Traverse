@@ -188,22 +188,107 @@ final class BrowserAddressCompletionController: NSObject {
         }
     }
 
+    private var lastRenderedSuggestions: [AddressSuggestion] = []
+    private var lastRenderedMessage = ""
+    private var lastRenderedSelectedIndex: Int?
+    private var shallowDriveCache: (fetchedAt: TimeInterval, locations: [FolderNameLocation])?
+
     private func familiarLocations() -> [FolderNameLocation] {
         #if DEBUG
         if let nameLocationsForVerification { return nameLocationsForVerification }
         #endif
-        let familiar = BrowsingHome.url.map { home in [FolderNameLocation(name: "Home", url: home, source: .familiar)]
-            + ["Downloads", "Desktop", "Documents", "Pictures", "Music", "Movies", "Public"].map {
-                FolderNameLocation(name: $0, url: home.appendingPathComponent($0, isDirectory: true), source: .familiar)
+        var seenPaths = Set<String>()
+        var result: [FolderNameLocation] = []
+        func appendLocation(_ name: String, url: URL, source: AddressSuggestion.Source) {
+            let std = url.standardizedFileURL
+            let key = std.path + "\0" + name.lowercased()
+            guard !name.isEmpty, seenPaths.insert(key).inserted else { return }
+            result.append(FolderNameLocation(name: name, url: std, source: source))
+        }
+        if let home = BrowsingHome.url {
+            appendLocation("Home", url: home, source: .familiar)
+            appendLocation(home.lastPathComponent, url: home, source: .familiar)
+            for name in ["Downloads", "Desktop", "Documents", "Pictures", "Music", "Movies", "Public", "Applications"] {
+                appendLocation(name, url: home.appendingPathComponent(name, isDirectory: true), source: .familiar)
             }
-        } ?? []
-        let mounted = browser?.operationCoordinator.drives.volumes.compactMap { volume -> FolderNameLocation? in
-            guard let url = volume.url,
-                  url.path == "/" || url.deletingLastPathComponent().path == "/Volumes",
-                  volume.deviceKind != .unknown else { return nil }
-            return FolderNameLocation(name: volume.name, url: url, source: .volume)
-        } ?? []
-        return familiar + mounted
+        }
+        appendLocation("Applications", url: URL(fileURLWithPath: "/Applications", isDirectory: true), source: .familiar)
+        if let browser {
+            // Current folder's immediate subfolders (zero disk I/O)
+            for entry in browser.rawEntries where entry.kind == .directory {
+                appendLocation(entry.name, url: entry.url, source: .familiar)
+            }
+            // Pinned & remembered folders
+            for pin in browser.pinsController.collection.pins {
+                appendLocation(pin.label, url: pin.url, source: .familiar)
+            }
+            for remembered in browser.rememberedFolders {
+                if let url = remembered.url {
+                    appendLocation(url.lastPathComponent, url: url, source: .familiar)
+                }
+            }
+            // Opt-in visit history as verified candidates
+            if browser.settings.ranksAddressVisits {
+                let topVisited = browser.settings.directoryVisits.counts
+                    .sorted { $0.value > $1.value }
+                    .prefix(24)
+                for (path, _) in topVisited {
+                    let url = URL(fileURLWithPath: path, isDirectory: true)
+                    appendLocation(url.lastPathComponent, url: url, source: .familiar)
+                }
+            }
+            // All mounted volumes (including external & network mounts)
+            for volume in browser.operationCoordinator.drives.volumes {
+                guard let url = volume.url,
+                      url.path == "/" || url.deletingLastPathComponent().path == "/Volumes" else { continue }
+                appendLocation(volume.name, url: url, source: .volume)
+            }
+            // Ephemeral bounded shallow scan of ~ and /Volumes/* (45s TTL, metadata-only)
+            for shallow in shallowDriveLocations(showsHidden: browser.settings.showsHiddenFiles) {
+                appendLocation(shallow.name, url: shallow.url, source: shallow.source)
+            }
+        }
+        return result
+    }
+
+    private func shallowDriveLocations(showsHidden: Bool) -> [FolderNameLocation] {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = shallowDriveCache, now - cached.fetchedAt < 45 {
+            return cached.locations
+        }
+        let fm = FileManager.default
+        let skipped: Set<String> = ["Library", "System", "node_modules", ".build", "DerivedData", "target", ".git", ".Trash"]
+        var roots: [URL] = []
+        if let home = BrowsingHome.url { roots.append(home) }
+        if let volumes = browser?.operationCoordinator.drives.volumes {
+            for volume in volumes {
+                if let url = volume.url, url.deletingLastPathComponent().path == "/Volumes" {
+                    roots.append(url)
+                }
+            }
+        }
+        var found: [FolderNameLocation] = []
+        let deadline = now + 0.04
+        for root in roots {
+            if ProcessInfo.processInfo.systemUptime >= deadline { break }
+            guard let children = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey],
+                options: showsHidden ? [] : [.skipsHiddenFiles]
+            ) else { continue }
+            for child in children.prefix(256) {
+                if ProcessInfo.processInfo.systemUptime >= deadline { break }
+                let name = child.lastPathComponent
+                if skipped.contains(name) || AutomaticMetadataPolicy.excludesComponent(name) { continue }
+                guard let vals = try? child.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]),
+                      vals.isDirectory == true, vals.isPackage != true, vals.isSymbolicLink != true else { continue }
+                found.append(FolderNameLocation(name: name, url: child.standardizedFileURL, source: .familiar))
+                if found.count >= 512 { break }
+            }
+            if found.count >= 512 { break }
+        }
+        shallowDriveCache = (now, found)
+        return found
     }
 
     private func completeDriveCorrection(input: String, token: UUID, context: Context) async throws -> Bool {
@@ -338,7 +423,11 @@ final class BrowserAddressCompletionController: NSObject {
         if selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.moveUp(_:)) {
             guard !suggestions.isEmpty else { return false }
             let delta = selector == #selector(NSResponder.moveDown(_:)) ? 1 : -1
-            selectedIndex = max(0, min(suggestions.count - 1, (selectedIndex ?? (delta > 0 ? -1 : suggestions.count)) + delta))
+            if let current = selectedIndex {
+                selectedIndex = (current + delta + suggestions.count) % suggestions.count
+            } else {
+                selectedIndex = delta > 0 ? 0 : suggestions.count - 1
+            }
             explicitlySelected = true; render(); return true
         }
         if selector == #selector(NSResponder.insertTab(_:)), let selectedIndex, suggestions.indices.contains(selectedIndex) {
@@ -356,7 +445,9 @@ final class BrowserAddressCompletionController: NSObject {
         applying = true
         editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         browser?.pathField.stringValue = text
-        editor.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+        let endRange = NSRange(location: text.utf16.count, length: 0)
+        editor.setSelectedRange(endRange)
+        editor.scrollRangeToVisible(endRange)
         applying = false; dismissedInput = nil
         changed()
     }
@@ -391,17 +482,34 @@ final class BrowserAddressCompletionController: NSObject {
         guard let field = browser?.pathField, let window = field.window, !rows.arrangedSubviews.isEmpty else { return }
         let anchor = window.convertToScreen(field.convert(field.bounds, to: nil))
         let screen = window.screen?.visibleFrame ?? anchor.insetBy(dx: -500, dy: -500)
-        let width = min(600, max(260, anchor.width)), height = suggestions.reduce(CGFloat(38)) { $0 + ($1.source == .directoryLevel ? 30 : 48) }
+        let scale = InterfaceMetrics.scale
+        let width = min(600, max(260, anchor.width))
+        let height = suggestions.reduce(38 * scale) { $0 + ($1.source == .directoryLevel ? 30 : 48) * scale }
         let x = min(max(anchor.minX, screen.minX + 4), screen.maxX - width - 4)
         let above = anchor.maxY + 5, below = anchor.minY - height - 5
         let prefersAbove = browser?.settings.showsPathBar == true
-        let y = prefersAbove && above + height <= screen.maxY ? above
+        let rawY = prefersAbove && above + height <= screen.maxY ? above
             : below >= screen.minY ? below : above
-        panel.setFrame(NSRect(x: x, y: max(screen.minY + 4, y), width: width, height: height), display: false)
+        let clampedY = min(max(screen.minY + 4, rawY), max(screen.minY + 4, screen.maxY - height - 4))
+        panel.setFrame(NSRect(x: x, y: clampedY, width: width, height: height), display: false)
     }
     private func render() {
         guard let browser, liveContext() == context else { hidePresentation(); return }
         lastRenderedInput = editor?.string ?? ""
+        let needsRebuild = lastRenderedSuggestions != suggestions || lastRenderedMessage != message || buttons.count != suggestions.count
+        if !needsRebuild {
+            if lastRenderedSelectedIndex != selectedIndex {
+                for (index, button) in buttons.enumerated() {
+                    button.isBordered = selectedIndex == index
+                }
+                lastRenderedSelectedIndex = selectedIndex
+            }
+            updateGhost()
+            return
+        }
+        lastRenderedSuggestions = suggestions
+        lastRenderedMessage = message
+        lastRenderedSelectedIndex = selectedIndex
         rows.arrangedSubviews.forEach { rows.removeArrangedSubview($0); $0.removeFromSuperview() }; buttons = []
         if browser.settings.addressPresentation.showsDropdown && (!suggestions.isEmpty || !message.isEmpty) {
             for (index, value) in suggestions.enumerated() {
@@ -487,15 +595,20 @@ private final class AddressSuggestionButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let detail else { return }
-        folder?.draw(in: NSRect(x: 8, y: (bounds.height - 16) / 2, width: 16, height: 16), from: .zero,
+        let scale = InterfaceMetrics.scale
+        let iconSize = 16 * scale
+        folder?.draw(in: NSRect(x: 8, y: (bounds.height - iconSize) / 2, width: iconSize, height: iconSize), from: .zero,
             operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         let style = NSMutableParagraphStyle(); style.lineBreakMode = .byTruncatingMiddle
-        let width = max(0, bounds.width - 38)
-        let titleY: CGFloat = isFlipped ? 6 : bounds.height - 22
-        let detailY: CGFloat = isFlipped ? 25 : 6
-        (name as NSString).draw(in: NSRect(x: 29, y: titleY, width: width, height: 16),
+        let textX = 13 + iconSize
+        let width = max(0, bounds.width - textX - 9)
+        let titleHeight = 16 * scale
+        let detailHeight = 14 * scale
+        let titleY: CGFloat = isFlipped ? 6 * scale : bounds.height - (22 * scale)
+        let detailY: CGFloat = isFlipped ? 25 * scale : 6 * scale
+        (name as NSString).draw(in: NSRect(x: textX, y: titleY, width: width, height: titleHeight),
             withAttributes: [.font: InterfaceMetrics.font(12), .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
-        (detail as NSString).draw(in: NSRect(x: 29, y: detailY, width: width, height: 14),
+        (detail as NSString).draw(in: NSRect(x: textX, y: detailY, width: width, height: detailHeight),
             withAttributes: [.font: InterfaceMetrics.font(10), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
     }
 }

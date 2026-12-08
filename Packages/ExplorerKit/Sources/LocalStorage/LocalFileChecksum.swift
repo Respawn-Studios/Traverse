@@ -30,25 +30,34 @@ public struct LocalFileChecksumSelection: Sendable {
     }
 
     func compute(check: () throws -> Void) throws -> String {
+        let report = try computeAll(algorithms: [.sha256], check: check)
+        guard let digest = report.digests[.sha256] else { throw LocalStorageError.unavailable }
+        return digest
+    }
+
+    func computeAll(algorithms: Set<FileChecksumAlgorithm> = Set(FileChecksumAlgorithm.allCases),
+                    check: () throws -> Void) throws -> FileChecksumReport {
         try withoutMaterialization {
             try check()
+            let started = CFAbsoluteTimeGetCurrent()
             let parent = try DirectoryAnchor(url.deletingLastPathComponent(), resolve: false)
             guard parent.isOnLocalVolume, directory.sameObject(as: parent.identity) else { throw LocalStorageError.unavailable }
             let source = try PinnedLocalFileSource(pinnedAt: url, in: parent, expecting: file)
             guard source.observed.flags & UInt32(SF_FIRMLINK) == 0 else { throw LocalStorageError.unavailable }
-            let chunkBytes = 256 << 10
             let size = UInt64(source.observed.size)
+            let chunkBytes = size >= 1_048_576 ? 1_048_576 : (256 << 10)
+            if size >= 1_048_576 { _ = fcntl(source.descriptor, F_RDAHEAD, 1) }
             var offset: UInt64 = 0
-            var digest = SHA256()
+            var accumulator = StreamingFileChecksum.Accumulator(algorithms: algorithms)
             while offset < size {
                 let count = Int(min(UInt64(chunkBytes), size - offset))
-                digest.update(data: try source.read(offset, count, maximum: chunkBytes, check: check))
+                accumulator.update(try source.read(offset, count, maximum: chunkBytes, check: check))
                 offset += UInt64(count)
             }
             try source.validate()
             try parent.validate()
             try check()
-            return digest.finalize().map { String(format: "%02x", $0) }.joined()
+            return accumulator.finalize(byteCount: source.observed.size, elapsedSeconds: max(0, CFAbsoluteTimeGetCurrent() - started))
         }
     }
 }

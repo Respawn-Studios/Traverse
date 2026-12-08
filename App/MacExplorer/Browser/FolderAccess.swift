@@ -320,11 +320,7 @@ final class FolderAccessController: ObservableObject {
     init(stateDirectory: URL? = nil, backend: (any FolderAccessBackend)? = nil, policy: FileAccessPolicy? = nil) {
         // Preserve the development reference format; distribution editions have
         // separate state bases and an explicitly bound bookmark policy.
-        #if MAC_EXPLORER_DISTRIBUTION
         let selectedPolicy = policy ?? TraverseAccessPolicy.current ?? .selectedFolders
-        #else
-        let selectedPolicy = policy ?? .selectedFolders
-        #endif
         self.backend = backend ?? SystemFolderAccessBackend(policy: selectedPolicy)
         store = stateDirectory.map { FolderBookmarkStore($0, policy: selectedPolicy) }
     }
@@ -790,10 +786,12 @@ final class FolderAccessController: ObservableObject {
             + "Some files may remain unavailable."
     }
 
-    /// Opens System Settings using its registered app URL. There is no public
-    /// TCC request/reset API here and no promise of an undocumented pane URL.
+    /// Opens System Settings directly to Privacy & Security → Files and Folders,
+    /// falling back to the System Settings app URL if macOS declines the deep link.
+    static let filesAndFoldersSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
     @discardableResult
     func openPrivacySettings() -> Bool {
+        if NSWorkspace.shared.open(Self.filesAndFoldersSettingsURL) { return true }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") else { return false }
         return NSWorkspace.shared.open(url)
     }
@@ -812,7 +810,7 @@ final class FolderAccessController: ObservableObject {
     func revealApplication() {
         let application = Bundle.main.bundleURL
         guard application.isFileURL, application.pathExtension == "app" else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([application])
+        SystemFinderReveal.reveal([application])
     }
 }
 

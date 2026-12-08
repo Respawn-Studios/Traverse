@@ -8,8 +8,18 @@ import AppKit
     static let shared = ApplicationPCloudAPI()
 
     private static var registeredClientKey: String? {
-        guard AppFeatureAvailability.policy.edition == .development,
-              let key = Bundle.main.object(forInfoDictionaryKey: "TraversePCloudAPIClientKey") as? String,
+        let infoKey: String
+        if PreviewCloudConnections.profile != nil {
+            infoKey = "TraversePCloudPreviewClientKey"
+        } else if DirectCloudConnections.available {
+            guard DirectCloudConnections.hasNativeCallbacks(in: Bundle.main) else { return nil }
+            infoKey = "TraversePCloudClientKey"
+        } else if AppFeatureAvailability.policy.edition == .development {
+            infoKey = "TraversePCloudAPIClientKey"
+        } else {
+            return nil
+        }
+        guard let key = Bundle.main.object(forInfoDictionaryKey: infoKey) as? String,
               let scheme = PCloudRESTConsent.callbackScheme(for: key),
               let registrations = Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]],
               registrations.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains(scheme) == true })
@@ -21,7 +31,16 @@ import AppKit
 
     typealias Shortcut = PCloudRESTSavedConnection.SavedShortcut
 
-    private let vault = ApplicationPCloudAPI.available ? PCloudRESTSavedConnection.developmentLoginKeychain() : nil
+    private let vault: PCloudRESTSavedConnection? = {
+        guard ApplicationPCloudAPI.available else { return nil }
+        if let profile = PreviewCloudConnections.profile {
+            return .previewLoginKeychain(profile: profile.id, storage: profile.storage)
+        }
+        if DirectCloudConnections.available {
+            return .directLoginKeychain()
+        }
+        return .developmentLoginKeychain()
+    }()
     private let approval = NativeBrowserApproval()
     private var connecting: Task<Void, Never>?
     private var openingShortcut: Shortcut?
@@ -105,7 +124,7 @@ import AppKit
     private func show(from browser: BrowserViewController, setup: NetworkConnectionSetup?, key: String,
                       authorize: @escaping @MainActor (PCloudRESTConsent, NSWindow) async throws -> URL,
                       makeSession: @escaping @MainActor (PCloudRESTGrant, Bool, Bool) throws -> PCloudRESTSession) {
-        guard AppFeatureAvailability.policy.edition == .development, !closing, connecting == nil,
+        guard (AppFeatureAvailability.policy.edition == .development || PreviewCloudConnections.available || DirectCloudConnections.available), !closing, connecting == nil,
               !ApplicationFileActivity.gate.isClosed, browser.canAddNetworkConnection,
               browser.canOpenBrowserTab, setup?.isCurrent(in: browser) != false,
               let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
@@ -126,13 +145,13 @@ import AppKit
             sheet.addButton(withTitle: "Connect")
             sheet.addButton(withTitle: "Cancel")
             let allowFolders = NSButton(checkboxWithTitle: "Allow creating folders and uploading copies", target: nil, action: nil)
-            allowFolders.state = .off
+            allowFolders.state = .on
             allowFolders.toolTip = "Create files and upload copies inside your own pCloud folders. New Folder is available in the root and folders directly inside it."
             let allowTrash = NSButton(checkboxWithTitle: "Allow moving files to pCloud Trash", target: nil, action: nil)
-            allowTrash.state = .off
+            allowTrash.state = .on
             allowTrash.toolTip = "Move private files you own to pCloud Trash after confirmation."
             let remember = NSButton(checkboxWithTitle: "Remember this pCloud sign-in on this Mac", target: nil, action: nil)
-            remember.state = .off
+            remember.state = .on
             remember.toolTip = "Keep this sign-in and its permissions in Keychain."
             let nameField = NSTextField(string: "")
             nameField.placeholderString = "Connection name (optional)"

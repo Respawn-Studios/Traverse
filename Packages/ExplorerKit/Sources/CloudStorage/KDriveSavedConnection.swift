@@ -84,15 +84,38 @@ public actor KDriveSavedConnection {
         }
     }
 
-    private static let catalogue = VersionedLoginKeychainCatalogue(legacyService: "com.respawnstudios.traverse.development.kdrive-api.v1")
+    enum Namespace: Sendable {
+        case development
+        case preview(profile: UUID, storage: DevelopmentReviewProfile.Storage)
+        case direct
+
+        var service: String {
+            switch self {
+            case .development: "com.respawnstudios.traverse.development.kdrive-api.v1"
+            case .preview(let profile, let storage):
+                "com.respawnstudios.traverse.preview.\(storage.rawValue).\(profile.uuidString.lowercased()).kdrive-api.v1"
+            case .direct: "com.respawnstudios.traverse.direct.kdrive-api.v1"
+            }
+        }
+    }
+
     private static let label = "Traverse kDrive API"
     private static let maximumRecordBytes = 8 << 10
 
     private let backend: any LoginKeychainCatalogueBackend
+    private let catalogue: VersionedLoginKeychainCatalogue
     private var busy = false
 
     public static func developmentLoginKeychain() -> KDriveSavedConnection {
         .init(backend: LoginKeychainBackend())
+    }
+
+    public static func previewLoginKeychain(profile: UUID, storage: DevelopmentReviewProfile.Storage) -> KDriveSavedConnection {
+        .init(backend: LoginKeychainBackend(), namespace: .preview(profile: profile, storage: storage))
+    }
+
+    public static func directLoginKeychain() -> KDriveSavedConnection {
+        .init(backend: LoginKeychainBackend(), namespace: .direct)
     }
 
     #if DEBUG
@@ -102,14 +125,16 @@ public actor KDriveSavedConnection {
     }
     #endif
 
-    init(backend: any LoginKeychainCatalogueBackend) {
+    init(backend: any LoginKeychainCatalogueBackend, namespace: Namespace = .development) {
         self.backend = backend
+        self.catalogue = VersionedLoginKeychainCatalogue(legacyService: namespace.service)
     }
 
     /// Catalogue views use Keychain attributes and never load the bearer.
     public func savedShortcuts() async throws -> [SavedShortcut] {
-        try await perform { backend in
-            try Self.catalogue.metadata(in: backend).filter { $0.item.id != Self.catalogue.legacy.id }
+        let catalogue = self.catalogue
+        return try await perform { backend in
+            try catalogue.metadata(in: backend).filter { $0.item.id != catalogue.legacy.id }
                 .map { Self.shortcut($0.item, label: $0.label) }
         }
     }
@@ -120,8 +145,9 @@ public actor KDriveSavedConnection {
                   permittingEmptyFolderRenames: Bool = false) async throws -> SavedShortcut {
         guard grant.isUsable, !permittingEmptyFolderRenames || permittingFileRenames else { throw Failure.unavailable }
         let name = ConnectionNickname.normalized(nickname)
+        let catalogue = self.catalogue
         return try await perform { backend in
-            let slot = try Self.catalogue.reserveNewSlot(in: backend)
+            let slot = try catalogue.reserveNewSlot(in: backend)
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes
             var bytes = try encoder.encode(Record(grant, permittingFileCopies: permittingFileCopies,
@@ -137,8 +163,9 @@ public actor KDriveSavedConnection {
 
     public func rename(_ shortcut: SavedShortcut, to nickname: String) async throws -> SavedShortcut {
         guard let name = ConnectionNickname.normalized(nickname) else { throw Failure.unavailable }
+        let catalogue = self.catalogue
         return try await perform { backend in
-            let slot = try Self.slot(for: shortcut.id)
+            let slot = try Self.slot(for: shortcut.id, in: catalogue)
             let prior = try Self.requireBinding(in: slot, revision: shortcut.revision, using: backend)
             let item = slot.newItem(), label = Self.label + " — " + name
             try Task.checkCancellation()
@@ -148,8 +175,9 @@ public actor KDriveSavedConnection {
     }
 
     public func forget(matching shortcut: SavedShortcut) async throws {
+        let catalogue = self.catalogue
         try await perform { backend in
-            let slot = try Self.slot(for: shortcut.id)
+            let slot = try Self.slot(for: shortcut.id, in: catalogue)
             let item = try Self.requireBinding(in: slot, revision: shortcut.revision, using: backend)
             try Task.checkCancellation()
             try backend.removeVersioned(service: slot.service, item: item)
@@ -157,8 +185,9 @@ public actor KDriveSavedConnection {
     }
 
     func load(matching shortcut: SavedShortcut) async throws -> Snapshot {
-        try await perform { backend in
-            let slot = try Self.slot(for: shortcut.id)
+        let catalogue = self.catalogue
+        return try await perform { backend in
+            let slot = try Self.slot(for: shortcut.id, in: catalogue)
             var (item, bytes) = try backend.readWithBinding(service: slot.service, id: slot.id, matching: shortcut.revision)
             defer { bytes.resetBytes(in: bytes.indices) }
             guard slot.matches(item), item.bindingDigest == shortcut.revision else { throw Failure.missing }
@@ -174,13 +203,14 @@ public actor KDriveSavedConnection {
     }
 
     func requireCurrent(_ snapshot: Snapshot) async throws {
+        let catalogue = self.catalogue
         try await perform { backend in
-            let slot = try Self.slot(for: snapshot.item.id)
+            let slot = try Self.slot(for: snapshot.item.id, in: catalogue)
             _ = try Self.requireBinding(in: slot, revision: snapshot.item.bindingDigest, using: backend)
         }
     }
 
-    private static func slot(for id: UUID) throws -> VersionedLoginKeychainSlot {
+    private static func slot(for id: UUID, in catalogue: VersionedLoginKeychainCatalogue) throws -> VersionedLoginKeychainSlot {
         guard id != catalogue.legacy.id else { throw Failure.missing }
         return catalogue.slot(for: id)
     }

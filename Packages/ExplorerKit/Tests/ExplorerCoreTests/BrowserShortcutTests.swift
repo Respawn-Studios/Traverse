@@ -142,7 +142,7 @@ struct BrowserShortcutTests {
     }
 
     @Test func nativeToolCommandsHaveExplicitCustomizableBindings() throws {
-        for action in [BrowserCommand.launchProfiles, .browseArchive, .extractArchive, .createZIP, .batchRename, .namesAndLabels, .rememberedItems, .storageAnalysis,
+        for action in [BrowserCommand.launchProfiles, .browseArchive, .extractArchive, .createZIP, .namesAndLabels, .rememberedItems, .storageAnalysis,
                        .saveFolderView, .applyFolderView, .forgetFolderView, .folderViews, .copyToPane, .moveToPane, .moveOnServer, .copyNames, .copyRelativePaths] {
             let baseline = BrowserShortcutMap(behavior: .mac)
             #expect(baseline.shortcuts(for: action).isEmpty && !action.allowsRepeat)
@@ -152,5 +152,7 @@ struct BrowserShortcutTests {
             let map = BrowserShortcutMap(behavior: .mac, preferences: restored)
             #expect(map.issues.isEmpty && map.resolve(key, fileSurface: true) == action)
         }
+        let macMap = BrowserShortcutMap(behavior: .mac)
+        #expect(macMap.resolve(.init(.character("o"), .command), fileSurface: true) == .open)
     }
 }

@@ -19,9 +19,11 @@
   "retainedFiles": [
     ".gitattributes",
     ".gitignore",
+    ".tokeignore",
     ".github/FUNDING.yml",
     ".github/pull_request_template.md",
     ".github/workflows/focused-package-test.yml",
+    ".github/workflows/intel-sequoia-compat.yml",
     ".github/workflows/pull-request.yml",
     ".github/workflows/release-installers.yml",
     "CONTRIBUTING.md",

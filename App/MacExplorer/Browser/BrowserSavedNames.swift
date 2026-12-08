@@ -52,9 +52,10 @@ final class BrowserSavedNames {
     func rememberFilename(_ entries: [FileEntry]) {
         guard let browser else { return }
         for entry in entries {
+            let isNew = filenameEntries[entry.url] == nil
             filenameEntries[entry.url] = entry
             // Keep the freshly verified saved row when both lanes match it.
-            if matches[entry.url] == nil, !browser.rawEntries.contains(where: { $0.url == entry.url }) { browser.rawEntries.append(entry) }
+            if matches[entry.url] == nil, isNew { browser.rawEntries.append(entry) }
         }
     }
     func begin(query: RememberedNameQuery, filters: SearchRequest, scope: SearchScope?, external: Bool, showsHidden: Bool) {

@@ -46,11 +46,15 @@ final class BrowserOperationHistory {
     var recoveryHistoryReadiness: OperationHistoryReadiness = .absent
     weak var inspectedHistoryEngine: RecoverableFileOperations?
     var recoveryInspectionTask: Task<Void, Never>?
+    var backgroundRecoverySettlementTask: Task<Void, Never>?
+    var attemptedBackgroundSettlements: Set<OperationRecoveryLocationRequest> = []
     private var recoveryInspectionID: UUID?
     private(set) var recoveryInspectionOwner: UUID?
 
     func beginRecoveryInspection(_ id: UUID, owner: UUID) {
         recoveryInspectionTask?.cancel()
+        backgroundRecoverySettlementTask?.cancel()
+        backgroundRecoverySettlementTask = nil
         recoveryInspectionID = id; recoveryInspectionOwner = owner
     }
 
@@ -65,18 +69,24 @@ final class BrowserOperationHistory {
     func cancelRecoveryInspection(owner: UUID) {
         guard recoveryInspectionOwner == owner else { return }
         recoveryInspectionTask?.cancel()
+        backgroundRecoverySettlementTask?.cancel()
+        backgroundRecoverySettlementTask = nil
     }
 }
 
 @MainActor
 extension BrowserWorkspaceController {
     func showWorkspaceSettings() {
-        if let settingsWindow { settingsWindow.makeKeyAndOrderFront(nil); return }
+        if let settingsWindow {
+            if !settingsWindow.isVisible { ToolWindowChrome.position(settingsWindow, relativeTo: view.window) }
+            settingsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
         let window = BrowserSettingsWindow.make(makeWorkspaceSettingsView())
         window.title = "Traverse Settings"
         window.isReleasedWhenClosed = false
         settingsWindow = window
-        window.center()
+        ToolWindowChrome.position(window, relativeTo: view.window)
         window.makeKeyAndOrderFront(nil)
     }
 

@@ -222,8 +222,6 @@ import AppKit
 
     enum Action: Sendable { case route(Route), serverAddress }
 
-    private let sheet: NativeChoiceSheet<Action>
-
     struct Choice {
         let action: Action
         let filter: String
@@ -231,23 +229,651 @@ import AppKit
         let selectedRoute: Route?
     }
 
-    init(routes: [Route], selected: Route? = nil, filter: String = "", section: String? = nil, screen: NSScreen? = nil) {
-        let address: NativeChoiceSheet<Action>.Button? = ServerAddress.isOffered(in: routes)
-            ? .init(title: "Use Server Address…", identifier: "network-connection-use-address", fixedValue: .serverAddress) { value, _ in value }
-            : nil
-        let viewport = ToolWindowChrome.initialViewport(size: .init(width: 560, height: 455), minimum: .init(width: 440, height: 300),
-            scale: InterfaceMetrics.scale, screen: screen)
-        sheet = .init(title: "Add Network Connection", heading: "Choose a connection type",
-            rows: routes.map { route in
-                .init(title: route.title, detail: route.detail, value: .route(route),
-                    confirmationTitle: route.confirmationTitle,
-                    icon: route.icon, section: route.section, searchTerms: route.searchTerms)
-            },
-            primary: .init(title: "Continue", identifier: "network-connection-continue") { value, _ in value }, alternate: address,
-            initialSelection: selected.flatMap { routes.firstIndex(of: $0) } ?? 0,
-            filterPrompt: "Find a provider or protocol", initialFilter: filter,
-            sectionFilter: .init(allTitle: "All Types", accessibilityLabel: "Connection category", initialSection: section),
-            size: viewport.size)
+    private enum DisplayRow {
+        case header(String)
+        case route(Route)
+        case pending(ConnectionWizardStyle.PendingOAuthProvider)
+    }
+
+    @MainActor
+    private final class CatalogController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+        let window: NSWindow
+        private let routes: [Route]
+        private let pendingProviders: [ConnectionWizardStyle.PendingOAuthProvider]
+        private let sections: [String]
+        private let scale: CGFloat
+        private let offersServerAddress: Bool
+
+        private var selectedSection: String?
+        private var displayRows: [DisplayRow] = []
+        private var railButtons: [String: NSButton] = [:]
+
+        private let searchField = NSSearchField()
+        private let categoryPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        private let tableView = NSTableView()
+        private let emptyLabel = NSTextField(labelWithString: "No matching providers or protocols.")
+        private let noteLabel = NSTextField(labelWithString: "")
+        private let alternativeButton = NSButton(title: "", target: nil, action: nil)
+        private let addressButton = NSButton(title: "Use Server Address…", target: nil, action: nil)
+        private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+        private let continueButton = NSButton(title: "Continue", target: nil, action: nil)
+
+        private var continuation: CheckedContinuation<Action?, Never>?
+        private var resolved = false
+        private(set) var isReturningKeyFocus = false
+
+        var currentFilter: String { searchField.stringValue }
+        var currentSection: String? { selectedSection }
+        var currentSelection: Action? {
+            let row = tableView.selectedRow
+            guard row >= 0, displayRows.indices.contains(row) else { return nil }
+            if case .route(let route) = displayRows[row] { return .route(route) }
+            return nil
+        }
+
+        private static func sectionSymbol(for section: String) -> String {
+            switch section {
+            case "All Types": "square.grid.2x2"
+            case "Network Servers": "server.rack"
+            case "Synced Folders": "laptopcomputer"
+            case "Cloud Storage": "icloud"
+            case "Object Storage": "externaldrive.connected.to.line.below"
+            default: "folder"
+            }
+        }
+
+        private static func capabilities(for route: Route) -> [String] {
+            switch route {
+            case .smb: ["SMB", "LAN / NAS"]
+            case .sftp: ["SSH", "Read & Write"]
+            case .nearby: ["Bonjour"]
+            case .syncFolder: ["macOS Sync"]
+            case .bucket(.amazon): ["S3", "Opt-In Write"]
+            case .bucket(.cloudflare): ["R2", "Read & Write"]
+            case .bucket: ["S3", "Read-Only"]
+            case .cloud(let cloudRoute): Array(CloudConnectionWizard.ProviderCapabilities.forRoute(cloudRoute).tags.prefix(2))
+            }
+        }
+
+        init(routes: [Route], selected: Route?, filter: String, section: String?,
+             screen: NSScreen?, includePendingProviders: Bool) {
+            self.routes = routes
+            let cloudRoutes = routes.compactMap { route -> CloudConnectionChooser.Route? in
+                if case .cloud(let c) = route { return c }
+                return nil
+            }
+            self.pendingProviders = includePendingProviders
+                ? ConnectionWizardStyle.pendingOAuthProviders(excluding: cloudRoutes)
+                : []
+            var orderedSections: [String] = []
+            for route in routes where !orderedSections.contains(route.section) {
+                orderedSections.append(route.section)
+            }
+            if !pendingProviders.isEmpty && !orderedSections.contains("Cloud Storage") {
+                orderedSections.append("Cloud Storage")
+            }
+            self.sections = orderedSections
+            self.selectedSection = section.flatMap { orderedSections.contains($0) ? $0 : nil }
+            self.scale = InterfaceMetrics.scale
+            self.offersServerAddress = ServerAddress.isOffered(in: routes)
+
+            let viewport = ToolWindowChrome.initialViewport(
+                size: .init(width: 780, height: 530),
+                minimum: .init(width: 640, height: 420),
+                scale: scale,
+                screen: screen
+            )
+            self.window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: viewport.size),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            super.init()
+            searchField.stringValue = filter
+            buildUI(size: viewport.size)
+            applyFilter(preserving: selected)
+        }
+
+        private func buildUI(size: NSSize) {
+            window.title = "Add Network Connection"
+            window.isReleasedWhenClosed = false
+
+            let root = NSView(frame: NSRect(origin: .zero, size: size))
+            root.translatesAutoresizingMaskIntoConstraints = false
+
+            let heading = NSTextField(labelWithString: "Choose a connection type")
+            heading.font = .systemFont(ofSize: round(15 * scale), weight: .semibold)
+            heading.translatesAutoresizingMaskIntoConstraints = false
+
+            let subtitle = NSTextField(labelWithString: "Select a category or search across servers, cloud drives, and object storage")
+            subtitle.font = .systemFont(ofSize: round(11.5 * scale))
+            subtitle.textColor = .secondaryLabelColor
+            subtitle.lineBreakMode = .byTruncatingTail
+            subtitle.translatesAutoresizingMaskIntoConstraints = false
+
+            let headerStack = NSStackView(views: [heading, subtitle])
+            headerStack.orientation = .vertical
+            headerStack.alignment = .leading
+            headerStack.spacing = 2
+            headerStack.translatesAutoresizingMaskIntoConstraints = false
+
+            searchField.placeholderString = "Find a provider or protocol"
+            searchField.font = .systemFont(ofSize: round(12 * scale))
+            searchField.delegate = self
+            searchField.target = self
+            searchField.action = #selector(filterChanged(_:))
+            searchField.sendsSearchStringImmediately = true
+            searchField.translatesAutoresizingMaskIntoConstraints = false
+
+            categoryPopup.addItem(withTitle: "All Types")
+            for section in sections { categoryPopup.addItem(withTitle: section) }
+            if let selectedSection { categoryPopup.selectItem(withTitle: selectedSection) }
+            else { categoryPopup.selectItem(at: 0) }
+            categoryPopup.target = self
+            categoryPopup.action = #selector(categoryPopupChanged(_:))
+            categoryPopup.setAccessibilityIdentifier("choice-section-filter")
+            categoryPopup.setAccessibilityLabel("Connection category")
+            categoryPopup.translatesAutoresizingMaskIntoConstraints = false
+            categoryPopup.setContentHuggingPriority(.required, for: .horizontal)
+            categoryPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+            let toolbarStack = NSStackView(views: [searchField, categoryPopup])
+            toolbarStack.orientation = .horizontal
+            toolbarStack.alignment = .centerY
+            toolbarStack.spacing = 10
+            toolbarStack.translatesAutoresizingMaskIntoConstraints = false
+
+            // Left DBeaver-style Category Rail
+            let railContainer = NSVisualEffectView()
+            ConnectionWizardStyle.styleCategoryRail(railContainer)
+
+            let railStack = NSStackView()
+            railStack.orientation = .vertical
+            railStack.alignment = .leading
+            railStack.spacing = 4
+            railStack.setAccessibilityRole(.radioGroup)
+            railStack.setAccessibilityLabel("Connection categories")
+            railStack.translatesAutoresizingMaskIntoConstraints = false
+
+            let totalCount = routes.count + pendingProviders.count
+            let railEntries: [(key: String, title: String, count: Int)] =
+                [("All Types", "All Types", totalCount)] + sections.map { sec in
+                    let c = routes.filter { $0.section == sec }.count
+                        + (sec == "Cloud Storage" ? pendingProviders.count : 0)
+                    return (sec, sec, c)
+                }
+            let railWidth: CGFloat = min(230, max(195, round(208 * min(scale, 1.15))))
+            for entry in railEntries {
+                let button = NSButton(title: " \(entry.title) (\(entry.count))", target: self, action: #selector(selectRailCategory(_:)))
+                button.bezelStyle = .recessed
+                button.isBordered = false
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 7
+                button.alignment = .left
+                button.font = .systemFont(ofSize: 12, weight: .medium)
+                if let img = NSImage(systemSymbolName: Self.sectionSymbol(for: entry.key), accessibilityDescription: entry.title) {
+                    button.image = img
+                    button.imagePosition = .imageLeading
+                }
+                button.identifier = NSUserInterfaceItemIdentifier(entry.key)
+                button.translatesAutoresizingMaskIntoConstraints = false
+                button.widthAnchor.constraint(equalToConstant: railWidth - 14).isActive = true
+                button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+                railButtons[entry.key] = button
+                railStack.addArrangedSubview(button)
+            }
+            railContainer.addSubview(railStack)
+
+            // Right Provider Table
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("provider"))
+            column.resizingMask = .autoresizingMask
+            tableView.addTableColumn(column)
+            tableView.headerView = nil
+            tableView.floatsGroupRows = false
+            tableView.rowHeight = scale >= 1.4 ? 54 : 56
+            tableView.intercellSpacing = NSSize(width: 0, height: 2)
+            tableView.backgroundColor = .clear
+            tableView.style = .inset
+            tableView.dataSource = self
+            tableView.delegate = self
+            tableView.target = self
+            tableView.doubleAction = #selector(confirmSelection)
+            tableView.setAccessibilityLabel("Connection types")
+
+            let scroll = NSScrollView()
+            scroll.documentView = tableView
+            scroll.hasVerticalScroller = true
+            scroll.drawsBackground = false
+            scroll.borderType = .bezelBorder
+            scroll.wantsLayer = true
+            scroll.layer?.cornerRadius = 10
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+
+            emptyLabel.font = .systemFont(ofSize: 12.5)
+            emptyLabel.textColor = .secondaryLabelColor
+            emptyLabel.alignment = .center
+            emptyLabel.isHidden = true
+            emptyLabel.setAccessibilityIdentifier("choice-filter-no-results")
+            emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            noteLabel.font = .systemFont(ofSize: 11.5)
+            noteLabel.textColor = .secondaryLabelColor
+            noteLabel.lineBreakMode = .byWordWrapping
+            noteLabel.maximumNumberOfLines = 2
+            noteLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            let divider = NSBox()
+            divider.boxType = .separator
+            divider.translatesAutoresizingMaskIntoConstraints = false
+
+            addressButton.target = self
+            addressButton.action = #selector(chooseServerAddress)
+            addressButton.bezelStyle = .rounded
+            addressButton.isHidden = !offersServerAddress
+            addressButton.isEnabled = offersServerAddress
+            addressButton.setAccessibilityIdentifier("network-connection-use-address")
+
+            alternativeButton.target = self
+            alternativeButton.action = #selector(chooseAlternative)
+            alternativeButton.bezelStyle = .rounded
+            alternativeButton.isHidden = true
+
+            cancelButton.target = self
+            cancelButton.action = #selector(cancelSheet)
+            cancelButton.keyEquivalent = "\u{1b}"
+            cancelButton.bezelStyle = .rounded
+
+            continueButton.target = self
+            continueButton.action = #selector(confirmSelection)
+            continueButton.keyEquivalent = "\r"
+            continueButton.bezelStyle = .rounded
+            continueButton.setAccessibilityIdentifier("network-connection-continue")
+
+            let footer = NSStackView(views: [addressButton, alternativeButton, NSView(), cancelButton, continueButton])
+            footer.orientation = .horizontal
+            footer.spacing = 8
+            footer.translatesAutoresizingMaskIntoConstraints = false
+
+            root.addSubview(headerStack)
+            root.addSubview(toolbarStack)
+            root.addSubview(railContainer)
+            root.addSubview(scroll)
+            root.addSubview(emptyLabel)
+            root.addSubview(noteLabel)
+            root.addSubview(divider)
+            root.addSubview(footer)
+            window.contentView = root
+
+            NSLayoutConstraint.activate([
+                root.widthAnchor.constraint(equalToConstant: size.width),
+                root.heightAnchor.constraint(equalToConstant: size.height),
+
+                headerStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+                headerStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+                headerStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+                toolbarStack.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 10),
+                toolbarStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+                toolbarStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+
+                railContainer.topAnchor.constraint(equalTo: toolbarStack.bottomAnchor, constant: 12),
+                railContainer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+                railContainer.widthAnchor.constraint(equalToConstant: railWidth),
+                railContainer.bottomAnchor.constraint(equalTo: noteLabel.topAnchor, constant: -10),
+
+                railStack.topAnchor.constraint(equalTo: railContainer.topAnchor, constant: 8),
+                railStack.leadingAnchor.constraint(equalTo: railContainer.leadingAnchor, constant: 7),
+                railStack.trailingAnchor.constraint(equalTo: railContainer.trailingAnchor, constant: -7),
+
+                scroll.topAnchor.constraint(equalTo: railContainer.topAnchor),
+                scroll.leadingAnchor.constraint(equalTo: railContainer.trailingAnchor, constant: 12),
+                scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+                scroll.bottomAnchor.constraint(equalTo: railContainer.bottomAnchor),
+
+                emptyLabel.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+                emptyLabel.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+                emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: scroll.leadingAnchor, constant: 16),
+                emptyLabel.trailingAnchor.constraint(lessThanOrEqualTo: scroll.trailingAnchor, constant: -16),
+
+                noteLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+                noteLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+                noteLabel.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -10),
+
+                divider.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+                divider.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+                divider.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
+
+                footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+                footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+                footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            ])
+            syncRailSelection()
+        }
+
+        private func syncRailSelection() {
+            let activeKey = selectedSection ?? "All Types"
+            for (key, button) in railButtons {
+                ConnectionWizardStyle.styleCategoryButton(button, active: key == activeKey)
+            }
+        }
+
+        @objc private func selectRailCategory(_ sender: NSButton) {
+            guard let key = sender.identifier?.rawValue else { return }
+            selectedSection = key == "All Types" ? nil : key
+            if let selectedSection { categoryPopup.selectItem(withTitle: selectedSection) }
+            else { categoryPopup.selectItem(at: 0) }
+            syncRailSelection()
+            applyFilter(preserving: selectedRoute)
+        }
+
+        @objc private func categoryPopupChanged(_ sender: NSPopUpButton) {
+            selectedSection = sender.indexOfSelectedItem <= 0 ? nil : sender.titleOfSelectedItem
+            syncRailSelection()
+            applyFilter(preserving: selectedRoute)
+        }
+
+        @objc private func filterChanged(_ sender: NSSearchField) {
+            applyFilter(preserving: selectedRoute)
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            applyFilter(preserving: selectedRoute)
+        }
+
+        private var selectedRoute: Route? {
+            let row = tableView.selectedRow
+            guard row >= 0, displayRows.indices.contains(row) else { return nil }
+            if case .route(let r) = displayRows[row] { return r }
+            return nil
+        }
+
+        private func matches(_ route: Route, tokens: [String]) -> Bool {
+            guard !tokens.isEmpty else { return true }
+            let haystack = ([route.title, route.detail, route.section] + route.searchTerms).joined(separator: " ")
+            return tokens.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+        }
+
+        private func matches(_ pending: ConnectionWizardStyle.PendingOAuthProvider, tokens: [String]) -> Bool {
+            guard !tokens.isEmpty else { return true }
+            let haystack = [pending.title, pending.detail, "Cloud Storage", "OAuth"].joined(separator: " ")
+            return tokens.allSatisfy { haystack.localizedCaseInsensitiveContains($0) }
+        }
+
+        private func applyFilter(preserving preferred: Route?) {
+            let tokens = searchField.stringValue
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: \.isWhitespace)
+                .map(String.init)
+            let showHeaders = selectedSection == nil
+
+            var built: [DisplayRow] = []
+            let activeSections = selectedSection.map { [$0] } ?? sections
+            for sec in activeSections {
+                let secRoutes = routes.filter { $0.section == sec && matches($0, tokens: tokens) }
+                let secPending = sec == "Cloud Storage"
+                    ? pendingProviders.filter { matches($0, tokens: tokens) }
+                    : []
+                guard !secRoutes.isEmpty || !secPending.isEmpty else { continue }
+                if showHeaders { built.append(.header(sec)) }
+                built += secRoutes.map(DisplayRow.route)
+                built += secPending.map(DisplayRow.pending)
+            }
+            displayRows = built
+            tableView.reloadData()
+            emptyLabel.isHidden = !displayRows.isEmpty
+
+            let selectableIndex: Int? = preferred.flatMap { target in
+                displayRows.firstIndex {
+                    if case .route(let r) = $0 { return r == target }
+                    return false
+                }
+            } ?? displayRows.firstIndex {
+                if case .header = $0 { return false }
+                return true
+            }
+            if let index = selectableIndex {
+                tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                tableView.scrollRowToVisible(index)
+            } else {
+                tableView.deselectAll(nil)
+            }
+            syncFooter()
+        }
+
+        private func syncFooter() {
+            let row = tableView.selectedRow
+            guard row >= 0, displayRows.indices.contains(row) else {
+                continueButton.isEnabled = false
+                continueButton.title = "Continue"
+                alternativeButton.isHidden = true
+                noteLabel.stringValue = displayRows.isEmpty ? "No matching providers or protocols." : ""
+                return
+            }
+            switch displayRows[row] {
+            case .route(let route):
+                continueButton.isEnabled = true
+                continueButton.title = route.confirmationTitle ?? "Continue"
+                alternativeButton.isHidden = true
+                noteLabel.stringValue = route.detail
+            case .pending(let pending):
+                continueButton.isEnabled = false
+                continueButton.title = "Unavailable in This Build"
+                noteLabel.stringValue = pending.disclaimer
+                if let altRoute = pending.alternativeRoute,
+                   routes.contains(.cloud(altRoute)),
+                   let altTitle = pending.alternativeTitle {
+                    alternativeButton.title = altTitle
+                    alternativeButton.isHidden = false
+                } else {
+                    alternativeButton.isHidden = true
+                }
+            case .header:
+                continueButton.isEnabled = false
+                continueButton.title = "Continue"
+                alternativeButton.isHidden = true
+                noteLabel.stringValue = ""
+            }
+        }
+
+        // MARK: - NSTableViewDataSource / Delegate
+
+        func numberOfRows(in tableView: NSTableView) -> Int { displayRows.count }
+
+        func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
+            guard displayRows.indices.contains(row) else { return false }
+            if case .header = displayRows[row] { return true }
+            return false
+        }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            guard displayRows.indices.contains(row) else { return false }
+            if case .header = displayRows[row] { return false }
+            return true
+        }
+
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            guard displayRows.indices.contains(row) else { return tableView.rowHeight }
+            if case .header = displayRows[row] { return 24 }
+            return tableView.rowHeight
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            guard displayRows.indices.contains(row) else { return nil }
+            switch displayRows[row] {
+            case .header(let title):
+                let cell = NSTableCellView()
+                let label = NSTextField(labelWithString: title)
+                label.font = .systemFont(ofSize: 11, weight: .semibold)
+                label.textColor = .secondaryLabelColor
+                label.translatesAutoresizingMaskIntoConstraints = false
+                cell.addSubview(label)
+                NSLayoutConstraint.activate([
+                    label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+                    label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                ])
+                return cell
+            case .route(let route):
+                return makeProviderCell(
+                    title: route.title,
+                    detail: route.detail,
+                    icon: route.icon,
+                    tags: scale >= 1.4 ? [] : Self.capabilities(for: route),
+                    subdued: false
+                )
+            case .pending(let pending):
+                return makeProviderCell(
+                    title: pending.title,
+                    detail: pending.detail,
+                    icon: pending.icon(maximumSize: 18),
+                    tags: ["Coming Soon"],
+                    subdued: true
+                )
+            }
+        }
+
+        private func makeProviderCell(title: String, detail: String, icon: NSImage?,
+                                      tags: [String], subdued: Bool) -> NSTableCellView {
+            let cell = NSTableCellView()
+            let iconView = NSImageView()
+            iconView.image = icon
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            iconView.alphaValue = subdued ? 0.55 : 1
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+
+            let titleField = NSTextField(labelWithString: title)
+            titleField.font = .systemFont(ofSize: 13, weight: .semibold)
+            titleField.textColor = subdued ? .secondaryLabelColor : .labelColor
+            titleField.lineBreakMode = .byTruncatingTail
+            titleField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            cell.textField = titleField
+
+            let topViews: [NSView]
+            if tags.isEmpty {
+                topViews = [titleField]
+            } else {
+                let badgeStack = NSStackView(views: tags.map { ConnectionWizardStyle.makeMonochromeTag($0, subdued: subdued) })
+                badgeStack.orientation = .horizontal
+                badgeStack.spacing = 4
+                badgeStack.setContentHuggingPriority(.required, for: .horizontal)
+                badgeStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+                topViews = [titleField, NSView(), badgeStack]
+            }
+            let topRow = NSStackView(views: topViews)
+            topRow.orientation = .horizontal
+            topRow.alignment = .centerY
+            topRow.spacing = 6
+
+            let detailField = NSTextField(labelWithString: detail)
+            detailField.font = .systemFont(ofSize: 11)
+            detailField.textColor = subdued ? .tertiaryLabelColor : .secondaryLabelColor
+            detailField.lineBreakMode = .byTruncatingTail
+
+            let textStack = NSStackView(views: [topRow, detailField])
+            textStack.orientation = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 2
+            textStack.translatesAutoresizingMaskIntoConstraints = false
+
+            cell.addSubview(iconView)
+            cell.addSubview(textStack)
+            NSLayoutConstraint.activate([
+                iconView.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+                iconView.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                iconView.widthAnchor.constraint(equalToConstant: 22),
+                iconView.heightAnchor.constraint(equalToConstant: 22),
+
+                textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
+                textStack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+                textStack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                topRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+            ])
+            return cell
+        }
+
+        func tableViewSelectionDidChange(_ notification: Notification) {
+            syncFooter()
+        }
+
+        func choose(in parent: NSWindow, allowingControlledVerification: Bool) async -> Action? {
+            guard allowingControlledVerification || parent.isKeyWindow else { return nil }
+            return await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                self.resolved = false
+                parent.beginSheet(window) { [weak self] _ in
+                    guard let self else { return }
+                    self.isReturningKeyFocus = true
+                    if !self.resolved {
+                        self.resolved = true
+                        self.continuation?.resume(returning: nil)
+                        self.continuation = nil
+                    }
+                }
+                window.makeFirstResponder(tableView)
+            }
+        }
+
+        @objc private func confirmSelection() {
+            guard let action = currentSelection else { return }
+            finish(with: action)
+        }
+
+        @objc private func chooseServerAddress() {
+            guard offersServerAddress else { return }
+            finish(with: .serverAddress)
+        }
+
+        @objc private func chooseAlternative() {
+            let row = tableView.selectedRow
+            guard row >= 0, displayRows.indices.contains(row),
+                  case .pending(let pending) = displayRows[row],
+                  let altRoute = pending.alternativeRoute,
+                  routes.contains(.cloud(altRoute)) else { return }
+            finish(with: .route(.cloud(altRoute)))
+        }
+
+        @objc private func cancelSheet() {
+            finish(with: nil)
+        }
+
+        private func finish(with action: Action?) {
+            guard !resolved else { return }
+            resolved = true
+            let pending = continuation
+            continuation = nil
+            window.sheetParent?.endSheet(window, returnCode: action == nil ? .cancel : .OK)
+            pending?.resume(returning: action)
+        }
+
+        #if DEBUG
+        var contentForVerification: NSView? { window.contentView }
+
+        func captureForVerification(to url: URL, appearance: NSAppearance.Name) async throws {
+            window.appearance = NSAppearance(named: appearance)
+            window.layoutIfNeeded()
+            guard let content = window.contentView else { return }
+            content.layoutSubtreeIfNeeded()
+            let bounds = content.bounds
+            guard let rep = content.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+            content.cacheDisplay(in: bounds, to: rep)
+            guard let png = rep.representation(using: .png, properties: [:]) else { return }
+            try png.write(to: url, options: .atomic)
+        }
+        #endif
+    }
+
+    private let sheet: CatalogController
+
+    init(routes: [Route], selected: Route? = nil, filter: String = "", section: String? = nil,
+         screen: NSScreen? = nil, includePendingProviders: Bool = false) {
+        sheet = CatalogController(
+            routes: routes,
+            selected: selected,
+            filter: filter,
+            section: section,
+            screen: screen,
+            includePendingProviders: includePendingProviders
+        )
     }
 
     func choose(in window: NSWindow, allowingControlledVerification: Bool = false) async -> Choice? {
@@ -449,7 +1075,8 @@ import AppKit
             }
             guard isCurrent() else { return }
             let routes = NetworkConnectionWizard.available(in: self)
-            let wizard = NetworkConnectionWizard(routes: routes, selected: selected, filter: filter, section: section, screen: window.screen)
+            let wizard = NetworkConnectionWizard(routes: routes, selected: selected, filter: filter, section: section,
+                screen: window.screen, includePendingProviders: !controlled)
             guard let choice = await wizard.choose(in: window, allowingControlledVerification: controlled), isCurrent() else { return }
             let route: NetworkConnectionWizard.Route
             let address: NetworkConnectionWizard.ServerAddress?

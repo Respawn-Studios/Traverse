@@ -198,7 +198,7 @@ extension BrowserCommand {
         case .compactRows: #selector(BrowserViewController.toggleCompactRows(_:))
         case .extensions: #selector(BrowserViewController.toggleExtensions(_:))
         case .foldersFirst: #selector(BrowserViewController.toggleFoldersFirst(_:))
-        case .details, .list, .icons: #selector(BrowserViewController.changeViewMode(_:))
+        case .details, .list, .icons, .columns: #selector(BrowserViewController.changeViewMode(_:))
         case .queue: #selector(BrowserViewController.showTransferQueue(_:))
         case .progress: #selector(BrowserViewController.showFileOperationDetails(_:))
         case .stop: #selector(BrowserViewController.cancelFileOperation(_:))
@@ -229,7 +229,7 @@ extension BrowserCommand {
         case #selector(NSText.selectAll(_:)): return .selectAll
         case #selector(FileTableView.undo(_:)): return .undo
         case #selector(BrowserViewController.changeViewMode(_:)):
-            return [BrowserCommand.details, .list, .icons].indices.contains(item.tag) ? [BrowserCommand.details, .list, .icons][item.tag] : nil
+            return [BrowserCommand.details, .list, .icons, .columns].indices.contains(item.tag) ? [BrowserCommand.details, .list, .icons, .columns][item.tag] : nil
         default: return item.action.flatMap { commandBySelector[$0] }
         }
     }
@@ -292,19 +292,41 @@ extension BrowserViewController {
         }
         guard !SystemShortcutSnapshot.shared.conflicts(event) else { return false }
         if transferQueueDetails.consumeShortcut(event) { return true }
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Standard macOS Cmd+Shift+[ / Cmd+Shift+] tab cycling
+        if mods == [.command, .shift], let chars = event.charactersIgnoringModifiers {
+            if chars == "{" || chars == "[" {
+                if canManageBrowserTabs { cycleTab(backward: true); return true }
+            } else if chars == "}" || chars == "]" {
+                if canManageBrowserTabs { cycleTab(backward: false); return true }
+            } else if chars.lowercased() == "g" {
+                focusLocation(nil); return true
+            }
+        }
+        // Optional Tab-to-switch-panes in dual-pane mode (ForkLift/Commander ergonomics)
+        if settings.tabSwitchesPanes, event.keyCode == 48, mods.isEmpty,
+           let workspace, workspace.browsers.count > 1 {
+            workspace.focusOtherPane()
+            return true
+        }
         let responder = view.window?.firstResponder
         let fileSurface = responder === activeFileView || responder === volumeBrowser.collectionView
         if let action = settings.shortcutMap.resolve(shortcut, fileSurface: fileSurface) {
             guard !BrowserShortcutMenus.hasUserOverride(action, in: NSApplication.shared.mainMenu) else { return false }
             if !event.isARepeat || action.allowsRepeat {
-                if action == .trash, isRemoteLocation, !isGoogleDriveLocation {
+                if action == .quickLook, let remoteTable = activeFileView as? RemoteFileTableView,
+                   let onQuickLook = remoteTable.onQuickLook {
+                    onQuickLook()
+                    return true
+                }
+                if action == .trash, isSFTPLocation || isSMBLocation {
                     if commandEnabled(#selector(deleteRemoteFilePermanently(_:))) { deleteRemoteFilePermanently(nil) }
                     return true // Remote Delete always asks; it never becomes a local Trash request.
                 }
                 if action == .dismissClipboard, transferFeedback == nil { return true }
                 if commandEnabled(action.selector) {
-                    if [.details, .list, .icons].contains(action) {
-                        let sender = NSMenuItem(); sender.tag = [BrowserCommand.details, .list, .icons].firstIndex(of: action)!
+                    if [.details, .list, .icons, .columns].contains(action) {
+                        let sender = NSMenuItem(); sender.tag = [BrowserCommand.details, .list, .icons, .columns].firstIndex(of: action)!
                         changeViewMode(sender)
                     } else if let index = action.tabIndex {
                         let sender = NSMenuItem(); sender.tag = index; selectNumberedBrowserTab(sender)
@@ -320,9 +342,7 @@ extension BrowserViewController {
         if let feedback = transferFeedback { _ = clipboardState.dismiss(feedbackID: feedback.id); renderTransferFeedback() }
     }
     @objc func selectAllBrowserFiles(_ sender: Any?) {
-        if let drive = currentGoogleDriveTab { drive.table.selectAll(sender) }
-        else if let nextcloud = currentWebDAVTab { nextcloud.table.selectAll(sender) }
-        else if let dropbox = currentDropboxTab { dropbox.table.selectAll(sender) }
+        if let remoteTable = activeFileView as? RemoteFileTableView { remoteTable.selectAll(sender) }
         else if isRemoteLocation { selectAllLoadedRemoteItems(sender) }
         else if showsComputerVolumes { volumeBrowser.selectAll() } else { selectAllFiles() }
     }

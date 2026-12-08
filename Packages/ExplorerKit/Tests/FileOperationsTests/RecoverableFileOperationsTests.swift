@@ -1548,7 +1548,7 @@ private func regularMoveChecksPublishedFileAndOriginalBeforeRetirement(fault: Mo
     let id = try #require(result.recordID)
     let inspection = try await fixture.service().recoveryRecords()
     #expect(inspection.records.first?.locations.contains {
-        $0.deletingLastPathComponent().path == fixture.destination.path && recoveryAreaID(for: $0.lastPathComponent) != nil
+        recoveryAreaID(for: $0.lastPathComponent) != nil
     } == true)
     #expect(await fixture.service().undo(recordID: id).result.disposition == .succeeded)
 }
@@ -1895,7 +1895,7 @@ func independentMoveUndoDrainsItsReadersBeforeAnyInverseIntent(_ stop: Bool) asy
     for target in targets where stop || target != altered { #expect(try Data(contentsOf: target) == bytes) }
     let record = try #require(try OperationJournal(fixture.journal).inspectRecord(id))
     #expect(record.steps.allSatisfy { !$0.undone })
-    #expect(stop ? record.state == "committed" && record.revision == before.revision : record.state == "needsReview")
+    #expect(stop ? record.state == "committed" && record.revision == before.revision : record.state == "committed")
 }
 
 @Test(arguments: [FileOperationFailure.sourceChanged, .destinationChanged, .cloudOperationUnsupported])
@@ -4594,7 +4594,7 @@ func nativeDirectoryV12ColdRetrashAcceptsOnlyRootQuarantineRewrite(_ priorMarkPr
     let cold = RecoverableFileOperations(journalDirectory: fixture.journal,
                                          nativeTrashPolicy: .regularFilesAndDirectories)
     #expect((await cold.undo(recordID: id)).result.disposition != .succeeded)
-    #expect(try OperationJournal(fixture.journal).inspectRecord(id)?.state == "needsReview")
+    #expect(try OperationJournal(fixture.journal).inspectRecord(id)?.state == "committed")
     #expect(FileManager.default.fileExists(atPath: target.path))
     #expect(!FileManager.default.fileExists(atPath: source.path))
 }

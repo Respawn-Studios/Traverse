@@ -153,20 +153,23 @@ import ExplorerCore
             chosenCloudRoots: roots, observing: drop?.observation)
         guard sameVisit() else { throw FileOperationFailure.destinationChanged }
 
-        let review = NSAlert()
-        review.messageText = "Copy Folder to Local Pane?"
-        review.informativeText = "Copy “\(name)” into \(target.visit.title). " + folderSummary(files: files, folders: folders, bytes: bytes)
-        review.addButton(withTitle: "Copy Folder")
-        review.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        let answer = await withTaskCancellationHandler {
-            await review.beginSheetModal(for: window)
-        } onCancel: {
-            Task { @MainActor in
-                if window.attachedSheet === review.window { window.endSheet(review.window, returnCode: .cancel) }
+        let needsConfirmation = browser.settings.cloudPreferences.globalDefaults.confirmAdditiveUploads
+        if needsConfirmation {
+            let review = NSAlert()
+            review.messageText = "Copy Folder to Local Pane?"
+            review.informativeText = "Copy “\(name)” into \(target.visit.title). " + folderSummary(files: files, folders: folders, bytes: bytes)
+            review.addButton(withTitle: "Copy Folder")
+            review.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            let answer = await withTaskCancellationHandler {
+                await review.beginSheetModal(for: window)
+            } onCancel: {
+                Task { @MainActor in
+                    if window.attachedSheet === review.window { window.endSheet(review.window, returnCode: .cancel) }
+                }
             }
+            guard answer == .alertFirstButtonReturn else { return nil }
+            guard sameVisit() else { throw FileOperationFailure.destinationChanged }
         }
-        guard answer == .alertFirstButtonReturn else { return nil }
-        guard sameVisit() else { throw FileOperationFailure.destinationChanged }
         return try await publishToLocalDestination(parent.appendingPathComponent(name, isDirectory: true), from: browser,
             using: target.operations, initialCloudRoots: roots, current: sameVisit, preparing: { url, operations, roots, access in
                 try await plan(url, operations, roots, access, expected, sameVisit)

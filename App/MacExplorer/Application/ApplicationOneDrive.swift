@@ -8,13 +8,27 @@ import AppKit
     static var available: Bool { client != nil }
 
     private struct Client {
+        enum Scope {
+            case development
+            case preview(UUID)
+            case direct
+        }
         let id: String
-        var previewProfile: UUID? = nil
-        var registration: OneDriveConsent.Registration { previewProfile == nil ? .development : .preview }
+        let scope: Scope
+        var registration: OneDriveConsent.Registration {
+            switch scope {
+            case .development: .development
+            case .preview: .preview
+            case .direct: .directPublic
+            }
+        }
 
         func makeVault() throws -> OneDriveSavedSignIn {
-            if let previewProfile { return try OneDriveSavedSignIn.previewLoginKeychain(for: id, profile: previewProfile) }
-            return try OneDriveSavedSignIn.developmentLoginKeychain(for: id)
+            switch scope {
+            case .development: return try OneDriveSavedSignIn.developmentLoginKeychain(for: id)
+            case .preview(let profile): return try OneDriveSavedSignIn.previewLoginKeychain(for: id, profile: profile)
+            case .direct: return try OneDriveSavedSignIn.directLoginKeychain(for: id)
+            }
         }
     }
 
@@ -24,12 +38,18 @@ import AppKit
         if let profile = PreviewCloudConnections.profile {
             guard let value = bundle.object(forInfoDictionaryKey: "TraverseOneDrivePreviewClientID") as? String,
                   OneDriveConsent.validClientID(value), PreviewCloudConnections.hasNativeCallbacks(in: bundle) else { return nil }
-            return .init(id: value, previewProfile: profile.id)
+            return .init(id: value, scope: .preview(profile.id))
+        }
+        if DirectCloudConnections.available {
+            guard bundle.bundleIdentifier == DirectCloudConnections.shippingBundleIdentifier,
+                  let value = bundle.object(forInfoDictionaryKey: "TraverseOneDriveClientID") as? String,
+                  OneDriveConsent.validClientID(value), DirectCloudConnections.hasNativeCallbacks(in: bundle) else { return nil }
+            return .init(id: value, scope: .direct)
         }
         guard AppFeatureAvailability.policy.edition == .development, bundle.bundleIdentifier == OneDriveConsent.bundleIdentifier,
               let value = bundle.object(forInfoDictionaryKey: "TraverseOneDrivePersonalPilotClientID") as? String,
               OneDriveConsent.validClientID(value) else { return nil }
-        return .init(id: value)
+        return .init(id: value, scope: .development)
     }
 
     private var connection: OneDriveConnectionWindow?
@@ -343,6 +363,10 @@ import AppKit
         fileChanges.setAccessibilityIdentifier("onedrive-allow-file-changes")
         keepSignedIn.toolTip = "Save this sign-in in the login Keychain so you can reconnect without another browser prompt."
         keepSignedIn.setAccessibilityIdentifier("onedrive-keep-signed-in")
+        fileChanges.state = .on
+        if !forThisSession {
+            keepSignedIn.state = .on
+        }
         primary.target = self
         primary.action = #selector(start)
         primary.bezelStyle = .rounded
@@ -536,8 +560,8 @@ import AppKit
     @objc private func useAnotherAccount() {
         guard !closed, pending == nil, ready == nil, savedState == .available else { return }
         anotherAccount.toggle()
-        fileChanges.state = .off
-        keepSignedIn.state = .off
+        fileChanges.state = .on
+        keepSignedIn.state = .on
         status.stringValue = ""
         update()
         if window?.isKeyWindow == true { window?.makeFirstResponder(primary) }
@@ -602,7 +626,7 @@ import AppKit
         } else if ready != nil { "Open your OneDrive files in a Traverse tab." }
             else if forThisSession { "Choose a Microsoft account for this session. Your saved sign-in stays on this Mac." }
             else if usingSavedSignIn { "Open OneDrive with the sign-in saved on this Mac." }
-            else { "Sign in with your personal Microsoft account to open OneDrive." }
+            else { "Sign in with your personal or work/school Microsoft account to open OneDrive." }
         primary.title = ready != nil ? "Open OneDrive" : usingSavedSignIn ? "Open Saved Sign-In" : "Sign in with Microsoft"
         primary.usesSignInArtwork = isNewSignIn
         primary.isEnabled = pending == nil && !closed

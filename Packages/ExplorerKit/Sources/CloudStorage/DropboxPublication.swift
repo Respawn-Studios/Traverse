@@ -49,7 +49,7 @@ public struct DropboxUploadSelection: Sendable, CustomStringConvertible, CustomR
         guard byteCount <= Self.maximumBytes else { throw DropboxFailure.responseLimit }
         return try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: cloudRoots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: cloudRoots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -57,7 +57,7 @@ public struct DropboxUploadSelection: Sendable, CustomStringConvertible, CustomR
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
             let check: () throws -> Void = { try Task.checkCancellation() }
-            let body = try source.withRegularFile(excluding: roots, check: check) { try spool.capture($0, check: check) }
+            let body = try source.withRegularFile(excluding: roots, requiresUnquarantinedSource: false, check: check) { try spool.capture($0, check: check) }
             return .init(body: body, hash: try DropboxContentHash.compute(body, check: check))
         }
     }
@@ -65,7 +65,7 @@ public struct DropboxUploadSelection: Sendable, CustomStringConvertible, CustomR
     func validate(excluding cloudRoots: [URL]) async throws {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            try source.validate(excluding: cloudRoots, check: { try Task.checkCancellation() })
+            try source.validate(excluding: cloudRoots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -317,7 +317,7 @@ struct DropboxPublicationIntent: PrivateProviderIntent {
         return folder == nil ? 3 : 6
     }
 
-    init(account: Data, trash: DropboxFileVersion) {
+    init(account: Data, trash: DropboxFileVersion, folder: DropboxPublicationFolder? = nil) {
         version = 5
         id = UUID()
         self.account = account
@@ -329,7 +329,7 @@ struct DropboxPublicationIntent: PrivateProviderIntent {
         folderRename = nil
         update = nil
         self.trash = trash
-        folder = nil
+        self.folder = folder
         moveFrom = nil
         excludedOriginalID = nil
     }
@@ -362,7 +362,8 @@ struct DropboxPublicationIntent: PrivateProviderIntent {
         guard moveFrom == nil else { throw DropboxFailure.activityUnavailable }
         if kind == .trash {
             guard version == 5, let trash, trash.isValid, trash.name.utf8.elementsEqual(name.utf8),
-                  uploadedByteCount == nil, uploadedHash == nil, rename == nil, folderRename == nil, update == nil, folder == nil
+                  folder?.isValid != false,
+                  uploadedByteCount == nil, uploadedHash == nil, rename == nil, folderRename == nil, update == nil
             else { throw DropboxFailure.activityUnavailable }
             return
         }

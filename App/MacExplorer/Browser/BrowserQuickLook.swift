@@ -26,12 +26,43 @@ final class BrowserQuickLookController: NSObject, @preconcurrency QLPreviewPanel
             && browser?.isMetadataAccessQualification == false
     }
 
+    func dismissIfVisible() -> Bool {
+        guard requested, controlledPanel?.isVisible == true else { return false }
+        endSession()
+        browser?.focusBrowserContent()
+        return true
+    }
+
     func toggle() {
-        if requested { endSession(); return }
+        if requested {
+            let wasVisible = controlledPanel?.isVisible == true
+            endSession()
+            if wasVisible { return }
+        }
         guard let browser, browser.canQuickLook else { return }
         if browser.workspace?.dismissPreviewOpenedForQuickLook() == true { return }
         requested = true
         prepareSelection()
+    }
+
+    /// Displays an already-staged local file URL (e.g. from `ManagedCloudCache`)
+    /// directly in macOS's native `QLPreviewPanel`.
+    func previewStagedURL(_ url: URL) {
+        preparation?.cancel()
+        preparation = nil
+        revision = UUID()
+        requested = true
+        previewURLs = [url]
+        guard let panel = QLPreviewPanel.shared() else { endSession(); return }
+        if panel.isVisible, controlledPanel === panel {
+            panel.reloadData()
+            return
+        }
+        panel.dataSource = self
+        panel.delegate = self
+        controlledPanel = panel
+        panel.makeKeyAndOrderFront(nil)
+        panel.reloadData()
     }
 
     func selectionDidChange() {
@@ -171,7 +202,7 @@ final class BrowserQuickLookController: NSObject, @preconcurrency QLPreviewPanel
             return true
         }
         if flags.isEmpty && ([125, 126].contains(event.keyCode)
-            || (browser?.usesFileIcons == true && [123, 124].contains(event.keyCode))) {
+            || ((browser?.usesFileIcons == true || browser?.usesMillerColumns == true) && [123, 124].contains(event.keyCode))) {
             browser?.activeFileView.keyDown(with: event)
             return true
         }
@@ -194,13 +225,35 @@ extension BrowserViewController {
     var quickLookSelection: [URL] { quickLookEntries.map(\.url) }
 
     var canQuickLook: Bool {
-        !isMetadataAccessQualification && !isBrowserSuspended && !isLoading
+        if isArchiveLocation {
+            guard !isBrowserSuspended, view.window?.attachedSheet == nil,
+                  !(view.window?.firstResponder is NSTextView) else { return false }
+            return currentArchive?.selectedCount == 1
+        }
+        if isRemoteLocation {
+            guard !isBrowserSuspended, view.window?.attachedSheet == nil,
+                  !(view.window?.firstResponder is NSTextView) else { return false }
+            return (remoteTable?.selectedRowIndexes.count ?? 0) == 1
+        }
+        return !isMetadataAccessQualification && !isBrowserSuspended && !isLoading
             && view.window?.attachedSheet == nil && !(view.window?.firstResponder is NSTextView)
             && !quickLookEntries.isEmpty && (hasFileCommandFocus || quickLook.isActive)
     }
 
     @objc func showQuickLook(_ sender: Any?) {
-        if isArchiveLocation { currentArchive?.previewSelection(); return }
+        if (isRemoteLocation || isArchiveLocation) && quickLook.dismissIfVisible() { return }
+        if isArchiveLocation { currentArchive?.quickLookSelection(); return }
+        if isOneDriveLocation { currentOneDriveTab?.quickLookSelection(); return }
+        if isDropboxLocation { currentDropboxTab?.quickLookSelection(); return }
+        if isPCloudAPILocation { currentPCloudAPITab?.quickLookSelection(); return }
+        if isGoogleDriveLocation { currentGoogleDriveTab?.quickLookSelection(); return }
+        if isWebDAVLocation { currentWebDAVTab?.quickLookSelection(); return }
+        if isS3BucketLocation { currentS3BucketTab?.quickLookSelection(); return }
+        if isSeafileLocation { currentSeafileTab?.quickLookSelection(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.quickLookSelection(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.quickLookSelection(); return }
+        if isSFTPLocation { sftpTabs[activeID]?.quickLookSelection(); return }
+        if isSMBLocation { smbTabs[activeID]?.quickLookSelection(); return }
         quickLook.toggle()
     }
 }

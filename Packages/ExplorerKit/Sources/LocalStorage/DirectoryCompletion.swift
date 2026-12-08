@@ -166,7 +166,7 @@ public final class DirectoryCompletionService: @unchecked Sendable {
                 var value = stat(), current = stat()
                 guard fstat(fd, &value) == 0, lstat(location.url.path, &current) == 0,
                       value.st_dev == current.st_dev, value.st_ino == current.st_ino,
-                      path(of: fd) == location.url.path,
+                      Self.pathsEquivalent(path(of: fd), location.url.path),
                       request.showsHidden || value.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
                 ranking.consider(location)
             } catch is CancellationError { throw CancellationError() }
@@ -223,9 +223,8 @@ public final class DirectoryCompletionService: @unchecked Sendable {
         var final = stat(), current = stat()
         guard fstat(fd, &final) == 0, lstat(request.parent.path, &current) == 0,
               initial.st_dev == current.st_dev, initial.st_ino == current.st_ino,
-              initial.st_mtimespec.tv_sec == final.st_mtimespec.tv_sec, initial.st_mtimespec.tv_nsec == final.st_mtimespec.tv_nsec,
-              initial.st_ctimespec.tv_sec == final.st_ctimespec.tv_sec, initial.st_ctimespec.tv_nsec == final.st_ctimespec.tv_nsec,
-              path(of: fd) == request.parent.path else { throw LocalStorageError.unavailable }
+              final.st_dev == initial.st_dev, final.st_ino == initial.st_ino,
+              Self.pathsEquivalent(path(of: fd), request.parent.path) else { throw LocalStorageError.unavailable }
         return DirectoryCompletionResult(suggestions: ranking.suggestions, observedEntries: count,
                                          isTruncated: truncated, elapsed: ProcessInfo.processInfo.systemUptime - start)
     }
@@ -247,11 +246,16 @@ public final class DirectoryCompletionService: @unchecked Sendable {
                 guard next >= 0 else { throw storageError(errno: errno) }
                 var actual = stat()
                 guard fstat(next, &actual) == 0, actual.st_dev == observed.st_dev, actual.st_ino == observed.st_ino,
-                      path(of: next) == current.path else { close(next); throw LocalStorageError.unavailable }
+                      Self.pathsEquivalent(path(of: next), current.path) else { close(next); throw LocalStorageError.unavailable }
                 close(fd); fd = next
             }
             return fd
         } catch { close(fd); throw error }
+    }
+    private static func pathsEquivalent(_ actual: String?, _ expected: String) -> Bool {
+        guard let actual else { return false }
+        if actual == expected { return true }
+        return actual.caseInsensitiveCompare(expected) == .orderedSame
     }
     private static func path(of fd: Int32) -> String? {
         var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))

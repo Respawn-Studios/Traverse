@@ -1,3 +1,4 @@
+import AppKit
 import FileOperations
 import GitStorage
 import Foundation
@@ -35,6 +36,14 @@ struct GitStatusBadge: Equatable {
         if status.isUntracked { text += "?"; details.append("Untracked by Git") }
         guard !text.isEmpty else { return nil }
         self.text = text; self.details = details
+    }
+
+    @MainActor var semanticColor: NSColor {
+        if text.contains("!") { return InterfaceStatusTone.error.nativeTextColor }
+        if text.contains("S") { return InterfaceStatusTone.success.nativeTextColor }
+        if text.contains("M") { return InterfaceStatusTone.warning.nativeTextColor }
+        if text.contains("?") { return .systemTeal }
+        return .secondaryLabelColor
     }
 }
 

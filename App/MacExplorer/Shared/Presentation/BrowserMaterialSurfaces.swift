@@ -26,7 +26,25 @@ extension BrowserViewController {
         metadataSearch.queryField.isGlassEnabled = navigation
         tabStrip.drawsSolidBackground = false
         pathContainer.drawsSolidBackground = false
-        sidebarSurface?.isGlassEnabled = enabled(settings.glassSidebar)
+        let customization = sidebarCustomization.preferences
+        let allowGlass = !workspace.accessibilityDisplayShouldReduceTransparency
+            && !workspace.accessibilityDisplayShouldIncreaseContrast
+        switch customization.backgroundStyle {
+        case .glass:
+            sidebarSurface?.isGlassEnabled = enabled(settings.glassSidebar)
+            sidebarTintView?.layer?.backgroundColor = NSColor.clear.cgColor
+        case .vibrant:
+            sidebarSurface?.isGlassEnabled = allowGlass
+            sidebarTintView?.layer?.backgroundColor = NSColor.clear.cgColor
+        case .solid:
+            sidebarSurface?.isGlassEnabled = false
+            sidebarTintView?.layer?.backgroundColor = NSColor.clear.cgColor
+        case .tinted:
+            sidebarSurface?.isGlassEnabled = allowGlass && settings.glassSidebar
+            let opacity = allowGlass ? customization.tintOpacity : min(0.18, customization.tintOpacity)
+            sidebarTintView?.layer?.backgroundColor = customization.tintColor.nsColor.withAlphaComponent(opacity).cgColor
+        }
+        outline.selectionStyle = customization.selectionStyle
         statusSurface?.isGlassEnabled = enabled(settings.glassStatusBar)
         let content = enabled(settings.glassFileContent)
         (detailsHeader as? FileTableHeaderView)?.usesGlass = content

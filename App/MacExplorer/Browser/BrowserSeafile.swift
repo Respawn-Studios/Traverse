@@ -4,7 +4,7 @@ import AppKit
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-@MainActor final class SeafileTabController: NSView {
+@MainActor final class SeafileTabController: NSView, RemoteTransferSource, RemoteTransferReceiver {
     private struct DraftPublicationResult {
         let outcome: SeafileUploadOutcome
         let refreshed: SeafilePage?
@@ -56,11 +56,28 @@ import FileOperations
         table.onOpen = { [weak self] in self?.activateSelection() }
         table.onBack = { [weak self] in self?.browser?.goBack(nil) }
         table.onUp = { [weak self] in self?.browser?.goUp(nil) }
+        table.onRename = { [weak self] in self?.renameLibrary() }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFile == true }
         table.onPaste = { [weak self] in self?.pasteLocalCopy() }
-        table.registerForDraggedTypes([.fileURL])
-        listing.allowsFileDrop = { [weak self] in self?.checkedDrop($0) != nil }
-        listing.acceptFileDrop = { [weak self] in self?.acceptDrop($0) == true }
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
+        listing.allowsFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.allowsUniversalTransfer(to: self, intoFolderRow: nil)
+            }
+            return self.checkedDrop(info) != nil
+        }
+        listing.acceptFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.admitUniversalTransfer(to: self, intoFolderRow: nil) { [weak self] msg in
+                    self?.notice = msg
+                    self?.currentBrowser?.renderSeafileStatus()
+                }
+            }
+            return self.acceptDrop(info)
+        }
         table.onFocus = { [weak self] in
             if let browser = self?.browser { browser.workspace?.activate(browser) }
         }
@@ -85,6 +102,14 @@ import FileOperations
                       selected.canDownload || selected.isFolder && canDownloadFolder
                 else { return nil }
                 return .init(page: page.id, item: selected.id, name: selected.name, isFolder: selected.isFolder)
+            }, selectedItems: { [weak self] in
+                guard let self, isConnected, let page, page.folder.nameSearch == nil else { return [] }
+                return listing.selectedSourceIndices.compactMap { idx -> CloudLocalFileDrag.Item? in
+                    guard page.items.indices.contains(idx) else { return nil }
+                    let item = page.items[idx]
+                    guard item.canDownload || item.isFolder && canDownloadFolder else { return nil }
+                    return .init(page: page.id, item: item.id, name: item.name, isFolder: item.isFolder)
+                }
             }, isIdle: { [weak self] in
                 guard let self else { return false }
                 return request == nil && draftPublication == nil && !hasFailure
@@ -377,6 +402,8 @@ import FileOperations
                     guard let parent else { return }
                     self?.rasters.present(snapshot, named: selected.name, provider: "Seafile", in: parent, from: browser)
                 }
+        } else if canEditLocalCopy, currentBrowser?.settings.cloudTextOpenMode == .editable {
+            editLocalCopy()
         } else {
             read(selectedID: selected.id, message: "Opening a checked Seafile snapshot…",
                 { [session] _ in try await session.readText(selected, in: page) }) { [weak self] text, browser in
@@ -1398,7 +1425,8 @@ import FileOperations
                     retaining: FileAccessLifetimes(leases: (offer?.access.leases ?? []) + [lease]), matching: offer?.observation)
                 guard admit(), let name = await CloudUploadPresentation.reviewFolder(source.name, names: source.fileNames,
                     bytes: source.byteCount, title: "Upload Folder to Seafile", destination: "“\(page.folder.name)” in Seafile",
-                    in: browser, window: window, acceptsName: SeafileSession.acceptsUploadName) else { return nil }
+                    in: browser, window: window, connectionKey: connectionPreferenceKey,
+                    acceptsName: SeafileSession.acceptsUploadName) else { return nil }
                 guard admit() else { throw SeafileFailure.changed }
                 notice = "Creating the new Seafile folder…"
                 browser.renderSeafileStatus()
@@ -1464,10 +1492,65 @@ import FileOperations
         return true
     }
 
+    var transferProviderID: String { "seafile:\(root.connectionID.uuidString)" }
+    var transferProviderName: String { "Seafile" }
+    var transferHostBrowser: BrowserViewController? { currentBrowser }
+    func clearTransferNotice() {
+        notice = nil
+        currentBrowser?.renderSeafileStatus()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard let page else { return nil }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let page else { return [] }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder }
+        var staged: [URL] = []
+        for item in items {
+            progress("Staging “\(item.name)” from Seafile…")
+            let data = try await session.readPreviewBytes(item, in: page)
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { handle in
+                try handle.write(contentsOf: data)
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        fileCount > 0 && !includesFolders && canUploadFile
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, canUploadFile else { return false }
+        if let browser = currentBrowser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        guard requestUpload(offer: offer, fromStagedTransfer: true) else { return false }
+        let activeTask = request?.task
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
     @discardableResult
-    private func requestUpload(offer: BrowserLocalCopyOffer? = nil) -> Bool {
-        guard canUploadFile, let history = uploadHistory, let browser = currentBrowser, let page, browser.isActiveCommandPane,
-              let window = browser.viewIfLoaded?.window, canPresentUpload(in: window) else { return false }
+    private func requestUpload(offer: BrowserLocalCopyOffer? = nil, fromStagedTransfer: Bool = false) -> Bool {
+        guard canUploadFile, let history = uploadHistory, let browser = currentBrowser, let page, (offer != nil || browser.isActiveCommandPane),
+              let window = browser.viewIfLoaded?.window else { return false }
+        let presentable = fromStagedTransfer
+            ? (!browser.isBrowserSuspended && window.attachedSheet == nil)
+            : canPresentUpload(in: window)
+        guard presentable else { return false }
         let capturedRoots = browser.chosenCloudRoots
         typealias Outcome = CloudUploadPresentation.Result<SeafileUploadOutcome, SeafilePage>
         read(message: "Preparing a Seafile upload…", trackingUpload: true, deliveringAfterStop: true,
@@ -1491,7 +1574,8 @@ import FileOperations
             }
             if selections.count > 1 {
                 guard await CloudUploadPresentation.review(selections.map(\.name), bytes: selections.map(\.byteCount),
-                    destination: "“\(page.folder.name)” in Seafile", in: browser, window: window, kind: .seafile) else { return nil }
+                    destination: "“\(page.folder.name)” in Seafile", in: browser, window: window, kind: .seafile,
+                    connectionKey: connectionPreferenceKey) else { return nil }
                 try offer?.requireCurrent()
                 guard canSubmit() else { throw SeafileFailure.changed }
                 let roots = Array(Set(capturedRoots + browser.chosenCloudRoots))
@@ -1508,15 +1592,20 @@ import FileOperations
             }
             guard let source = selections.first else { return nil }
             let initial = SeafileSession.acceptsUploadName(source.name) ? source.name : "New File"
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt("Upload to Seafile", initial) }
-            else {
-                name = await NativeTextInputSheet(title: "Upload to Seafile", confirmTitle: "Upload Copy",
-                    message: "Upload to “\(page.folder.name)”. Seafile keeps existing files and gives the copy a numbered name if needed.",
-                    initial: initial, fieldLabel: "Name in Seafile") { name in
-                        SeafileSession.acceptsUploadName(name) ? nil : "Enter a valid Seafile filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: "Upload to Seafile",
+                detail: "Upload to “\(page.folder.name)”. Seafile keeps existing files and gives the copy a numbered name if needed.",
+                fieldLabel: "Name in Seafile",
+                confirmTitle: "Upload Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionPreferenceKey,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid Seafile filename.",
+                acceptsName: SeafileSession.acceptsUploadName
+            )
             guard let name else { return nil }
             try offer?.requireCurrent()
             guard canSubmit() else { throw SeafileFailure.changed }
@@ -1973,16 +2062,35 @@ import FileOperations
 
     private func showSnapshot(_ text: TextDocumentValue, named name: String, from browser: BrowserViewController, savedAt: Date? = nil) {
         let date = savedAt?.formatted(date: .abbreviated, time: .shortened)
+        let switchToEdit: (() -> Void)? = (savedAt == nil && canEditLocalCopy) ? { [weak self] in self?.editLocalCopy() } : nil
         let document = NativeTextSnapshotController(contents: text, filename: name,
             title: date == nil ? nil : name + " — Saved Version",
             location: .remoteSnapshot(server: "Seafile", path: name, captured: .now),
-            status: ["Read-only snapshot · Seafile", date].compactMap { $0 }.joined(separator: " · "), settings: browser.settings)
+            status: ["Read-only snapshot · Seafile", date].compactMap { $0 }.joined(separator: " · "), settings: browser.settings,
+            onSwitchToEditMode: switchToEdit)
         snapshots[document.id] = document
         document.didClose = { [weak self] id in
             self?.snapshots.removeValue(forKey: id)
             self?.currentBrowser?.validateNavigationButtons()
         }
         document.show(visible: !browser.isControlledVerification)
+    }
+
+    @objc func quickLookSelection() {
+        guard let selected, !selected.isFolder, let page, let browser = currentBrowser else { return }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        let key = "seafile:\(root.connectionID.uuidString):\(selected.id.uuidString):\(selected.modifiedAt?.timeIntervalSince1970 ?? 0)"
+        read(selectedID: selected.id, message: "Preparing Quick Look for “\(selected.name)”…", { [session] _ in
+            try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: selected.name) {
+                try await session.readPreviewBytes(selected, in: page)
+            }
+        }) { [weak browser] url, _ in
+            guard let browser else { return }
+            browser.quickLook.previewStagedURL(url)
+        }
     }
 
     @objc func showProperties() {
@@ -2212,12 +2320,28 @@ import FileOperations
             if canCreateFolder { menu.addItem(BrowserMenus.item("Upload Folder…", #selector(uploadLocalFolder), target: self)) }
             if canReviewUploads { menu.addItem(BrowserMenus.item("Upload Activity…", #selector(reviewUploads), target: self)) }
             if canCheckStorage { menu.addItem(BrowserMenus.item("Check Storage", #selector(checkStorage), target: self)) }
+            menu.addItem(BrowserMenus.item("Connection Preferences…", #selector(openConnectionPreferences), target: self))
             menu.addItem(BrowserMenus.item("Refresh", #selector(refresh), target: self))
             menu.addItem(BrowserMenus.item("Disconnect Seafile", #selector(disconnectHere), target: self))
         } else if currentBrowser?.canConnectSeafile == true {
             menu.addItem(BrowserMenus.item("Reconnect…", #selector(reconnectHere), target: self))
         }
         return menu
+    }
+
+    private var connectionPreferenceKey: String {
+        "seafile:\(root.connectionID.uuidString.lowercased())"
+    }
+
+    @objc private func openConnectionPreferences() {
+        guard let browser = currentBrowser, let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: connectionPreferenceKey,
+            displayName: "Seafile",
+            providerMark: .seafile,
+            settings: browser.settings,
+            in: window
+        )
     }
 
     #if DEBUG
@@ -2404,7 +2528,7 @@ struct SeafileReconnectVisit: Equatable {
         pathControl.setBreadcrumbs(items: trail.enumerated().map { index, folder in
             let item = NSPathControlItem()
             item.title = folder.name
-            if index == 0 { item.image = breadcrumbSymbol("cloud", "Seafile") }
+            if index == 0 { item.image = BrowserProviderMark.seafile.image(maximumSize: 15) ?? breadcrumbSymbol("cloud", "Seafile") }
             return item
         }, locations: breadcrumbLocations)
         pathControl.placeholderString = nil

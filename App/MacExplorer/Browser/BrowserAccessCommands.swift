@@ -175,17 +175,23 @@ final class RememberedFolderSidebar {
                 ?? "Unavailable saved folder"
             let title: String
             let icon: String
+            let detail: String?
             let cloud = reference.url.map(KnownCloudLocation.contains) == true
             switch reference.state {
-            case .resolvedUnverified: title = name; icon = savedDrive?.drive.icon ?? (cloud ? "icloud" : "folder.badge.person.crop")
+            case .resolvedUnverified:
+                title = name
+                icon = savedDrive?.drive.icon ?? (cloud ? "icloud" : "folder.badge.person.crop")
+                detail = cloud ? "Cloud folder" : nil
             case .needsRenewal:
-                title = reference.url == nil && savedDrive == nil ? "Choose folder again…" : name + " — choose again"
+                title = reference.url == nil && savedDrive == nil ? "Choose folder again…" : name + " · choose again"
                 icon = "folder.badge.questionmark"
+                detail = "Folder access needs renewal · Select to choose again"
             case .unavailable:
-                title = reference.url == nil && savedDrive == nil ? "Folder needs access" : name + " — unavailable"
-                icon = "exclamationmark.folder"
+                title = reference.url == nil && savedDrive == nil ? "Folder needs access" : name + " · unavailable"
+                icon = "folder.badge.minus"
+                detail = "Folder access unavailable · Select to choose again"
             }
-            let node = SidebarNode(title, icon: icon, children: [], detail: cloud ? "Cloud folder" : nil)
+            let node = SidebarNode(title, icon: icon, children: [], detail: detail)
             identities[ObjectIdentifier(node)] = reference.id
             return node
         }
@@ -517,8 +523,8 @@ extension BrowserViewController {
                 let suffix: String
                 switch item.state {
                 case .resolvedUnverified: suffix = ""
-                case .needsRenewal: suffix = " — choose again to renew"
-                case .unavailable: suffix = " — unavailable"
+                case .needsRenewal: suffix = " (choose again to renew)"
+                case .unavailable: suffix = " (unavailable)"
                 }
                 chooser.addItem(withTitle: (item.url?.path ?? "Unavailable saved reference") + suffix)
             }
@@ -572,6 +578,8 @@ extension BrowserViewController {
         if isSeafileLocation { currentSeafileTab?.showProperties(); return }
         if isS3BucketLocation { currentS3BucketTab?.showProperties(); return }
         if isPCloudAPILocation { currentPCloudAPITab?.showFileProperties(); return }
+        if isKDriveAPILocation { currentKDriveAPITab?.showProperties(); return }
+        if isKoofrAPILocation { currentKoofrAPITab?.showProperties(); return }
         if isRemoteLocation { showObservedRemoteProperties(); return }
         let urls = orderedSelectedURLs.isEmpty ? location.directoryURL.map { [$0] } ?? [] : orderedSelectedURLs
         showLocalProperties(for: urls)

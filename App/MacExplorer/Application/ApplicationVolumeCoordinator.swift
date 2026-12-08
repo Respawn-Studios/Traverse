@@ -249,6 +249,25 @@ final class ApplicationVolumeCoordinator: ObservableObject {
         get throws { try VolumeRemovalProtection(saved: protectionSnapshot?.library.saved ?? [:], session: sessionProtection) }
     }
     func protectionLevel(for volume: ManagedVolume) -> VolumeProtectionLevel { (try? removalProtection.level(for: volume)) ?? .keepMounted }
+    /// Checks whether a drive or volume from a topology snapshot has an active user Drive Protection rule.
+    /// Unlike `permitsRemoval`, this matches by `volumeUUID`, `mediaID`, or mount URL so topology nodes
+    /// (which carry fresh snapshot IDs) are not falsely treated as protected.
+    func isUserProtectedForFormat(_ volume: ManagedVolume) -> Bool {
+        guard protectionReady else { return false }
+        if let uuid = volume.volumeUUID,
+           let level = protectionSnapshot?.library.saved[uuid],
+           level != .none {
+            return true
+        }
+        if let matched = volumes.first(where: {
+            (volume.volumeUUID != nil && $0.volumeUUID == volume.volumeUUID)
+                || (volume.mediaID != nil && $0.mediaID == volume.mediaID)
+                || (volume.url != nil && $0.url?.standardizedFileURL == volume.url?.standardizedFileURL)
+        }) {
+            return protectionLevel(for: matched) != .none
+        }
+        return false
+    }
     func savesProtection(for volume: ManagedVolume) -> Bool {
         guard let uuid = volume.volumeUUID else { return false }
         return volumes.filter { $0.volumeUUID == uuid }.count == 1
@@ -732,6 +751,8 @@ extension BrowserViewController {
         listingTask?.cancel(); orderingTask?.cancel()
         sidebarTasks.forEach { $0.cancel() }; sidebarTasks.removeAll()
         operationHistory.recoveryInspectionTask?.cancel()
+        operationHistory.backgroundRecoverySettlementTask?.cancel()
+        operationHistory.backgroundRecoverySettlementTask = nil
         recoveryLookupTask?.cancel(); retentionInspectionTask?.cancel()
         recoveryWindow?.cancelLocationCheck()
     }

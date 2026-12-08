@@ -57,9 +57,13 @@ final class SidebarLocationCell: NSTableCellView {
     let eject = SidebarEjectButton(frame: .zero)
     private let activity = NSProgressIndicator()
     private var nameToEject: NSLayoutConstraint?
+    private var hoverTracking: NSTrackingArea?
+    private var isHovered = false
     override init(frame: NSRect) {
         super.init(frame: frame)
         let icon = NSImageView(), text = label("")
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        text.lineBreakMode = .byTruncatingTail
         text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for child in [icon, text, eject, activity] { child.translatesAutoresizingMaskIntoConstraints = false; addSubview(child) }
         activity.style = .spinning; activity.controlSize = .small; activity.isDisplayedWhenStopped = false
@@ -83,10 +87,48 @@ final class SidebarLocationCell: NSTableCellView {
         configureEject(visible: false, enabled: false, action: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHovered = false
+        configureConnecting(false, animated: false)
+        configureEject(visible: false, enabled: false, action: nil)
+    }
     func configureEject(visible: Bool, enabled: Bool, action: (() -> Void)?) {
         eject.isHidden = !visible; eject.isEnabled = enabled; eject.handler = action
+        eject.alphaValue = visible ? (isHovered ? 1.0 : 0.72) : 0
+        eject.contentTintColor = (visible && enabled && isHovered) ? InterfaceAccent.nativeColor : nil
         if let nameToEject, nameToEject.isActive != visible {
             nameToEject.interfaceScaled.isActive = visible
+        }
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateEjectHoverState()
+    }
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateEjectHoverState()
+    }
+    private func updateEjectHoverState() {
+        guard !eject.isHidden else { return }
+        let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let targetAlpha: CGFloat = isHovered ? 1.0 : 0.72
+        eject.contentTintColor = (eject.isEnabled && isHovered) ? InterfaceAccent.nativeColor : nil
+        if reduce {
+            eject.alphaValue = targetAlpha
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                eject.animator().alphaValue = targetAlpha
+            }
         }
     }
     func configureConnecting(_ connecting: Bool, animated: Bool) {

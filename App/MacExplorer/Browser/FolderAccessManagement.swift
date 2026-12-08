@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import NetworkStorage
 import ExplorerCore
 import LocalStorage
@@ -202,12 +203,21 @@ struct TraverseFullDiskAccessOption: View {
     var motion = BrowserMotionPreferences()
     var showsDragShortcut = true
     @State private var settingsNotice = ""
+    @State private var hasFullDiskAccess = Self.probeFullDiskAccess()
+
+    private static func probeFullDiskAccess() -> Bool {
+        let protectedPath = "/Library/Application Support/com.apple.TCC/TCC.db"
+        return Foundation.access(protectedPath, R_OK) == 0
+    }
 
     private var fullDiskPurpose: String {
+        if hasFullDiskAccess {
+            return "Traverse has Full Disk Access and can read protected folders and drives without repeated macOS prompts."
+        }
         if TraverseAccessPolicy.requiresFolderSelection {
             return "For fuller analysis of protected folders. Enable access in System Settings, then choose the locations you want to use in Traverse."
         }
-        return "Allow protected folders and drives in System Settings. You can start browsing with your current access."
+        return "Allow protected folders and drives in System Settings so macOS does not prompt repeatedly when opening Downloads, Desktop, or Documents."
     }
     private var fullDiskNextStep: String {
         if !showsDragShortcut { return "Select Traverse, or add it with +. Reopen Traverse if macOS asks." }
@@ -218,13 +228,18 @@ struct TraverseFullDiskAccessOption: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TraversePermissionRow(title: "Full Disk Access", icon: "lock.shield", status: "Optional · managed in System Settings",
+            TraversePermissionRow(
+                title: "Full Disk Access",
+                icon: hasFullDiskAccess ? "checkmark.shield.fill" : "lock.shield",
+                status: hasFullDiskAccess ? "Granted ✓" : "Optional · managed in System Settings",
+                statusColor: hasFullDiskAccess ? .green : .secondary,
                 purpose: fullDiskPurpose,
-                action: "Open Full Disk Access…", actionID: "open-full-disk-access") {
+                action: hasFullDiskAccess ? "Manage in System Settings…" : "Open Full Disk Access…",
+                actionID: "open-full-disk-access") {
                     let opened = access.openFullDiskAccessSettings()
                     settingsNotice = (opened ? "" : "Open System Settings → Privacy & Security → Full Disk Access. ") + fullDiskNextStep
                 }
-            if showsDragShortcut, #unavailable(macOS 27.3) {
+            if !hasFullDiskAccess, showsDragShortcut, #unavailable(macOS 27.3) {
                 HStack(alignment: .center, spacing: 12) {
                     TraverseApplicationAccessDrag(motion: motion) {
                         if !access.openFullDiskAccessSettings() {
@@ -241,7 +256,12 @@ struct TraverseFullDiskAccessOption: View {
                 }
             }
             if !settingsNotice.isEmpty { Text(settingsNotice).interfaceFont(.caption).foregroundStyle(.secondary) }
-        }.accessibilityIdentifier("traverse-full-disk-access")
+        }
+        .accessibilityIdentifier("traverse-full-disk-access")
+        .onAppear { hasFullDiskAccess = Self.probeFullDiskAccess() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hasFullDiskAccess = Self.probeFullDiskAccess()
+        }
     }
 }
 
@@ -249,6 +269,7 @@ private struct TraversePermissionRow: View {
     let title: String
     let icon: String
     let status: String
+    var statusColor: Color = .secondary
     let purpose: String
     let action: String
     var actionID: String? = nil
@@ -256,11 +277,11 @@ private struct TraversePermissionRow: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon).interfaceFont(.title3).foregroundStyle(.tint)
+            Image(systemName: icon).interfaceFont(.title3).foregroundStyle(statusColor == .green ? Color.green : Color.accentColor)
                 .frame(width: 25).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 Text(title).interfaceFont(.headline)
-                Text(status).interfaceFont(.caption).foregroundStyle(.secondary)
+                Text(status).interfaceFont(.caption.weight(statusColor == .green ? .semibold : .regular)).foregroundStyle(statusColor)
                 Text(purpose).interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let actionID { Button(action, action: perform).accessibilityIdentifier(actionID) }
                 else { Button(action, action: perform) }

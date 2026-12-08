@@ -127,12 +127,12 @@ import AppKit
     }()
 
     func image(maximumSize: CGFloat) -> NSImage? {
+        let canvas = NSSize(width: maximumSize, height: maximumSize)
         if let artwork, let original = Self.approvedImages[artwork], let image = original.copy() as? NSImage {
             if artwork == .koofr {
                 // The brand guide permits this full-color glyph on white.
                 // Draw that background separately and leave the original PNG intact.
-                let size = NSSize(width: maximumSize, height: maximumSize)
-                return NSImage(size: size, flipped: false) { bounds in
+                return NSImage(size: canvas, flipped: false) { bounds in
                     let corner = bounds.width * 0.16
                     NSColor.white.setFill()
                     NSBezierPath(roundedRect: bounds, xRadius: corner, yRadius: corner).fill()
@@ -141,16 +141,44 @@ import AppKit
                     return true
                 }
             }
-            let scale = maximumSize / max(original.size.width, original.size.height)
-            image.size = NSSize(width: original.size.width * scale, height: original.size.height * scale)
-            return image
+            let srcWidth = max(1, original.size.width)
+            let srcHeight = max(1, original.size.height)
+            let scale = min(maximumSize / srcWidth, maximumSize / srcHeight)
+            let drawSize = NSSize(width: srcWidth * scale, height: srcHeight * scale)
+            let framed = NSImage(size: canvas, flipped: false) { bounds in
+                let target = NSRect(
+                    x: (bounds.width - drawSize.width) / 2,
+                    y: (bounds.height - drawSize.height) / 2,
+                    width: drawSize.width,
+                    height: drawSize.height
+                )
+                image.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1)
+                return true
+            }
+            framed.isTemplate = false
+            return framed
         }
         guard let image = symbol(symbolName, name) ?? symbol("cloud", name) else { return nil }
         guard let accent else { return image }
-        let size = NSImage.SymbolConfiguration(pointSize: maximumSize * 0.82, weight: .medium)
+        let size = NSImage.SymbolConfiguration(pointSize: maximumSize * 0.82, weight: .semibold)
         let colors = NSImage.SymbolConfiguration(paletteColors: [accent])
         guard let colored = image.withSymbolConfiguration(size.applying(colors)) else { return image }
         colored.isTemplate = false
-        return colored
+        let srcWidth = max(1, colored.size.width)
+        let srcHeight = max(1, colored.size.height)
+        let scale = min(maximumSize / srcWidth, maximumSize / srcHeight)
+        let drawSize = NSSize(width: srcWidth * scale, height: srcHeight * scale)
+        let framed = NSImage(size: canvas, flipped: false) { bounds in
+            let target = NSRect(
+                x: (bounds.width - drawSize.width) / 2,
+                y: (bounds.height - drawSize.height) / 2,
+                width: drawSize.width,
+                height: drawSize.height
+            )
+            colored.draw(in: target, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+        framed.isTemplate = false
+        return framed
     }
 }

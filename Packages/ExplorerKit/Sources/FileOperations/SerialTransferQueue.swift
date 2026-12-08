@@ -91,6 +91,21 @@ public struct SerialTransferQueue: Sendable {
         return moved
     }
 
+    /// Promote the selected waiting jobs to the front of the queue while preserving
+    /// their relative order and keeping active/paused state unchanged.
+    @discardableResult
+    public mutating func moveWaitingToFront(_ ids: [UUID], expectedOrder: [UUID]) -> Bool {
+        let selected = Set(ids)
+        guard !ids.isEmpty, expectedOrder == waiting.map(\.id),
+              expectedOrder.filter(selected.contains) == ids else { return false }
+        let promoted = waiting.filter { selected.contains($0.id) }
+        let remaining = waiting.filter { !selected.contains($0.id) }
+        let reordered = promoted + remaining
+        guard reordered != waiting else { return false }
+        waiting = reordered
+        return true
+    }
+
     public mutating func startNext() -> UUID? {
         guard active == nil, !isPaused, let head = waiting.first, head.phase == .ready else { return nil }
         waiting.removeFirst()

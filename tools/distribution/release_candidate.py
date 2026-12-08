@@ -1,12 +1,32 @@
 """Immutable release-case inputs. No signing, filesystem or account actions."""
-import re
+import re, uuid
 from build_architecture import named, direct_app_architecture
 
 DIRECT_SHIPPING_PURPOSE = 'direct-shipping-v1'
 RELEASE_PURPOSE_KEY = 'MacExplorerReleasePurpose'
+DIRECT_PUBLIC_BUNDLE_ID = 'com.respawnstudios.traverse'
 PREVIEW_GOOGLE_CLIENT_KEY = 'TraverseGoogleDrivePreviewClientID'
 PREVIEW_ONEDRIVE_CLIENT_KEY = 'TraverseOneDrivePreviewClientID'
-PREVIEW_CLOUD_CLIENT_KEYS = frozenset({PREVIEW_GOOGLE_CLIENT_KEY, PREVIEW_ONEDRIVE_CLIENT_KEY})
+PREVIEW_DROPBOX_APP_KEY = 'TraverseDropboxPreviewAppKey'
+PREVIEW_DROPBOX_APP_FOLDER_KEY = 'TraverseDropboxPreviewAppFolderKey'
+PREVIEW_PCLOUD_CLIENT_KEY = 'TraversePCloudPreviewClientKey'
+PREVIEW_CLOUD_CLIENT_KEYS = frozenset({
+    PREVIEW_GOOGLE_CLIENT_KEY,
+    PREVIEW_ONEDRIVE_CLIENT_KEY,
+    PREVIEW_DROPBOX_APP_KEY,
+    PREVIEW_DROPBOX_APP_FOLDER_KEY,
+    PREVIEW_PCLOUD_CLIENT_KEY,
+})
+SHIPPING_GOOGLE_CLIENT_KEY = 'TraverseGoogleDriveClientID'
+SHIPPING_ONEDRIVE_CLIENT_KEY = 'TraverseOneDriveClientID'
+SHIPPING_DROPBOX_APP_KEY = 'TraverseDropboxAppKey'
+SHIPPING_PCLOUD_CLIENT_KEY = 'TraversePCloudClientKey'
+SHIPPING_CLOUD_CLIENT_KEYS = frozenset({
+    SHIPPING_GOOGLE_CLIENT_KEY,
+    SHIPPING_ONEDRIVE_CLIENT_KEY,
+    SHIPPING_DROPBOX_APP_KEY,
+    SHIPPING_PCLOUD_CLIENT_KEY,
+})
 DEVELOPMENT_CLOUD_PILOT_KEYS = frozenset({
     'TraverseGoogleDriveAccountPilot',
     'TraverseGoogleDriveInstalledClientPilotID',
@@ -15,6 +35,7 @@ DEVELOPMENT_CLOUD_PILOT_KEYS = frozenset({
     'TraverseDropboxAppFolderPilot',
     'TraverseDropboxPersonalPilotAppKey',
     'TraverseOneDrivePersonalPilotClientID',
+    'TraversePCloudAPIClientKey',
 })
 
 
@@ -24,6 +45,48 @@ def development_cloud_pilots_absent(info):
 
 def shipping_cloud_pilots_absent(info):
     return PREVIEW_CLOUD_CLIENT_KEYS.isdisjoint(info) and development_cloud_pilots_absent(info)
+
+
+def direct_oauth_url_types(info, *, bundle_id=DIRECT_PUBLIC_BUNDLE_ID):
+    """Validate public OAuth client IDs and return exact expected CFBundleURLTypes."""
+    expected = []
+    if SHIPPING_GOOGLE_CLIENT_KEY in info:
+        client_id = info[SHIPPING_GOOGLE_CLIENT_KEY]
+        if not isinstance(client_id, str) or len(client_id) > 255 \
+                or not re.fullmatch(r'[a-z0-9-]+\.apps\.googleusercontent\.com', client_id):
+            raise ValueError('A valid public native Google client ID is required')
+        scheme = '.'.join(reversed(client_id.split('.')))
+        expected.append(dict(CFBundleURLName=bundle_id + '.google-drive', CFBundleURLSchemes=[scheme]))
+    if SHIPPING_ONEDRIVE_CLIENT_KEY in info:
+        client_id = info[SHIPPING_ONEDRIVE_CLIENT_KEY]
+        if not isinstance(client_id, str) \
+                or not re.fullmatch(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', client_id) \
+                or uuid.UUID(client_id).int == 0:
+            raise ValueError('A valid public Microsoft application ID is required')
+        expected.append(dict(CFBundleURLName=bundle_id + '.onedrive', CFBundleURLSchemes=['msauth.' + bundle_id]))
+    if SHIPPING_DROPBOX_APP_KEY in info:
+        app_key = info[SHIPPING_DROPBOX_APP_KEY]
+        if not isinstance(app_key, str) or not re.fullmatch(r'[A-Za-z0-9]{8,64}', app_key):
+            raise ValueError('A valid public Dropbox app key is required')
+        expected.append(dict(CFBundleURLName=bundle_id + '.dropbox', CFBundleURLSchemes=['db-' + app_key.lower()]))
+    if SHIPPING_PCLOUD_CLIENT_KEY in info:
+        client_key = info[SHIPPING_PCLOUD_CLIENT_KEY]
+        if not isinstance(client_key, str) or not re.fullmatch(r'[A-Za-z0-9]{8,64}', client_key):
+            raise ValueError('A valid public pCloud client key is required')
+        expected.append(dict(CFBundleURLName=bundle_id + '.pcloud', CFBundleURLSchemes=['pclsdk-w-' + client_key.lower()]))
+    return expected
+
+
+def shipping_oauth_callbacks_valid(info, *, direct_public=False, bundle_id=DIRECT_PUBLIC_BUNDLE_ID):
+    if not direct_public:
+        return SHIPPING_CLOUD_CLIENT_KEYS.isdisjoint(info) and 'CFBundleURLTypes' not in info
+    try:
+        expected = direct_oauth_url_types(info, bundle_id=bundle_id)
+    except ValueError:
+        return False
+    if expected:
+        return info.get('CFBundleURLTypes') == expected
+    return 'CFBundleURLTypes' not in info
 
 
 def version_override(version=None, build=None):

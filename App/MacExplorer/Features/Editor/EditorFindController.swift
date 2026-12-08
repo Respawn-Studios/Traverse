@@ -441,6 +441,7 @@ final class EditorFindController {
         bar.replace.isEnabled = canReplace; bar.replaceAll.isEnabled = canReplace
         bar.previewReplacements.isEnabled = canReplace && onPreviewReplacement != nil
         if let matches, ready {
+            bar.count.textColor = .secondaryLabelColor
             if matches.query.isEmpty { bar.count.stringValue = "" }
             else if let index = exactSelectedMatch() { bar.count.stringValue = "\(index + 1) of \(matches.ranges.count)" }
             else {
@@ -458,8 +459,12 @@ final class EditorFindController {
         case .documentTooLarge: message = "The replacement would make this document too large."
         case .tooManyMatches: message = "Not all matches are ready. Try again."
         case .invalidRanges: message = "The document changed. Try again."
+        case .invalidRegex: message = "Invalid regular expression."
         case .cancelled: return
         }
-        bar.notice.stringValue = message; bar.count.stringValue = message; bar.count.toolTip = message
+        bar.notice.stringValue = message
+        bar.count.stringValue = reason == .invalidRegex ? "Invalid regex" : message
+        bar.count.textColor = InterfaceStatusTone.error.nativeTextColor
+        bar.count.toolTip = message
     }
 }

@@ -17,10 +17,14 @@ struct PCloudContentLink: Decodable, Sendable {
 
     func address(at now: Date = .now) throws -> URL {
         guard (1...16).contains(hosts.count), let first = hosts.first,
-              first.hasSuffix(".pcloud.com"), Self.isDomainLabel(first.dropLast(".pcloud.com".count)),
+              first.hasSuffix(".pcloud.com") else { throw PCloudRESTFailure.unexpectedReply }
+        let subdomain = first.dropLast(".pcloud.com".count)
+        let normalizedPath = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        guard !subdomain.isEmpty,
+              subdomain.split(separator: ".", omittingEmptySubsequences: false).allSatisfy(Self.isDomainLabel),
               (2...4096).contains(path.utf8.count), path.hasPrefix("/"), !path.hasPrefix("//"),
               path.utf8.allSatisfy({ (33...126).contains($0) && ![35, 63, 92].contains($0) }),
-              path.split(separator: "/", omittingEmptySubsequences: false).dropFirst().allSatisfy(Self.isPathComponent),
+              normalizedPath.split(separator: "/", omittingEmptySubsequences: false).dropFirst().allSatisfy(Self.isPathComponent),
               let url = URL(string: "https://" + first + path, encodingInvalidCharacters: false),
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               parts.scheme == "https", parts.host == first, parts.user == nil, parts.password == nil, parts.port == nil,

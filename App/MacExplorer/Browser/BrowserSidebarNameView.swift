@@ -30,10 +30,17 @@ final class BrowserSidebarNameView: NSView {
         }
         NSLayoutConstraint.activate(constraints)
         setAccessibilityElement(false)
-        toolTip = "Hold the name and drag to reorder. Control-click for Move Up and Move Down."
+        if content.toolTip == nil || content.toolTip?.isEmpty == true {
+            toolTip = "Hold the name and drag to reorder. Control-click for Move Up and Move Down."
+        } else {
+            toolTip = content.toolTip
+        }
     }
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        outline?.menu(for: event) ?? super.menu(for: event)
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
@@ -46,6 +53,10 @@ final class BrowserSidebarNameView: NSView {
     }
     override func mouseDown(with event: NSEvent) {
         cancelPress()
+        if event.modifierFlags.contains(.control) {
+            super.mouseDown(with: event)
+            return
+        }
         guard let outline, let node, outline.row(forItem: node) >= 0 else { return }
         press = event; started = false
         window?.makeFirstResponder(outline)

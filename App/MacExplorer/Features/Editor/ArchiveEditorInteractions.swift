@@ -44,7 +44,12 @@ import FileOperations
         alert.messageText = title
         alert.informativeText = detail
         let field = NSTextField(string: name)
-        field.frame = .init(x: 0, y: 0, width: 320, height: 24)
+        let width = InterfaceMetrics.points(320)
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.frame = .init(x: 0, y: 0, width: width, height: 24)
+        field.widthAnchor.constraint(equalToConstant: width).isActive = true
         field.setAccessibilityLabel(label)
         alert.accessoryView = field
         alert.addButton(withTitle: action)

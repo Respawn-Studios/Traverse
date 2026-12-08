@@ -63,9 +63,9 @@ public actor PCloudRESTConsent {
         try Task.checkCancellation()
         guard callback.absoluteString.utf8.count <= 16_384,
               let match = URLComponents(url: callback, resolvingAgainstBaseURL: false),
-              match.scheme == callbackScheme, match.percentEncodedHost == Self.callbackHost,
+              match.scheme?.lowercased() == callbackScheme, match.percentEncodedHost?.lowercased() == Self.callbackHost,
               match.user == nil, match.password == nil, match.port == nil,
-              match.percentEncodedPath.isEmpty, match.percentEncodedQuery == nil,
+              match.percentEncodedPath.isEmpty || match.percentEncodedPath == "/", match.percentEncodedQuery == nil,
               let fragment = match.percentEncodedFragment else { throw PCloudRESTConsentFailure.invalidReply }
         guard let decoded = URLComponents(string: "?" + fragment), decoded.fragment == nil,
               decoded.percentEncodedQuery == fragment,
@@ -78,7 +78,7 @@ public actor PCloudRESTConsent {
         }
         guard fields["state"] == state else { throw PCloudRESTConsentFailure.invalidReply }
         if fields["error"] == "access_denied", fields["access_token"] == nil { throw PCloudRESTConsentFailure.denied }
-        guard fields["error"] == nil, fields["token_type"] == "bearer",
+        guard fields["error"] == nil, fields["token_type"]?.lowercased() == "bearer",
               let token = fields["access_token"], let hostname = fields["hostname"],
               let locationID = Self.positiveID(fields["locationid"]),
               let userID = Self.positiveID(fields["uid"] ?? fields["userid"]),

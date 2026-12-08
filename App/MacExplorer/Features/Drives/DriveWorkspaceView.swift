@@ -19,6 +19,13 @@ struct DriveWorkspaceView: View {
     @ObservedObject private var benchmark: ApplicationDriveBenchmark
     @ObservedObject private var volumeCreation: ApplicationAPFSVolumeCreation
     @ObservedObject private var volumeFormat: ApplicationAPFSVolumeFormat
+    private struct QuickFormatSession: Identifiable {
+        let id = UUID()
+        let target: DiskMutationTarget
+        let currentName: String
+    }
+
+    @State private var quickFormatSession: QuickFormatSession?
     init(model: ApplicationDriveManagement, settings: BrowserSettings) {
         self.model = model; self.settings = settings; details = model.health; benchmark = model.benchmark
         volumeCreation = model.volumeCreation; volumeFormat = model.volumeFormat
@@ -70,6 +77,14 @@ struct DriveWorkspaceView: View {
         .sheet(item: $model.formatReview) { review in
             DriveFormattingReviewView(review: review, model: model, settings: settings)
         }
+        .sheet(item: $quickFormatSession) { session in
+            DriveFormatAndFirstAidView(
+                target: session.target,
+                currentName: session.currentName,
+                onDidComplete: { model.refreshDevices() },
+                onClose: { quickFormatSession = nil }
+            )
+        }
     }
     private var showsVolumeActions: Bool { model.page == .overview || model.page == .volumes }
     private var deviceWorkspace: some View {
@@ -88,6 +103,26 @@ struct DriveWorkspaceView: View {
                     }
                     if showsVolumeActions, model.volumeLabelTarget != nil {
                         Button("Rename Volume…", action: model.showVolumeRename).disabled(!model.canRenameVolume)
+                    }
+                    if showsVolumeActions, model.selectedNode != nil {
+                        Button("Quick Format & First Aid…") {
+                            guard let node = model.selectedNode else { return }
+                            let subtree = model.snapshot?.subtree(at: node.id) ?? [node]
+                            let subtreeMounts = subtree.compactMap { $0.volume.url }
+                            let isKnownRemovableOrImage = node.volume.deviceKind == .externalDisk || node.volume.deviceKind == .diskImage
+                            let isProtectedByStore = subtree.contains { model.volumeCoordinator?.isUserProtectedForFormat($0.volume) == true }
+                            let target = DiskMutationTarget(
+                                bsdDevice: node.deviceName,
+                                isInternal: !isKnownRemovableOrImage || !node.relationshipVerified,
+                                isDiskImage: node.volume.deviceKind == .diskImage,
+                                isSystemOrBoot: model.snapshot?.containsSystemStorage(node.id) == true,
+                                mountPoint: node.volume.url,
+                                mountPoints: subtreeMounts,
+                                isUserProtected: isProtectedByStore
+                            )
+                            quickFormatSession = QuickFormatSession(target: target, currentName: node.name)
+                        }
+                            .help("Run native Traverse First Aid (Verify/Repair) or Quick Format (APFS, ExFAT, FAT32, HFS+) on external drives and disk images.")
                     }
                     if showsVolumeActions {
                         if NativeAPFSFormatFeature.ordinaryEnabled, model.volumeFormatTarget != nil {

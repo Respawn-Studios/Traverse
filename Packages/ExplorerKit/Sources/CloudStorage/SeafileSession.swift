@@ -494,16 +494,17 @@ public actor SeafileSession {
     public init(allowingServerChanges: Bool = true) {
         allowsServerChanges = allowingServerChanges
         let transport = BoundedProviderHTTPS()
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
         send = { request, limit in
             do {
-                return try await transport.send(request, reading: [200, 201], limit: limit,
+                let client = (request.httpMethod == "POST" || request.httpMethod == "PUT") ? streaming : transport
+                return try await client.send(request, reading: [200, 201], limit: limit,
                     headers: ["X-Seafile-OTP", "oid", "dir_perm", "Content-Encoding", "Content-Range", "Location"])
             } catch let failure as BoundedProviderHTTPS.Failure { throw Self.transportFailure(failure) }
         }
         receive = { request, length, verify, consume in
-            let transport = BoundedProviderHTTPS(resourceTimeout: 120)
             do {
-                try await transport.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
+                try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
                     headers: ["Content-Encoding", "Content-Range", "Content-Length"], verify: verify, consume: consume)
             } catch let failure as BoundedProviderHTTPS.Failure { throw Self.transportFailure(failure) }
         }
@@ -1720,6 +1721,13 @@ public actor SeafileSession {
         }
         _ = try checkedFile(item, in: expected)
         return snapshot
+    }
+
+    public func readPreviewBytes(_ item: SeafileItem, in expected: SeafilePage, limit: Int = 25 * 1024 * 1024) async throws -> Data {
+        let (client, row) = try checkedFile(item, in: expected)
+        let bytes = try await run { try await client.read(row, in: expected.folder, limit: limit) }
+        _ = try checkedFile(item, in: expected)
+        return bytes
     }
 
     public func versionHistory(for item: SeafileItem, in expected: SeafilePage) async throws -> SeafileRevisionHistory {

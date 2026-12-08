@@ -4,7 +4,7 @@ import AppKit
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-@MainActor final class KDriveAPITabController: NSView {
+@MainActor final class KDriveAPITabController: NSView, RemoteTransferSource, RemoteTransferReceiver {
     private struct Visit: Equatable {
         let id: UUID
         let location: KDriveFolderLocation
@@ -19,6 +19,7 @@ import FileOperations
         guard let self, canReceiveLocalFile, let browser = currentBrowser, let page else { return nil }
         return (browser, page.id)
     }, upload: { [weak self] offer, page in self?.receiveLocalPaneFiles(offer, for: page) == true })
+    private lazy var localFileDrag = makeLocalFileDrag()
     private weak var browser: BrowserViewController?
     private var visit: Visit?
     private var lastPage: KDriveRESTPage
@@ -29,6 +30,7 @@ import FileOperations
     private var accountActivityRead: (id: UUID, task: Task<Void, Never>)?
     private var snapshots: [UUID: NativeTextSnapshotController] = [:]
     private let versions = CloudVersionPresentation()
+    private let inlineRename = RemoteInlineRenameController()
     private var closed = false
     private var checkedStorageUsage: KDriveRESTStorageUsage?
 
@@ -81,7 +83,31 @@ import FileOperations
         )
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFile == true }
         table.onPaste = { [weak self] in self?.pasteLocalFile() }
+        table.onRename = { [weak self] in self?.renameSelectedItem() }
+        table.onTrash = { [weak self] in self?.moveSelectedFileToTrash() }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         localUploadDrop.install()
+        localFileDrag.install()
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
+        let existingAllows = listing.allowsFileDrop
+        let existingAccept = listing.acceptFileDrop
+        listing.allowsFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.allowsUniversalTransfer(to: self, intoFolderRow: nil)
+            }
+            return existingAllows?(info) == true
+        }
+        listing.acceptFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.admitUniversalTransfer(to: self, intoFolderRow: nil) { [weak self] msg in
+                    self?.notice = msg
+                    self?.currentBrowser?.renderKDriveStatus()
+                }
+            }
+            return existingAccept?(info) == true
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -109,6 +135,7 @@ import FileOperations
     func leaveVisit() {
         visit = nil
         localUploadDrop.retire()
+        localFileDrag.retire()
         pageAction?.task.cancel()
         request?.cancel()
         accountActivityRead?.task.cancel()
@@ -162,6 +189,10 @@ import FileOperations
         guard canOpenSelection, let browser = currentBrowser, browser.isActiveCommandPane, let observed = page,
               let index = listing.selectedSourceIndex else { return }
         let selected = observed.items[index]
+        if !selected.isFolder, canEditLocalCopy {
+            editLocalCopy()
+            return
+        }
         let stillSelected = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.listing.selectedSourceIndex == index
         }
@@ -909,6 +940,7 @@ extension KDriveAPITabController {
         guard let browser = currentBrowser, browser.isActiveCommandPane else { return nil }
         let menu = NSMenu()
         if canOpenSelection { menu.addItem(BrowserMenus.item("Open", #selector(activateSelection), target: self)) }
+        if canShowProperties { menu.addItem(BrowserMenus.item("Get Info", #selector(showProperties), target: self)) }
         if canOpenFolderInNewTab {
             menu.addItem(BrowserMenus.item("Open Folder in New Tab", #selector(openSelectedFolderInNewTab), target: self))
         }
@@ -960,7 +992,26 @@ extension KDriveAPITabController {
         if hasTrashActivity && canReviewTrashActivity {
             menu.addItem(BrowserMenus.item("kDrive Trash Activity…", #selector(reviewTrashActivity), target: self))
         }
+        if page != nil {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(BrowserMenus.item("Connection Preferences…", #selector(openConnectionPreferences), target: self))
+        }
         return menu.items.isEmpty ? nil : menu
+    }
+
+    private var connectionPreferenceKey: String {
+        "kdrive:\(root.connectionID.uuidString.lowercased())"
+    }
+
+    @objc private func openConnectionPreferences() {
+        guard let browser = currentBrowser, let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: connectionPreferenceKey,
+            displayName: "kDrive",
+            providerMark: .webDAV(.kDrive),
+            settings: browser.settings,
+            in: window
+        )
     }
 
     var canReviewTrash: Bool {
@@ -1026,16 +1077,19 @@ extension KDriveAPITabController {
                 try await session.prepareFileTrash(selected.item.id, in: selected.owner.page, history: history, confirming: current)
             }
             guard current() else { return nil }
-            let alert = NSAlert()
-            alert.messageText = "Move “\(offer.name)” to kDrive Trash?"
-            alert.informativeText = "You can restore the file in kDrive while it remains in Trash."
-            let cancel = alert.addButton(withTitle: "Cancel")
-            cancel.keyEquivalent = "\u{1b}"
-            alert.addButton(withTitle: "Move to Trash").hasDestructiveAction = true
-            alert.window.initialFirstResponder = cancel
-            guard await kDriveAlertResponse(alert, in: window) == .alertSecondButtonReturn else { return nil }
-            if remainsSelected(), window.isVisible, NSApp.keyWindow === alert.window, window.attachedSheet == nil {
-                window.makeKeyAndOrderFront(nil)
+            if browser.settings.confirmCloudTrash {
+                let alert = NSAlert()
+                alert.messageText = "Move “\(offer.name)” to kDrive Trash?"
+                alert.informativeText = "You can restore the file in kDrive while it remains in Trash."
+                let move = alert.addButton(withTitle: "Move to Trash")
+                move.hasDestructiveAction = true
+                move.keyEquivalent = "\r"
+                let cancel = alert.addButton(withTitle: "Cancel")
+                cancel.keyEquivalent = "\u{1b}"
+                guard await kDriveAlertResponse(alert, in: window) == .alertFirstButtonReturn else { return nil }
+                if remainsSelected(), window.isVisible, NSApp.keyWindow === alert.window, window.attachedSheet == nil {
+                    window.makeKeyAndOrderFront(nil)
+                }
             }
             guard current() else { return nil }
             let outcome = try await runPageAction("Moving the file to kDrive Trash…", for: selected.owner,
@@ -1408,15 +1462,124 @@ extension KDriveAPITabController {
         return requestLocalUpload(offer)
     }
 
-    private func requestLocalUpload(_ offer: BrowserLocalCopyOffer? = nil) -> Bool {
-        guard canCreateFiles, let browser = currentBrowser, let window = browser.viewIfLoaded?.window,
+    var transferProviderID: String { "kdrive:\(root.connectionID.uuidString)" }
+    var transferProviderName: String { "kDrive" }
+    var transferHostBrowser: BrowserViewController? { currentBrowser }
+    func clearTransferNotice() {
+        notice = nil
+        currentBrowser?.renderKDriveStatus()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard let page else { return nil }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let page else { return [] }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder }
+        var staged: [URL] = []
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in self?.page?.id == page.id }
+        for item in items {
+            progress("Staging “\(item.name)” from kDrive…")
+            let data = try await session.readPreviewBytes(id: item.id, in: page, confirming: current)
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { handle in
+                try handle.write(contentsOf: data)
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    private func makeLocalFileDrag() -> CloudLocalFileDrag {
+        CloudLocalFileDrag(
+            listing: listing,
+            browser: { [weak self] in self?.currentBrowser },
+            selected: { [weak self] in
+                guard let self, let page, let selected = selectedDownload else { return nil }
+                return .init(page: page.id, providerItem: String(selected.item.id), name: selected.item.name)
+            },
+            selectedItems: { [weak self] in
+                guard let self, let page else { return [] }
+                return listing.selectedSourceIndices.compactMap { idx -> CloudLocalFileDrag.Item? in
+                    guard page.items.indices.contains(idx) else { return nil }
+                    let item = page.items[idx]
+                    guard !item.isFolder else { return nil }
+                    return .init(page: page.id, providerItem: String(item.id), name: item.name)
+                }
+            },
+            isIdle: { [weak self] in
+                guard let self else { return false }
+                return request == nil && pageAction == nil && failure == nil
+            },
+            submit: { [weak self] file, observed, publish in
+                guard let self, let selected = selectedDownload, selected.owner.page.id == file.page,
+                      String(selected.item.id) == file.providerItem else { return false }
+                let stateDirectory = selected.item.canDownload ? nil : copyStateDirectory
+                beginPageAction { [weak self] in
+                    guard let self else { return nil }
+                    let result = try await publish({ [weak self] in
+                        self?.isDisplaying(selected.owner) == true && !Task.isCancelled && !ApplicationFileActivity.gate.isClosed
+                    }) { destination, operations, roots, access, admit in
+                        try await self.runPageAction("Copying from kDrive…", for: selected.owner, deliveringSettlement: true) { [self] in
+                            if let stateDirectory {
+                                try await AppStoragePreparation.owner(for: stateDirectory).prepare()
+                                guard admit() else { throw KDriveRESTFailure.changed }
+                            }
+                            return try await session.prepareFileDownload(
+                                id: selected.item.id,
+                                in: selected.owner.page,
+                                to: destination,
+                                using: operations,
+                                chosenCloudRoots: roots,
+                                retaining: access,
+                                stagingIn: stateDirectory,
+                                confirming: admit
+                            )
+                        }
+                    }
+                    return CloudLocalFileDrag.status(result)
+                }
+                return true
+            }
+        )
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        fileCount > 0 && !includesFolders && canReceiveLocalFile
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, canReceiveLocalFile else { return false }
+        if let browser = currentBrowser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        guard requestLocalUpload(offer, fromStagedTransfer: true) else { return false }
+        let activeTask = pageAction?.task
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
+    private func requestLocalUpload(_ offer: BrowserLocalCopyOffer? = nil, fromStagedTransfer: Bool = false) -> Bool {
+        guard (offer != nil ? canReceiveLocalFile : canCreateFiles), let browser = currentBrowser, let window = browser.viewIfLoaded?.window,
               let visit, let page, let state = copyStateDirectory else { return false }
         let origin = DraftVisit(visit: visit.id, page: page)
         beginPageAction { [weak self, weak browser, weak window] in
             guard let self, let browser, let window else { return nil }
             let current: @MainActor @Sendable () -> Bool = { [weak self, weak browser, weak window] in
                 guard let self, let browser, let window else { return false }
-                return isDisplaying(origin) && canPresent(in: window) && browser.isActiveCommandPane && !browser.isReadOnlyFileSession
+                let presentable = fromStagedTransfer
+                    ? (!browser.isBrowserSuspended && window.attachedSheet == nil)
+                    : canPresent(in: window)
+                return isDisplaying(origin) && presentable && (offer != nil || browser.isActiveCommandPane) && !browser.isReadOnlyFileSession
                     && offer?.isCurrent != false && !Task.isCancelled && !ApplicationFileActivity.gate.isClosed
             }
             guard current() else { return nil }
@@ -1437,15 +1600,20 @@ extension KDriveAPITabController {
             guard let source = selections.first, current() else { return nil }
             let initial = KDriveRESTSession.acceptsNewFileName(source.name) ? source.name : "Uploaded File"
             let title = "Upload File to kDrive"
-            let name: String?
-            if let prompt = browser.operationNamePrompt, browser.isControlledVerification { name = await prompt(title, initial) }
-            else {
-                let form = NativeTextInputSheet(title: title, confirmTitle: "Upload Copy",
-                    message: "Create a separate verified file in this kDrive folder.", initial: initial,
-                    fieldLabel: "Filename") { KDriveRESTSession.acceptsNewFileName($0) ? nil : KDriveRESTFileCopyFailure.invalidName.userMessage }
-                name = await form.choose(in: window)
-                if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
-            }
+            let hasConflict = page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: title,
+                detail: "Create a separate verified file in this kDrive folder.",
+                fieldLabel: "Filename",
+                confirmTitle: "Upload Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionPreferenceKey,
+                hasConflict: hasConflict,
+                invalidNameMessage: KDriveRESTFileCopyFailure.invalidName.userMessage,
+                acceptsName: { KDriveRESTSession.acceptsNewFileName($0) }
+            )
             let canSubmit: @MainActor @Sendable () -> Bool = { [weak browser] in
                 guard let browser else { return false }
                 return current() && !KnownCloudLocation.contains(selected, including: roots + browser.chosenCloudRoots)
@@ -1504,6 +1672,50 @@ extension KDriveAPITabController {
     @objc func createEmptyFile() { createEmptyItem(folder: false) }
     @objc func createFolder() { createEmptyItem(folder: true) }
 
+    var canShowProperties: Bool {
+        guard let selected = selectedInspectableItem else { return false }
+        return !selected.name.isEmpty
+    }
+
+    private var selectedInspectableItem: KDriveRESTItem? {
+        guard let page, let idx = listing.selectedSourceIndex, page.items.indices.contains(idx) else { return nil }
+        return page.items[idx]
+    }
+
+    @objc func showProperties() {
+        guard let item = selectedInspectableItem, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = item.name
+        var facts: [String] = [item.isFolder ? "kDrive folder" : "kDrive file"]
+        if let bytes = item.byteCount { facts.append(FileSizeText.string(bytes)) }
+        alert.informativeText = facts.joined(separator: "\n")
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window)
+    }
+
+    @objc func quickLookSelection() {
+        guard let item = selectedInspectableItem, !item.isFolder, let visit, let page, let browser = currentBrowser else { return }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        let key = "kdrive:\(root.connectionID.uuidString):\(item.id):\(item.byteCount ?? 0)"
+        let owner = DraftVisit(visit: visit.id, page: page)
+        beginPageAction { [weak self, weak browser] in
+            guard let self, let browser else { return nil }
+            let current: @MainActor @Sendable () -> Bool = { [weak self] in self?.isDisplaying(owner) == true }
+            let url = try await self.runPageAction("Preparing Quick Look for “\(item.name)”…", for: owner) { [session] in
+                try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: item.name) {
+                    try await session.readPreviewBytes(id: item.id, in: page, confirming: current)
+                }
+            }
+            guard current() else { return nil }
+            browser.quickLook.previewStagedURL(url)
+            return nil
+        }
+    }
+
     @objc func renameSelectedItem() {
         guard let selected = selectedRenameItem, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window, let state = copyStateDirectory else { return }
@@ -1527,17 +1739,25 @@ extension KDriveAPITabController {
                 }
             }
             guard current() else { return nil }
-            let field = folder ? "Folder name" : "Full name, including extension"
-            let sheet = NativeTextInputSheet(title: folder ? "Rename Folder" : "Rename", confirmTitle: "Rename", message: "",
-                initial: original, fieldLabel: field, hint: folder ? "" : "Full name, including its extension.") {
-                KDriveRESTSession.acceptsRename($0, differingFrom: original) ? nil : KDriveRESTRenameFailure.invalidName.userMessage
+            let name: String?
+            if !browser.isControlledVerification, table.selectedRow >= 0 {
+                let proposed = await inlineRename.prompt(in: table, row: table.selectedRow, currentName: original, isFolder: folder)
+                name = (proposed.map { KDriveRESTSession.acceptsRename($0, differingFrom: original) } == true) ? proposed : nil
+            } else {
+                let field = folder ? "Folder name" : "Full name, including extension"
+                let sheet = NativeTextInputSheet(title: folder ? "Rename Folder" : "Rename", confirmTitle: "Rename", message: "",
+                    initial: original, fieldLabel: field, hint: folder ? "" : "Full name, including its extension.") {
+                    KDriveRESTSession.acceptsRename($0, differingFrom: original) ? nil : KDriveRESTRenameFailure.invalidName.userMessage
+                }
+                let chosen = await sheet.choose(in: window)
+                if !current(), sheet.isReturningKeyFocus, window.attachedSheet == nil,
+                   remainsSelected(), browser.viewIfLoaded?.window === window, browser.isActiveCommandPane,
+                   !browser.isReadOnlyFileSession, !ApplicationFileActivity.gate.isClosed {
+                    window.makeKeyAndOrderFront(nil)
+                }
+                name = chosen
             }
-            guard let name = await sheet.choose(in: window), !Task.isCancelled else { return nil }
-            if !current(), sheet.isReturningKeyFocus, window.attachedSheet == nil,
-               remainsSelected(), browser.viewIfLoaded?.window === window, browser.isActiveCommandPane,
-               !browser.isReadOnlyFileSession, !ApplicationFileActivity.gate.isClosed {
-                window.makeKeyAndOrderFront(nil)
-            }
+            guard let name, !Task.isCancelled else { return nil }
             guard current() else { return nil }
             try await AppStoragePreparation.owner(for: state).prepare()
             guard current() else { return nil }

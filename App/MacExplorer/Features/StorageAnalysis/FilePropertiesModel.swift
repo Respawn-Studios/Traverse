@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import Darwin
 import ExplorerCore
+import FileOperations
 import Foundation
 import SwiftUI
 @_spi(ApplicationOwnership) import LocalStorage
@@ -50,6 +51,7 @@ struct FilePropertyObservation: Identifiable, Sendable {
     var allocatedByteCount: UInt64?
     var unsharedAllocationBytes: UInt64?
     var linkedNameCount: UInt64?
+    var symlinkTarget: String?
     var checksumSelection: LocalFileChecksumSelection?
     var cloudAvailability: LocalCloudAvailability?
     var cloudDownloadSelection: InlineOnlineFile?
@@ -338,6 +340,19 @@ final class FilePropertiesReader: FilePropertiesReading, @unchecked Sendable {
             observation.allocatedByteCount = allocatedBytes(blocks:info.st_blocks)
             observation.linkedNameCount = info.st_nlink>0 ? UInt64(info.st_nlink) : nil
             if isSingleSelection { observation.checksumSelection = .init(matching: url, observed: info) }
+        } else if isLink {
+            let capacity = min(max(Int(info.st_size) + 1, 256), 4_096)
+            var buffer = [UInt8](repeating: 0, count: capacity)
+            let count = url.withUnsafeFileSystemRepresentation { path -> Int in
+                guard let path else { return -1 }
+                return buffer.withUnsafeMutableBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return -1 }
+                    return Darwin.readlink(path, base, raw.count)
+                }
+            }
+            if count > 0, count <= buffer.count {
+                observation.symlinkTarget = String(decoding: buffer.prefix(count), as: UTF8.self)
+            }
         }
         if isSingleSelection || observeCloud || (checkDataless && info.st_flags & UInt32(SF_DATALESS) != 0) {
             let cloud = LocalCloudAvailability.inspect(at: url, matching: info, includeSyncStatus: isSingleSelection,
@@ -464,7 +479,12 @@ final class FilePropertiesModel: ObservableObject {
     @Published private(set) var cloudRemovalFeedback: String?
     @Published private(set) var cloudVersions: CloudVersionState = .idle
     @Published private(set) var onlineCloudVersions: OnlineVersionState = .idle
-    @Published private(set) var checksum: ChecksumState = .idle
+    @Published private(set) var checksum: ChecksumState = .idle {
+        didSet {
+            if case .calculated = checksum {} else { checksumReport = nil }
+        }
+    }
+    @Published private(set) var checksumReport: FileChecksumReport?
     @Published var selectedObservationID = 0 {
         didSet {
             if oldValue != selectedObservationID {
@@ -1110,9 +1130,11 @@ final class FilePropertiesModel: ObservableObject {
             let access = await analysisAccess([observation.url])
             guard self?.revision == ticket, !Task.isCancelled else { return }
             do {
-                let value = try await fileSystem.sha256(for: selection, retaining: access)
-                guard self?.revision == ticket, !Task.isCancelled else { return }
-                self?.checksum = .calculated(value)
+                let report = try await fileSystem.checksums(for: selection, retaining: access)
+                guard self?.revision == ticket, !Task.isCancelled,
+                      let sha256 = report.digests[.sha256] else { return }
+                self?.checksumReport = report
+                self?.checksum = .calculated(sha256)
             } catch is CancellationError {
             } catch {
                 guard self?.revision == ticket, !Task.isCancelled else { return }

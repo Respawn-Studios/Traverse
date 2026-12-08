@@ -47,7 +47,10 @@ internal enum NativeProcessSecurityOrigin {
             throw FileOperationFailure.sourceChanged
         }
         // The kernel refuses a nonempty/replaced directory; never recurse here.
-        guard unlinkat(parent.fd, name, AT_REMOVEDIR) == 0 else { throw posixFailure() }
+        let cleanup = TransientPOSIXRetry.retryTransient(maxAttempts: 5, retryableErrors: [EINTR, EBUSY, EAGAIN]) {
+            unlinkat(parent.fd, name, AT_REMOVEDIR)
+        }
+        guard cleanup.succeeded else { throw posixFailure(cleanup.lastErrno) }
         return value.flatMap { $0.length > 0 ? $0 : nil }
     }
 }

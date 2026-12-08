@@ -1598,62 +1598,86 @@ final class ApplicationLocalTextEditors {
         }
         #if DEBUG
         let hasGeneratedChooser = browser.isControlledVerification && previewCopyDestinationForVerification != nil
-        #else
-        let hasGeneratedChooser = false
         #endif
         func isCurrent() -> Bool {
-            !Task.isCancelled && !reviewingTermination && !terminationPrepared && !browser.isBrowserSuspended
-                && browser.recoverableFileOperations === engine && (window.isVisible || hasGeneratedChooser) && whileCurrent()
+            #if DEBUG
+            let windowReady = window.isVisible || hasGeneratedChooser
+            #else
+            let windowReady = window.isVisible
+            #endif
+            return !Task.isCancelled && !reviewingTermination && !terminationPrepared && !browser.isBrowserSuspended
+                && browser.recoverableFileOperations === engine && windowReady && whileCurrent()
         }
         func canPresentChooser() -> Bool {
-            window.attachedSheet == nil && (window.isKeyWindow || hasGeneratedChooser)
+            #if DEBUG
+            let keyReady = window.isKeyWindow || hasGeneratedChooser
+            #else
+            let keyReady = window.isKeyWindow
+            #endif
+            return window.attachedSheet == nil && keyReady
         }
         guard isCurrent(), canPresentChooser() else { return nil }
         bindAdmissionSignalsIfNeeded()
         let context = Context(browser: browser, engine: engine)
-        let directory = await previewCopySuggestedDirectory(from: browser, engine: engine)
-        guard isCurrent(), canPresentChooser() else { return nil }
-        guard let choice = await chooseLocalCopyDestination(in: window, context: context, suggestedName: suggestedName,
-            suggestedDirectory: directory, message: copyMessage), isCurrent() else { return nil }
-        let roots = Array(Set(choice.chosenCloudRoots + context.chosenCloudRoots))
-        let selection = try await engine.observeLocalTextCopyDestination(choice.directory, chosenCloudRoots: roots)
-        guard let parent = selection.urls.first else { throw FileOperationFailure.destinationChanged }
-        let target = EditorSaveDestination(directory: parent, name: choice.name, access: choice.access,
-                                           chosenCloudRoots: roots)
-        func mayPublish() -> Bool { isCurrent() && !KnownCloudLocation.contains(parent, including: context.chosenCloudRoots) }
-        let generation = UUID()
-        let reply: LocalTextSaveAsResult
-        do {
-            let permit = try await acquireMutation(engine)
-            defer { mutationAdmission.finish(permit) }
-            guard mayPublish(), window.attachedSheet == nil else { return nil }
-            reply = try await publishTextCopy(contents, generation: generation, destination: target, window: window,
-                                              engine: engine, observing: selection, allowsPublication: mayPublish)
-        }
-        browser.inspectOperationRecovery()
-        switch reply {
-        case .saved(let receipt) where receipt.generation == generation && receipt.document.contents.encoded == contents.encoded:
-            coordinator.reloadLocalDirectory(parent)
-            var notice = "Saved a local copy."
-            if isCurrent(), window.isKeyWindow || hasGeneratedChooser, window.attachedSheet == nil {
-                let selection = receipt.openingSelection
-                let lease = (target.access as? FileAccessLifetimes)?.leaseCovering(selection.url)
-                let hasOriginal = connectedDraft != nil || driveOrigin != nil || dropboxOrigin != nil
-                let base = hasOriginal && EditorDraftChanges.canRetain(contents) ? contents : nil
-                open(selection.url, context: context, parent: window, matching: selection, retainingFolderAccess: lease,
-                    driveOrigin: driveOrigin, dropboxOrigin: dropboxOrigin, connectedDraft: connectedDraft,
-                    openedOriginal: base) { notice += " " + $0 }
+        #if DEBUG
+        if hasGeneratedChooser {
+            let directory = await previewCopySuggestedDirectory(from: browser, engine: engine)
+            guard isCurrent(), canPresentChooser() else { return nil }
+            guard let choice = await chooseLocalCopyDestination(in: window, context: context, suggestedName: suggestedName,
+                suggestedDirectory: directory, message: copyMessage), isCurrent() else { return nil }
+            let roots = Array(Set(choice.chosenCloudRoots + context.chosenCloudRoots))
+            let selection = try await engine.observeLocalTextCopyDestination(choice.directory, chosenCloudRoots: roots)
+            guard let parent = selection.urls.first else { throw FileOperationFailure.destinationChanged }
+            let target = EditorSaveDestination(directory: parent, name: choice.name, access: choice.access,
+                                               chosenCloudRoots: roots)
+            func mayPublish() -> Bool { isCurrent() && !KnownCloudLocation.contains(parent, including: context.chosenCloudRoots) }
+            let generation = UUID()
+            let reply: LocalTextSaveAsResult
+            do {
+                let permit = try await acquireMutation(engine)
+                defer { mutationAdmission.finish(permit) }
+                guard mayPublish(), window.attachedSheet == nil else { return nil }
+                reply = try await publishTextCopy(contents, generation: generation, destination: target, window: window,
+                                                  engine: engine, observing: selection, allowsPublication: mayPublish)
             }
-            return notice
-        case .publishedNeedsReload(let result) where result.generation == generation && result.status == .succeeded && result.recordID != nil:
-            coordinator.reloadLocalDirectory(parent)
-            return "The copy was saved. Review it in Operation Recovery before opening it."
-        case .refused(let result):
-            if case .failed(let failure) = result.status { throw failure }
-            return nil
-        case .saved, .uncertain, .publishedNeedsReload:
-            return "The copy needs review. Open Operation Recovery to see its result."
+            browser.inspectOperationRecovery()
+            switch reply {
+            case .saved(let receipt) where receipt.generation == generation && receipt.document.contents.encoded == contents.encoded:
+                coordinator.reloadLocalDirectory(parent)
+                var notice = "Saved a local copy."
+                if isCurrent(), window.isKeyWindow || hasGeneratedChooser, window.attachedSheet == nil {
+                    let selection = receipt.openingSelection
+                    let lease = (target.access as? FileAccessLifetimes)?.leaseCovering(selection.url)
+                    let hasOriginal = connectedDraft != nil || driveOrigin != nil || dropboxOrigin != nil
+                    let base = hasOriginal && EditorDraftChanges.canRetain(contents) ? contents : nil
+                    open(selection.url, context: context, parent: window, matching: selection, retainingFolderAccess: lease,
+                        driveOrigin: driveOrigin, dropboxOrigin: dropboxOrigin, connectedDraft: connectedDraft,
+                        openedOriginal: base) { notice += " " + $0 }
+                }
+                return notice
+            case .publishedNeedsReload(let result) where result.generation == generation && result.status == .succeeded && result.recordID != nil:
+                coordinator.reloadLocalDirectory(parent)
+                return "The copy was saved. Review it in Operation Recovery before opening it."
+            case .refused(let result):
+                if case .failed(let failure) = result.status { throw failure }
+                return nil
+            case .saved, .uncertain, .publishedNeedsReload:
+                return "The copy needs review. Open Operation Recovery to see its result."
+            }
         }
+        #endif
+        let stagedURL = try await ManagedCloudCache.shared.stageManagedDraft(
+            filename: suggestedName,
+            data: contents.encoded
+        )
+        guard isCurrent(), window.isKeyWindow, window.attachedSheet == nil else { return nil }
+        let hasOriginal = connectedDraft != nil || driveOrigin != nil || dropboxOrigin != nil
+        let base = hasOriginal && EditorDraftChanges.canRetain(contents) ? contents : nil
+        var notice = "Opened “\(suggestedName)” in Traverse Editor."
+        open(stagedURL, context: context, parent: window,
+             driveOrigin: driveOrigin, dropboxOrigin: dropboxOrigin, connectedDraft: connectedDraft,
+             openedOriginal: base) { notice += " " + $0 }
+        return notice
     }
     /// Global retained review uses the SAME local engine, destination grants and
     /// mutation writer. It requires no remote browser/session/editor selection.

@@ -608,7 +608,11 @@ extension BrowserViewController {
     /// Resolves the actual filename label after preflight. The table icon and
     /// metadata columns never become editable; icon tiles use their own label.
     func inlineFilenameAnchor(for source: URL) -> (view: NSView, rect: NSRect, label: NSTextField)? {
-        guard !showsComputerVolumes, let row = rowsByURL[source], displayedEntries.indices.contains(row) else { return nil }
+        guard !showsComputerVolumes else { return nil }
+        if usesMillerColumns {
+            return columnBrowser.inlineFilenameAnchor(for: source)
+        }
+        guard let row = rowsByURL[source], displayedEntries.indices.contains(row) else { return nil }
         if usesFileIcons {
             guard let anchor = iconBrowser.inlineFilenameAnchor(for: source) else { return nil }
             return (iconBrowser.collectionView, anchor.rect, anchor.label)

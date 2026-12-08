@@ -106,7 +106,7 @@ public final class StartupVolumeDiscovery: @unchecked Sendable {
         return try BoundedStartupPlist.decode(data)
     }
     private static func discover(control: ScannerProcessControl) throws -> StartupStoragePlan {
-        guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 27 else { throw StartupStorageFailure.unsupportedSchema }
+        guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15 else { throw StartupStorageFailure.unsupportedSchema }
         let watch = try StartupTopologyWatch.shared.register()
         watch.whenInvalidated { control.cancel() }
         defer { watch.whenInvalidated(nil) }

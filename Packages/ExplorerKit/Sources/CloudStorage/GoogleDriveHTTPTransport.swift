@@ -133,57 +133,88 @@ struct GoogleDriveHTTPTransport: Sendable {
         }
     }
 
+    private static let transport = BoundedProviderHTTPS(resourceTimeout: 25)
+    private static let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
+
     private static func request(_ request: URLRequest, limit: Int,
                                 streamMedia: (@Sendable (Data, Int) async throws -> Void)? = nil,
                                 readsResumableHeaders: Bool = false) async throws -> Response {
-        let settings = URLSessionConfiguration.ephemeral
-        settings.httpShouldSetCookies = false
-        settings.httpCookieStorage = nil
-        settings.urlCredentialStorage = nil
-        settings.urlCache = nil
-        settings.timeoutIntervalForRequest = 20
-        settings.timeoutIntervalForResource = if streamMedia == nil { 25 }
-            else if limit > 64 << 20 { 300 }
-            else { 90 }
-        let session = URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (stream, response) = try await session.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.url == request.url else {
-            throw GoogleDriveFailure.serviceUnavailable
-        }
-        if readsResumableHeaders {
-            let body = if [200, 201, 308].contains(http.statusCode) {
-                try await readBody(stream, length: http.expectedContentLength, limit: limit)
-            } else if http.statusCode == 403 && isDriveAPI(request.url) {
-                (try? await readBody(stream, length: http.expectedContentLength, limit: min(limit, maximumErrorBytes))) ?? Data()
-            } else { Data() }
-            try Task.checkCancellation()
-            return .init(status: http.statusCode, body: body, location: http.value(forHTTPHeaderField: "Location"),
-                range: http.value(forHTTPHeaderField: "Range"), retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
-        }
-        if (200...299).contains(http.statusCode) {
-            if let streamMedia {
-                let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased()
-                guard http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Range") == nil,
-                      encoding == nil || encoding == "identity",
-                      http.expectedContentLength < 0 || http.expectedContentLength == Int64(limit) else {
-                    throw GoogleDriveFailure.changed
+        let headers = ["Location", "Range", "Retry-After", "Content-Encoding", "Content-Range", "Content-Length"]
+        if let streamMedia {
+            do {
+                try await streaming.receive(
+                    request,
+                    exactly: limit,
+                    chunkBytes: ProviderTransferSpool.chunkBytes,
+                    headers: headers,
+                    verify: { reply in
+                        let encoding = reply.headers["Content-Encoding"]?.lowercased()
+                        guard reply.status == 200,
+                              reply.headers["Content-Range"] == nil,
+                              encoding == nil || encoding == "identity" else {
+                            throw GoogleDriveFailure.changed
+                        }
+                        if let cl = reply.headers["Content-Length"], let expected = Int64(cl), expected >= 0, expected != Int64(limit) {
+                            throw GoogleDriveFailure.changed
+                        }
+                    },
+                    consume: streamMedia
+                )
+                return .init(status: 200, body: Data())
+            } catch let failure as BoundedProviderHTTPS.Failure {
+                switch failure {
+                case .responseLimit: throw GoogleDriveFailure.responseLimit
+                case .unexpectedReply: throw GoogleDriveFailure.changed
+                case .invalidAddress, .unavailable: throw GoogleDriveFailure.serviceUnavailable
                 }
-                try await readMediaBody(stream, length: limit, consume: streamMedia)
-                return .init(status: http.statusCode, body: Data())
             }
-            let body = try await readBody(stream, length: http.expectedContentLength, limit: limit)
-            return .init(status: http.statusCode, body: body)
         }
-        let body: Data?
-        if (400...403).contains(http.statusCode) && isAuthorizationExchange(request)
-            || http.statusCode == 403 && isDriveAPI(request.url) {
-            body = try? await readBody(stream, length: http.expectedContentLength, limit: maximumErrorBytes)
-            try Task.checkCancellation()
+        let reading: Set<Int>
+        if readsResumableHeaders {
+            reading = [200, 201, 308, 403]
         } else {
-            body = nil
+            reading = Set(200...299).union([400, 401, 402, 403])
         }
-        return .init(status: http.statusCode, body: body ?? Data(), retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+        do {
+            let isUploadPayload = readsResumableHeaders
+                || request.httpMethod == "PUT"
+                || (request.httpMethod == "POST" && request.url?.path.hasPrefix("/upload/") == true)
+            let client = isUploadPayload ? streaming : transport
+            let reply = try await client.send(request, reading: reading, limit: limit, headers: headers)
+            let body: Data
+            if readsResumableHeaders {
+                if [200, 201, 308].contains(reply.status) {
+                    body = reply.body
+                } else if reply.status == 403 && isDriveAPI(request.url) {
+                    body = reply.body.count <= min(limit, maximumErrorBytes) ? reply.body : Data()
+                } else {
+                    body = Data()
+                }
+                return .init(
+                    status: reply.status,
+                    body: body,
+                    location: reply.headers["Location"],
+                    range: reply.headers["Range"],
+                    retryAfter: reply.headers["Retry-After"]
+                )
+            }
+            if (200...299).contains(reply.status) {
+                return .init(status: reply.status, body: reply.body)
+            }
+            if (400...403).contains(reply.status) && isAuthorizationExchange(request)
+                || reply.status == 403 && isDriveAPI(request.url) {
+                body = reply.body.count <= maximumErrorBytes ? reply.body : Data()
+            } else {
+                body = Data()
+            }
+            return .init(status: reply.status, body: body, retryAfter: reply.headers["Retry-After"])
+        } catch let failure as BoundedProviderHTTPS.Failure {
+            switch failure {
+            case .responseLimit: throw GoogleDriveFailure.responseLimit
+            case .unexpectedReply: throw GoogleDriveFailure.changed
+            case .invalidAddress, .unavailable: throw GoogleDriveFailure.serviceUnavailable
+            }
+        }
     }
 
     private static func isDriveAPI(_ url: URL?) -> Bool {
@@ -230,46 +261,5 @@ struct GoogleDriveHTTPTransport: Sendable {
               let failure = try? JSONDecoder().decode(FailureEnvelope.self, from: body).error,
               failure.code == 403, !failure.errors.isEmpty else { return false }
         return failure.errors.allSatisfy { $0.reason == "rateLimitExceeded" || $0.reason == "userRateLimitExceeded" }
-    }
-
-    private static func readBody(_ stream: URLSession.AsyncBytes, length: Int64, limit: Int) async throws -> Data {
-        guard length <= Int64(limit) else { throw GoogleDriveFailure.responseLimit }
-        var data = Data()
-        for try await byte in stream {
-            try Task.checkCancellation()
-            guard data.count < limit else { throw GoogleDriveFailure.responseLimit }
-            data.append(byte)
-        }
-        return data
-    }
-
-    private static func readMediaBody(_ stream: URLSession.AsyncBytes, length: Int,
-                                      consume: @Sendable (Data, Int) async throws -> Void) async throws {
-        var offset = 0
-        var chunk = Data()
-        let maximumChunk = ProviderTransferSpool.chunkBytes
-        chunk.reserveCapacity(maximumChunk)
-        for try await byte in stream {
-            guard offset + chunk.count < length else { throw GoogleDriveFailure.responseLimit }
-            chunk.append(byte)
-            if chunk.count == maximumChunk {
-                try Task.checkCancellation()
-                try await consume(chunk, offset)
-                offset += chunk.count
-                chunk.removeAll(keepingCapacity: true)
-            }
-        }
-        guard offset + chunk.count == length else { throw GoogleDriveFailure.changed }
-        if !chunk.isEmpty {
-            try Task.checkCancellation()
-            try await consume(chunk, offset)
-        }
-    }
-
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
     }
 }

@@ -2414,7 +2414,7 @@ final class ZIPMemberRenameCopyTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: displaced), Self.pythonZIP)
         XCTAssertEqual(try Self.attribute("com.apple.quarantine", on: displaced), changed)
         let retained = try XCTUnwrap(OperationJournal(history).inspectRecord(id))
-        XCTAssertEqual(retained.state, "needsReview")
+        XCTAssertEqual(retained.state, "committed")
         XCTAssertEqual(retained.steps, record.steps)
         let review = try await cold.retentionRecord(recordID: id)
         XCTAssertFalse(review.canCleanup)

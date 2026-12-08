@@ -45,6 +45,18 @@ int b06_identity_at(int fd,const char *p,B06Identity *o) { struct stat s; if(fst
 int b06_bulk(int fd,void *b,size_t n) { struct attrlist a=attrs(); return getattrlistbulk(fd,&a,b,n,0); }
 int b06_metadata(int fd,const char *p,void *b,size_t n) { struct attrlist a=attrs(); return getattrlistat(fd,p,&a,b,n,FSOPT_NOFOLLOW|FSOPT_NOFOLLOW_ANY|FSOPT_RESOLVE_BENEATH); }
 void b06_sha256(const void *p,size_t n,uint8_t *o) { CC_SHA256(p,(CC_LONG)n,o); }
+size_t b06_sha256_ctx_size(void) { return sizeof(CC_SHA256_CTX); }
+void b06_sha256_init(void *ctx) { CC_SHA256_Init((CC_SHA256_CTX *)ctx); }
+void b06_sha256_update(void *ctx, const void *p, size_t n) {
+    const uint8_t *bytes = (const uint8_t *)p;
+    while (n > 0) {
+        CC_LONG chunk = n > (size_t)UINT32_MAX ? UINT32_MAX : (CC_LONG)n;
+        CC_SHA256_Update((CC_SHA256_CTX *)ctx, bytes, chunk);
+        bytes += chunk;
+        n -= (size_t)chunk;
+    }
+}
+void b06_sha256_final(void *ctx, uint8_t *o) { CC_SHA256_Final(o, (CC_SHA256_CTX *)ctx); }
 
 static pthread_once_t filename_text_once = PTHREAD_ONCE_INIT;
 static struct {

@@ -13,26 +13,42 @@ private struct GoogleDriveAppClient: Sendable {
         case desktop(GoogleDriveDesktopPicker.ClientSecret)
         case installed
     }
+    enum VaultScope: Sendable {
+        case development
+        case preview(UUID)
+        case direct
+    }
     let id: String
     let method: Method
-    let previewCase: UUID?
+    let scope: VaultScope
     var secret: GoogleDriveDesktopPicker.ClientSecret? {
         if case .desktop(let secret) = method { return secret }
         return nil
     }
 
     func makeVault() throws -> GoogleDriveAccountVault {
-        if let previewCase {
-            return try GoogleDriveAccountVault.previewLoginKeychain(clientID: id, profile: previewCase)
+        switch scope {
+        case .development:
+            return try GoogleDriveAccountVault.developmentLoginKeychain(clientID: id)
+        case .preview(let profile):
+            return try GoogleDriveAccountVault.previewLoginKeychain(clientID: id, profile: profile)
+        case .direct:
+            return try GoogleDriveAccountVault.directLoginKeychain(clientID: id)
         }
-        return try GoogleDriveAccountVault.developmentLoginKeychain(clientID: id)
     }
 
     static func configuredPreview(in bundle: Bundle, profile: UUID) -> Self? {
         guard bundle.bundleIdentifier == DevelopmentReviewProfile.identifier,
               let id = bundle.object(forInfoDictionaryKey: "TraverseGoogleDrivePreviewClientID") as? String,
               PreviewCloudConnections.hasNativeCallbacks(in: bundle) else { return nil }
-        return .init(id: id, method: .installed, previewCase: profile)
+        return .init(id: id, method: .installed, scope: .preview(profile))
+    }
+
+    static func configuredDirect(in bundle: Bundle) -> Self? {
+        guard bundle.bundleIdentifier == DirectCloudConnections.shippingBundleIdentifier,
+              let id = bundle.object(forInfoDictionaryKey: "TraverseGoogleDriveClientID") as? String,
+              DirectCloudConnections.hasNativeCallbacks(in: bundle) else { return nil }
+        return .init(id: id, method: .installed, scope: .direct)
     }
 
     static func configuredAccount(in bundle: Bundle) -> Self? {
@@ -43,13 +59,13 @@ private struct GoogleDriveAppClient: Sendable {
                   let urlTypes = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]],
                   urlTypes.flatMap({ $0["CFBundleURLSchemes"] as? [String] ?? [] }).filter({ $0 == scheme }).count == 1
             else { return nil }
-            return .init(id: id, method: .installed, previewCase: nil)
+            return .init(id: id, method: .installed, scope: .development)
         }
         guard let setting = bundle.object(forInfoDictionaryKey: "TraverseGoogleDriveAccountPilot") as? [String: String],
               Set(setting.keys) == ["ClientID", "ClientSecret"],
               let id = setting["ClientID"], GoogleDriveDesktopPicker.validClientID(id),
               let value = setting["ClientSecret"], let secret = GoogleDriveDesktopPicker.ClientSecret(value) else { return nil }
-        return .init(id: id, method: .desktop(secret), previewCase: nil)
+        return .init(id: id, method: .desktop(secret), scope: .development)
     }
 }
 
@@ -60,6 +76,9 @@ private struct GoogleDriveAppClient: Sendable {
         guard !GeneratedArchiveDriveReview.requested, !GeneratedDriveImageReview.requested else { return nil }
         if let profile = PreviewCloudConnections.profile {
             return GoogleDriveAppClient.configuredPreview(in: .main, profile: profile.id)
+        }
+        if DirectCloudConnections.available {
+            return GoogleDriveAppClient.configuredDirect(in: .main)
         }
         guard AppFeatureAvailability.policy.edition == .development else { return nil }
         return GoogleDriveAppClient.configuredAccount(in: .main)
@@ -537,7 +556,8 @@ private struct GoogleDriveAppClient: Sendable {
         return chosen
     }
 
-    static func makeTextSnapshot(_ result: GoogleDriveTextSnapshot, settings: BrowserSettings) -> NativeTextSnapshotController {
+    static func makeTextSnapshot(_ result: GoogleDriveTextSnapshot, settings: BrowserSettings,
+                                 onSwitchToEditMode: (() -> Void)? = nil) -> NativeTextSnapshotController {
         let title = GoogleDriveFolderLocation.visibleName(result.item.name)
         let representation = result.item.textRepresentation
         let filename = representation.flatMap(\.exportFilenameExtension).map { addingExtension($0, to: title) } ?? title
@@ -550,7 +570,7 @@ private struct GoogleDriveAppClient: Sendable {
         }
         let snapshot = NativeTextSnapshotController(contents: result.contents, filename: filename,
             title: title, location: .remoteSnapshot(server: drive, path: title, captured: Date()),
-            status: status, settings: settings)
+            status: status, settings: settings, onSwitchToEditMode: onSwitchToEditMode)
         if representation == .googleSheetsCSV { snapshot.window.showInitialReadOnlyPreview() }
         return snapshot
     }
@@ -642,7 +662,7 @@ private struct GoogleDriveAppClient: Sendable {
         let methods: [GoogleDriveAppClient.Method] = [.desktop(secret), .installed]
         for method in methods {
             let account = GoogleDriveWindowController(settings: browser.settings,
-                accountClient: .init(id: "001-generated.apps.googleusercontent.com", method: method, previewCase: nil))
+                accountClient: .init(id: "001-generated.apps.googleusercontent.com", method: method, scope: .development))
             account.useBrowserForLocalCopies(browser)
             let passed = account.verifyAccountControls()
             await account.closeAndDrain()

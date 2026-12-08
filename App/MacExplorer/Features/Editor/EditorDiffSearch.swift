@@ -398,8 +398,8 @@ struct EditorDiffSearchBar: View {
                     ForEach(hits) { hit in
                         Button { open(hit) } label: {
                             HStack(spacing: 6) {
-                                Label(String(hit.line), systemImage: hit.side == .before ? "minus.circle" : "plus.circle")
-                                    .foregroundStyle(.secondary)
+                                Label(String(hit.line), systemImage: hit.side == .before ? "minus.circle.fill" : "plus.circle.fill")
+                                    .foregroundStyle(hit.side == .before ? InterfaceStatusTone.error.textColor : InterfaceStatusTone.success.textColor)
                                     .accessibilityLabel("\(hit.side == .before ? "Before" : "After"), line \(hit.line)")
                                     .fixedSize()
                                 Text(hit.name).fontWeight(.medium).truncationMode(.middle)

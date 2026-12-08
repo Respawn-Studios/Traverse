@@ -474,7 +474,7 @@ final class ApplicationStorageAnalysis {
         guard acceptsAnalysisDemand else { return }
         guard let browser = pickerBrowser else { return }
         TraverseSetupController.shared.show(from: browser)
-        TraverseSetupController.shared.model?.page = 2
+        TraverseSetupController.shared.model?.page = 3
     }
 
     private func presentFolderPicker(in host: NSWindow, access: FolderAccessController,
@@ -806,14 +806,16 @@ final class ApplicationStorageAnalysis {
     private func canReadHover(entry: FileEntry, browser: BrowserViewController) -> Bool {
         guard entry.kind == .directory, StorageAnalysisPolicy.allowsAutomaticRoot(entry.url),
               !browser.isBrowserSuspended, !browser.isOfflineCurrentFolder,
-              !browser.isLoading, browser.loadError == nil, browser.issueCount == 0,
+              !browser.isLoading, browser.loadError == nil,
               browser.location.directoryURL == entry.url.deletingLastPathComponent(),
               browser.displayedEntries.contains(entry), browser.summaryBrowsingAccess != nil,
-              !ApplicationFileActivity.gate.isClosed,
-              let volume = browser.volumes.filter({ volume in
-                  volume.url.path == "/" || entry.url.path == volume.url.path || entry.url.path.hasPrefix(volume.url.path + "/")
-              }).max(by: { $0.url.path.count < $1.url.path.count }) else { return false }
-        return volume.kind == .internalDisk || volume.kind == .externalDisk
+              !ApplicationFileActivity.gate.isClosed else { return false }
+        if let volume = browser.volumes.filter({ volume in
+            volume.url.path == "/" || entry.url.path == volume.url.path || entry.url.path.hasPrefix(volume.url.path + "/")
+        }).max(by: { $0.url.path.count < $1.url.path.count }) {
+            return volume.kind != .network
+        }
+        return true
     }
     private func beginFreshHover(owner: UUID, entry: FileEntry, browser: BrowserViewController,
                                  onChange: @escaping (FolderSummaryValue) -> Void) {
@@ -832,7 +834,7 @@ final class ApplicationStorageAnalysis {
             if browser.isBrowserSuspended { flags.append(.browserSuspended) }
             if browser.isOfflineCurrentFolder { flags.append(.offline) }
             if browser.isLoading { flags.append(.browserLoading) }
-            if browser.loadError != nil || browser.issueCount > 0 { flags.append(.listingIncomplete) }
+            if browser.loadError != nil { flags.append(.listingIncomplete) }
             if browser.summaryBrowsingAccess != nil { flags.append(.retainedScope) }
             if ApplicationFileActivity.gate.isClosed { flags.append(.volumeBarrier) }
             ApplicationDiagnostics.shared.event(.analysis, .blocked, context: .init(.hoverScan, flags: flags))
@@ -848,18 +850,25 @@ final class ApplicationStorageAnalysis {
             onChange(.waiting("Choose this folder or its drive again to see a summary."))
             return
         }
-        if let cached = cache[entry], cached.access == hoverAccessIdentity,
-           (0...30).contains(Date().timeIntervalSince(cached.value.observedAt)) {
-            // A repeated dwell reuses only a complete, short-lived observation
-            // under the same access revision. It never launches another scan.
-            pendingRequest = nil; activeSession?.cancel(); activePagedSession?.cancel()
-            let value = cached.value
-            let age = max(0, Int(Date().timeIntervalSince(value.observedAt)))
-            let note = age == 0 ? "Observed just now" : "Observed \(age) \(age == 1 ? "second" : "seconds") ago"
-            onChange(.init(counts: value.counts, bytes: value.bytes, isRunning: false, isComplete: true,
-                message: note, observedAt: value.observedAt, scanStatus: value.scanStatus,
-                coverage: value.coverage, observationIsPrevious: true, scanElapsed: value.scanElapsed))
-            return
+        if let cached = cache[entry], cached.access == hoverAccessIdentity {
+            let ttl: TimeInterval = cached.value.isComplete ? 60 : 15
+            if (0...ttl).contains(Date().timeIntervalSince(cached.value.observedAt)) {
+                // Reuse a recent complete (60s) or incomplete (15s) observation
+                // under the same access revision without launching another worker.
+                pendingRequest = nil; activeSession?.cancel(); activePagedSession?.cancel()
+                let value = cached.value
+                let age = max(0, Int(Date().timeIntervalSince(value.observedAt)))
+                let note: String
+                if value.isComplete {
+                    note = age == 0 ? "Observed just now" : "Observed \(age) \(age == 1 ? "second" : "seconds") ago"
+                } else {
+                    note = value.message
+                }
+                onChange(.init(counts: value.counts, bytes: value.bytes, isRunning: false, isComplete: value.isComplete,
+                    message: note, observedAt: value.observedAt, scanStatus: value.scanStatus,
+                    coverage: value.coverage, observationIsPrevious: true, scanElapsed: value.scanElapsed))
+                return
+            }
         }
         enqueue(.init(token: token, root: entry.url, entry: entry, metadataPolicy: .standard, access: { retained }))
     }
@@ -1489,7 +1498,15 @@ final class ApplicationStorageAnalysis {
             #if DEBUG
             allScanStartsForSessionReuseVerification += 1
             #endif
+            let hoverWatchdog: Task<Void, Never>? = (!explicitDemand && entry != nil) ? Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                guard let self, self.generation == token, self.activeSession?.id == session.id else { return }
+                session.cancel()
+            } : nil
             observation = Task { [weak self] in
+                defer { hoverWatchdog?.cancel() }
+                var latestHoverValue: FolderSummaryValue?
+                var timedOutHover = false
                 for await update in session.updates {
                     guard let self, self.acceptsAnalysisDemand, self.generation == token else { continue }
                     if update.workerDrained {
@@ -1510,9 +1527,28 @@ final class ApplicationStorageAnalysis {
                             self.toolWindow?.stopButton.isEnabled = false
                         }
                     } else if let entry {
+                        if update.status == .cancelled, update.elapsed >= 11.5, let prior = latestHoverValue {
+                            timedOutHover = true
+                            self.hoverCallback?(.init(
+                                counts: prior.counts,
+                                bytes: prior.bytes,
+                                isRunning: false,
+                                isComplete: false,
+                                message: "Partial · hover limit reached (open Storage Analysis for full scan)",
+                                observedAt: Date(),
+                                scanStatus: .cancelled,
+                                coverage: prior.coverage,
+                                observationIsPrevious: false,
+                                scanElapsed: update.elapsed
+                            ))
+                            continue
+                        }
                         let value = self.summary(update)
-                        self.hoverCallback?(value)
-                        if update.workerDrained, update.status == .completed, value.isComplete,
+                        latestHoverValue = value
+                        if !timedOutHover {
+                            self.hoverCallback?(value)
+                        }
+                        if update.workerDrained, update.status == .completed,
                            let identity = self.hoverAccessIdentity {
                             if self.cache.count >= 64, let oldest = self.cache.min(by: { $0.value.value.observedAt < $1.value.value.observedAt })?.key {
                                 self.cache.removeValue(forKey: oldest)

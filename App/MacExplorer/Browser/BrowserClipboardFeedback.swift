@@ -25,7 +25,7 @@ import FileOperations
         remainsCurrent = { true }
     }
 
-    fileprivate init(urls: [URL], remainsCurrent: @escaping @MainActor () -> Bool) {
+    init(urls: [URL], remainsCurrent: @escaping @MainActor () -> Bool = { true }) {
         self.urls = urls
         access = .init(leases: [])
         observation = nil

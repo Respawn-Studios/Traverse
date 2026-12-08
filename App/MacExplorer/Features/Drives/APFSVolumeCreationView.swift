@@ -212,8 +212,8 @@ struct APFSVolumeCreationView: View {
                 } else {
                     Button(model.result?.created != nil ? "Done" : "Close") { dismiss() }.keyboardShortcut(.cancelAction)
                     if model.directCreationAvailable, model.result?.submitted != true {
-                        if model.plan != nil { Button("Add Volume", action: model.create).buttonStyle(.borderedProminent).disabled(!model.canReview) }
-                        else { Button("Review…", action: model.review).buttonStyle(.borderedProminent).disabled(!model.canReview) }
+                        if model.plan != nil { Button("Add Volume", action: model.create).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!model.canReview) }
+                        else { Button("Review…", action: model.review).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!model.canReview) }
                     }
                 }
             }.padding(20)

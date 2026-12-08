@@ -86,7 +86,12 @@ enum SFTPJumpFeature { static let available = true }
         panel.allowsMultipleSelection = false; panel.showsHiddenFiles = true
         panel.title = "Choose Jump Host Private Key"; panel.prompt = "Choose Key"
         panel.message = "This key is used only after the jump host’s identity is verified."
-        if let suggestion { panel.directoryURL = suggestion.deletingLastPathComponent() }
+        if let suggestion {
+            panel.directoryURL = suggestion.deletingLastPathComponent()
+        } else {
+            let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+            if FileManager.default.fileExists(atPath: sshDir.path) { panel.directoryURL = sshDir }
+        }
         let completed: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let file = panel.url, let key = try? SFTPSelectedPrivateKey(file: file), let self else { return }
             method = .keyFile; selectedKey = key; keyName = file.lastPathComponent; savedKeyAvailable = false; passphrase = ""

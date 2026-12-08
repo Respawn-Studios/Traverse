@@ -137,8 +137,13 @@ extension BrowserWorkspaceController {
             let settings = self.primaryBrowser.settings
             let mode = self.hasIncomingFolderRequest ? .computer : settings.startupMode, selectedProfile = settings.startupProfileID
             let enabled = mode == .lastSession
-            var snapshot = await self.persistence.restore(enabled: enabled, legacyPane: self.primaryBrowser.paneID,
-                viewMode: self.primaryBrowser.effectiveViewMode.rawValue)
+            // When launched via an incoming folder request ("Open With" / Dock drop), do not call
+            // persistence.restore(enabled: false) if the user's startupMode is .lastSession, or
+            // WorkspaceSnapshotWorker would forget and wipe their saved session from disk.
+            var snapshot = (self.hasIncomingFolderRequest && settings.startupMode == .lastSession)
+                ? nil
+                : await self.persistence.restore(enabled: enabled, legacyPane: self.primaryBrowser.paneID,
+                    viewMode: self.primaryBrowser.effectiveViewMode.rawValue)
             var updateResume: UpdateWorkspaceResume?
             var updateFailure: String?
             do {

@@ -166,3 +166,17 @@ import Testing
         }
     }
 }
+
+@Test func paneWorkspaceSnapshotAcceptsColumnsAndRejectsUnknownViewModes() throws {
+    let id = UUID()
+    let tabs = WorkspaceSession(tabs: [.init(location: .init(kind: .computer))])
+    for mode in DirectoryViewMode.allCases {
+        let snapshot = PaneWorkspaceSnapshot(layout: .init(paneID: id), activePane: id,
+            panes: [.init(id: id, tabs: tabs, viewMode: mode.rawValue)])
+        try snapshot.validate()
+    }
+    #expect(throws: PaneLayout.Failure.self) {
+        try PaneWorkspaceSnapshot(layout: .init(paneID: id), activePane: id,
+            panes: [.init(id: id, tabs: tabs, viewMode: "Gallery")]).validate()
+    }
+}

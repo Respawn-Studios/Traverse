@@ -81,28 +81,52 @@ public actor PCloudRESTSavedConnection {
         var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
     }
 
-    private static let catalogue = VersionedLoginKeychainCatalogue(
-        legacyService: "com.respawnstudios.traverse.development.pcloud-rest.v1")
+    enum Namespace: Sendable {
+        case development
+        case preview(profile: UUID, storage: DevelopmentReviewProfile.Storage)
+        case direct
+
+        var service: String {
+            switch self {
+            case .development: "com.respawnstudios.traverse.development.pcloud-rest.v1"
+            case .preview(let profile, let storage):
+                "com.respawnstudios.traverse.preview.\(storage.rawValue).\(profile.uuidString.lowercased()).pcloud-rest.v1"
+            case .direct: "com.respawnstudios.traverse.direct.pcloud-rest.v1"
+            }
+        }
+    }
+
     private static let label = "Traverse pCloud API"
     private static let nicknamePrefix = label + " — "
     private static let maximumRecordBytes = 2 << 10
 
     private let backend: any LoginKeychainCatalogueBackend
+    private let catalogue: VersionedLoginKeychainCatalogue
     private var busy = false
 
     public static func developmentLoginKeychain() -> PCloudRESTSavedConnection {
         .init(backend: LoginKeychainBackend())
     }
 
-    init(backend: any LoginKeychainCatalogueBackend) {
+    public static func previewLoginKeychain(profile: UUID, storage: DevelopmentReviewProfile.Storage) -> PCloudRESTSavedConnection {
+        .init(backend: LoginKeychainBackend(), namespace: .preview(profile: profile, storage: storage))
+    }
+
+    public static func directLoginKeychain() -> PCloudRESTSavedConnection {
+        .init(backend: LoginKeychainBackend(), namespace: .direct)
+    }
+
+    init(backend: any LoginKeychainCatalogueBackend, namespace: Namespace = .development) {
         self.backend = backend
+        self.catalogue = VersionedLoginKeychainCatalogue(legacyService: namespace.service)
     }
 
     /// Load display attributes only. OAuth credentials are read on explicit reconnect.
     public func savedShortcuts() async throws -> [SavedShortcut] {
-        try await perform { backend in
-            try Self.catalogue.metadata(in: backend)
-                .filter { $0.item.id != Self.catalogue.legacy.id }
+        let catalogue = self.catalogue
+        return try await perform { backend in
+            try catalogue.metadata(in: backend)
+                .filter { $0.item.id != catalogue.legacy.id }
                 .map { Self.shortcut($0.item, label: $0.label) }
         }
     }
@@ -112,8 +136,9 @@ public actor PCloudRESTSavedConnection {
         guard grant.userID > 0, PCloudRESTGrant.isValidToken(grant.token), !permitsNestedLocalUploads || permitsCreation
         else { throw Failure.unavailable }
         let name = ConnectionNickname.normalized(nickname)
+        let catalogue = self.catalogue
         return try await perform { backend in
-            let slot = try Self.catalogue.reserveNewSlot(in: backend)
+            let slot = try catalogue.reserveNewSlot(in: backend)
             var bytes = try JSONEncoder().encode(Record(grant, permitsCreation: permitsCreation,
                 permitsNestedLocalUploads: permitsNestedLocalUploads, permitsFileTrash: permitsFileTrash))
             defer { bytes.resetBytes(in: bytes.indices) }
@@ -128,8 +153,9 @@ public actor PCloudRESTSavedConnection {
     @discardableResult
     public func rename(_ shortcut: SavedShortcut, to nickname: String) async throws -> SavedShortcut {
         guard let name = ConnectionNickname.normalized(nickname) else { throw Failure.unavailable }
+        let catalogue = self.catalogue
         return try await perform { backend in
-            let slot = try Self.slot(for: shortcut.id)
+            let slot = try Self.slot(for: shortcut.id, in: catalogue)
             let prior = try Self.requireBinding(in: slot, revision: shortcut.revision, using: backend)
             let item = slot.newItem(), label = Self.nicknamePrefix + name
             try Task.checkCancellation()
@@ -140,8 +166,9 @@ public actor PCloudRESTSavedConnection {
 
     /// Remove only this exact local revision. The provider grant is untouched.
     public func forget(matching shortcut: SavedShortcut) async throws {
+        let catalogue = self.catalogue
         try await perform { backend in
-            let slot = try Self.slot(for: shortcut.id)
+            let slot = try Self.slot(for: shortcut.id, in: catalogue)
             let item = try Self.requireBinding(in: slot, revision: shortcut.revision, using: backend)
             try Task.checkCancellation()
             try backend.removeVersioned(service: slot.service, item: item)
@@ -179,8 +206,9 @@ public actor PCloudRESTSavedConnection {
             // openSavedRoot verifies userinfo and the root at the recorded regional origin.
             let page = try await session.openSavedRoot(permittingCreation: observed.permitsCreation,
                 permittingNestedLocalUploads: observed.permitsNestedLocalUploads, permittingFileTrash: observed.permitsFileTrash)
+            let catalogue = self.catalogue
             try await perform { backend in
-                let slot = try Self.slot(for: observed.item.id)
+                let slot = try Self.slot(for: observed.item.id, in: catalogue)
                 _ = try Self.requireBinding(in: slot, revision: observed.item.bindingDigest, using: backend)
             }
             try Task.checkCancellation()
@@ -192,8 +220,9 @@ public actor PCloudRESTSavedConnection {
     }
 
     private func load(matching shortcut: SavedShortcut) async throws -> Snapshot {
-        try await perform { backend in
-            let slot = try Self.slot(for: shortcut.id)
+        let catalogue = self.catalogue
+        return try await perform { backend in
+            let slot = try Self.slot(for: shortcut.id, in: catalogue)
             var (item, bytes) = try backend.readWithBinding(service: slot.service, id: slot.id, matching: shortcut.revision)
             defer { bytes.resetBytes(in: bytes.indices) }
             guard slot.matches(item), item.bindingDigest == shortcut.revision else { throw Failure.missing }
@@ -207,7 +236,7 @@ public actor PCloudRESTSavedConnection {
         }
     }
 
-    private static func slot(for id: UUID) throws -> VersionedLoginKeychainSlot {
+    private static func slot(for id: UUID, in catalogue: VersionedLoginKeychainCatalogue) throws -> VersionedLoginKeychainSlot {
         guard id != catalogue.legacy.id else { throw Failure.missing }
         return catalogue.slot(for: id)
     }

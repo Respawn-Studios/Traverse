@@ -40,8 +40,10 @@ import LocalStorage
             let child = try PrivateStateDirectorySequence(directories: [leaf], activity: activity)
             let native = NativeFolderDefaultRecoveryStore(directory: leaf, preparation: child, activity: activity)
             let store = ApplicationFolderDefaultStore(root: parent, native: native)
+            let directPublic = AppFeatureAvailability.policy.edition == .directPublic
+                && FolderDefaultIdentityPolicy.permitsDirectPublicBuild
             let owner = FolderDefaultCoordinator(system: NativeFolderDefaultSystem(activity: activity), store: store,
-                activity: activity, permitsChanges: preview && FolderDefaultIdentityPolicy.permitsPreviewBuild)
+                activity: activity, permitsChanges: (preview && FolderDefaultIdentityPolicy.permitsPreviewBuild) || directPublic)
             return .init(coordinator: owner, store: store)
         } catch { return .init(coordinator: nil, store: nil) }
     }

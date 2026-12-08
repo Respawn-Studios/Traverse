@@ -37,8 +37,12 @@ final class BrowserSidebarOutlineView: NSOutlineView {
     var onConnectionMenu: ((BrowserConnectionIdentity) -> NSMenu?)?
     var onSavedServerMenu: ((WorkspaceConnectionBookmark) -> NSMenu?)?
     var onSidebarLayoutMenu: ((SidebarNode, NSMenu?) -> NSMenu?)?
+    var onEmptySpaceMenu: (() -> NSMenu?)?
     var onFileDragExited: (() -> Void)?
     var disclosureMotion: (() -> BrowserMotionPreferences)?
+    var selectionStyle: SidebarSelectionStyle = .adaptive {
+        didSet { refreshSelectionFocus() }
+    }
     private(set) var isFileDragActive = false
     private weak var hoveredItem: SidebarNode?
     private weak var contextItem: SidebarNode?
@@ -85,7 +89,11 @@ final class BrowserSidebarOutlineView: NSOutlineView {
 
     override func mouseDown(with event: NSEvent) {
         let index = row(at: convert(event.locationInWindow, from: nil))
-        if !isFileDragActive, index >= 0, let node = item(atRow: index) as? SidebarNode,
+        if index < 0 {
+            window?.makeFirstResponder(self)
+            return
+        }
+        if !isFileDragActive, let node = item(atRow: index) as? SidebarNode,
            node.group, isExpandable(node) {
             performNameClick(node, clickCount: event.clickCount)
             return
@@ -172,17 +180,27 @@ final class BrowserSidebarOutlineView: NSOutlineView {
     }
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { DispatchQueue.main.async { [weak self] in self?.refreshSelectionFocus() } }
+        if accepted {
+            refreshSelectionFocus()
+            DispatchQueue.main.async { [weak self] in self?.refreshSelectionFocus() }
+        }
         return accepted
     }
     override func resignFirstResponder() -> Bool {
         let accepted = super.resignFirstResponder()
-        if accepted { DispatchQueue.main.async { [weak self] in self?.refreshSelectionFocus() } }
+        if accepted {
+            refreshSelectionFocus()
+            DispatchQueue.main.async { [weak self] in self?.refreshSelectionFocus() }
+        }
         return accepted
     }
-    private func refreshSelectionFocus() {
+    func refreshSelectionFocus() {
         let emphasized = BrowserSelectionFocus.isEmphasized(in: self)
-        enumerateAvailableRowViews { row, _ in row.isEmphasized = emphasized; row.needsDisplay = true }
+        enumerateAvailableRowViews { row, _ in
+            row.isEmphasized = emphasized
+            (row as? BrowserSidebarRowView)?.selectionStyle = self.selectionStyle
+            row.needsDisplay = true
+        }
     }
     override func reloadData() { clearPointerHighlights(); super.reloadData() }
     override func reloadItem(_ item: Any?, reloadChildren: Bool) {
@@ -192,6 +210,7 @@ final class BrowserSidebarOutlineView: NSOutlineView {
 
     func configurePointerRow(_ row: BrowserSidebarRowView, item: SidebarNode) {
         row.isEmphasized = BrowserSelectionFocus.isEmphasized(in: self)
+        row.selectionStyle = selectionStyle
         row.isSidebarCategory = item.group
         row.showsHoverOutline = !isFileDragActive && item === hoveredItem
         row.showsContextHighlight = !isFileDragActive && item === contextItem
@@ -229,7 +248,9 @@ final class BrowserSidebarOutlineView: NSOutlineView {
     override func menu(for event: NSEvent) -> NSMenu? {
         clearPointerHighlights()
         let row = row(at: convert(event.locationInWindow, from: nil))
-        guard row >= 0, let node = item(atRow: row) as? SidebarNode else { return nil }
+        guard row >= 0, let node = item(atRow: row) as? SidebarNode else {
+            return onEmptySpaceMenu?()
+        }
         return contextMenu(for: node)
     }
     func selectedContextMenu() -> NSMenu? {
@@ -302,6 +323,7 @@ final class BrowserSidebarRowView: NSTableRowView {
     /// Cached by the delegate from presentation-only selectability metadata.
     var acceptsPointerFeedback = false
     var isSidebarCategory = false
+    var selectionStyle: SidebarSelectionStyle = .adaptive { didSet { if oldValue != selectionStyle { needsDisplay = true } } }
     var showsHoverOutline = false { didSet { if oldValue != showsHoverOutline { needsDisplay = true } } }
     var showsContextHighlight = false { didSet { if oldValue != showsContextHighlight { needsDisplay = true } } }
     private var highlightPath: NSBezierPath {
@@ -317,8 +339,21 @@ final class BrowserSidebarRowView: NSTableRowView {
         if showsContextHighlight { drawContextHighlight() }
     }
     override func drawSelection(in dirtyRect: NSRect) {
-        if showsContextHighlight { drawContextHighlight() }
-        else { super.drawSelection(in: dirtyRect) }
+        if showsContextHighlight {
+            drawContextHighlight()
+            return
+        }
+        switch selectionStyle {
+        case .adaptive:
+            super.drawSelection(in: dirtyRect)
+        case .passive:
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            NSColor.labelColor.withAlphaComponent(dark ? 0.13 : 0.08).setFill()
+            highlightPath.fill()
+        case .alwaysAccent:
+            InterfaceAccent.nativeColor.withAlphaComponent(isEmphasized ? 0.85 : 0.28).setFill()
+            highlightPath.fill()
+        }
     }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)

@@ -24,7 +24,6 @@ extension BrowserViewController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.canvasTransition?.finish()
-                InterfacePresentation.shared.apply(in: self.view)
                 InterfaceMetrics.setRowHeight(self.outline, base: 27)
                 self.outline.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<self.outline.numberOfRows))
                 self.outline.reloadData()
@@ -45,6 +44,9 @@ extension BrowserViewController {
             self.tabStrip.motionMode = value.mode
             self.volumeBrowser.motion = value
             self.iconBrowser.motion = value
+            for (button, _) in self.navigationButtons {
+                (button as? MicroAnimatedIconButton)?.motion = value
+            }
             self.footerOperationButton.motion = value; self.navigationOperationButton.motion = value
             self.workspace?.operationButton.motion = value
             (self.detailsHeader as? FileTableHeaderView)?.motionEnabled = value.allows(.sortIndicators)
@@ -139,6 +141,7 @@ extension BrowserViewController {
             settings.$rowDensity.map { _ in () }.eraseToAnyPublisher(),
             settings.$showsFileExtensions.map { _ in () }.eraseToAnyPublisher(),
             settings.$showsFileThumbnails.map { _ in () }.eraseToAnyPublisher(),
+            settings.$showsFinderTagDots.map { _ in () }.eraseToAnyPublisher(),
             settings.$editorPreferences.removeDuplicates(by: {
                 $0.openingIndicator == $1.openingIndicator && $0.openingRules == $1.openingRules
             }).map { _ in () }.eraseToAnyPublisher(),
@@ -159,6 +162,9 @@ extension BrowserViewController {
             self.tabs[self.activeIndex].sort.foldersFirst = value
             self.requestOrdering()
         }.store(in: &subscriptions)
+        settings.$showsSidebarTags.removeDuplicates().dropFirst().sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.rebuildSidebar() }
+        }.store(in: &subscriptions)
         applyDisplayPreferences()
     }
 
@@ -173,6 +179,7 @@ extension BrowserViewController {
         let ownedFocus = responder === oldView || responder?.isDescendant(of: oldView) == true
         let modeChanged = presentedFileViewMode != effectiveViewMode
         let leavingIcons = modeChanged && usesFileIcons
+        let leavingColumns = modeChanged && usesMillerColumns
         if modeChanged {
             quickLook.endSession()
             presentedFileViewMode = effectiveViewMode
@@ -206,6 +213,9 @@ extension BrowserViewController {
             // and index snapshots after the table becomes authoritative.
             iconBrowser.update(OrderedRows(entries: [], rowsByURL: [:]), selected: [], cut: [],
                                showsExtensions: settings.showsFileExtensions)
+        }
+        if leavingColumns {
+            columnBrowser.clear()
         }
         if modeChanged, !showsComputerVolumes {
             if let selected = orderedSelectedURLs.first { revealFile(selected) }

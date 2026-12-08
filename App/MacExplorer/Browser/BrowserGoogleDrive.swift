@@ -44,7 +44,7 @@ import FileOperations
 
 /// A Drive tab uses the browser's native table and navigation. The session
 /// owns Drive IDs and only returns the folder observations for this tab.
-@MainActor final class GoogleDriveBrowserTabController: NSView, NSTableViewDataSource, NSTableViewDelegate {
+@MainActor final class GoogleDriveBrowserTabController: NSView, NSTableViewDataSource, NSTableViewDelegate, RemoteTransferSource, RemoteTransferReceiver {
     @MainActor struct TextComparisonSelection {
         let item: GoogleDriveSelectedItem
         let page: GoogleDriveFolderPage
@@ -340,6 +340,7 @@ import FileOperations
             table.addTableColumn(column)
         }
         table.headerView = FileTableHeaderView(frame: .init(x: 0, y: 0, width: 800, height: 28))
+        table.style = .plain
         table.columnAutoresizingStyle = .noColumnAutoresizing
         table.usesAlternatingRowBackgroundColors = true
         table.allowsMultipleSelection = true
@@ -365,6 +366,10 @@ import FileOperations
         table.contextMenuProvider = { [weak self] in self?.selectionMenu() }
         table.onBack = { [weak self] in self?.browser?.goBack(nil) }
         table.onUp = { [weak self] in self?.browser?.goUp(nil) }
+        table.onRename = { [weak self] in self?.renameSelectedItem() }
+        table.onTrash = { [weak self] in self?.moveSelectedItemToTrash() }
+        table.onPermanentDelete = { [weak self] in self?.moveSelectedItemToTrash() }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         table.onFocus = { [weak self] in
             guard let browser = self?.browser, !browser.isActiveCommandPane else { return }
             browser.workspace?.activate(browser, focus: false)
@@ -384,11 +389,27 @@ import FileOperations
         let content = stack([scroll, pages], orientation: .vertical, spacing: 0)
         content.alignment = .leading
         scroll.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        pin(content, inside: self)
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            content.trailingAnchor.constraint(equalTo: trailingAnchor),
+            content.topAnchor.constraint(equalTo: topAnchor),
+            content.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+        table.marquee = TableMarqueeSelection(table: table, scroll: scroll, parent: self,
+            revision: { [weak table] in table?.marqueeRevision ?? 0 },
+            pointerBehavior: { [weak table] in table?.behavior ?? .mac })
+        table.marquee?.onBegin = { [weak table] in table?.onFocus?() }
         syncControls()
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        table.marquee?.layout()
+    }
 
     var selected: GoogleDriveSelectedItem? {
         guard table.numberOfSelectedRows == 1, visibleItems.indices.contains(table.selectedRow) else { return nil }
@@ -610,7 +631,13 @@ import FileOperations
         if item.canFollowFolderShortcut { openSelectedFolderInNewTab() }
         else if item.canShowFileShortcutTarget { showSelectedInMyDrive() }
         else if item.isFolder { navigate(.child(item.id)) }
-        else if item.canViewText { openText(item) }
+        else if item.canViewText {
+            if canEditLocalCopy, browser?.settings.cloudTextOpenMode == .editable {
+                editLocalCopy()
+            } else {
+                openText(item)
+            }
+        }
         else { previewImage(item, asWorkspacePDF: item.canPreviewWorkspacePDF) }
     }
 
@@ -799,6 +826,10 @@ import FileOperations
             let ready = downloadGroupItems != nil
             add("Download Files…", #selector(downloadSelection), enabled: ready)
             if !downloadPanes.isEmpty { add("Download Files to Other Pane…", #selector(downloadToPane), enabled: ready) }
+            let trashable = selectedTrashableItems
+            if !trashable.isEmpty {
+                add("Move \(trashable.count) Items to Google Drive Trash…", #selector(moveSelectedItemToTrash), enabled: true)
+            }
             menu.addItem(.separator())
         }
         if includingSelection, selectedTextForPaneComparison != nil, browser?.canCompareTextFiles == true {
@@ -837,6 +868,8 @@ import FileOperations
                 menu.addItem(.separator())
             } else if offersSharedDriveFileUpload {
                 add("Upload Files…", #selector(uploadLocalFiles), enabled: canUploadFiles)
+        menu.addItem(.separator())
+        add("Connection Preferences…", #selector(openConnectionPreferences), enabled: true)
                 if page?.canOpenChild == true {
                     add("Upload Folder…", #selector(uploadLocalFolder), enabled: canUploadLocalFolder)
                 }
@@ -1100,13 +1133,20 @@ import FileOperations
             let ext = sourceName.pathExtension
             let suggested = sameDisplayPath ? sourceName.deletingPathExtension + " copy" + (ext.isEmpty ? "" : "." + ext) : source.name
             let initial = GoogleDriveCopyHistory.validName(suggested) ? suggested : "Drive Copy"
-            let sheet = NativeTextInputSheet(title: "Copy to Other Google Drive Pane", confirmTitle: "Create Copy",
-                message: "Create a new copy of \(GoogleDriveFolderLocation.visibleName(source.name)) in \(folder). The copy inherits that folder’s sharing settings.",
-                initial: initial, fieldLabel: "Copy name") { name in
-                    GoogleDriveCopyHistory.validName(name) ? nil : "Enter a valid single filename."
-                }
-            guard let name = await sheet.choose(in: context.parent) else { return nil }
-            if sheet.isReturningKeyFocus { context.parent.makeKeyAndOrderFront(nil) }
+            let hasConflict = page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let connectionKey = "google-drive:" + (page.accountDisplayName ?? root.browserID.uuidString)
+            guard let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: "Copy to Other Google Drive Pane",
+                detail: "Create a new copy of \(GoogleDriveFolderLocation.visibleName(source.name)) in \(folder). The copy inherits that folder’s sharing settings.",
+                fieldLabel: "Copy name",
+                confirmTitle: "Create Copy",
+                in: context.browser,
+                window: context.parent,
+                connectionKey: connectionKey,
+                hasConflict: hasConflict,
+                acceptsName: GoogleDriveCopyHistory.validName
+            ) else { return nil }
             let panesAreCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak receiver] in
                 guard let self, let receiver, (try? context.requirePresentation()) != nil else { return false }
                 return copyReceiver(for: source, in: destination, from: context.browser) === receiver && receiver.page?.id == page.id
@@ -1651,11 +1691,11 @@ import FileOperations
 
     @discardableResult
     private func beginAction(for item: GoogleDriveSelectedItem? = nil, tracksSelection: Bool = false,
-                             requiresActivePane: Bool = true, message: String,
+                             requiresActivePane: Bool = true, requiresKeyWindow: Bool = true, message: String,
                              perform: @escaping @MainActor (ActionContext) async throws -> String?) -> Bool {
         guard hasCurrentPage, let page, let browser, browser.currentGoogleDriveTab === self,
               (!requiresActivePane || browser.isActiveCommandPane), !browser.isBrowserSuspended, let parent = browser.view.window,
-              parent.attachedSheet == nil, parent.isKeyWindow || browser.isControlledVerification else { return false }
+              parent.attachedSheet == nil, (!requiresKeyWindow || parent.isKeyWindow || browser.isControlledVerification) else { return false }
         let visit = browser.sessionID, revision = selectionRevision
         let needsSelection = item != nil || tracksSelection
         let context = ActionContext(page: page, parent: parent, browser: browser) { [weak self, weak browser] in
@@ -1697,7 +1737,9 @@ import FileOperations
                 try context.requirePresentation()
             }
             guard documents.count < 3 else { return "Close another Google Drive snapshot to open this file." }
-            let snapshot = ApplicationGoogleDrive.makeTextSnapshot(result, settings: context.browser.settings)
+            let switchToEdit: (() -> Void)? = self.canEditLocalCopy ? { [weak self] in self?.editLocalCopy() } : nil
+            let snapshot = ApplicationGoogleDrive.makeTextSnapshot(result, settings: context.browser.settings,
+                                                                   onSwitchToEditMode: switchToEdit)
             documents[item.id] = snapshot
             snapshot.didClose = { [weak self, weak snapshot] _ in
                 guard let self, documents[item.id] === snapshot else { return }
@@ -2092,7 +2134,12 @@ import FileOperations
         download(selected, to: nil, workspaceExport: office)
     }
 
-    @objc private func editLocalCopy() {
+    var canEditLocalCopy: Bool {
+        page?.isAccountCollection != true && selected?.canEditLocalCopy == true && hasCurrentPage
+            && browser?.recoverableFileOperations != nil
+    }
+
+    @objc func editLocalCopy() {
         guard page?.isAccountCollection != true, let item = selected, item.canEditLocalCopy,
               browser?.recoverableFileOperations != nil else { return }
         beginAction(for: item, message: "Reading the selected file for a local draft…") { [self] context in
@@ -2702,16 +2749,23 @@ import FileOperations
                 try context.requirePresentation()
                 let initial = Self.oneDriveCopyName(source.name, fallback: Self.paneCopyFallback(exporting: office))
                 let location = child.map { destination.title + " › " + $0.name } ?? destination.title
-                let name: String?
-                if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
-                else {
-                    name = await NativeTextInputSheet(title: title, confirmTitle: office == nil ? "Create Copy" : "Export Copy",
-                        message: Self.paneCopyReview(for: office, location: location),
-                        initial: initial, fieldLabel: "Name in OneDrive") {
-                            if let office, !office.matchesFilename($0) { return "Keep the .\(office.filenameExtension) extension." }
-                            return OneDriveSession.acceptsName($0) ? nil : "Enter a valid OneDrive filename."
-                        }.choose(in: window)
-                }
+                let hasConflict = child == nil && destination.page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+                let connectionKey = "onedrive:" + (destination.page.accountDisplayName ?? destination.page.folder.connectionID.uuidString)
+                let name = await CloudUploadPresentation.resolveSingleUploadName(
+                    suggestedName: initial,
+                    title: title,
+                    detail: Self.paneCopyReview(for: office, location: location),
+                    fieldLabel: "Name in OneDrive",
+                    confirmTitle: office == nil ? "Create Copy" : "Export Copy",
+                    in: browser,
+                    window: window,
+                    connectionKey: connectionKey,
+                    hasConflict: hasConflict,
+                    acceptsName: { candidate in
+                        if let office, !office.matchesFilename(candidate) { return false }
+                        return OneDriveSession.acceptsName(candidate)
+                    }
+                )
                 guard let name else { return nil }
                 guard current(), let receiver = OneDriveTabController.copyReceiver(destination, from: browser, in: window)
                 else { throw OneDriveFailure.changed }
@@ -2764,16 +2818,23 @@ import FileOperations
             }
             try context.requirePresentation()
             let initial = DropboxSession.acceptsNewName(source.name, kind: .uploadedFile) ? source.name : Self.paneCopyFallback(exporting: office)
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
-            else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: office == nil ? "Create Copy" : "Export Copy",
-                    message: Self.paneCopyReview(for: office, location: target.title),
-                    initial: initial, fieldLabel: "Name in Dropbox") {
-                        if let office, !office.matchesFilename($0) { return "Keep the .\(office.filenameExtension) extension." }
-                        return DropboxSession.acceptsNewName($0, kind: .uploadedFile) ? nil : "Enter a valid Dropbox filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = target.page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let connectionKey = "dropbox:" + (target.page.accountDisplayName ?? target.page.folder.connectionID.uuidString)
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: title,
+                detail: Self.paneCopyReview(for: office, location: target.title),
+                fieldLabel: "Name in Dropbox",
+                confirmTitle: office == nil ? "Create Copy" : "Export Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionKey,
+                hasConflict: hasConflict,
+                acceptsName: { candidate in
+                    if let office, !office.matchesFilename(candidate) { return false }
+                    return DropboxSession.acceptsNewName(candidate, kind: .uploadedFile)
+                }
+            )
             guard let name else { return nil }
             guard current(),
                   let receiver = DropboxTabController.copyReceiver(target, from: browser, in: window, includingPersonalFiles: true)
@@ -2822,16 +2883,23 @@ import FileOperations
                 exporting: office, confirming: current)
             try context.requirePresentation()
             let initial = WebDAVSession.acceptsFileCopyName(source.name) ? source.name : Self.paneCopyFallback(exporting: office)
-            let name: String?
-            if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
-            else {
-                name = await NativeTextInputSheet(title: title, confirmTitle: office == nil ? "Create Copy" : "Export Copy",
-                    message: Self.paneCopyReview(for: office, location: target.title),
-                    initial: initial, fieldLabel: "Name in Nextcloud") {
-                        if let office, !office.matchesFilename($0) { return "Keep the .\(office.filenameExtension) extension." }
-                        return WebDAVSession.acceptsFileCopyName($0) ? nil : "Enter a valid Nextcloud filename."
-                    }.choose(in: window)
-            }
+            let hasConflict = target.page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let connectionKey = "webdav:" + target.page.folder.connectionID.uuidString
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: title,
+                detail: Self.paneCopyReview(for: office, location: target.title),
+                fieldLabel: "Name in Nextcloud",
+                confirmTitle: office == nil ? "Create Copy" : "Export Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionKey,
+                hasConflict: hasConflict,
+                acceptsName: { candidate in
+                    if let office, !office.matchesFilename(candidate) { return false }
+                    return WebDAVSession.acceptsFileCopyName(candidate)
+                }
+            )
             guard let name else { return nil }
             guard current(), let receiver = WebDAVTabController.nextcloudCopyReceiver(target, from: browser, in: window)
             else { return WebDAVFailure.changed.userMessage }
@@ -3198,6 +3266,26 @@ import FileOperations
         }
     }
 
+    private let inlineRename = RemoteInlineRenameController()
+
+    @objc func quickLookSelection() {
+        guard let item = selected, !item.isFolder, let browser else { return }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        let key = "gdrive:\(root.browserID.uuidString):\(item.id):\(item.modifiedAt?.timeIntervalSince1970 ?? 0)"
+        let filename = item.canPreviewWorkspacePDF && !item.name.lowercased().hasSuffix(".pdf") ? item.name + ".pdf" : item.name
+        beginAction(for: item, message: "Preparing Quick Look for “\(item.name)”…") { [self, weak browser] context in
+            let url = try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: filename) { [session] in
+                try await session.readPreviewBytes(id: item.id, in: context.page)
+            }
+            try context.requirePresentation()
+            browser?.quickLook.previewStagedURL(url)
+            return nil
+        }
+    }
+
     @objc func renameSelectedItem() {
         guard canRenameSelectedItem, let item = selected, let history = renameHistory else { return }
         let kind = item.isFolder ? "folder" : "file"
@@ -3226,6 +3314,13 @@ import FileOperations
         #if DEBUG
         if context.browser.isControlledVerification { return renameNameForVerification }
         #endif
+        if table.selectedRow >= 0 {
+            if let proposed = await inlineRename.prompt(in: table, row: table.selectedRow, currentName: selection.name, isFolder: selection.isFolder),
+               GoogleDriveCopyHistory.validName(proposed), proposed != selection.name {
+                return proposed
+            }
+            return nil
+        }
         let shown = GoogleDriveFolderLocation.visibleName(selection.name)
         let folder = context.page.path.map(GoogleDriveFolderLocation.visibleName).joined(separator: " › ")
         let kind = selection.isFolder ? "Folder" : "File"
@@ -3254,7 +3349,53 @@ import FileOperations
         requestTrashChange(.restore)
     }
 
+    private var selectedTrashableItems: [GoogleDriveSelectedItem] {
+        guard page != nil, trashHistory != nil, hasCurrentPage,
+              let browser, !browser.isReadOnlyFileSession, browser.isActiveCommandPane else { return [] }
+        return table.selectedRowIndexes.compactMap { row -> GoogleDriveSelectedItem? in
+            guard visibleItems.indices.contains(row) else { return nil }
+            let item = visibleItems[row]
+            return item.canMoveToDriveTrash ? item : nil
+        }
+    }
+
     @objc func moveSelectedItemToTrash() {
+        let items = selectedTrashableItems
+        if items.count > 1, let page, let history = trashHistory, let browser, let window = browser.viewIfLoaded?.window {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if browser.settings.confirmCloudTrash {
+                    let alert = NSAlert()
+                    alert.messageText = "Move \(items.count) items to Google Drive Trash?"
+                    alert.informativeText = "You can restore them from Google Drive Trash before Google removes them."
+                    let move = alert.addButton(withTitle: "Move to Trash")
+                    move.hasDestructiveAction = true
+                    move.keyEquivalent = "\r"
+                    let cancel = alert.addButton(withTitle: "Cancel")
+                    cancel.keyEquivalent = "\u{1b}"
+                    let response = await ApplicationGoogleDrive.presentSheet(alert, in: window)
+                    guard response == .alertFirstButtonReturn else { return }
+                }
+                var moved = 0, failed = 0
+                for item in items {
+                    actionStatus = "Moving “\(GoogleDriveFolderLocation.visibleName(item.name))” to Trash (\(moved + 1) of \(items.count))…"
+                    syncControls()
+                    do {
+                        let selection = try await session.observeTrashChange(.moveToTrash, id: item.id, in: page)
+                        let outcome = try await session.applyTrashChange(selection, in: page, history: history)
+                        if case .requestedStateVisible = outcome { moved += 1 } else { failed += 1 }
+                    } catch { failed += 1 }
+                }
+                if moved > 0, let updated = try? await session.navigate(from: page, to: .firstPage) {
+                    present(updated)
+                }
+                actionStatus = failed == 0
+                    ? "Moved \(moved) items to Google Drive Trash."
+                    : "Moved \(moved) of \(moved + failed) items to Google Drive Trash."
+                syncControls()
+            }
+            return
+        }
         guard canMoveSelectedItemToTrash else { return }
         requestTrashChange(.moveToTrash)
     }
@@ -3281,6 +3422,9 @@ import FileOperations
         if context.browser.isControlledVerification { return acceptsTrashChangeForVerification }
         #endif
         let restoring = selection.action == .restore
+        if !restoring && !context.browser.settings.confirmCloudTrash {
+            return true
+        }
         let name = GoogleDriveFolderLocation.visibleName(selection.name)
         let kind = selection.isFolder ? "folder" : "file"
         let alert = NSAlert()
@@ -3289,9 +3433,12 @@ import FileOperations
             ? "Google Drive will return the \(kind) to \(GoogleDriveFolderLocation.visibleName(selection.folderName))."
             : (selection.isFolder ? "This folder and its contents will leave this location. " : "The file will leave this folder. ")
                 + "You can restore it from Google Drive Trash before Google removes it."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: restoring ? "Restore" : "Move to Trash")
-        return await ApplicationGoogleDrive.presentSheet(alert, in: context.parent) == .alertSecondButtonReturn && !Task.isCancelled
+        let primary = alert.addButton(withTitle: restoring ? "Restore" : "Move to Trash")
+        primary.keyEquivalent = "\r"
+        if !restoring { primary.hasDestructiveAction = true }
+        let cancel = alert.addButton(withTitle: "Cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        return await ApplicationGoogleDrive.presentSheet(alert, in: context.parent) == .alertFirstButtonReturn && !Task.isCancelled
     }
 
     private func finishTrashChange(_ outcome: GoogleDriveTrashOutcome, action: GoogleDriveTrashAction,
@@ -3455,10 +3602,11 @@ import FileOperations
     }
 
     @discardableResult private func requestUpload(offer: BrowserLocalCopyOffer? = nil, allowsDroppedFolder: Bool = false,
+                                                 fromStagedTransfer: Bool = false,
                                                  message: String = "Choosing local files to upload…") -> Bool {
         let shared = offersSharedDriveFileUpload
         guard canUploadFiles else { return false }
-        return beginAction(message: message) { [self] context in
+        return beginAction(requiresKeyWindow: !fromStagedTransfer, message: message) { [self] context in
             let result: GoogleDriveNewItems.UploadOutcome?
             do {
                 let target = publicationTarget(context, verifyingPublication: offer != nil)
@@ -3477,22 +3625,23 @@ import FileOperations
         }
     }
 
-    private func requestUpload(_ offer: BrowserLocalCopyOffer, into child: GoogleDriveSelectedItem) -> Bool {
+    private func requestUpload(_ offer: BrowserLocalCopyOffer, into child: GoogleDriveSelectedItem,
+                               fromStagedTransfer: Bool = false) -> Bool {
         guard canUploadFiles, page?.allowsLocalDropIntoFolder(child) == true else { return false }
-        return beginAction(message: "Checking the receiving Google Drive folder…") { [self] context in
-            try context.requirePresentation()
+        return beginAction(requiresKeyWindow: !fromStagedTransfer, message: "Checking the receiving Google Drive folder…") { [self] context in
+            if !fromStagedTransfer { try context.requirePresentation() }
             guard context.page.allowsLocalDropIntoFolder(child) else { throw GoogleDriveFailure.changed }
             let folder = try await session.openChildInSeparateBrowser(id: child.id, from: context.page)
             guard let location = folder.browserPath.last else { throw GoogleDriveFailure.changed }
             let result: GoogleDriveNewItems.UploadOutcome?
             do {
-                try context.requirePresentation()
+                if !fromStagedTransfer { try context.requirePresentation() }
                 guard folder.showsAccountDrive, !folder.isIncomplete, folder.canAddChildren else {
                     throw GoogleDriveFailure.unsupportedItem
                 }
                 let target = publicationTarget(context, page: folder, verifyingPublication: true)
                 result = try await GoogleDriveNewItems.upload(to: target, localFiles: localFiles,
-                    cloudRoots: { context.browser.chosenCloudRoots }, offer: offer,
+                    cloudRoots: { context.browser.chosenCloudRoots }, allowsLargeSingleFile: true, offer: offer,
                     allowsDroppedFolder: folder.canOpenChild, requiringVacantName: true)
             } catch {
                 await session.closeBrowser(location.browserID)
@@ -3537,14 +3686,16 @@ import FileOperations
         checkedChildDrop = nil
         guard tableView === table, allowsCopyDrop(info) else { return [] }
         if let remote = RemoteDownloadDrag.capture(info) {
-            if remote.isOneDriveFile, operation == .on, visibleItems.indices.contains(row), visibleItems[row].isFolder {
+            if operation == .on, visibleItems.indices.contains(row), visibleItems[row].isFolder,
+               let page, page.showsAccountDrive, !page.isSharedDriveBrowser,
+               page.allowsLocalDropIntoFolder(visibleItems[row]),
+               remote.allowsUniversalTransfer(to: self, intoFolderRow: row) {
                 let child = visibleItems[row]
-                guard let page, remote.allowsDriveCopy(to: self, into: child) else { return [] }
                 checkedChildDrop = .init(source: .oneDrive(remote.token), page: page.id, row: row, folder: child)
                 tableView.setDropRow(row, dropOperation: .on)
                 return .copy
             }
-            guard remote.allowsDriveCopy(to: self) else { return [] }
+            guard remote.allowsUniversalTransfer(to: self, intoFolderRow: nil) else { return [] }
         } else {
             guard let source = admissibleDrop(info) else { return [] }
             if operation == .on, visibleItems.indices.contains(row), visibleItems[row].isFolder,
@@ -3566,9 +3717,18 @@ import FileOperations
         checkedChildDrop = nil
         guard tableView === table, dropOperation == .on, allowsCopyDrop(info) else { return false }
         if let remote = RemoteDownloadDrag.capture(info) {
-            guard let child else { return row == -1 && remote.admitDriveCopy(to: self) }
-            guard matchesChildDrop(child, source: .oneDrive(remote.token), row: row) else { return false }
-            return remote.admitDriveCopy(to: self, into: child.folder)
+            let targetRow: Int?
+            if let child {
+                guard matchesChildDrop(child, source: .oneDrive(remote.token), row: row) else { return false }
+                targetRow = row
+            } else {
+                guard row == -1 else { return false }
+                targetRow = nil
+            }
+            return remote.admitUniversalTransfer(to: self, intoFolderRow: targetRow) { [weak self] msg in
+                self?.actionStatus = msg
+                self?.syncControls()
+            }
         }
         guard let source = admissibleDrop(info), let browser else { return false }
         let childFolder: GoogleDriveSelectedItem?
@@ -3597,15 +3757,103 @@ import FileOperations
             && visibleItems.indices.contains(row) && visibleItems[row].id == child.folder.id
     }
 
+    func receiveLocalPaneFiles(_ offer: BrowserLocalCopyOffer, on pageID: UUID) -> Bool {
+        guard page?.id == pageID, canUploadFiles, offer.isCurrent else { return false }
+        if let browser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        return requestUpload(offer: offer, allowsDroppedFolder: canUploadLocalFolder,
+                             message: "Uploading local items to Google Drive…")
+    }
+
+    var transferProviderID: String { "gdrive:\(root.browserID.uuidString)" }
+    var transferProviderName: String { "Google Drive" }
+    var transferHostBrowser: BrowserViewController? { browser }
+    func clearTransferNotice() {
+        actionStatus = nil
+        syncControls()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        let items = table.selectedRowIndexes.compactMap { visibleItems.indices.contains($0) ? visibleItems[$0] : nil }
+            .filter { !$0.isFolder }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        let items = table.selectedRowIndexes.compactMap { visibleItems.indices.contains($0) ? visibleItems[$0] : nil }
+            .filter { !$0.isFolder }
+        var staged: [URL] = []
+        for item in items {
+            progress("Staging “\(item.name)” from Google Drive…")
+            let data = try await session.readPreviewBytes(id: item.id, in: page)
+            let filename = item.canPreviewWorkspacePDF && !item.name.lowercased().hasSuffix(".pdf") ? item.name + ".pdf" : item.name
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: filename) { handle in
+                try handle.write(contentsOf: data)
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        guard fileCount > 0, !includesFolders, canUploadFiles else { return false }
+        if let intoFolderRow {
+            guard fileCount == 1, visibleItems.indices.contains(intoFolderRow),
+                  page?.allowsLocalDropIntoFolder(visibleItems[intoFolderRow]) == true else { return false }
+        }
+        return true
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, canUploadFiles else { return false }
+        if let browser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        let started: Bool
+        if let intoFolderRow, urls.count == 1, visibleItems.indices.contains(intoFolderRow),
+           page?.allowsLocalDropIntoFolder(visibleItems[intoFolderRow]) == true {
+            started = requestUpload(offer, into: visibleItems[intoFolderRow], fromStagedTransfer: true)
+        } else {
+            started = requestUpload(offer: offer, allowsDroppedFolder: false, fromStagedTransfer: true,
+                                    message: "Uploading transferred items…")
+        }
+        guard started else { return false }
+        let activeTask = fileAction
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
+    @objc func openConnectionPreferences() {
+        guard let browser, let window = browser.viewIfLoaded?.window else { return }
+        let label = page?.accountNickname ?? page?.accountDisplayName ?? "Google Drive"
+        let key = "google-drive:" + (page?.accountDisplayName ?? root.browserID.uuidString)
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: key,
+            displayName: label,
+            providerMark: .googleDrive,
+            settings: browser.settings,
+            in: window
+        )
+    }
+
     private func publicationTarget(_ context: ActionContext, page: GoogleDriveFolderPage? = nil,
                                    verifyingPublication: Bool = false, confirmingPeer: (@MainActor () -> Bool)? = nil) -> GoogleDriveNewItems.Target {
-        let target = GoogleDriveNewItems.Target(page: page ?? context.page, session: session, parent: context.parent,
+        let activePage = page ?? context.page
+        let key = "google-drive:" + (activePage.accountDisplayName ?? root.browserID.uuidString)
+        var target = GoogleDriveNewItems.Target(page: activePage, session: session, parent: context.parent,
             isCurrent: { context.isCurrent() && confirmingPeer?() != false }, report: { [weak self] message, progress in
             guard let self, context.isCurrent() else { return }
             actionStatus = message
             actionProgress = progress
             syncControls()
         })
+        target.confirmsAdditiveUpload = context.browser.settings.cloudPreferences.confirmsAdditiveUploads(for: key)
         #if DEBUG
         if verifyingPublication, context.browser.isControlledVerification, let uploadNameForVerification, let reviewHistoryForVerification {
             var generated = target
@@ -3905,7 +4153,7 @@ import FileOperations
         if let name = cell as? FileNameCellView {
             var facts = [text]
             if item.starred == true {
-                name.showNameBadge("★")
+                name.showNameBadge("★", color: .systemOrange)
                 facts.append("starred")
             }
             if let color = item.folderColor {

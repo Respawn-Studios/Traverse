@@ -28,7 +28,8 @@ import FileOperations
         }
     }
     init(contents: TextDocumentValue, filename: String, title: String? = nil, location: EditorLocationContext?,
-         status: String, explanation: String? = nil, settings: BrowserSettings, group: NativeTextEditorWindow.Group? = nil) {
+         status: String, explanation: String? = nil, settings: BrowserSettings, group: NativeTextEditorWindow.Group? = nil,
+         onSwitchToEditMode: (() -> Void)? = nil) {
         self.contents = contents
         self.filename = filename
         self.displayName = title ?? filename
@@ -39,7 +40,17 @@ import FileOperations
         window = .init(displayName: title ?? filename, installChrome: { native in
             native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings)
         })
-        window.surface.install(contents); window.configureReadOnlyPresentation()
+        window.surface.install(contents)
+        if let onSwitchToEditMode {
+            window.configureReadOnlyPresentation { [weak self] in
+                onSwitchToEditMode()
+                if let self {
+                    Task { @MainActor in await self.closeAndDrain() }
+                }
+            }
+        } else {
+            window.configureReadOnlyPresentation()
+        }
         window.bindPreferences(to: settings)
         window.onLanguage = { [weak self] language in
             guard let self else { return }; languageOverride = true; present(language)

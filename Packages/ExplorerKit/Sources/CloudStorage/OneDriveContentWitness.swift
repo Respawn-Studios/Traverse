@@ -26,6 +26,8 @@ struct OneDriveContentWitness: Equatable, Sendable {
     private let quickXor: Data?
     private let sha1: String?
 
+    var hasHashes: Bool { quickXor != nil || sha1 != nil }
+
     func compare(_ source: ResidentLocalFileSource) throws -> OneDriveChecksumComparison {
         let check = { try Task.checkCancellation() }
         let outcome: OneDriveChecksumComparison.Outcome = try source.withRegularFile(requiresUnquarantinedSource: false,
@@ -64,7 +66,7 @@ struct OneDriveContentWitness: Equatable, Sendable {
             else { return nil }
             self.sha1 = key
         } else { self.sha1 = nil }
-        guard self.quickXor != nil || self.sha1 != nil else { return nil }
+        guard length == 0 || self.quickXor != nil || self.sha1 != nil else { return nil }
         self.itemTag = itemTag
         self.contentTag = contentTag
         self.length = Int(length)

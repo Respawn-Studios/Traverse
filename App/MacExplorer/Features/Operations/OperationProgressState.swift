@@ -52,7 +52,7 @@ struct OperationProgressState {
         return OperationProgressPresentation(
             phaseTitle: stopping ? "Stopping" : phase,
             percentage: update.isTerminal ? nil : update.fractionCompleted,
-            summary: stopping ? "Stopping — finishing the current safe step. Completed changes are kept."
+            summary: stopping ? "Stopping: finishing the current safe step. Completed changes are kept."
                 : (itemText ?? "The percentage describes the named phase."),
             sourcePath: update.source?.path, destinationPath: update.destination?.path,
             currentItem: (update.currentItem ?? update.source)?.lastPathComponent,

@@ -23,6 +23,32 @@ struct TraverseReleaseNote: Identifiable, Sendable {
 
 enum TraverseReleaseNotes {
     static let all: [TraverseReleaseNote] = [
+        .init(version: "0.6.0", build: 154, state: .published, era: .current,
+              date: "2026-12-09", title: "Direct cloud drives, Miller Columns, Mini-IDE Editor, and Rust storage analysis",
+              summary: "Connect 9 cloud storage providers alongside SFTP and SMB, browse with native Miller Columns and Finder Color Tags, edit with a Mini-IDE Editor and Git workbench, and scan all drives with Rust storage analysis.", sections: [
+                .init(title: "Workspace, Finder Preset, and Navigation", changes: [
+                    "Choose a Finder or Explorer starting point in the redesigned 5-step Setup or Settings, then customize any shortcut, chrome, or view setting freely.",
+                    "Browse with native AppKit Miller Columns (Columns view) featuring a Quick Preview panel, off-main thumbnails, and Quick Look arrow-key navigation.",
+                    "Organize files with prominent Finder Color Tags (row dots, inline right-click tag bar, Sidebar Tags), a unified Network sidebar section, and a full Customize Sidebar window.",
+                    "Enjoy a slim glassy overlay sidebar scrollbar, centered secondary windows, full-width initial sidebar labels, and right-click New Folder/File creation even in full Details lists.",
+                    "Set Traverse as the default folder app (Make Traverse Default) and explore the app with the redesigned visual Show Me Around walkthrough."
+                ]),
+                .init(title: "Cloud Storage and Universal Transfers", changes: [
+                    "Connect Google Drive, OneDrive, Dropbox, pCloud, kDrive, Koofr, WebDAV/Nextcloud, Seafile, and S3-compatible object storage directly in the public edition alongside SFTP and SMB.",
+                    "Drag and drop files smoothly between local folders, cloud drives, SFTP, and SMB with zero-prompt transfers, active status-bar progress, and verified write-back.",
+                    "Edit cloud text files directly in Traverse Editor with inline cloud rename, Quick Look, and reliable 300-second streaming uploads."
+                ]),
+                .init(title: "Editor Mini-IDE and Git Workbench", changes: [
+                    "Edit code with live multi-cursor typing, Option+Click carets, Git HEAD diff gutter bars, code minimap, inline regex Find Bar, Quick Script Runner, and XML/TOML/YAML formatters.",
+                    "Stage, unstage, commit, amend, branch, stash, pull, and push in the upgraded 2-column Git Workbench.",
+                    "Explore Editor capabilities anytime with the new 4-page Welcome to Traverse Editor visual walkthrough."
+                ]),
+                .init(title: "Storage Analysis, Cleanup, and Drive Tools", changes: [
+                    "View automatic hover summaries and run Storage Analysis across all local drives including Macintosh HD while keeping privacy and credential paths excluded.",
+                    "Find space hogs and exact duplicates rapidly with the parallel Rust Space Analyzer, interactive Treemap, multi-ring Sunburst, and Smart Cleanup tray.",
+                    "Edit POSIX permissions, file locks, tags, and Open With defaults in Properties (Cmd+I), batch-rename with Cmd+Shift+R, and run guarded Quick Format and First Aid from Drives or This Mac right-click."
+                ])
+              ]),
         .init(version: "0.5.0", build: 134, state: .published, era: .current,
               date: "2026-12-02", title: "A clearer workspace and broader file previews",
               summary: "Find network connections in one place, recognize more files without extensions, and see what changed in a more readable release history.", sections: [

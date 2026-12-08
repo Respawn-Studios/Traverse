@@ -18,6 +18,10 @@ public struct TransferConflict: Identifiable, Sendable {
     public let destination: URL
     public let canMerge: Bool
     public internal(set) var kind: TransferConflictKind = .other
+    public internal(set) var sourceModifiedAt: Date? = nil
+    public internal(set) var destinationModifiedAt: Date? = nil
+    public internal(set) var sourceSize: Int64? = nil
+    public internal(set) var destinationSize: Int64? = nil
     internal var destinationHistoryProtected = false
     public var canReplace: Bool { source != destination && !destinationHistoryProtected }
     public var destinationProtectionMessage: String? {

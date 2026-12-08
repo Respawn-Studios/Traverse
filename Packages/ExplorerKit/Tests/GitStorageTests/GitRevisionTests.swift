@@ -940,7 +940,7 @@ import Testing
         try FileManager().moveItem(at: temporary, to: disk.appendingPathComponent("upper.txt"))
         try FileManager().removeItem(at: disk.appendingPathComponent("Old", isDirectory: true))
         try fixture.write("Scope/Common.txt", Data("current disk text\n".utf8))
-        try fixture.write("Scope/Larger.bin", Data(repeating: 0x41, count: (1 << 20) + 1))
+        try fixture.write("Scope/Larger.bin", Data(repeating: 0x41, count: TextDocumentValue.maximumBytes + 1))
         try fixture.write("Scope/Local.txt", Data("new disk file\n".utf8))
         try fixture.write("Scope/Separate/.git", Data("gitdir: intentionally unavailable\n".utf8))
         try FileManager().createSymbolicLink(at: disk.appendingPathComponent("Link.txt"),

@@ -1,11 +1,62 @@
 import AppKit
-@_spi(Qualification) import NetworkStorage
+@_spi(ApplicationOwnership) @_spi(Qualification) import NetworkStorage
 import ExplorerCore
 @_spi(Qualification) import LocalStorage
 
 typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
 
-@MainActor final class SFTPTabController {
+@MainActor final class SFTPTabController: RemoteTransferSource, RemoteTransferReceiver {
+    var transferProviderID: String { "sftp:\(ObjectIdentifier(self))" }
+    var transferProviderName: String { "SFTP" }
+    var transferHostBrowser: BrowserViewController? { browser }
+    func clearTransferNotice() {
+        if isVisible { browser?.renderCurrentSFTPStatus() }
+    }
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard downloads != nil, session.allowsRequestedDownloads else { return nil }
+        if let batch = sealedBatchDownload {
+            return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: batch.items.count, includesFolders: false)
+        }
+        if rows.selectedDownload != nil {
+            return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: 1, includesFolders: false)
+        }
+        return nil
+    }
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let storage = downloads else { return [] }
+        let transferDir = try await ManagedCloudCache.shared.makeTransferDirectory(jobID: jobID)
+        var staged: [URL] = []
+        if let batch = sealedBatchDownload {
+            progress("Staging \(batch.items.count) files from SFTP…")
+            let received = try await session.downloadBatch(batch, storage: storage)
+            for item in received.items {
+                try Task.checkCancellation()
+                progress("Staging “\(item.localName)” from SFTP…")
+                let target = transferDir.appendingPathComponent(item.localName, isDirectory: false)
+                try await item.download.exportToStagedFile(at: target)
+                staged.append(target)
+            }
+            return staged
+        }
+        if let single = rows.selectedDownload {
+            let name = single.proposedLocalName ?? "download"
+            progress("Staging “\(name)” from SFTP…")
+            let received = try await session.download(single, storage: storage)
+            let target = transferDir.appendingPathComponent(name, isDirectory: false)
+            try await received.exportToStagedFile(at: target)
+            staged.append(target)
+        }
+        return staged
+    }
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        guard fileCount > 0, let browser else { return false }
+        return browser.sftpDropUpload.canRequest(from: self)
+    }
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard let browser else { return false }
+        return browser.sftpDropUpload.requestStaged(urls, owner: self, onComplete: onComplete)
+    }
+    func rebind(to browser: BrowserViewController) { self.browser = browser }
     static let maximumEditorSourceBytes: UInt64 = 1 << 20
     let session: SFTPBrowserSession, rows = SFTPRemoteRowsView(frame: .zero)
     let connectedAt = Date()
@@ -353,6 +404,7 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
         rows.onBack = { [weak self] in self?.browser?.goBack(nil) }; rows.onUp = { [weak self] in self?.browser?.goUp(nil) }
         rows.onHome = { [weak self] in guard let self, !isClosing else { return }; browser?.navigate(to: .sftp(references.homeRoot)) }
         rows.onProperties = { [weak self] in self?.browser?.showProperties(nil) }
+        rows.table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         rows.onCopyName = { [weak self] in self?.browser?.copyNames(nil) }
         rows.onCopyPath = { [weak self] in self?.browser?.copyPath(nil) }
         rows.canInspect = { [weak self] in self?.selectedItemObservation != nil }
@@ -433,8 +485,26 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
                 rows.pasteAllowed = { [weak self] in guard let self, let browser else { return false }; return browser.sftpDropUpload.canPasteClipboard(to: self) }
                 rows.table.onPaste = rows.onPaste; rows.table.pasteAllowed = rows.pasteAllowed
             }
-            rows.onDropPreview = { [weak self] info in guard let self, let browser else { return nil }; return browser.sftpDropUpload.preview(info, owner: self) }
-            rows.onDropFiles = { [weak self] info in guard let self, let browser else { return false }; return browser.sftpDropUpload.accept(info, owner: self) }
+            rows.table.onUndo = { [weak self] in self?.browser?.undoFileOperation(nil) }
+            rows.table.undoAllowed = { [weak self] in self?.browser?.canUndoFileOperation == true }
+            rows.onDropPreview = { [weak self] info in
+                guard let self, let browser else { return nil }
+                if let remote = RemoteDownloadDrag.capture(info),
+                   remote.allowsUniversalTransfer(to: self, intoFolderRow: nil) {
+                    return 1
+                }
+                return browser.sftpDropUpload.preview(info, owner: self)
+            }
+            rows.onDropFiles = { [weak self] info in
+                guard let self, let browser else { return false }
+                if let remote = RemoteDownloadDrag.capture(info),
+                   remote.allowsUniversalTransfer(to: self, intoFolderRow: nil) {
+                    return remote.admitUniversalTransfer(to: self, intoFolderRow: nil) { [weak browser] msg in
+                        browser?.status.stringValue = msg
+                    }
+                }
+                return browser.sftpDropUpload.accept(info, owner: self)
+            }
             rows.onUpload = { [weak self] in guard let self else { return }; browser?.sftpUpload.request(from: self) }
             rows.uploadAllowed = { [weak self] in guard let self, let browser else { return false }; return browser.sftpUpload.canRequest(from: self) }
             if session.allowsFreshFolderUploads && SFTPFolderUploadFeature.available {
@@ -702,6 +772,19 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
             }
         }
     }
+    func quickLookSelection() {
+        guard let browser else { return }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        if rows.viewTextAllowed?() == true {
+            rows.onViewText?()
+        } else if rows.selectedDownload != nil {
+            browser.sftpDownload.request(from: self, toPane: false)
+        }
+    }
+
     @discardableResult func close() -> Task<SFTPWorkerClose, Never> {
         browser?.clearRemoteClipboard(for: self)
         if let closing { return closing }; ApplicationRemoteTextEditors.shared.connectionWillClose(connectionID); isClosing = true; references.close(); queuedOffset = nil

@@ -35,6 +35,7 @@ struct BrowserCloudConnectionTile: Equatable {
     let name: String
     let detail: String
     let syncedDrive: MacSyncedCloudDrive?
+    var isConnecting: Bool = false
 
     @MainActor var providerMark: BrowserProviderMark? {
         if let syncedDrive { return BrowserProviderMark.synced(syncedDrive) }
@@ -103,7 +104,9 @@ struct BrowserCloudConnectionTile: Equatable {
             savedServerLocations.connectingPhase(for: target).map { (target, $0) }
         })
         volumeBrowser.updateConnections(values, saved: saved, notice: savedServerLocations.snapshot.notice, progress: phases)
-        let index = sidebarRoots.firstIndex { $0.title == "Servers" && $0.group }
+        let index = sidebarRoots.firstIndex {
+            $0 === sidebarLayout.root(for: .servers) || ($0.title == "Network" && $0.group)
+        }
         if sameLocations, !rebuilding, let index {
             // A phase update is presentation, not a new sidebar tree. Preserve
             // selection, expansion and any in-progress name drag.
@@ -123,26 +126,40 @@ struct BrowserCloudConnectionTile: Equatable {
             }
             return
         }
-        let observedChildren = values.map {
+        updateNetworkSidebarGroup(rebuilding: rebuilding)
+    }
+
+    func updateNetworkSidebarGroup(rebuilding: Bool = false) {
+        let observedChildren = connectedLocationSnapshot.map {
             SidebarNode($0.name, location: $0.location, icon: "server.rack", children: [], connectionTarget: $0.id,
                 detail: $0.id.kind.rawValue + " · " + $0.status + " · Switch to its open tab")
         }
-        let savedChildren = saved.map {
+        let savedChildren = disconnectedServerSnapshot.map {
             SidebarNode($0.title, icon: "server.rack", children: [],
                 detail: ($0.isSFTP ? "SFTP" : "SMB") + " · " + (savedServerLocations.connectingPhase(for: $0) ?? "Not connected · Connect"), serverBookmark: $0)
         }
-        let children = sidebarLayoutServers(observedChildren + savedChildren, values: values, saved: saved)
+        let serverChildren = sidebarLayoutServers(observedChildren + savedChildren, values: connectedLocationSnapshot, saved: disconnectedServerSnapshot)
+        let cloudChildren = buildCloudConnectionRows()
+        let children = serverChildren + cloudChildren
+        let customization = sidebarCustomization.preferences
+        let showEmpty = customization.showNetworkWhenEmpty
+        let networkTitle = customization.displayTitle(for: .builtIn(.servers), fallback: "Network")
         let wasUpdating = updatingSidebarSelection; updatingSidebarSelection = true
         defer { updatingSidebarSelection = wasUpdating; if !rebuilding { syncSidebarSelection() } }
+        let index = sidebarRoots.firstIndex {
+            $0 === sidebarLayout.root(for: .servers) || ($0.title == networkTitle && $0.group)
+        }
         if rebuilding {
-            if !children.isEmpty {
-                sidebarRoots.append(sidebarLayout.bindRoot(SidebarNode("Servers", group: true, children: children), to: .servers))
+            if !children.isEmpty || showEmpty {
+                let group = sidebarLayout.bindRoot(SidebarNode(networkTitle, group: true, children: children), to: .servers)
+                if let index { sidebarRoots[index] = group }
+                else { sidebarRoots.append(group) }
             }
             return
         }
         if let index {
             let group = sidebarRoots[index]
-            if children.isEmpty {
+            if children.isEmpty && !showEmpty {
                 sidebarLayout.removeRoot(.servers)
                 outline.beginUpdates(); sidebarRoots.remove(at: index)
                 outline.removeItems(at: IndexSet(integer: index), inParent: nil, withAnimation: settings.motion.allows(.pages) ? .effectFade : [])
@@ -151,11 +168,11 @@ struct BrowserCloudConnectionTile: Equatable {
                 group.children = children; outline.reloadItem(group, reloadChildren: true)
                 sidebarLayout.restoreExpansion()
             }
-        } else if !children.isEmpty {
-            let group = sidebarLayout.bindRoot(SidebarNode("Servers", group: true, children: children), to: .servers)
-            guard let index = try? sidebarLayout.insertionIndex(for: .servers, among: sidebarRoots) else { return }
-            outline.beginUpdates(); sidebarRoots.insert(group, at: index)
-            outline.insertItems(at: IndexSet(integer: index), inParent: nil, withAnimation: settings.motion.allows(.pages) ? .effectFade : [])
+        } else if !children.isEmpty || showEmpty {
+            let group = sidebarLayout.bindRoot(SidebarNode(networkTitle, group: true, children: children), to: .servers)
+            guard let insertAt = try? sidebarLayout.insertionIndex(for: .servers, among: sidebarRoots) else { return }
+            outline.beginUpdates(); sidebarRoots.insert(group, at: insertAt)
+            outline.insertItems(at: IndexSet(integer: insertAt), inParent: nil, withAnimation: settings.motion.allows(.pages) ? .effectFade : [])
             outline.endUpdates(); sidebarLayout.restoreExpansion()
         }
     }
@@ -321,6 +338,8 @@ struct BrowserCloudConnectionTile: Equatable {
     var onAdd: (() -> Void)?
     var onHideEmpty: (() -> Void)?
     var onToggleExpansion: (() -> Void)?
+    var onDidSelectItem: (() -> Void)?
+    var onEmptyClick: (() -> Void)?
     var onBack: (() -> Void)? { didSet { collection.onBack = onBack } }
     var behavior = BrowserBehaviorPreferences.explorer { didSet { collection.behavior = behavior } }
     var motion = BrowserMotionPreferences() { didSet { visibleTiles.forEach { $0.motion = motion } } }
@@ -374,6 +393,7 @@ struct BrowserCloudConnectionTile: Equatable {
         addButton.target = self
         addButton.action = #selector(addConnection(_:))
         collection.collectionViewLayout = flow; collection.dataSource = self; collection.delegate = self
+        collection.clipsToBounds = true
         flow.configure(width: 300)
         collection.frame = NSRect(x: 0, y: 28, width: 300, height: 76)
         collection.isSelectable = true; collection.allowsMultipleSelection = false
@@ -385,12 +405,23 @@ struct BrowserCloudConnectionTile: Equatable {
         }
         collection.onContextMenu = { [weak self] event in self?.serverMenu(for: event) }
         collection.onFocusChange = { [weak self] in self?.refreshSelectionAppearance() }
+        collection.onEmptySpaceClick = { [weak self] in self?.onEmptyClick?() }
+        collection.onEscapeClear = { [weak self] in self?.onEmptyClick?() }
         noticeLabel.textColor = .secondaryLabelColor; InterfaceMetrics.setFont(noticeLabel, base: .systemFont(ofSize: 12))
         for child in [disclosure, addButton, collection, noticeLabel] { addSubview(child) }
         updateChrome()
     }
     required init?(coder: NSCoder) { nil }
     func refreshSelectionAppearance() { visibleTiles.forEach { $0.refreshAppearance() } }
+    func clearSelection() {
+        guard !collection.selectionIndexPaths.isEmpty else { return }
+        collection.selectionIndexPaths = []
+        refreshSelectionAppearance()
+    }
+    override func mouseDown(with event: NSEvent) {
+        onEmptyClick?()
+        super.mouseDown(with: event)
+    }
     func preferredHeight(for width: CGFloat) -> CGFloat {
         flow.configure(width: width)
         let header = InterfaceMetrics.points(28)
@@ -511,6 +542,13 @@ struct BrowserCloudConnectionTile: Equatable {
         if let tile = tile as? ServerLocationTile { configure(tile, at: indexPath.item) }
         return tile
     }
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        refreshSelectionAppearance()
+        if !indexPaths.isEmpty { onDidSelectItem?() }
+    }
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+        refreshSelectionAppearance()
+    }
     private func configure(_ tile: ServerLocationTile, at index: Int) {
         guard let source = source(at: index) else { return }
         tile.configure(source, motion: motion)
@@ -534,6 +572,11 @@ struct BrowserCloudConnectionTile: Equatable {
     private func serverMenu(for event: NSEvent) -> NSMenu? {
         let point = collection.convert(event.locationInWindow, from: nil)
         guard let path = collection.indexPathForItem(at: point), let source = source(at: path.item) else { return nil }
+        if !collection.selectionIndexPaths.contains(path) {
+            collection.selectionIndexPaths = [path]
+            refreshSelectionAppearance()
+        }
+        onDidSelectItem?()
         switch source {
         case .connected(let value): return onMenu?(value.id)
         case .saved(let value, _): return onSavedMenu?(value)

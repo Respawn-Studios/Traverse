@@ -61,6 +61,7 @@ import FileOperations
         let parent: NSWindow
         let isCurrent: @MainActor () -> Bool
         let report: @MainActor (_ message: String, _ progress: BrowserViewController.StatusContextProgress?) -> Void
+        var confirmsAdditiveUpload = false
         var allowsNestedUpload: Bool { page.showsAccountDrive && !page.isSharedDriveBrowser }
         #if DEBUG
         var nameReviewForVerification: (name: String, history: GoogleDriveCopyHistory)?
@@ -327,9 +328,12 @@ import FileOperations
         #else
         confirmedName = nil
         #endif
+        let hasConflict = target.page.items.contains { $0.name == selection.name }
         let chosen: String?
         if let confirmedName { chosen = confirmedName }
-        else {
+        else if offer != nil, !hasConflict, !target.confirmsAdditiveUpload, GoogleDriveCopyHistory.validName(selection.name) {
+            chosen = selection.name
+        } else {
             chosen = await EditorCopyNameChooser.choose(in: target.parent, title: "Upload to Google Drive", detail: detail,
                 name: selection.name, label: "Google Drive file name", action: "Upload New File")
         }
@@ -400,9 +404,13 @@ import FileOperations
         reviewedName = target.nameReviewForVerification?.name
         #endif
         if reviewedName == nil {
-            let title = target.page.isSharedDriveBrowser ? "Upload Folder to Shared Drive" : "Upload Folder to Google Drive"
-            reviewedName = await EditorCopyNameChooser.choose(in: target.parent, title: title, detail: detail,
-                name: folder.name, label: "Google Drive folder name", action: "Upload Folder")
+            if offer != nil, !target.confirmsAdditiveUpload, GoogleDriveCopyHistory.validName(folder.name) {
+                reviewedName = folder.name
+            } else {
+                let title = target.page.isSharedDriveBrowser ? "Upload Folder to Shared Drive" : "Upload Folder to Google Drive"
+                reviewedName = await EditorCopyNameChooser.choose(in: target.parent, title: title, detail: detail,
+                    name: folder.name, label: "Google Drive folder name", action: "Upload Folder")
+            }
         }
         guard let name = reviewedName else { return nil }
         try offer?.requireCurrent()

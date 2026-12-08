@@ -52,14 +52,14 @@ public struct KDriveRESTUploadSelection: Sendable, CustomReflectable {
     func read(excluding roots: [URL]) async throws -> Data {
         try await Self.localWork {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: roots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
     func validate(excluding roots: [URL]) async throws {
         try await Self.localWork {
             defer { withExtendedLifetime(access) {} }
-            try source.validate(excluding: roots, check: { try Task.checkCancellation() })
+            try source.validate(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 

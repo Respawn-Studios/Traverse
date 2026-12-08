@@ -98,7 +98,7 @@ extension MacSyncedCloudDrive {
             case .webDAV(let provider): provider.name
             case .dropbox(.appFolder): "Dropbox App Folder"
             case .dropbox(.personalDropbox): "Personal Dropbox"
-            case .oneDrive: "OneDrive Personal"
+            case .oneDrive: "Microsoft OneDrive"
             case .seafile: "Seafile"
             case .s3Bucket: "S3-compatible Storage"
             case .kDriveAPI: "Infomaniak kDrive API"
@@ -140,8 +140,8 @@ extension MacSyncedCloudDrive {
             case .webDAV(.synology): "Browse a Synology NAS with HTTPS WebDAV enabled."
             case .webDAV(.standard): "Browse a compatible HTTPS WebDAV collection."
             case .dropbox(.appFolder): "Sign in to the folder set aside for Traverse."
-            case .dropbox(.personalDropbox): "Sign in to browse your personal Dropbox."
-            case .oneDrive: "Sign in with a personal Microsoft account."
+            case .dropbox(.personalDropbox): "Sign in to browse and edit your Dropbox."
+            case .oneDrive: "Sign in with a personal or work/school Microsoft account."
             case .seafile: "Connect to your Seafile server."
             case .s3Bucket: "Browse Amazon S3, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spaces or a compatible server."
             case .kDriveAPI: "Open a kDrive directly using an Infomaniak API token."
@@ -223,7 +223,7 @@ extension MacSyncedCloudDrive {
     }
 
     private let choices: [Choice]
-    private let sheet: NativeChoiceSheet<Route>
+    private let wizard: CloudConnectionWizard
     private let initialRow: Int
     private static func offersFilter(for count: Int) -> Bool { count > 6 }
 
@@ -237,20 +237,26 @@ extension MacSyncedCloudDrive {
     }
 
     static func newConnectionRoutes(in browser: BrowserViewController) -> [Route] {
-        var connections = MacSyncedCloudDrive.allCases.map(Route.syncedDrive) + [.syncedFolder]
+        var connections: [Route] = []
+        // Prioritize direct Cloud Drives with standard sign-in first.
         if ApplicationGoogleDrive.offersAccountConnection { connections.append(.googleDrive) }
-        connections += ApplicationDropbox.availableModes.map(Route.dropbox)
         if ApplicationOneDrive.available { connections.append(.oneDrive) }
+        connections += ApplicationDropbox.availableModes.map(Route.dropbox)
+        if ApplicationPCloudAPI.available { connections.append(.pCloudAPI) }
+        if ApplicationKDriveAPI.available { connections.append(.kDriveAPI) }
+        if ApplicationKoofrAPI.available { connections.append(.koofrAPI) }
+        // Self-hosted & WebDAV providers
         if ApplicationWebDAV.available {
-            connections += [.webDAV(.nextcloud), .webDAV(.ownCloudServer), .webDAV(.ownCloudInfiniteScale),
-                            .webDAV(.openCloud), .webDAV(.pydioCells), .webDAV(.pCloud), .webDAV(.koofr),
-                            .webDAV(.kDrive), .webDAV(.hetznerStorageBox), .webDAV(.fastmail), .webDAV(.synology), .webDAV(.standard)]
+            connections += [.webDAV(.nextcloud), .webDAV(.synology), .webDAV(.standard),
+                            .webDAV(.ownCloudServer), .webDAV(.openCloud), .webDAV(.ownCloudInfiniteScale),
+                            .webDAV(.hetznerStorageBox), .webDAV(.fastmail), .webDAV(.pydioCells),
+                            .webDAV(.pCloud), .webDAV(.kDrive), .webDAV(.koofr)]
         }
         if ApplicationSeafile.available { connections.append(.seafile) }
+        // Object Storage
         if ApplicationS3Bucket.available { connections.append(.s3Bucket) }
-        if ApplicationKDriveAPI.available { connections.append(.kDriveAPI) }
-        if ApplicationPCloudAPI.available { connections.append(.pCloudAPI) }
-        if ApplicationKoofrAPI.available { connections.append(.koofrAPI) }
+        // Synced folders on this Mac
+        connections += MacSyncedCloudDrive.allCases.map(Route.syncedDrive) + [.syncedFolder]
         return connections
     }
 
@@ -285,31 +291,22 @@ extension MacSyncedCloudDrive {
         }?.route
     }
 
-    init(choices: [Choice], selected: Route?) {
+    init(choices: [Choice], selected: Route?, includePendingProviders: Bool = true) {
         self.choices = choices
         initialRow = choices.firstIndex { $0.route == selected } ?? 0
-        let rows = choices.map {
-            NativeChoiceSheet<Route>.Row(title: $0.title, detail: $0.detail, value: $0.route,
-                confirmationTitle: $0.route.confirmationTitle, icon: $0.icon(maximumSize: 18))
-        }
-        let usesFilter = Self.offersFilter(for: choices.count)
-        sheet = NativeChoiceSheet(title: "Cloud Storage", heading: "Connections and providers", rows: rows,
-            primary: .init(title: "Open", identifier: "cloud-connection-confirm") { route, _ in route },
-            initialSelection: initialRow,
-            filterPrompt: usesFilter ? "Filter providers or open connections" : nil,
-            size: .init(width: 500, height: CGFloat((usesFilter ? 132 : 96) + 38 * min(8, choices.count))), fitsShortList: !usesFilter)
+        wizard = CloudConnectionWizard(choices: choices, selected: selected, includePendingProviders: includePendingProviders)
     }
 
     func choose(in window: NSWindow, whileCurrent: @escaping @MainActor () -> Bool) async -> Route? {
-        guard let route = await sheet.choose(in: window), !Task.isCancelled, whileCurrent(),
+        guard let route = await wizard.choose(in: window), !Task.isCancelled, whileCurrent(),
               choices.contains(where: { $0.route == route }) else { return nil }
-        if sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+        if wizard.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
         return window.isKeyWindow && whileCurrent() ? route : nil
     }
 
     #if DEBUG
     func verifyCapture(to url: URL) async throws -> Bool {
-        guard let content = sheet.contentForVerification else { return false }
+        guard let content = wizard.contentForVerification else { return false }
         let brandRoutes: [Route] = [.syncedDrive(.googleDrive), .syncedDrive(.googleDriveMirror), .syncedDrive(.dropboxDrive)]
         guard brandRoutes.allSatisfy({ route in
             choices.contains { $0.route == route && $0.icon(maximumSize: 18)?.isTemplate == false }
@@ -336,7 +333,7 @@ extension MacSyncedCloudDrive {
             guard confirm.isEnabled, confirm.title == choice.route.confirmationTitle else { return false }
         }
         table.selectRowIndexes(.init(integer: priorRow), byExtendingSelection: false)
-        try await sheet.captureForVerification(to: url)
+        try await wizard.captureForVerification(to: url)
         return true
     }
     #endif

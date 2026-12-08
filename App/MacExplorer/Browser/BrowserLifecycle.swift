@@ -80,6 +80,7 @@ extension BrowserViewController {
         canvasTransition?.finish(); canvasTransition = nil
         folderSummary.cancel()
         iconBrowser.updateThumbnailScope(nil)
+        columnBrowser.clear()
         pinDrop.cancel()
         addressCompletion.cancel()
         folderFilter.contextWillChange()

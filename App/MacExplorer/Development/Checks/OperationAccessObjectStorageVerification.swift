@@ -944,9 +944,9 @@ extension OperationAccessRecoveryVerification {
             try require(ApplicationS3Bucket.supportsNewObjects(in: .preview, localPreview: true)
             && !ApplicationS3Bucket.supportsNewObjects(in: .preview, localPreview: false)
             && !ApplicationS3Bucket.supportsNewObjects(in: .publicRelease, localPreview: true)
-            && !ApplicationS3Bucket.supportsNewObjects(in: .directPublic, localPreview: true)
+            && ApplicationS3Bucket.supportsNewObjects(in: .directPublic, localPreview: false)
             && !ApplicationS3Bucket.supportsNewObjects(in: .appStore, localPreview: true),
-                "S3 new-object access escaped the admitted local Preview")
+                "S3 new-object access escaped the admitted editions")
             let command = #selector(BrowserViewController.connectS3Bucket(_:))
             try require(CloudConnectionChooser.newConnectionRoutes(in: browser).contains(.s3Bucket) && browser.commandEnabled(command),
                 "S3 storage was missing its native connection command")

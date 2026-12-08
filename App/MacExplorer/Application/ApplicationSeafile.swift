@@ -10,14 +10,17 @@ import AppKit
 @MainActor final class ApplicationSeafile {
     static let shared = ApplicationSeafile()
     static var available: Bool {
-        (isDevelopment && !GeneratedArchiveDriveReview.requested) || PreviewCloudConnections.available
+        (isDevelopment && !GeneratedArchiveDriveReview.requested) || PreviewCloudConnections.available || DirectCloudConnections.available
     }
-    static var allowsStarChanges: Bool { isDevelopment && !GeneratedArchiveDriveReview.requested }
+    static var allowsStarChanges: Bool {
+        (isDevelopment && !GeneratedArchiveDriveReview.requested) || PreviewCloudConnections.available || DirectCloudConnections.available
+    }
     private static var isDevelopment: Bool { AppFeatureAvailability.policy.edition == .development }
-    private static var allowsServerChanges: Bool { isDevelopment || PreviewCloudConnections.available }
+    private static var allowsServerChanges: Bool { isDevelopment || PreviewCloudConnections.available || DirectCloudConnections.available }
 
     private let vault: SeafileSavedConnection? = {
         if ApplicationSeafile.isDevelopment { return .developmentLoginKeychain() }
+        if DirectCloudConnections.available { return .directLoginKeychain() }
         guard let profile = PreviewCloudConnections.profile else { return nil }
         return .previewLoginKeychain(profile: profile.id, storage: profile.storage)
     }()

@@ -6,7 +6,15 @@ import SwiftUI
 /// Explicit, optional setup. macOS owns folder opening and access grants.
 @MainActor
 final class TraverseSetupModel: ObservableObject {
-    static let titles = ["Choose your look", "Make navigation yours", "Find things your way", "Choose your access", "Stay up to date"]
+    static let titles = ["Choose your style", "Customize navigation", "Search and privacy", "Permissions and default app", "Updates and finish"]
+    static let subtitles = [
+        "Pick a Finder or Explorer starting point, then fine-tune any detail.",
+        "Adjust tabs, views, color tags, and keyboard habits.",
+        "Control how filename search and address suggestions behave.",
+        "Grant folder access and configure Finder integration.",
+        "Optional updates, local crash reports, and a quick tour."
+    ]
+    static let symbols = ["sparkles.rectangle.stack", "sidebar.squares.leading", "magnifyingglass", "lock.shield", "checkmark.seal"]
     @Published var page = 0 {
         didSet {
             if !isClosed, Self.titles.indices.contains(page), oldValue != page {
@@ -84,7 +92,7 @@ final class TraverseSetupModel: ObservableObject {
             }
         }
     }
-    func finish() {
+    func finish(openTour: Bool? = nil) {
         guard !isClosed else { return }
         guard task == nil else { message = "Your previous setup choice is still finishing. Please try again."; return }
         let settings = settings
@@ -98,7 +106,7 @@ final class TraverseSetupModel: ObservableObject {
                 // has since closed. Do not misreport a committed choice as lost.
                 trace.event(.completed, context: .init(.setupFinish))
                 guard let self, !Task.isCancelled else { return }
-                let showTour = self.showsTourAfterSetup
+                let showTour = openTour ?? self.showsTourAfterSetup
                 let browser = self.browser
                 self.task = nil; self.finishing = false; self.window?.close()
                 if let browser {
@@ -135,15 +143,17 @@ final class TraverseSetupController: NSWindowController, NSWindowDelegate {
         }
         let model = TraverseSetupModel(browser: browser)
         let content = TraverseSetupView(settings: browser.settings, model: model)
+        let viewport = ToolWindowChrome.initialViewport(size: .init(width: 680, height: 610),
+            minimum: .init(width: 600, height: 520), scale: InterfaceMetrics.scale)
         let window = ToolWindowChrome.makeWindow(title: "Welcome to Traverse",
-            size: .init(width: 640, height: 590), minimumSize: .zero)
+            size: viewport.size, minimumSize: .zero)
         let host = InterfaceHostingController(rootView: content)
         host.sizingOptions = []
-        host.view.frame = .init(x: 0, y: 0, width: 640, height: 590)
+        host.view.frame = .init(origin: .zero, size: viewport.size)
         window.contentViewController = host
         ToolWindowChrome.install(in: window, settings: browser.settings)
-        window.setContentSize(.init(width: 640, height: 590))
-        window.contentMinSize = .init(width: 600, height: 520)
+        window.setContentSize(viewport.size)
+        window.contentMinSize = viewport.minimum
         window.delegate = self; self.window = window; self.model = model; model.window = window
         ToolWindowChrome.position(window, relativeTo: browser.view.window)
         window.makeKeyAndOrderFront(nil)
@@ -184,50 +194,80 @@ extension NSRect {
 struct TraverseSetupView: View {
     @ObservedObject var settings: BrowserSettings
     @ObservedObject var model: TraverseSetupModel
-    @ObservedObject private var updates = ApplicationUpdates.shared
     @StateObject private var folderOpening = ApplicationFolderDefaults.shared.makePresentation(initialGeneral: false)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var invitation = ""
     private var lastPage: Int { TraverseSetupModel.titles.count - 1 }
+    private var stepIndex: Int { min(max(0, model.page), lastPage) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top) {
-                Image(systemName: "folder.badge.gearshape").interfaceFont(.system(size: 34))
-                    .foregroundStyle(.tint).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(TraverseSetupModel.titles[model.page]).interfaceFont(.title2.bold())
-                    Text("A few choices to help you feel at home.").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: TraverseSetupModel.symbols[stepIndex])
+                        .interfaceFont(.system(size: 28, weight: .medium))
+                        .foregroundStyle(.tint)
+                        .frame(width: 38, height: 38)
+                        .background(InterfaceAccent.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(TraverseSetupModel.titles[stepIndex]).interfaceFont(.title2.bold())
+                        Text(TraverseSetupModel.subtitles[stepIndex]).interfaceFont(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("\(stepIndex + 1) of \(lastPage + 1)").interfaceFont(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
-                Spacer()
-                Text("\(model.page + 1) of \(lastPage + 1)").interfaceFont(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ForEach(0...lastPage, id: \.self) { idx in
+                        Button {
+                            changePage(to: idx)
+                        } label: {
+                            Capsule()
+                                .fill(idx <= stepIndex ? InterfaceAccent.color : Color.primary.opacity(0.14))
+                                .frame(height: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .help(TraverseSetupModel.titles[idx])
+                        .accessibilityLabel("Step \(idx + 1): \(TraverseSetupModel.titles[idx])")
+                    }
+                }
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if model.page == 0 { appearance }
-                    else if model.page == 1 { navigation }
-                    else if model.page == 2 { search }
-                    else if model.page == 3 { access }
-                    else { updateChoices }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 3)
-            }.toolPageEntrance(model.page, enabled: settings.motion.allows(.pages), mode: settings.motion.mode)
-                .disabled(model.choosing || model.finishing || model.changingStartup)
+            ZStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if stepIndex == 0 { appearance }
+                        else if stepIndex == 1 { navigation }
+                        else if stepIndex == 2 { search }
+                        else if stepIndex == 3 { access }
+                        else { TraverseSetupUpdatesPage(settings: settings, model: model) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .padding(.trailing, 4)
+                }
+                .id(stepIndex)
+                .transition(.opacity)
+            }
+            .disabled(model.choosing || model.finishing || model.changingStartup)
             if !model.message.isEmpty {
                 Text(model.message).interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("setup-status")
             }
             Divider()
             HStack {
-                if model.page > 0 { Button("Back") { changePage(to: model.page - 1) } }
-                if model.page < lastPage { Button("Skip Setup") { model.finish() } }
+                if stepIndex > 0 { Button("Back") { changePage(to: stepIndex - 1) } }
+                if stepIndex < lastPage { Button("Skip Setup") { model.finish() } }
                 Spacer()
                 Text("Change these anytime in Settings.").interfaceFont(.caption).foregroundStyle(.secondary)
-                if model.page < lastPage {
-                    Button("Continue") { changePage(to: model.page + 1) }.keyboardShortcut(.defaultAction)
+                if stepIndex < lastPage {
+                    Button("Continue") { changePage(to: stepIndex + 1) }.keyboardShortcut(.defaultAction)
                 } else {
-                    Button(model.finishing ? "Saving…" : "Start Browsing") { model.finish() }.keyboardShortcut(.defaultAction)
+                    Button("Show Me Around") { model.finish(openTour: true) }
+                        .accessibilityIdentifier("setup-show-me-around")
+                    Button(model.finishing ? "Saving…" : "Start Browsing") { model.finish(openTour: false) }
+                        .keyboardShortcut(.defaultAction)
                 }
             }.disabled(model.choosing || model.finishing || model.changingStartup)
-        }.padding(24).frame(minWidth: 600, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity, alignment: .topLeading)
+        }.padding(22).frame(minWidth: 600, maxWidth: .infinity, minHeight: 520, maxHeight: .infinity, alignment: .topLeading)
             .disabled(model.isClosed)
             .background(FolderDefaultSettingsWindowReader(changed: folderOpening.bind).frame(width: 0, height: 0))
             #if DEBUG
@@ -235,35 +275,107 @@ struct TraverseSetupView: View {
             #endif
             .onChange(of: model.page, initial: true) { _, page in
                 folderOpening.selectGeneral(page == 3)
-                clearInvitation()
             }
-            .onDisappear { folderOpening.bind(nil); clearInvitation() }
+            .onDisappear { folderOpening.bind(nil) }
     }
+
     private func changePage(to page: Int) {
-        folderOpening.selectGeneral(page == 3)
-        model.page = page
+        let clamped = min(max(0, page), lastPage)
+        guard clamped != model.page else { return }
+        folderOpening.selectGeneral(clamped == 3)
+        let animate = settings.motion.allows(.pages) && !reduceMotion
+        withAnimation(animate ? .easeInOut(duration: 0.16 * settings.motion.mode.durationScale) : nil) {
+            model.page = clamped
+        }
         model.message = ""
     }
+
     private var appearance: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Picker("Appearance", selection: $settings.navigationStyle) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Experience preset").interfaceFont(.headline)
+                    Spacer()
+                    if settings.activeExperiencePreset == .custom {
+                        Text("Custom (Hybrid)")
+                            .interfaceFont(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                    }
+                }
+                HStack(spacing: 10) {
+                    presetCard(
+                        preset: .finder,
+                        title: "Finder",
+                        symbol: "macwindow",
+                        highlights: ["Return renames · ⌘O opens", "Bottom path bar & native titlebar", "Prominent color tags & eject icons"]
+                    )
+                    presetCard(
+                        preset: .explorer,
+                        title: "Explorer",
+                        symbol: "rectangle.split.2x1",
+                        highlights: ["Return opens · F2 renames", "Top address bar & menu row", "Folders first · Extensions visible"]
+                    )
+                }
+                Text("Select a starting point. You can mix and match any individual option on the next step or in Settings.")
+                    .interfaceFont(.caption).foregroundStyle(.secondary)
+            }
+            AddressBarLayoutPreviewView(settings: settings)
+            Divider()
+            Picker("Surface style", selection: $settings.navigationStyle) {
                 Text("Liquid Glass").tag(NavigationStyle.glass)
                 Text("Solid").tag(NavigationStyle.solid)
             }.pickerStyle(.segmented)
-            Toggle("Extend glass into the file content area", isOn: $settings.glassFileContent)
-                .disabled(settings.navigationStyle != .glass)
-            Text("Glass follows your wallpaper and system accessibility settings. Solid keeps a quieter background.")
-                .interfaceFont(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Toggle("Extend glass into the file content area", isOn: $settings.glassFileContent)
+                    .disabled(settings.navigationStyle != .glass)
+                SettingHelpBadge(text: "Lets the window's subtle translucent backdrop extend behind the file list. Turn off for a solid high-contrast file background.")
+            }
             Picker("Motion", selection: $settings.motion.mode) {
                 ForEach(BrowserMotionMode.allCases) { Text($0.title).tag($0) }
             }.pickerStyle(.segmented)
-            Text("Choose how much motion you see. Your Mac’s Reduce Motion setting always takes priority.")
-                .interfaceFont(.callout).foregroundStyle(.secondary)
+            Divider()
             InterfaceSizePicker(settings: settings)
         }.accessibilityIdentifier("setup-appearance")
     }
+
+    private func presetCard(preset: BrowserExperiencePreset, title: String, symbol: String, highlights: [String]) -> some View {
+        let selected = settings.activeExperiencePreset == preset
+        return Button {
+            settings.applyExperiencePreset(preset)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: symbol)
+                        .interfaceFont(.title3)
+                        .foregroundStyle(selected ? InterfaceAccent.color : .secondary)
+                    Text(title).interfaceFont(.headline)
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? InterfaceAccent.color : .secondary.opacity(0.5))
+                }
+                ForEach(highlights, id: \.self) { line in
+                    Text("• \(line)")
+                        .interfaceFont(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? InterfaceAccent.color.opacity(0.11) : Color.primary.opacity(0.04),
+                        in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(selected ? InterfaceAccent.color : Color.primary.opacity(0.12), lineWidth: selected ? 1.5 : 0.8))
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private var navigation: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("When Traverse opens").interfaceFont(.headline)
             Picker("Start with", selection: Binding(get: { settings.startupMode }, set: model.chooseStartup)) {
                 Text("Last session").tag(BrowserStartupMode.lastSession)
@@ -271,27 +383,41 @@ struct TraverseSetupView: View {
                 if settings.startupProfileID != nil { Text("Saved profile").tag(BrowserStartupMode.profile) }
             }.pickerStyle(.segmented).disabled(model.changingStartup)
                 .accessibilityIdentifier("setup-startup")
-            Text(AppFeatureAvailability.policy.edition == .directPublic
-                ? "Last session remembers this edition’s tabs, panes and locations. Saved servers reopen disconnected. macOS may still restrict some folders."
-                : "Last session remembers tabs, panes and their locations on this Mac. Saved servers reopen disconnected. This Mac gives you a fresh start. Folder locations still need access.")
-                .interfaceFont(.caption).foregroundStyle(.secondary)
-            Picker("New tabs open", selection: $settings.newTabDestination) {
-                ForEach(BrowserNewTabDestination.allCases) { Text($0.title).tag($0) }
+            HStack(spacing: 14) {
+                Picker("New tabs open", selection: $settings.newTabDestination) {
+                    ForEach(BrowserNewTabDestination.allCases) { Text($0.title).tag($0) }
+                }
+                Picker("Default view", selection: $settings.viewMode) {
+                    ForEach(BrowserViewMode.allCases) { Text($0.rawValue).tag($0) }
+                }
             }
             Divider()
-            Text("Familiar navigation").interfaceFont(.headline)
+            Text("Hybrid layout & behavior").interfaceFont(.headline)
             Picker("Keyboard and file behavior", selection: $settings.keyboardProfile) {
                 Text("Explorer").tag(KeyboardProfile.explorer)
                 Text("Mac").tag(KeyboardProfile.mac)
-                if settings.keyboardProfile == .custom { Text("Your custom choices").tag(KeyboardProfile.custom) }
+                if settings.keyboardProfile == .custom { Text("Custom").tag(KeyboardProfile.custom) }
             }.pickerStyle(.segmented)
-            Text("Explorer uses Return to open files and familiar Cut/Move actions. Mac follows Finder-style keys. Customize shortcuts later in Settings.")
-                .interfaceFont(.callout).foregroundStyle(.secondary)
-            Toggle("Show the address bar at the bottom", isOn: $settings.showsPathBar)
-            Toggle("Show Open Terminal in the navigation bar", isOn: $settings.showsTerminalButton)
-            Toggle("Show Eject buttons beside external drives", isOn: $settings.showsSidebarEject)
-            Text("Keeps more room for your files by combining navigation and Search with your tabs.")
-                .interfaceFont(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Toggle("Finder-style bottom path bar", isOn: $settings.showsPathBar)
+                    SettingHelpBadge(text: "Places the clickable folder breadcrumb bar along the bottom like macOS Finder instead of at the top like Windows Explorer.")
+                }
+                Toggle("Show menus in the window title bar", isOn: $settings.showsCommandRow)
+                HStack(spacing: 6) {
+                    Toggle("Keep folders above files", isOn: $settings.foldersFirst)
+                    SettingHelpBadge(text: "Always groups folders at the top of the list before files, regardless of sort order.")
+                }
+                HStack(spacing: 6) {
+                    Toggle("Show filename extensions", isOn: $settings.showsFileExtensions)
+                    SettingHelpBadge(text: "Displays file endings like .pdf, .png, and .txt in file lists.")
+                }
+                Toggle("Show Finder color tag dots on files", isOn: $settings.showsFinderTagDots)
+                Toggle("Show Color Tags section in sidebar", isOn: $settings.showsSidebarTags)
+                Toggle("Show Eject buttons beside external drives", isOn: $settings.showsSidebarEject)
+                Toggle("Show Open Terminal in the navigation bar", isOn: $settings.showsTerminalButton)
+            }
+            AddressBarLayoutPreviewView(settings: settings)
         }.accessibilityIdentifier("setup-navigation")
     }
     private var search: some View {
@@ -300,16 +426,26 @@ struct TraverseSetupView: View {
             Picker("Look in", selection: $settings.defaultSearchScope) {
                 ForEach(BrowserDefaultSearchScope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.accessibilityIdentifier("setup-search-scope")
-            Picker("Search sources", selection: $settings.privateNamesSources) {
-                ForEach(PrivateNameSources.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            HStack(spacing: 6) {
+                Picker("Search sources", selection: $settings.privateNamesSources) {
+                    ForEach(PrivateNameSources.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                SettingHelpBadge(text: "Controls whether searches look only at filenames or also match private nicknames and labels you save locally on this Mac.")
             }
             Text("These choices apply to new folders and tabs. This Mac uses your Mac’s filename index. Searches start when you press Return; file contents aren’t read.")
                 .interfaceFont(.callout).foregroundStyle(.secondary)
             Divider()
             Text("Address suggestions").interfaceFont(.headline)
-            Toggle("Suggest saved folder names", isOn: $settings.privateNamesAddressSuggestions)
-            Toggle("Improve suggestions using folder visits", isOn: $settings.ranksAddressVisits)
-                .accessibilityIdentifier("setup-folder-visits")
+            HStack(spacing: 6) {
+                Toggle("Suggest saved folder names", isOn: $settings.privateNamesAddressSuggestions)
+                SettingHelpBadge(text: "Shows folders matching your private nicknames or labels in the address bar dropdown while typing.")
+            }
+            HStack(spacing: 6) {
+                Toggle("Improve suggestions using folder visits", isOn: $settings.ranksAddressVisits)
+                    .accessibilityIdentifier("setup-folder-visits")
+                SettingHelpBadge(text: "Prioritizes folders you open often so they appear at the top of the address bar dropdown. Stored only on this Mac.")
+            }
+            AddressDropdownLivePreviewView(settings: settings)
             Text("Optional visit history remembers folder locations and visit counts only on this Mac, for up to \(settings.addressVisitDays) days. Turn it off to clear saved visits. Manage the limits in Settings.")
                 .interfaceFont(.caption).foregroundStyle(.secondary)
         }.accessibilityIdentifier("setup-search")
@@ -327,7 +463,7 @@ struct TraverseSetupView: View {
             } else {
                 permission("Open folders with your Mac account", icon: "externaldrive", detail:
                     "Open accessible folders and drives right away. Adding a saved location is optional.")
-                TraverseFullDiskAccessOption(access: model.folderAccess, motion: settings.motion, showsDragShortcut: false)
+                TraverseFullDiskAccessOption(access: model.folderAccess, motion: settings.motion, showsDragShortcut: true)
             }
             if let coordinator = folderOpening.owner.coordinator {
                 FolderDefaultSettingsCard(owner: coordinator, presentation: folderOpening)
@@ -378,7 +514,21 @@ struct TraverseSetupView: View {
                 .interfaceFont(.caption).foregroundStyle(.secondary)
         }.accessibilityIdentifier("setup-access")
     }
-    private var updateChoices: some View {
+    private func permission(_ title: String, icon: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(title, systemImage: icon).interfaceFont(.headline)
+            Text(detail).interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }.help(detail)
+    }
+}
+
+private struct TraverseSetupUpdatesPage: View {
+    @ObservedObject var settings: BrowserSettings
+    @ObservedObject var model: TraverseSetupModel
+    @ObservedObject private var updates = ApplicationUpdates.shared
+    @State private var invitation = ""
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if updates.directUpdatesAvailable {
                 if updates.requiresInvitation {
@@ -419,24 +569,21 @@ struct TraverseSetupView: View {
             Toggle("Keep crash reports locally", isOn: $settings.crashCaptureEnabled)
             Text("Native captures can contain private paths. They stay on this Mac; nothing is sent automatically. Review, hide private details or remove copies in Help → Crash Reports & Feedback. Changing capture applies next launch.")
                 .interfaceFont(.caption).foregroundStyle(.secondary)
-            Toggle("Show me around after setup · three quick hints", isOn: $model.showsTourAfterSetup)
-            Text("You can revisit every choice in Settings, and open the tour again from Help.")
+            Text("Choose Show Me Around below for a quick visual tour, or Start Browsing right away. You can reopen the tour anytime from Help.")
                 .interfaceFont(.caption).foregroundStyle(.secondary)
-        }.accessibilityIdentifier("setup-updates")
+        }
+        .accessibilityIdentifier("setup-updates")
+        .onDisappear { clearInvitation() }
     }
+
     private func submitInvitation() {
         guard !updates.working, !invitation.isEmpty else { return }
         updates.useInvitation(invitation, remember: model.rememberUpdateAccess, checkImmediately: false)
         clearInvitation()
     }
+
     private func clearInvitation() {
         invitation = ""
         clearPrivateTextUndo(in: model.window)
-    }
-    private func permission(_ title: String, icon: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label(title, systemImage: icon).interfaceFont(.headline)
-            Text(detail).interfaceFont(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        }.help(detail)
     }
 }

@@ -162,6 +162,24 @@ import UniformTypeIdentifiers
         }
     }
 
+    @objc func selectAllOccurrences(_ sender: NSMenuItem) {
+        guard validateUserInterfaceItem(sender) else { return }
+        guard let count = surface.selectAllOccurrences() else {
+            reportNavigation("No matching occurrences to select.")
+            return
+        }
+        if count > 1 {
+            reportNavigation("Selected \(count.formatted()) occurrences.")
+        } else {
+            reportNavigation("Only one occurrence in this file.")
+        }
+    }
+
+    @objc func removeLastOccurrence(_ sender: NSMenuItem) {
+        guard validateUserInterfaceItem(sender) else { return }
+        _ = surface.removeLastOccurrence()
+    }
+
     @objc func selectCodeNamesInScope(_ sender: NSMenuItem) {
         guard validateUserInterfaceItem(sender) else { return }
         surface.lineCommands.perform(.selectCodeNamesInScope)

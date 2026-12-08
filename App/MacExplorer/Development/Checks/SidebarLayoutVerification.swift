@@ -197,6 +197,7 @@ import LocalStorage
                 checkpoint = "native-window-composition"
                 let settings = BrowserSettings(persist: false)
                 settings.autoRefreshFolders = false; settings.folderSummariesEnabled = false; settings.reviewsRecoveryAtStartup = false
+                settings.showsSidebarTags = false
                 settings.navigationStyle = .glass; settings.glassFileContent = true; settings.appearance = .dark
                 settings.motion = .init(mode: .full)
                 InterfacePresentation.shared.bind(settings)

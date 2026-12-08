@@ -55,7 +55,14 @@ public struct AnalysisScanCoverage: Equatable, Sendable {
 
     mutating func finish(reason: String, errors: UInt64) {
         workerNotices = errors
-        terminalReason = reason == "complete" || reason == "cancelled" ? nil : Self.reason(code: reason, error: 0)
+        let mapped = (reason == "complete" || reason == "cancelled") ? nil : Self.reason(code: reason, error: 0)
+        // Do not synthesize a generic `.unavailable` terminal reason when concrete
+        // per-issue notices (for example `.accessDenied` from EACCES/EPERM) already explain the errors.
+        if mapped == .unavailable && reportedNotices > 0 && counts[AnalysisScanCoverageReason.unavailable.rawValue] == 0 {
+            terminalReason = nil
+        } else {
+            terminalReason = mapped
+        }
     }
 
     mutating func finish(reason: String, errors: UInt64, diagnostics: AnalysisScanDiagnostics) throws {

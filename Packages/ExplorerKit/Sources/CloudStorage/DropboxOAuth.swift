@@ -41,7 +41,7 @@ public enum DropboxFailure: Error, Equatable, Sendable {
         case .activityUnavailable: "Traverse couldn’t access the local Dropbox activity record."
         case .invalidUploadGroup: "Choose up to eight local files with distinct names that this provider accepts."
         case .invalidUploadFolder: "Choose an empty local folder or one containing up to eight files of at most 4 MiB each."
-        case .localUploadUnavailable: "Choose unmarked, available local files outside cloud storage."
+        case .localUploadUnavailable: "Choose available local files outside cloud storage."
         case .localUploadChanged: "The selected local file changed. Choose it again before uploading."
         case .localChecksumUnavailable: "Choose a downloaded file of up to 16 MiB on this Mac, outside cloud storage."
         case .localChecksumChanged: "The local file changed during comparison. Choose it again."
@@ -282,12 +282,13 @@ struct DropboxHTTP: Sendable {
     static func native() -> Self {
         let transport = BoundedProviderHTTPS()
         let uploads = BoundedProviderHTTPS(resourceTimeout: 180)
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
         let headers = ["Dropbox-API-Result", "Content-Encoding", "Content-Range", "Content-Length"]
         let receive: Receive = { request, length, verify, consume in
             guard request.httpMethod == "POST", request.url == DropboxEndpoint.download.url
             else { throw DropboxFailure.invalidConfiguration }
             do {
-                try await transport.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes, headers: headers,
+                try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes, headers: headers,
                     verify: { try verify(makeReply($0)) }, consume: consume)
             } catch let failure as BoundedProviderHTTPS.Failure { throw map(failure) }
         }

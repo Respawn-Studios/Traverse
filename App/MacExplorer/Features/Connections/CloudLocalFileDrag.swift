@@ -25,7 +25,8 @@ import FileOperations
     }
 
     struct Selection {
-        let row: Item
+        let items: [Item]
+        var row: Item { items[0] }
         let visit: UUID
         let rowRevision: UUID
     }
@@ -38,26 +39,33 @@ import FileOperations
     private let listing: CloudFileListingView
     private let browser: () -> BrowserViewController?
     private let selected: () -> Item?
+    private let selectedItemsProvider: (() -> [Item])?
     private let isIdle: () -> Bool
     private let hasConnectedDestination: () -> Bool
     private let submit: (Item, FileOperationSelection, @escaping Publish) -> Bool
     private let submitFolder: ((Item, LocalPaneDestination, ArchiveExtractionDestination) -> Bool)?
+    private let submitBatch: (([Item], LocalPaneDestination, ArchiveExtractionDestination) -> Bool)?
     private var prepared: RemoteDownloadDragOffer?
     private var active: (offer: RemoteDownloadDragOffer, sequence: Int)?
     var table: RemoteFileTableView { listing.table }
 
     init(listing: CloudFileListingView, browser: @escaping () -> BrowserViewController?,
-         selected: @escaping () -> Item?, isIdle: @escaping () -> Bool,
+         selected: @escaping () -> Item?,
+         selectedItems: (() -> [Item])? = nil,
+         isIdle: @escaping () -> Bool,
          hasConnectedDestination: @escaping () -> Bool = { false },
          submit: @escaping (Item, FileOperationSelection, @escaping Publish) -> Bool,
-         submitFolder: ((Item, LocalPaneDestination, ArchiveExtractionDestination) -> Bool)? = nil) {
+         submitFolder: ((Item, LocalPaneDestination, ArchiveExtractionDestination) -> Bool)? = nil,
+         submitBatch: (([Item], LocalPaneDestination, ArchiveExtractionDestination) -> Bool)? = nil) {
         self.listing = listing
         self.browser = browser
         self.selected = selected
+        self.selectedItemsProvider = selectedItems
         self.isIdle = isIdle
         self.hasConnectedDestination = hasConnectedDestination
         self.submit = submit
         self.submitFolder = submitFolder
+        self.submitBatch = submitBatch
     }
 
     func install() {
@@ -86,10 +94,15 @@ import FileOperations
         return offer
     }
 
+    private func currentItems() -> [Item] {
+        if let items = selectedItemsProvider?(), !items.isEmpty { return items }
+        return selected().map { [$0] } ?? []
+    }
+
     private func matches(_ source: Selection, in browser: BrowserViewController) -> Bool {
         self.browser() === browser && !browser.isBrowserSuspended && !browser.isReadOnlyFileSession
             && browser.locationVisitID == source.visit && listing.selectionRevision == source.rowRevision
-            && selected() == source.row
+            && currentItems() == source.items
     }
 
     func isCurrent(_ source: Selection) -> Bool {
@@ -99,22 +112,47 @@ import FileOperations
         return window.isKeyWindow || browser.isControlledVerification
     }
 
+    private func hasUniversalRemoteDestination(from browser: BrowserViewController) -> Bool {
+        browser.workspace?.browsers.values.contains { pane in
+            pane !== browser && pane.activeRemoteTransferReceiver != nil
+        } == true
+    }
+
     private func writer(for row: Int) -> (any NSPasteboardWriting)? {
-        guard let browser = browser(), let item = selected(), table.selectedRowIndexes == .init(integer: row),
-              !item.isFolder || submitFolder != nil,
-              hasConnectedDestination() || CloudDownloadPresentation.canCopyToPane(named: item.name, from: browser)
-        else { return nil }
-        let source = Selection(row: item, visit: browser.locationVisitID, rowRevision: listing.selectionRevision)
+        let rows = table.selectedRowIndexes
+        guard rows.contains(row) else { return nil }
+        if let prepared, prepared.rows == rows, prepared.isCurrent() {
+            return prepared.markerWriter(for: row)
+        }
+        let items = currentItems()
+        guard let browser = browser(), !items.isEmpty, items.count == rows.count else { return nil }
+        let canUseRemoteTarget = hasConnectedDestination() || hasUniversalRemoteDestination(from: browser)
+        if items.count == 1 {
+            let item = items[0]
+            guard !item.isFolder || submitFolder != nil,
+                  canUseRemoteTarget || CloudDownloadPresentation.canCopyToPane(named: item.name, from: browser)
+            else { return nil }
+        } else {
+            guard items.allSatisfy({ !$0.isFolder }),
+                  canUseRemoteTarget || (submitBatch != nil && !CloudDownloadPresentation.paneDestinations(from: browser).isEmpty)
+            else { return nil }
+        }
+        let source = Selection(items: items, visit: browser.locationVisitID, rowRevision: listing.selectionRevision)
         guard isCurrent(source) else { return nil }
-        let offer = RemoteDownloadDragOffer(browser: browser, owner: self, row: row, selection: source)
+        let offer = RemoteDownloadDragOffer(browser: browser, owner: self, rows: rows, selection: source)
         prepared = offer
         return offer.markerWriter(for: row)
     }
 
     func destination(_ directory: URL, in receiver: BrowserViewController) -> LocalPaneDestination? {
-        guard let browser = browser(), let item = selected(), let window = table.window,
-              receiver.viewIfLoaded?.window === window, CloudDownloadPresentation.canCopyToPane(named: item.name, from: browser)
-        else { return nil }
+        let items = currentItems()
+        guard let browser = browser(), !items.isEmpty, let window = table.window,
+              receiver.viewIfLoaded?.window === window else { return nil }
+        if items.count == 1 {
+            guard CloudDownloadPresentation.canCopyToPane(named: items[0].name, from: browser) else { return nil }
+        } else {
+            guard submitBatch != nil, items.allSatisfy({ !$0.isFolder && CloudDownloadPresentation.canCopyToPane(named: $0.name, from: browser) }) else { return nil }
+        }
         return CloudDownloadPresentation.paneDestinations(from: browser).first {
             $0.pane == receiver.paneID && $0.directory == directory
         }
@@ -123,6 +161,9 @@ import FileOperations
     func copy(_ selection: Selection, to drop: ArchiveExtractionDestination, in receiver: BrowserViewController) -> Bool {
         guard isCurrent(selection), drop.matchesObservedDirectory, let browser = browser(), let window = table.window,
               let peer = destination(drop.directory, in: receiver) else { return false }
+        if selection.items.count > 1 {
+            return submitBatch?(selection.items, peer, drop) == true
+        }
         if selection.row.isFolder { return submitFolder?(selection.row, peer, drop) == true }
         let initialCloudRoots = browser.chosenCloudRoots
         return submit(selection.row, drop.observation) { [weak self, weak browser, weak receiver, weak window] current, prepare in

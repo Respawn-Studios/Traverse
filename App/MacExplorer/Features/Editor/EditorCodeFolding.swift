@@ -189,19 +189,44 @@ final class EditorCodeFolding: NSObject, @MainActor NSLayoutManagerDelegate {
 
     static func drawOpenings(_ openings: [NSRange], text: NSTextView, dirtyRect: NSRect) {
         guard !openings.isEmpty, let font = text.font, let viewport = EditorTextViewport(text, drawing: dirtyRect) else { return }
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         let marker = "…" as NSString
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
-        let width = marker.size(withAttributes: attributes).width
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: highContrast ? NSColor.labelColor : NSColor.secondaryLabelColor
+        ]
+        let markerSize = marker.size(withAttributes: attributes)
+        let horizontalPadding: CGFloat = 5
+        let pillWidth = markerSize.width + horizontalPadding * 2
         let right = text.visibleRect.maxX
+        let fillColor = NSColor.quaternaryLabelColor.withAlphaComponent(highContrast ? 0.65 : 0.45)
+        let strokeColor = NSColor.separatorColor.withAlphaComponent(highContrast ? 0.9 : 0.75)
         for opening in viewport.visibleRanges(in: openings) {
             let glyphs = viewport.visibleGlyphs(for: opening)
             guard glyphs.length > 0 else { continue }
             let bounds = viewport.layout.boundingRect(forGlyphRange: glyphs, in: viewport.container)
             let used = viewport.layout.lineFragmentUsedRect(forGlyphAt: glyphs.location, effectiveRange: nil)
-            let x = bounds.maxX + 4 + viewport.origin.x
+            let x = bounds.maxX + 5 + viewport.origin.x
             guard used.maxX <= bounds.maxX + viewport.container.lineFragmentPadding + 1,
-                  x + width < right else { continue }
-            marker.draw(at: .init(x: x, y: bounds.minY + viewport.origin.y), withAttributes: attributes)
+                  x + pillWidth < right else { continue }
+            let pillHeight = max(12, bounds.height - 3)
+            let pillRect = NSRect(
+                x: x,
+                y: bounds.minY + viewport.origin.y + (bounds.height - pillHeight) * 0.5,
+                width: pillWidth,
+                height: pillHeight
+            )
+            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 3.5, yRadius: 3.5)
+            fillColor.setFill()
+            pillPath.fill()
+            strokeColor.setStroke()
+            pillPath.lineWidth = highContrast ? 1 : 0.75
+            pillPath.stroke()
+            marker.draw(
+                at: .init(x: pillRect.minX + horizontalPadding,
+                          y: bounds.minY + viewport.origin.y + (bounds.height - markerSize.height) * 0.5),
+                withAttributes: attributes
+            )
         }
     }
 }

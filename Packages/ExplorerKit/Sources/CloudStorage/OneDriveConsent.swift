@@ -7,7 +7,7 @@ public enum OneDriveFailure: Error, Equatable, Sendable {
     case unsupportedFile, unsupportedText, unverifiedDownloadAddress, folderDownloadUnavailable, folderPaneCopyUnavailable
     case downloadStagingUnavailable, uploadStagingUnavailable
     case changesUnavailable, nameInUse, activityUnavailable, publicationNeedsReview
-    case localUploadUnavailable, localUploadChanged, invalidUploadGroup, invalidUploadFolder, invalidConnectedFolder
+    case localUploadUnavailable, localUploadChanged, fileTooLarge, invalidUploadGroup, invalidUploadFolder, invalidConnectedFolder
     case localChecksumUnavailable, localChecksumChanged
     case unverifiedUploadAddress, unverifiedBrowserAddress, invalidDraft, checkedOut
     case savedSignInMissing, savedSignInExists, savedSignInUnavailable, savedAccountChanged
@@ -20,7 +20,7 @@ public enum OneDriveFailure: Error, Equatable, Sendable {
         case .approvalDenied: "OneDrive sign-in was cancelled."
         case .approvalUnavailable: "The browser couldn’t start Microsoft sign-in."
         case .incompleteGrant: "Microsoft didn’t confirm the requested OneDrive access."
-        case .personalDriveUnavailable: "Traverse couldn’t find a single existing OneDrive Personal drive for this account."
+        case .personalDriveUnavailable: "This Microsoft account doesn’t have an active OneDrive or SharePoint drive provisioned (for example, an organizational directory without a Microsoft 365 / SharePoint license)."
         case .specialFolderUnavailable: "This OneDrive folder isn’t available in the connected drive."
         case .changed: "The OneDrive folder or selection changed. Refresh and try again."
         case .disconnected: "Connect to OneDrive again to continue."
@@ -43,7 +43,8 @@ public enum OneDriveFailure: Error, Equatable, Sendable {
         case .invalidUploadGroup: "Choose up to eight local files with distinct names that this provider accepts."
         case .invalidUploadFolder: "Choose an empty local folder or one with up to eight nonempty files of 4 MiB each. Subfolders aren’t supported."
         case .invalidConnectedFolder: "Choose a folder with up to eight nonempty files, each 4 MiB or less, with names OneDrive accepts. Subfolders aren’t supported."
-        case .localUploadUnavailable: "Choose nonempty, unmarked local files outside cloud storage. You can upload one file up to 64 MiB or multiple files up to 4 MiB each."
+        case .localUploadUnavailable: "Choose available local files outside cloud storage. You can upload files up to 64 MiB each."
+        case .fileTooLarge: "This file exceeds Traverse’s OneDrive upload limit."
         case .localUploadChanged: "The selected local file changed. Choose it again before uploading."
         case .localChecksumUnavailable: "Choose an available file on this Mac, outside cloud storage, up to 16 MiB."
         case .localChecksumChanged: "The local file changed during the check. Choose it again to compare."
@@ -63,7 +64,8 @@ public enum OneDriveFailure: Error, Equatable, Sendable {
         switch status {
         case 401: .disconnected
         case 403: .accessDenied
-        case 404, 410: .changed
+        case 404, 409, 410, 412: .changed
+        case 423: .checkedOut
         case 429: .busy
         case 500...599: .unavailable
         default: .unexpectedReply
@@ -76,12 +78,13 @@ public enum OneDriveFailure: Error, Equatable, Sendable {
 public struct OneDriveConsent: Sendable, CustomDebugStringConvertible, CustomReflectable {
     public static let bundleIdentifier = "local.macexplorer.development"
     public enum Registration: Sendable {
-        case development, preview
+        case development, preview, directPublic
 
         public var callbackScheme: String {
             switch self {
             case .development: "msauth." + OneDriveConsent.bundleIdentifier
             case .preview: "msauth.local.macexplorer.preview"
+            case .directPublic: "msauth.com.respawnstudios.traverse"
             }
         }
 
@@ -89,7 +92,7 @@ public struct OneDriveConsent: Sendable, CustomDebugStringConvertible, CustomRef
     }
     static let scope = "https://graph.microsoft.com/Files.Read"
     static let changesScope = "https://graph.microsoft.com/Files.ReadWrite"
-    static let tokenEndpoint = URL(string: "https://login.microsoftonline.com/consumers/oauth2/v2.0/token")!
+    static let tokenEndpoint = URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/token")!
     let clientID: String
     private let registration: Registration
     private let state: String
@@ -133,7 +136,7 @@ public struct OneDriveConsent: Sendable, CustomDebugStringConvertible, CustomRef
         var parts = URLComponents()
         parts.scheme = "https"
         parts.host = "login.microsoftonline.com"
-        parts.path = "/consumers/oauth2/v2.0/authorize"
+        parts.path = "/common/oauth2/v2.0/authorize"
         parts.queryItems = [
             .init(name: "client_id", value: clientID),
             .init(name: "redirect_uri", value: registration.redirect.absoluteString),
@@ -152,7 +155,7 @@ public struct OneDriveConsent: Sendable, CustomDebugStringConvertible, CustomRef
         let code: String
         do {
             code = try NativeOAuthPKCE.checkedCode(callback, returningTo: registration.redirect, state: state,
-                                                  maximumFields: 12, maximumCodeBytes: 4_096)
+                                                  maximumFields: 20, maximumCodeBytes: 8_192)
         } catch NativeOAuthPKCE.CallbackFailure.denied { throw OneDriveFailure.approvalDenied }
         catch NativeOAuthPKCE.CallbackFailure.refused { throw OneDriveFailure.incompleteGrant }
         catch { throw OneDriveFailure.invalidCallback }
@@ -180,11 +183,21 @@ public struct OneDriveConsent: Sendable, CustomDebugStringConvertible, CustomRef
             let lower = $0.lowercased()
             return lower.hasPrefix("https://graph.microsoft.com/") ? String(lower.dropFirst("https://graph.microsoft.com/".count)) : lower
         }
+        guard (1...24).contains(scopes.count) else { return false }
         var received = Set(scopes)
-        guard scopes.count == received.count else { return false }
+        for identityScope in ["user.read", "user.readbasic.all", "openid", "profile", "email"] {
+            received.remove(identityScope)
+        }
         if remembersSignIn { received.remove("offline_access") }
-        if allowsChanges { return received == ["files.readwrite"] || received == ["files.read", "files.readwrite"] }
-        return received == ["files.read"]
+        let readWriteScopes: Set<String> = ["files.readwrite", "files.readwrite.all"]
+        let optionalEnterpriseScopes: Set<String> = [
+            "files.read", "files.read.all", "files.readwrite", "files.readwrite.all",
+            "files.readwrite.appfolder", "sites.read.all", "sites.readwrite.all"
+        ]
+        if allowsChanges {
+            return !received.isEmpty && received.isSubset(of: optionalEnterpriseScopes) && !received.isDisjoint(with: readWriteScopes)
+        }
+        return received == ["files.read"] || received == ["files.read", "files.read.all"] || received == ["files.read.all"]
     }
 
     #if DEBUG

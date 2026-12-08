@@ -650,7 +650,7 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         statusLabel.stringValue = update.map { StorageScanPresentation(status: $0.status, working: !$0.workerDrained, coverage: $0.coverage).title }
             ?? (appStorage ? "App storage has not been measured" : "Ready")
         statusLabel.toolTip = update.map { StorageScanPresentation(status: $0.status, working: !$0.workerDrained, coverage: $0.coverage).guidance }
-        if stopRequested && workerActive { statusLabel.stringValue = "Stopping — waiting for the worker to finish" }
+        if stopRequested && workerActive { statusLabel.stringValue = "Stopping: waiting for the worker to finish" }
         let counts = update?.progress?.acceptedCounts ?? update?.snapshot?.root.counts
         showScanTime(update?.elapsed, working: workerActive)
         if let counts {
@@ -1095,21 +1095,21 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         let text: String
         switch status {
         case .preparing: text = "Preparing the selected folder"
-        case .scanning: text = "Scanning metadata — coverage is still incomplete"
+        case .scanning: text = "Scanning metadata: coverage is still incomplete"
         case .completed: text = "Complete observation"
-        case .partial: text = "Partial observation — some items or metadata were unavailable"
-        case .cancelled: text = "Stopped — values cover only the observed items"
+        case .partial: text = "Partial observation: some items or metadata were unavailable"
+        case .cancelled: text = "Stopped: values cover only the observed items"
         case .failed(let failure):
             switch failure {
-            case .busy: text = "Storage is busy — try again when current file activity finishes"
-            case .accessDenied: text = "Access denied — choose a folder you can read"
+            case .busy: text = "Storage is busy. Try again when current file activity finishes"
+            case .accessDenied: text = "Access denied. Choose a folder you can read"
             case .unavailable: text = "The selected folder is unavailable or disconnected"
             case .unsupportedLocation: text = "This location is not eligible for metadata analysis"
-            case .changed: text = "The selected folder changed — refresh to inspect it again"
+            case .changed: text = "The selected folder changed. Refresh to inspect it again"
             case .workerUnavailable: text = "The storage scanner is unavailable"
-            case .workerFailed: text = "The scanner stopped unexpectedly — the observation is incomplete"
+            case .workerFailed: text = "The scanner stopped unexpectedly. The observation is incomplete"
             case .invalidOutput: text = "The scanner result could not be validated"
-            case .resourceLimit: text = "A scan limit was reached — the observation is incomplete"
+            case .resourceLimit: text = "A scan limit was reached. The observation is incomplete"
             }
         }
         return drained || status == .preparing || status == .scanning ? text : text + " · waiting for the worker to finish"
@@ -1145,8 +1145,8 @@ final class StorageAnalysisWindowController: NSWindowController, NSWindowDelegat
         guard requestPreparing || workerActive || isPreparingRows || breakdownPreparing, !stopRequested else { return }
         stopRequested = true; stopButton.isEnabled = false; stopButton.title = "Stopping…"
         if workerActive {
-            statusLabel.stringValue = historicalStatus ?? "Stopping — waiting for the worker to finish"
-            if historicalStatus != nil { progressLabel.stringValue = "Stopping Refresh — waiting for the worker to finish" }
+            statusLabel.stringValue = historicalStatus ?? "Stopping: waiting for the worker to finish"
+            if historicalStatus != nil { progressLabel.stringValue = "Stopping Refresh: waiting for the worker to finish" }
         } else {
             if isPreparingRows {
                 invalidatePreparation()

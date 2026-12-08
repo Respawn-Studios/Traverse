@@ -237,7 +237,7 @@ struct PrivateNamesEditorView: View {
             Text("Traverse can enable macOS document following for items you choose to remember. This changes a native metadata flag so saved names can follow supported renames and saves.")
             Text("File contents are not read or changed.")
             Text("If saving fails, that flag may already be enabled. Forget removes Traverse's saved information; it does not turn off macOS document following.").foregroundStyle(.secondary)
-            HStack { Button("Back") { model.showsConsent = false }; Spacer(); Button("Allow & Remember") { model.allowAndSave() }.buttonStyle(.borderedProminent) }
+            HStack { Button("Back") { model.showsConsent = false }.keyboardShortcut(.cancelAction); Spacer(); Button("Allow & Remember") { model.allowAndSave() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction) }
         }.interfaceFont(.callout).fixedSize(horizontal: false, vertical: true)
     }
 }

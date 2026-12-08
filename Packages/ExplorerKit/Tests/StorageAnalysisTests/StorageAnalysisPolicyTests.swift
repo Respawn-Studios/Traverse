@@ -80,40 +80,38 @@ struct StorageAnalysisPolicyTests {
         }
     }
 
-    @Test func automaticAdmissionRejectsWideRootsAndUnqualifiedSystemAliases() {
-        let wide = [
-            "/", "/Users", "/Users/u", "/Users/u/Library", "/Library",
-            "/Volumes", "/Volumes/Drive", "/System", "/private", "/home",
-            "/users/u", "/USERS/u/LIBRARY", "/VOLUMES/Drive",
-            "/System/Volumes/Data", "/System/Volumes/Data/Users/u",
-            "/System/Volumes/Data/Users/u/Library", "/SYSTEM/VOLUMES/DATA/VOLUMES/Drive",
-            "/System/Volumes/Data/Users/u/Documents",
-            "/Users/u/Documents", "/Users/u/Desktop/Generated", "/Users/u/Downloads/Generated",
-            "/Users/u/Library/Other", "/USERS/u/DOWNLOADS",
-            "/Users/u/Library/../Documents",
+    @Test func automaticAdmissionRejectsVirtualAndExcludedRoots() {
+        let blocked = [
+            "/", "/dev", "/dev/fd", "/Network", "/Network/Servers", "/net", "/.vol",
+            "/Users/u/.ssh", "/Users/u/Library/Mail", "/Users/u/Library/Messages",
+            "/Users/u/Library/Safari", "/Users/u/Library/Containers",
+            "/Users/u/Library/Group Containers", "/Users/u/Library/Mobile Documents",
+            "/Users/u/Library/CloudStorage", "/Library/Application Support/com.apple.TCC",
+            "/System/Volumes/Data/Users/u/Library/Mail",
+            "/System/Volumes/Data/Library/Application Support/com.apple.TCC",
+            "/Users/u/.Trash", "/Volumes/Drive/.Trashes",
         ]
-        // Logical spellings improve known exclusion matching only. They never
-        // grant automatic eligibility through an otherwise unqualified System
-        // path. Protected user-folder classes also require separate signed
-        // automatic-access qualification before admission.
-        for path in wide {
+        for path in blocked {
             #expect(!StorageAnalysisPolicy.allowsAutomaticRoot(URL(fileURLWithPath: path, isDirectory: true)),
-                    "Wide automatic scope accepted: \(path)")
+                    "Virtual or excluded automatic scope accepted: \(path)")
         }
     }
 
-    @Test func automaticAdmissionAllowsOrdinaryFolderPrefiltersOnly() throws {
-        let ordinary = [
-            "/Users/u/Projects", "/Users/u/Projects/Library", "/Volumes/Drive/project",
+    @Test func automaticAdmissionAllowsLocalFoldersAcrossAllDrives() throws {
+        let allowed = [
+            "/Applications", "/Library", "/System", "/Users", "/Users/u",
+            "/Users/u/Projects", "/Users/u/Projects/Library",
+            "/Users/u/Desktop", "/Users/u/Documents", "/Users/u/Downloads",
+            "/Users/u/Library", "/Users/u/Library/Caches",
+            "/usr", "/opt", "/private/tmp",
+            "/Volumes/Drive", "/Volumes/Drive/project",
         ]
-        for path in ordinary {
+        for path in allowed {
             #expect(StorageAnalysisPolicy.allowsAutomaticRoot(URL(fileURLWithPath: path, isDirectory: true)),
-                    "Ordinary folder prefilter refused: \(path)")
+                    "Local drive folder refused for automatic summary: \(path)")
         }
         let web = try #require(URL(string: "https://example.invalid/Users/u/Documents"))
         #expect(!StorageAnalysisPolicy.allowsAutomaticRoot(web))
-        // Passing a lexical prefilter never proves an access grant, a local
-        // ordinary-folder observation, TCC behavior or worker drain.
     }
 
     @Test func applicationDataSharesCanonicalPolicyVectorsAndKeepsAutomaticScopesConservative() throws {
@@ -133,7 +131,7 @@ struct StorageAnalysisPolicyTests {
                     #expect(StorageAnalysisPolicy.excludes(url, policy: policy) == (columns[index] == "1"), "\(spelling), \(policy)")
                 }
             }
-            if path.lowercased().hasPrefix("/users/u/library/") {
+            if columns[1] == "1" {
                 #expect(!StorageAnalysisPolicy.allowsAutomaticRoot(URL(fileURLWithPath: path)))
             }
             count += 1

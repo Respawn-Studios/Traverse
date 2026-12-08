@@ -45,8 +45,11 @@ final class PaneHostView: NSView {
 
     override func layout() {
         super.layout()
-        focusOutline.frame = bounds
-        if let proposedEdge { snap.frame = Self.snapFrame(for: proposedEdge, in: bounds) }
+        if focusOutline.frame != bounds { focusOutline.frame = bounds }
+        if let proposedEdge {
+            let next = Self.snapFrame(for: proposedEdge, in: bounds)
+            if snap.frame != next { snap.frame = next }
+        }
     }
 
     private func updateFocus() {

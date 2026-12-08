@@ -5,6 +5,13 @@ later. This guide describes current source; a downloaded release
 has its own feature set in its release notes. Start with the
 [main README](../../README.md) for downloads, setup and community links.
 
+## Highlights in Traverse 0.6.0
+
+- **9 Direct Cloud Storage Providers + SFTP/SMB:** Connect Google Drive, Microsoft OneDrive, Dropbox, pCloud, kDrive, Koofr, WebDAV/Nextcloud, Seafile, and S3-compatible object storage directly in the public edition, with zero-prompt cross-pane drag and drop, live status-bar progress, inline cloud rename, Quick Look, and direct editing in Traverse Editor.
+- **Native Miller Columns & Finder Ergonomics:** Switch any pane to `Columns` view for cascading AppKit Miller Columns with Quick Preview, choose a **Finder** or **Explorer** experience preset in Setup or Settings, organize files with prominent **Finder Color Tags**, customize sidebar categories/icons/colors in **Customize Sidebar…**, and optionally set Traverse as your default folder app (`Make Traverse Default`).
+- **Mini-IDE Editor & 2-Column Git Workbench:** Edit with live multi-cursor typing (`Option+Click`), Git `HEAD` diff gutter bars, code minimap (`Option+M`), inline regex Find Bar, Quick Script Runner, XML/TOML/YAML formatters, and a 4-page **Welcome to Traverse Editor** visual walkthrough. Manage Git status, staging, commits, amends, branches, stashes, pull, and push in the 2-column Git Workbench.
+- **Full-Drive Storage Analysis, Rust Duplicates & Drive Tools:** View automatic hover summaries and run Storage Analysis across all local drives including Macintosh HD (preserving privacy/credential/cloud exclusions), explore interactive Treemap and multi-ring Sunburst charts with Smart Cleanup and exact duplicate detection, edit POSIX permissions/locks/tags/Open With in Properties (`⌘I`), batch-rename with `⌘⇧R`, and run guarded **Quick Format & First Aid** from Drives or the right-click menu in This Mac.
+
 ## Workspace and navigation
 
 Use up to four panes in one workspace, each with its own tabs, history, view,

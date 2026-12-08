@@ -16,7 +16,7 @@ MAX_SOURCE_BYTES = 48 << 20
 MAX_ARCHIVE_BYTES = 32 << 20
 ROOTS = {'App', 'Packages', 'Workers', 'Distribution', 'tools'}
 SUFFIXES = {'.swift', '.rs', '.c', '.h', '.m', '.py', '.toml', '.lock', '.plist', '.entitlements', '.xcconfig', '.xcfilelist'}
-RELEASE_INPUTS = {'Distribution/'+name for name in ('ReleaseHistory.json','PrivateUpdates.json','PublicUpdates.json','DirectPublicUpdates.json','Sparkle.lock.json')}
+RELEASE_INPUTS = {'Distribution/'+name for name in ('ReleaseHistory.json','PrivateUpdates.json','PublicUpdates.json','DirectPublicUpdates.json','DirectPublicOAuth.json','Sparkle.lock.json')}
 RELEASE_INPUTS.add('Distribution/LicenseSupplements/Sparkle-2.10.0.txt')
 RELEASE_INPUTS.update({
     'Distribution/LicenseSupplements/delegate-0.13.5/LICENSE-APACHE',

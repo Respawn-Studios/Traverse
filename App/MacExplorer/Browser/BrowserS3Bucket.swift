@@ -4,7 +4,7 @@ import AppKit
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-@MainActor final class S3BucketTabController: NSView {
+@MainActor final class S3BucketTabController: NSView, RemoteTransferSource, RemoteTransferReceiver {
     private static let stopUploadNotice = "Stopping. Check S3 Activity for any submitted upload."
     private static let stopReadNotice = "S3 request stopped."
     let root: S3BucketLocation
@@ -491,11 +491,27 @@ import FileOperations
         table.onOpen = { [weak self] in self?.activateSelection() }
         table.onBack = { [weak self] in self?.browser?.goBack(nil) }
         table.onUp = { [weak self] in self?.browser?.goUp(nil) }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFiles == true }
         table.onPaste = { [weak self] in self?.pasteLocalCopies() }
-        table.registerForDraggedTypes([.fileURL])
-        listing.allowsFileDrop = { [weak self] in self?.checkedLocalDrop($0) != nil }
-        listing.acceptFileDrop = { [weak self] in self?.acceptLocalDrop($0) == true }
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
+        listing.allowsFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.allowsUniversalTransfer(to: self, intoFolderRow: nil)
+            }
+            return self.checkedLocalDrop(info) != nil
+        }
+        listing.acceptFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.admitUniversalTransfer(to: self, intoFolderRow: nil) { [weak self] msg in
+                    self?.notice = msg
+                    self?.currentBrowser?.renderS3BucketStatus()
+                }
+            }
+            return self.acceptLocalDrop(info)
+        }
         table.setAccessibilityLabel("Objects in this S3 folder")
         table.onFocus = { [weak self] in
             if let browser = self?.browser { browser.workspace?.activate(browser) }
@@ -525,6 +541,14 @@ import FileOperations
                       canDownloadItem(selected) || selected.isFolder && canDownloadFolder
                 else { return nil }
                 return .init(page: page.id, item: selected.id, name: selected.name, isFolder: selected.isFolder)
+            }, selectedItems: { [weak self] in
+                guard let self, isConnected, let page else { return [] }
+                return listing.selectedSourceIndices.compactMap { idx -> CloudLocalFileDrag.Item? in
+                    guard page.items.indices.contains(idx) else { return nil }
+                    let item = page.items[idx]
+                    guard canDownloadItem(item) || item.isFolder && canDownloadFolder else { return nil }
+                    return .init(page: page.id, item: item.id, name: item.name, isFolder: item.isFolder)
+                }
             }, isIdle: { [weak self] in
                 guard let self else { return false }
                 return !isLoading && !hasFailure
@@ -696,6 +720,8 @@ import FileOperations
                     guard let window else { return }
                     self?.rasters.present(image, named: selected.name, provider: "S3", in: window, from: browser)
                 }
+        } else if canEditLocalCopy, browser.settings.cloudTextOpenMode == .editable {
+            editLocalCopy()
         } else {
             read(selected: selected.id, message: "Opening the checked S3 object…",
                 { [session] _ in try await session.readText(selected, in: page) }) { [weak self] text, browser in
@@ -1856,16 +1882,35 @@ import FileOperations
 
     private func showSnapshot(_ text: TextDocumentValue, named name: String, from browser: BrowserViewController, savedAt: Date? = nil) {
         let date = savedAt?.formatted(date: .abbreviated, time: .shortened)
+        let switchToEdit: (() -> Void)? = (savedAt == nil && canEditLocalCopy) ? { [weak self] in self?.editLocalCopy() } : nil
         let document = NativeTextSnapshotController(contents: text, filename: name,
             title: date == nil ? nil : name + " — Saved Version",
             location: .remoteSnapshot(server: "S3", path: name, captured: .now),
-            status: ["Read-only snapshot · S3", date].compactMap { $0 }.joined(separator: " · "), settings: browser.settings)
+            status: ["Read-only snapshot · S3", date].compactMap { $0 }.joined(separator: " · "), settings: browser.settings,
+            onSwitchToEditMode: switchToEdit)
         snapshots[document.id] = document
         document.didClose = { [weak self] id in
             self?.snapshots.removeValue(forKey: id)
             self?.currentBrowser?.validateNavigationButtons()
         }
         document.show(visible: !browser.isControlledVerification)
+    }
+
+    @objc func quickLookSelection() {
+        guard let selected, !selected.isFolder, let page, let browser = currentBrowser else { return }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        let key = "s3:\(root.connectionID.uuidString):\(selected.id.uuidString):\(selected.modifiedAt?.timeIntervalSince1970 ?? 0)"
+        read(selected: selected.id, message: "Preparing Quick Look for “\(selected.name)”…", { [session] _ in
+            try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: selected.name) {
+                try await session.readPreviewBytes(selected, in: page)
+            }
+        }) { [weak browser] url, _ in
+            guard let browser else { return }
+            browser.quickLook.previewStagedURL(url)
+        }
     }
 
     @objc func showProperties() {
@@ -2337,10 +2382,65 @@ import FileOperations
         return true
     }
 
-    @discardableResult private func prepareLocalUpload(_ offer: BrowserLocalCopyOffer?) -> Bool {
+    var transferProviderID: String { "s3:\(root.connectionID.uuidString)" }
+    var transferProviderName: String { uploadProviderName }
+    var transferHostBrowser: BrowserViewController? { currentBrowser }
+    func clearTransferNotice() {
+        notice = nil
+        currentBrowser?.renderS3BucketStatus()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard let page else { return nil }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let page else { return [] }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { !$0.isFolder }
+        var staged: [URL] = []
+        for item in items {
+            progress("Staging “\(item.name)” from \(transferProviderName)…")
+            let data = try await session.readPreviewBytes(item, in: page)
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { handle in
+                try handle.write(contentsOf: data)
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        fileCount > 0 && !includesFolders && canChooseUploadFile
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, canChooseUploadFile else { return false }
+        if let browser = currentBrowser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        guard prepareLocalUpload(offer, fromStagedTransfer: true) else { return false }
+        let activeTask = request?.task
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
+    @discardableResult private func prepareLocalUpload(_ offer: BrowserLocalCopyOffer?, fromStagedTransfer: Bool = false) -> Bool {
         guard canChooseUploadFile, offer.map({ $0.urls.count <= CloudUploadGroupReport.maximumFiles }) != false,
               let history = uploadHistory, let browser = currentBrowser, let page,
-              let window = browser.viewIfLoaded?.window, canPresentUpload(in: window) else { return false }
+              let window = browser.viewIfLoaded?.window else { return false }
+        let presentable = fromStagedTransfer
+            ? (!browser.isBrowserSuspended && window.attachedSheet == nil)
+            : canPresentUpload(in: window)
+        guard presentable else { return false }
         let isR2 = page.service == .cloudflare
         let isScaleway = page.service == .scaleway
         let provider = uploadProviderName
@@ -2389,7 +2489,8 @@ import FileOperations
                     else { throw S3Failure.nameInUse }
                 }
                 guard await CloudUploadPresentation.review(names, bytes: observed.map(\.byteCount),
-                    destination: target, in: browser, window: window, kind: .objectStorage) else { return nil }
+                    destination: target, in: browser, window: window, kind: .objectStorage,
+                    connectionKey: connectionPreferenceKey) else { return nil }
                 try offer?.requireCurrent()
                 guard canSubmit() else { throw S3Failure.changed }
                 let roots = Array(Set(capturedRoots + browser.chosenCloudRoots))
@@ -2402,18 +2503,21 @@ import FileOperations
                 return .group(report, refreshed)
             }
             let initial = S3BucketSession.acceptsUploadName(source.name) ? source.name : "New Object"
-            let name: String?
             let title = isScaleway ? "Upload File to Scaleway" : "Upload to \(provider)"
-            if let prompt = browser.operationNamePrompt { name = await prompt(title, initial) }
-            else {
-                let message = "Create one object in “\(target)”. It will use the bucket’s access rules. \(provider) refuses an existing object with the same key."
-                let sheet = NativeTextInputSheet(title: title, confirmTitle: isScaleway ? "Upload File" : "Upload New Object",
-                    message: message, initial: initial, fieldLabel: isScaleway ? "File name" : "Object name") { text in
-                        S3BucketSession.acceptsUploadName(text) ? nil : "Enter a valid object name."
-                    }
-                name = await sheet.choose(in: window)
-                if isScaleway, name != nil, current(), sheet.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
-            }
+            let hasConflict = page.items.contains { $0.name.caseInsensitiveCompare(initial) == .orderedSame }
+            let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: initial,
+                title: title,
+                detail: "Create one object in “\(target)”. It will use the bucket’s access rules. \(provider) refuses an existing object with the same key.",
+                fieldLabel: isScaleway ? "File name" : "Object name",
+                confirmTitle: isScaleway ? "Upload File" : "Upload New Object",
+                in: browser,
+                window: window,
+                connectionKey: connectionPreferenceKey,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid object name.",
+                acceptsName: S3BucketSession.acceptsUploadName
+            )
             guard let name else { return nil }
             try offer?.requireCurrent()
             guard canSubmit() else { throw S3Failure.changed }
@@ -2947,12 +3051,28 @@ import FileOperations
             if canUploadLocalFolder { menu.addItem(BrowserMenus.item("Upload Folder to Amazon S3…", #selector(uploadLocalFolder), target: self)) }
             if canDuplicateSelection { menu.addItem(BrowserMenus.item("Duplicate…", #selector(duplicateSelection), target: self)) }
             if canReviewUploads { menu.addItem(BrowserMenus.item(uploadActivityTitle + "…", #selector(reviewUploads), target: self)) }
+            menu.addItem(BrowserMenus.item("Connection Preferences…", #selector(openConnectionPreferences), target: self))
             menu.addItem(BrowserMenus.item("Refresh", #selector(refresh), target: self))
             menu.addItem(BrowserMenus.item("Disconnect S3", #selector(disconnectHere), target: self))
         } else if currentBrowser?.canConnectS3Bucket == true {
             menu.addItem(BrowserMenus.item("Reconnect…", #selector(reconnectHere), target: self))
         }
         return menu
+    }
+
+    private var connectionPreferenceKey: String {
+        "s3:\(root.connectionID.uuidString.lowercased())"
+    }
+
+    @objc private func openConnectionPreferences() {
+        guard let browser = currentBrowser, let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: connectionPreferenceKey,
+            displayName: root.service.name,
+            providerMark: .objectStorage(root.service),
+            settings: browser.settings,
+            in: window
+        )
     }
 
     #if DEBUG
@@ -3158,7 +3278,7 @@ struct S3ReconnectVisit: Equatable {
         pathControl.setBreadcrumbs(items: path.enumerated().map { index, folder in
             let item = NSPathControlItem()
             item.title = folder.name
-            if index == 0 { item.image = breadcrumbSymbol("cloud", "S3") }
+            if index == 0 { item.image = BrowserProviderMark.forLocation(self.location)?.image(maximumSize: 15) ?? breadcrumbSymbol("cloud", "S3") }
             return item
         }, locations: breadcrumbLocations)
         pathControl.placeholderString = nil

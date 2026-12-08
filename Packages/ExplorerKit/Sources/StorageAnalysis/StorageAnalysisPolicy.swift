@@ -70,25 +70,18 @@ public enum StorageAnalysisPolicy {
         return false
     }
 
-    /// Presentation/admission prefilter only. The app must also have a current
-    /// ordinary-folder observation and signed access qualification. Never use
-    /// this predicate to infer a grant or launch a whole-disk hover scan.
+    /// Presentation/admission prefilter for automatic hover summaries.
+    /// Admits non-excluded local directories across all drives (including
+    /// Macintosh HD folders such as Downloads, Desktop, Documents, Applications,
+    /// Library, Users, and mounted volume roots) while keeping virtual roots
+    /// and all privacy/credential/cloud exclusions (`excludes(_:)`) blocked.
     public static func allowsAutomaticRoot(_ url: URL) -> Bool {
         guard url.isFileURL, !excludes(url) else { return false }
         let parts = url.standardizedFileURL.pathComponents.dropFirst().map {
             $0.lowercased(with: Locale(identifier: "en_US_POSIX"))
         }
-        guard !parts.isEmpty else { return false }
-        if let first = parts.first, ["system", "private", "library", "dev", "network", "net"].contains(first) { return false }
-        if parts.count == 1 { return false }
-        if parts.first == "users", parts.count == 2 { return false }
-        // These privacy classes are deliberately not admitted by default hover
-        // before signed, prompt-free qualification. A readable Home listing or
-        // an old bookmark cannot establish descendant access. Explicit Analyze
-        // remains a separate user action and uses the ordinary exclusions.
-        if parts.first == "users", parts.count >= 3,
-           ["library", "desktop", "documents", "downloads"].contains(parts[2]) { return false }
-        if parts.first == "volumes", parts.count == 2 { return false }
+        guard let first = parts.first else { return false }
+        if ["dev", "network", "net", ".vol"].contains(first) { return false }
         return true
     }
 }

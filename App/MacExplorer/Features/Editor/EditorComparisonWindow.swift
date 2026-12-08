@@ -74,11 +74,13 @@ enum EditorComparisonLoadFailure: Error {
     let currentSurface = NativeTextEditorSurface(frame: .zero)
     let diffSearch = EditorDiffSearch()
     @Published private(set) var status = "Preparing comparison…"
+    var changedLineCounts: (added: Int, removed: Int)? { plan?.changedLineCounts }
     @Published private(set) var position: ChangePosition?
     @Published private(set) var preparing = false
     @Published private(set) var canNavigate = false
     @Published private(set) var linksScrolling: Bool
     @Published private(set) var changeMap: EditorComparisonChangeMap?
+    @Published private(set) var lineStats: EditorComparisonPlan.DiffLineStats?
     @Published private(set) var labels: Labels
     @Published private(set) var fileIndex: Int?
     @Published private(set) var showsUnifiedDiff = false
@@ -339,7 +341,7 @@ enum EditorComparisonLoadFailure: Error {
                             }
                         }
                     }
-                    plan = nil; changeMap = nil; position = nil
+                    plan = nil; changeMap = nil; lineStats = nil; position = nil
                     updateUnifiedSource(nil)
                 } else if let plan {
                     status += " Showing the previous snapshot."
@@ -381,7 +383,7 @@ enum EditorComparisonLoadFailure: Error {
             beforeSurface.setComparisonHighlights(prepared.changes.map(\.beforeRange))
             currentSurface.setComparisonHighlights(prepared.changes.map(\.currentRange))
             comparisonWhitespace = prepared.whitespace
-            plan = prepared; canNavigate = !prepared.changes.isEmpty
+            plan = prepared; lineStats = prepared.lineStats; canNavigate = !prepared.changes.isEmpty
             updateUnifiedSource(prepared, context: output.context, changingFile: changingFile)
             changeMap = EditorComparisonChangeMap(prepared)
             updateLineDetails()
@@ -877,7 +879,7 @@ enum EditorComparisonLoadFailure: Error {
             delivery?.cancel()
             if let delivery { await delivery.value }
             await beforeSurface.find.drain(); await currentSurface.find.drain()
-            delivery = nil; plan = nil; changeMap = nil; canNavigate = false
+            delivery = nil; plan = nil; changeMap = nil; lineStats = nil; canNavigate = false
             beforeSurface.clearPrivatePresentation(); currentSurface.clearPrivatePresentation()
             closed = true; window?.close()
         }
@@ -889,7 +891,7 @@ enum EditorComparisonLoadFailure: Error {
         Task { [self] in await closeAndDrain() }; return false
     }
     func windowWillClose(_ notification: Notification) {
-        closed = true; plan = nil; changeMap = nil; canNavigate = false
+        closed = true; plan = nil; changeMap = nil; lineStats = nil; canNavigate = false
         fileList = nil; fileIndex = nil; editIndexChange = nil
         capture = { throw CancellationError() }
         delivery?.cancel()
@@ -1240,6 +1242,30 @@ private struct EditorComparisonContent: View {
                     }
                     .interfaceFont(.caption).foregroundStyle(.secondary)
                 }
+                if let stats = model.lineStats, stats.added > 0 || stats.removed > 0 {
+                    HStack(spacing: 5) {
+                        if stats.added > 0 {
+                            Text("+\(stats.added)")
+                                .interfaceFont(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(InterfaceStatusTone.success.textColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(InterfaceStatusTone.success.color.opacity(0.14)))
+                                .help("\(stats.added) added line\(stats.added == 1 ? "" : "s")")
+                        }
+                        if stats.removed > 0 {
+                            Text("−\(stats.removed)")
+                                .interfaceFont(.caption.weight(.semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(InterfaceStatusTone.error.textColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(InterfaceStatusTone.error.color.opacity(0.14)))
+                                .help("\(stats.removed) removed line\(stats.removed == 1 ? "" : "s")")
+                        }
+                    }
+                }
                 Spacer(minLength: 0)
                 if model.changeMap != nil {
                     Button("Go to Change", systemImage: "list.number", action: model.chooseChange)
@@ -1277,7 +1303,27 @@ private struct EditorComparisonContent: View {
                     pane(model.labels.right, symbol: "plus.circle", side: .current, surface: model.currentSurface)
                 }
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                if let counts = model.changedLineCounts, (counts.added > 0 || counts.removed > 0) {
+                    HStack(spacing: 6) {
+                        if counts.added > 0 {
+                            Text("+\(counts.added)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(InterfaceStatusTone.success.textColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(InterfaceStatusTone.success.color.opacity(0.15)))
+                        }
+                        if counts.removed > 0 {
+                            Text("−\(counts.removed)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(InterfaceStatusTone.error.textColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(InterfaceStatusTone.error.color.opacity(0.15)))
+                        }
+                    }
+                }
                 Text(model.status).interfaceFont(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("editor-comparison-status")
                 Spacer(minLength: 0)
@@ -1291,15 +1337,24 @@ private struct EditorComparisonContent: View {
         }.padding(18)
     }
     private func unifiedVersion(_ title: String, symbol: String, side: String) -> some View {
-        Label(title, systemImage: symbol).interfaceFont(.caption.weight(.medium))
-            .lineLimit(1).truncationMode(.middle)
-            .help(side + " · " + title).accessibilityLabel(side + ", " + title)
+        let iconColor: Color = side == "Before" ? InterfaceStatusTone.error.color : InterfaceStatusTone.success.color
+        return HStack(spacing: 5) {
+            Image(systemName: symbol).foregroundStyle(iconColor)
+            Text(title).interfaceFont(.caption.weight(.medium))
+                .lineLimit(1).truncationMode(.middle)
+        }
+        .help(side + " · " + title).accessibilityLabel(side + ", " + title)
     }
     private func pane(_ title: String, symbol: String, side: EditorComparisonPlan.Side, surface: NativeTextEditorSurface) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let accent: Color = side == .before ? InterfaceStatusTone.error.color : InterfaceStatusTone.success.color
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(title, systemImage: symbol).interfaceFont(.callout.weight(.medium))
-                    .lineLimit(1).truncationMode(.middle).help(title)
+                HStack(spacing: 6) {
+                    Image(systemName: symbol).foregroundStyle(accent)
+                    Text(title).interfaceFont(.callout.weight(.medium))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .help(title)
                 if model.hasEditorSource(side) {
                     Spacer(minLength: 4)
                     let other = side == .before ? model.labels.right : model.labels.left
@@ -1318,7 +1373,7 @@ private struct EditorComparisonContent: View {
                 }
             }
             EditorComparisonSurface(surface: surface)
-                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.secondary.opacity(0.25)) }
+                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(accent.opacity(0.24), lineWidth: 1) }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

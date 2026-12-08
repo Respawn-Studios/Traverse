@@ -35,21 +35,21 @@ public struct GoogleDriveLocalUpload: Sendable {
 
     func read(excluding roots: [URL] = [], check: () throws -> Void) throws -> Data {
         guard byteCount <= Self.maximumBytes else { throw GoogleDriveFailure.responseLimit }
-        return try Self.withSourceErrors { try source.read(excluding: roots, check: check) }
+        return try Self.withSourceErrors { try source.read(excluding: roots, requiresUnquarantinedSource: false, check: check) }
     }
 
     func capture(in spool: ProviderTransferSpool, excluding roots: [URL] = [], check: () throws -> Void) throws -> ProviderStagedTransferBody {
         guard byteCount > Self.maximumBytes else { throw GoogleDriveFailure.responseLimit }
         return try Self.withSourceErrors {
             var body: ProviderStagedTransferBody?
-            try source.validate(excluding: roots, check: check) { body = try spool.capture($0, check: check) }
+            try source.validate(excluding: roots, requiresUnquarantinedSource: false, check: check) { body = try spool.capture($0, check: check) }
             guard let body, body.length == byteCount else { throw GoogleDriveFailure.localUploadChanged }
             return body
         }
     }
 
     func validate(excluding roots: [URL] = [], check: () throws -> Void) throws {
-        try Self.withSourceErrors { try source.validate(excluding: roots, check: check) }
+        try Self.withSourceErrors { try source.validate(excluding: roots, requiresUnquarantinedSource: false, check: check) }
     }
 
     private static func withSourceErrors<Value>(_ use: () throws -> Value) throws -> Value {
@@ -57,5 +57,8 @@ public struct GoogleDriveLocalUpload: Sendable {
         catch ResidentLocalFileSource.Failure.unavailable { throw GoogleDriveFailure.localUploadUnavailable }
         catch ResidentLocalFileSource.Failure.changed { throw GoogleDriveFailure.localUploadChanged }
         catch ResidentLocalFileSource.Failure.tooLarge { throw GoogleDriveFailure.responseLimit }
+        catch let failure as GoogleDriveFailure { throw failure }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw GoogleDriveFailure.localUploadUnavailable }
     }
 }

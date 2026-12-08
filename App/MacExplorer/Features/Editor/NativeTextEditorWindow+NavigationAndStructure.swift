@@ -244,6 +244,53 @@ import UniformTypeIdentifiers
         reportNavigation("Local JSON schema removed.")
     }
 
+    var importExtractionLanguage: SourceImportLanguage? {
+        switch selectedSyntaxLanguage {
+        case .swift: .swift
+        case .python: .python
+        case .javascript: .javascript
+        case .typescript: .typescript
+        case .rust: .rust
+        case .go: .go
+        case .c, .cpp, .objectiveC, .objectiveCPP: .cFamily
+        default: nil
+        }
+    }
+
+    @objc func goToDocumentImport(_ sender: Any?) {
+        guard canChooseNavigationTarget, surface.canGoToLine, !surface.textView.hasMarkedText(),
+              let language = importExtractionLanguage, let parent = window else { return }
+        let generation = surface.generation
+        let imports = SourceImportExtractor.extract(from: surface.textView.string, language: language)
+        guard let first = imports.first else {
+            reportNavigation("No imports or includes found in this file.")
+            return
+        }
+        if imports.count == 1 {
+            surface.goToTextOffset(first.utf16Offset, generation: generation)
+            return
+        }
+        let rows = imports.map { item in
+            NativeChoiceSheet<SourceImportItem>.Row(
+                title: "\(item.module) · Line \(item.line.formatted())",
+                detail: item.rawStatement,
+                value: item
+            )
+        }
+        let caret = surface.textView.selectedRange().location
+        let selected = imports.firstIndex { $0.utf16Offset >= caret } ?? 0
+        let sheet = NativeChoiceSheet<SourceImportItem>(
+            title: "Jump to Import",
+            heading: "Imports in This File",
+            confirm: "Go to Import",
+            rows: rows,
+            initialSelection: selected
+        )
+        chooseNavigationTarget(in: parent, using: sheet, generation: generation) { [weak self] (item: SourceImportItem) in
+            self?.surface.goToTextOffset(item.utf16Offset, generation: generation)
+        }
+    }
+
     static func chooseJSONSchema(in parent: NSWindow, directory: URL?, prompt: String) async -> URL? {
         let panel = NSOpenPanel()
         panel.title = "Choose a Local JSON Schema"

@@ -32,6 +32,7 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
     private var thumbnailDemandScheduled = false
     private var boundsObservation: BrowserNotificationObservation?
     private var focusObservations: [BrowserNotificationObservation] = []
+    private var marquee: IconCollectionMarqueeSelection?
     private var positionsBeforeReflow: [IndexPath: NSPoint]?
     private var reflowQueued = false
     var motion = BrowserMotionPreferences() {
@@ -145,6 +146,10 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
         collectionView.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         collectionView.setDraggingSourceOperationMask(.copy, forLocal: false)
         collectionView.onSelectionAppearanceChanged = { [weak self] in self?.refreshVisibleItems() }
+        collectionView.onSelectionCleared = { [weak self] in
+            self?.refreshVisibleItems()
+            self?.onSelectionChange?()
+        }
         collectionView.onContextSelection = { [weak self] event in self?.selectContextItem(event) }
         collectionView.onValidateFileDrop = { [weak self] info in self?.validateDrop(info) ?? [] }
         collectionView.onAcceptFileDrop = { [weak self] info in self?.acceptDrop(info) ?? false }
@@ -175,6 +180,12 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
             })
         }
         pin(scrollView, inside: self)
+        let selection = IconCollectionMarqueeSelection(collectionView: collectionView, scrollView: scrollView, parent: self) { [weak self] in
+            self?.refreshVisibleItems()
+            self?.onSelectionChange?()
+        }
+        marquee = selection
+        collectionView.marquee = selection
     }
     required init?(coder: NSCoder) { nil }
 
@@ -185,10 +196,15 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
             collectionView.setFrameSize(NSSize(width: width, height: collectionView.frame.height))
             flow.invalidateLayout()
         }
+        marquee?.layout()
         visibleEntriesDidChange()
     }
 
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); visibleEntriesDidChange() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        marquee?.bindWindow()
+        visibleEntriesDidChange()
+    }
 
     private func prepareForClipWidth(_ width: CGFloat) {
         let previous = flow.columns(forClipWidth: clipView.bounds.width)
@@ -339,7 +355,7 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
         item.configure(entry, showsExtensions: showsExtensions, cut: cut.contains(entry.url), emphasized: selectionIsEmphasized,
                        openingAppearance: opening, git: gitBadgeForEntry?(entry), thumbnail: thumbnails.image(for: entry))
         if showsFullPathsInTooltips {
-            item.view.toolTip = entry.url.path + (cut.contains(entry.url) ? " — Cut: ready to move when pasted" : "")
+            item.view.toolTip = entry.url.path + (cut.contains(entry.url) ? " · Cut: ready to move when pasted" : "")
             if let explanation = opening.explanation { item.view.toolTip = (item.view.toolTip ?? entry.url.path) + "\n" + explanation }
             item.view.setAccessibilityLabel(entry.name + ", in " + entry.url.deletingLastPathComponent().path
                 + (opening.explanation.map { ", " + $0 } ?? ""))
@@ -505,6 +521,20 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
         BrowserPointerSelection.isControlCopyDrag(NSEvent.modifierFlags, controlAliases: behavior.controlAliasesEnabled)
             || super.ignoreModifierKeys(for: session)
     }
+    func unobstructedVisibleContentRect() -> NSRect {
+        var rect = visibleRect
+        if let clip = enclosingScrollView?.contentView {
+            let insets = clip.contentInsets
+            let clipBody = NSRect(
+                x: clip.bounds.minX + insets.left,
+                y: clip.bounds.minY + insets.top,
+                width: max(0, clip.bounds.width - insets.left - insets.right),
+                height: max(0, clip.bounds.height - insets.top - insets.bottom)
+            )
+            rect = rect.intersection(convert(clipBody, from: clip))
+        }
+        return rect.isNull ? .zero : rect
+    }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let summaryTracking { removeTrackingArea(summaryTracking) }
@@ -513,16 +543,32 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
     }
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
-        onSummaryPointer?(convert(event.locationInWindow, from: nil))
+        if let hit = window?.contentView?.hitTest(event.locationInWindow),
+           !(hit === self || hit.isDescendant(of: self)) {
+            onSummaryPointer?(nil)
+            return
+        }
+        let local = convert(event.locationInWindow, from: nil)
+        guard unobstructedVisibleContentRect().contains(local) else {
+            onSummaryPointer?(nil)
+            return
+        }
+        onSummaryPointer?(local)
+    }
+    override func scrollWheel(with event: NSEvent) {
+        onSummaryPointer?(nil)
+        super.scrollWheel(with: event)
     }
     override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); onSummaryPointer?(nil) }
-    override func reloadData() { nameClick.cancel(); onSummaryPointer?(nil); super.reloadData() }
+    override func reloadData() { nameClick.cancel(); marquee?.cancel(restore: false); onSummaryPointer?(nil); super.reloadData() }
 
     var onShortcut: ((NSEvent) -> Bool)?
+    var marquee: IconCollectionMarqueeSelection?
+    private var marqueeOwnsMouse = false
     private let nameClick = SelectedNameClickRename()
     var nameClickRenameEnabled: (() -> Bool)?
     private let pointerSelection = BrowserPointerSelection()
-    var behavior = BrowserBehaviorPreferences.explorer { didSet { if behavior != oldValue { pointerSelection.cancel() } } }
+    var behavior = BrowserBehaviorPreferences.explorer { didSet { if behavior != oldValue { pointerSelection.cancel(); marquee?.cancel(restore: false) } } }
     override func mouseDown(with event: NSEvent) {
         guard WorkspaceReflowAnimation.matchesVisibleItems(at: convert(event.locationInWindow, from: nil), in: self) else {
             nameClick.cancel()
@@ -531,12 +577,21 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
         nameClick.begin(event, collection: self, enabled: nameClickRenameEnabled?() == true, action: { [weak self] in
             guard let self, commandValidation?(#selector(BrowserViewController.renameSelection(_:))) != false else { return }; onRename?()
         })
-        super.mouseDown(with: pointerSelection.begin(event, in: self, behavior: behavior,
-            isEditingText: BrowserPointerSelection.isEditingText(in: self)))
+        let adapted = pointerSelection.begin(event, in: self, behavior: behavior,
+            isEditingText: BrowserPointerSelection.isEditingText(in: self))
+        marqueeOwnsMouse = marquee?.begin(with: adapted, behavior: behavior) == true
+        if !marqueeOwnsMouse { super.mouseDown(with: adapted) }
     }
-    override func mouseDragged(with event: NSEvent) { nameClick.cancel(); super.mouseDragged(with: pointerSelection.continuing(event, in: self)) }
-    override func mouseUp(with event: NSEvent) { super.mouseUp(with: pointerSelection.continuing(event, in: self)) }
-    override func viewDidMoveToWindow() { pointerSelection.cancel(); super.viewDidMoveToWindow() }
+    override func mouseDragged(with event: NSEvent) {
+        nameClick.cancel()
+        let adapted = pointerSelection.continuing(event, in: self)
+        if marqueeOwnsMouse { marquee?.drag(with: adapted, behavior: behavior) } else { super.mouseDragged(with: adapted) }
+    }
+    override func mouseUp(with event: NSEvent) {
+        let adapted = pointerSelection.continuing(event, in: self)
+        if marqueeOwnsMouse { marqueeOwnsMouse = false; marquee?.end(with: adapted, behavior: behavior) } else { super.mouseUp(with: adapted) }
+    }
+    override func viewDidMoveToWindow() { pointerSelection.cancel(); marquee?.bindWindow(); super.viewDidMoveToWindow() }
     var explorerKeysEnabled: Bool {
         get { behavior == .explorer }
         set { behavior = newValue ? .explorer : .mac }
@@ -548,11 +603,13 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
     var onPaste: (() -> Void)?
     var onRename: (() -> Void)?
     var onTrash: (() -> Void)?
+    var onPermanentDelete: (() -> Void)?
     var onQuickLook: (() -> Void)?
     var onUndo: (() -> Void)?
     var onContextSelection: ((NSEvent) -> Void)?
     var onContextMenu: ((NSEvent) -> NSMenu?)?
     var onSelectionAppearanceChanged: (() -> Void)?
+    var onSelectionCleared: (() -> Void)?
     var commandValidation: ((Selector?) -> Bool)?
     weak var quickLookController: BrowserQuickLookController?
     var onValidateFileDrop: ((NSDraggingInfo) -> NSDragOperation)?
@@ -570,15 +627,33 @@ final class FileIconCollectionView: NSCollectionView, NSMenuItemValidation {
     }
     override func resignFirstResponder() -> Bool {
         pointerSelection.cancel()
+        marquee?.cancel(restore: false)
         let accepted = super.resignFirstResponder()
         if accepted { DispatchQueue.main.async { [weak self] in self?.onSelectionAppearanceChanged?() } }
         return accepted
     }
     override func keyDown(with event: NSEvent) {
         nameClick.cancel()
+        if event.keyCode == 53, marquee?.isArmedOrActive == true { marquee?.cancel(restore: true); return }
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if (event.keyCode == 51 && modifiers == [.command, .option])
+            || (event.keyCode == 117 && modifiers == .shift) {
+            onPermanentDelete?()
+            return
+        }
         if let onShortcut {
             if onShortcut(event) { return }
+            if event.keyCode == 53, modifiers.isEmpty, !selectionIndexPaths.isEmpty {
+                selectionIndexPaths = []
+                onSelectionCleared?()
+                return
+            }
             super.keyDown(with: event); return
+        }
+        if event.keyCode == 53, modifiers.isEmpty, !selectionIndexPaths.isEmpty {
+            selectionIndexPaths = []
+            onSelectionCleared?()
+            return
         }
         if let action = behavior.fileAction(for: event) {
             switch action {
@@ -642,6 +717,7 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
     private(set) var hasThumbnail = false
     private var openingAppearance = FileOpeningAppearance.ordinary
     private var gitLabel: NSTextField?
+    private var gitBadgeColor: NSColor?
     override var isSelected: Bool { didSet { refreshAppearance() } }
     override var highlightState: NSCollectionViewItem.HighlightState { didSet {
         refreshAppearance()
@@ -705,7 +781,7 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
         fileImage.image = thumbnail ?? FileOpeningSymbol.image(role: icon, appearance: openingAppearance)
         cutBadge.isHidden = !cut
         showGitBadge(git)
-        view.toolTip = entry.name + (cut ? " — Cut: ready to move when pasted" : "")
+        view.toolTip = entry.name + (cut ? " · Cut: ready to move when pasted" : "")
         if let explanation = openingAppearance.explanation { view.toolTip = (view.toolTip ?? entry.name) + "\n" + explanation }
         if let git { view.toolTip = ([view.toolTip ?? entry.name] + git.details).joined(separator: "\n") }
         view.setAccessibilityHelp(openingAppearance.explanation ?? (entry.kind.rawValue + ". Open performs the shared browser command."))
@@ -721,7 +797,8 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
         refreshAppearance()
     }
     private func showGitBadge(_ badge: GitStatusBadge?) {
-        guard let badge else { gitLabel?.isHidden = true; return }
+        guard let badge else { gitLabel?.isHidden = true; gitBadgeColor = nil; return }
+        gitBadgeColor = badge.semanticColor
         if gitLabel == nil {
             let note = label("", size: 10, color: .secondaryLabelColor)
             InterfaceMetrics.setFont(note, base: .monospacedSystemFont(ofSize: 10, weight: .semibold))
@@ -745,7 +822,9 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
         background.setAccessibilitySelected(isSelected)
         let text: NSColor = selected ? (emphasized ? .alternateSelectedControlTextColor : .unemphasizedSelectedTextColor) : .labelColor
         filenameLabel.textColor = text
-        gitLabel?.textColor = selected ? text : .secondaryLabelColor
+        gitLabel?.textColor = selected
+            ? text
+            : (gitBadgeColor ?? .secondaryLabelColor)
         fileImage.contentTintColor = hasThumbnail ? nil
             : selected ? text : FileOpeningSymbol.tint(openingAppearance, directory: entry?.kind == .directory)
         fileImage.alphaValue = isCut ? 0.5 : 1
@@ -771,12 +850,278 @@ private final class FileIconBackground: NSView {
     var selected = false
     var emphasized = false
     var dropTarget = false
+    private var isHovered = false
+    private var tracking: NSTrackingArea?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area); tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { setHovered(true) }
+    override func mouseExited(with event: NSEvent) { setHovered(false) }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { setHovered(false) }
+    }
+
+    private func setHovered(_ hovered: Bool) {
+        guard hovered != isHovered else { return }
+        isHovered = hovered
+        let motion = InterfacePresentation.shared.motion
+        let allowAnim = motion.allows(.microAnimations) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if let layer {
+            let lift = (hovered && allowAnim) ? CGFloat(-1.5 * motion.mode.distanceScale) : 0
+            let target = CATransform3DMakeTranslation(0, lift, 0)
+            let from = layer.presentation()?.transform ?? layer.transform
+            layer.removeAnimation(forKey: "iconHoverLift")
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layer.transform = target
+            CATransaction.commit()
+            if allowAnim {
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = from; anim.toValue = target
+                anim.duration = 0.13 * motion.mode.durationScale
+                anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.add(anim, forKey: "iconHoverLift")
+            }
+        }
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6)
         if selected {
             (emphasized ? NSColor.selectedContentBackgroundColor : .unemphasizedSelectedContentBackgroundColor).setFill(); path.fill()
+        } else if isHovered {
+            NSColor.labelColor.withAlphaComponent(0.05).setFill(); path.fill()
         }
         if dropTarget { FileDropAppearance.draw(path) }
+    }
+}
+
+@MainActor
+final class IconCollectionMarqueeSelection: NSObject {
+    private weak var collectionView: NSCollectionView?
+    private weak var scrollView: NSScrollView?
+    private weak var parent: NSView?
+    private let onSelectionUpdated: () -> Void
+    private let overlay = IconSelectionOverlay()
+    private var observations: [BrowserNotificationObservation] = []
+    private var timer: Timer?
+    private var lastEvent: NSEvent?
+    private var origin: NSPoint?
+    private var pointerInWindow: NSPoint?
+    private var initialIndices = IndexSet()
+    private var modifiers: NSEvent.ModifierFlags = []
+    private var armed = false
+    private(set) var isActive = false
+    var isArmedOrActive: Bool { armed || isActive }
+
+    init(collectionView: NSCollectionView, scrollView: NSScrollView, parent: NSView,
+         onSelectionUpdated: @escaping () -> Void) {
+        self.collectionView = collectionView
+        self.scrollView = scrollView
+        self.parent = parent
+        self.onSelectionUpdated = onSelectionUpdated
+        super.init()
+        overlay.setAccessibilityElement(false)
+        parent.addSubview(overlay, positioned: .above, relativeTo: nil)
+        layout()
+        bindWindow()
+    }
+
+    isolated deinit { timer?.invalidate() }
+
+    func layout() {
+        guard let parent else { return }
+        overlay.frame = parent.bounds
+        if isActive { update() }
+    }
+
+    func bindWindow() {
+        observations.removeAll()
+        guard let window = overlay.window else { cancel(restore: false); return }
+        for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+            observations.append(BrowserNotificationObservation(name: name, object: window) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancel(restore: true) }
+            })
+        }
+        if let clipView = scrollView?.contentView {
+            clipView.postsBoundsChangedNotifications = true
+            observations.append(BrowserNotificationObservation(name: NSView.boundsDidChangeNotification, object: clipView) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isActive else { return }
+                    self.update()
+                }
+            })
+        }
+    }
+
+    func begin(with event: NSEvent, behavior: BrowserBehaviorPreferences) -> Bool {
+        guard event.type == .leftMouseDown, event.clickCount == 1,
+              let collectionView, let scrollView, event.window === collectionView.window,
+              !scrollView.isHiddenOrHasHiddenAncestor else { return false }
+        let initialModifiers = BrowserPointerSelection.modifiers(event.modifierFlags, behavior: behavior)
+        guard !initialModifiers.contains(.control) else { return false }
+        let clip = scrollView.contentView
+        guard clip.bounds.contains(clip.convert(event.locationInWindow, from: nil)) else { return false }
+        let point = collectionView.convert(event.locationInWindow, from: nil)
+        guard collectionView.indexPathForItem(at: point) == nil else { return false }
+        finish(restore: false)
+        origin = point
+        pointerInWindow = event.locationInWindow
+        lastEvent = event
+        initialIndices = IndexSet(collectionView.selectionIndexPaths.map(\.item))
+        modifiers = initialModifiers.intersection(.deviceIndependentFlagsMask)
+        armed = true
+        if let parent, overlay.superview === parent, parent.subviews.last !== overlay {
+            parent.addSubview(overlay, positioned: .above, relativeTo: nil)
+        }
+        collectionView.window?.makeFirstResponder(collectionView)
+        return true
+    }
+
+    func drag(with event: NSEvent, behavior: BrowserBehaviorPreferences) {
+        guard armed, let origin, let collectionView, event.window === collectionView.window else { cancel(restore: false); return }
+        let point = collectionView.convert(event.locationInWindow, from: nil)
+        if !isActive {
+            guard hypot(point.x - origin.x, point.y - origin.y) >= 3 else { return }
+            isActive = true
+            startAutoscroll()
+        }
+        pointerInWindow = event.locationInWindow
+        lastEvent = event
+        modifiers = BrowserPointerSelection.modifiers(event.modifierFlags, behavior: behavior).intersection(.deviceIndependentFlagsMask)
+        update()
+    }
+
+    func end(with event: NSEvent, behavior: BrowserBehaviorPreferences) {
+        guard armed else { return }
+        if isActive {
+            pointerInWindow = event.locationInWindow
+            lastEvent = event
+            modifiers = BrowserPointerSelection.modifiers(event.modifierFlags, behavior: behavior).intersection(.deviceIndependentFlagsMask)
+            update()
+        } else if !modifiers.contains(.shift), !modifiers.contains(.command), let collectionView {
+            if !collectionView.selectionIndexPaths.isEmpty {
+                collectionView.selectionIndexPaths = []
+                onSelectionUpdated()
+            }
+        }
+        finish(restore: false)
+    }
+
+    func cancel(restore: Bool) { finish(restore: restore) }
+
+    private func startAutoscroll() {
+        timer?.invalidate()
+        let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isActive, let event = self.lastEvent, let collectionView = self.collectionView, let scrollView = self.scrollView else {
+                    self?.cancel(restore: false)
+                    return
+                }
+                if collectionView.autoscroll(with: event) {
+                    self.update()
+                } else if let pointerInWindow = self.pointerInWindow {
+                    let clipView = scrollView.contentView
+                    let body = clipView.bounds
+                    let local = clipView.convert(pointerInWindow, from: nil)
+                    let edgeZone: CGFloat = 28
+                    var deltaY: CGFloat = 0
+                    if local.y < body.minY + edgeZone, local.y >= body.minY - 8 {
+                        deltaY = -max(4, (body.minY + edgeZone - local.y) * 0.45)
+                    } else if local.y > body.maxY - edgeZone, local.y <= body.maxY + 8 {
+                        deltaY = max(4, (local.y - (body.maxY - edgeZone)) * 0.45)
+                    }
+                    if deltaY != 0 {
+                        let maxY = max(0, collectionView.bounds.height - body.height)
+                        let nextY = min(maxY, max(0, body.origin.y + deltaY))
+                        if abs(nextY - body.origin.y) > 0.5 {
+                            clipView.scroll(to: NSPoint(x: body.origin.x, y: nextY))
+                            scrollView.reflectScrolledClipView(clipView)
+                            self.update()
+                        }
+                    }
+                }
+            }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .eventTracking)
+    }
+
+    private func update() {
+        guard isActive, let origin, let pointerInWindow, let collectionView, let scrollView else { return }
+        let point = collectionView.convert(pointerInWindow, from: nil)
+        let docRect = NSRect(x: min(origin.x, point.x), y: min(origin.y, point.y),
+                             width: max(1, abs(point.x - origin.x)), height: max(1, abs(point.y - origin.y)))
+        let attrs = collectionView.collectionViewLayout?.layoutAttributesForElements(in: docRect) ?? []
+        let intersected = IndexSet(attrs.compactMap {
+            $0.representedElementCategory == .item && $0.frame.intersects(docRect) ? $0.indexPath?.item : nil
+        })
+        let targetIndices = TableMarqueeSelection.selection(base: initialIndices, intersected: intersected, modifiers: modifiers)
+        let targetPaths = Set(targetIndices.map { IndexPath(item: $0, section: 0) })
+        if targetPaths != collectionView.selectionIndexPaths {
+            collectionView.selectionIndexPaths = targetPaths
+            onSelectionUpdated()
+        }
+        let a = collectionView.convert(origin, to: overlay)
+        let b = collectionView.convert(point, to: overlay)
+        let clip = scrollView.contentView.convert(scrollView.contentView.bounds, to: overlay)
+        let rect = NSRect(x: min(a.x, b.x), y: min(a.y, b.y),
+                          width: max(1, abs(b.x - a.x)), height: max(1, abs(b.y - a.y))).intersection(clip)
+        overlay.rectangle = (rect.isNull || rect.isEmpty) ? nil : rect
+    }
+
+    private func finish(restore: Bool) {
+        let shouldRestore = restore && isActive
+        isActive = false
+        armed = false
+        timer?.invalidate()
+        timer = nil
+        overlay.rectangle = nil
+        if shouldRestore, let collectionView {
+            collectionView.selectionIndexPaths = Set(initialIndices.map { IndexPath(item: $0, section: 0) })
+            onSelectionUpdated()
+        }
+        origin = nil
+        pointerInWindow = nil
+        lastEvent = nil
+        initialIndices = []
+    }
+}
+
+@MainActor
+private final class IconSelectionOverlay: NSView {
+    var rectangle: NSRect? { didSet { needsDisplay = true } }
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.zPosition = 1000
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let rectangle, !rectangle.isNull, !rectangle.isEmpty else { return }
+        let path = NSBezierPath(roundedRect: rectangle.insetBy(dx: 0.5, dy: 0.5), xRadius: 2, yRadius: 2)
+        InterfaceAccent.nativeColor.withAlphaComponent(0.16).setFill()
+        path.fill()
+        InterfaceAccent.nativeColor.withAlphaComponent(0.85).setStroke()
+        path.lineWidth = 1
+        path.stroke()
     }
 }

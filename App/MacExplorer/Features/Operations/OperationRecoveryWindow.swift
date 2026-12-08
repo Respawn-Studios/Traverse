@@ -845,7 +845,7 @@ final class OperationRecoveryWindowController: NSWindowController, NSWindowDeleg
             } else {
                 empty = switch selectedFilter {
                 case .attention: (hasMoreAttention || historyNeedsRefresh ? "No loaded operations need attention" : "No operations need attention",
-                                  "Use Undo for reversible changes or History for earlier results.")
+                                  "Verified operations settle automatically in the background and remain recorded in History and App Logs. Use Undo for reversible changes.")
                 case .undo: ("No loaded operations can be undone", "Use History to see other recorded results.")
                 case .history: ("No recorded operations", "Results appear here after you run a file operation.")
                 }

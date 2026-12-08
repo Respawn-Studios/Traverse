@@ -60,18 +60,25 @@
   </tbody>
 </table>
 
+<p align="center">
+  <a href="docs/media/screenshots/dual-pane-dark.png"><img src="docs/media/screenshots/dual-pane-dark.png" width="760" alt="Traverse 0.6.0 dual-pane workspace in Dark Mode with Git status footer and sidebar tags"></a>
+</p>
+
 ## Make room for your files
 
-- **Tabs and up to four panes.** Keep a source folder beside its destination,
-  open several locations in each pane, and move tabs between panes.
-- **Direct handoffs.** Use Copy or Move to Other Pane for local files. Copy
-  supported archive and server selections into a local pane, or send local
-  items to a connected server pane.
-- **A workspace you can return to.** Save layouts and profiles, keep folder-view
-  choices, and navigate with breadcrumbs, an editable address and Back/Forward.
-- **A sidebar that fits.** Pin folders, reorder categories and locations, resize
-  the sidebar or hide it completely. The footer button brings it back at its
-  previous width, with your expanded sections and ordering intact.
+- **Tabs, up to four panes, and Miller Columns.** Keep a source folder beside
+  its destination, open several locations in each pane, switch between Details,
+  List, Icons, and native AppKit Miller Columns (`Columns` view), and move tabs
+  between panes.
+- **Finder or Explorer starting point.** Pick a Finder or Explorer experience
+  preset in Guided Setup or Settings, then customize any individual shortcut,
+  tag, or chrome option freely.
+- **Direct handoffs across local, cloud, and servers.** Drag and drop smoothly
+  between local folders, 9 cloud storage providers, SFTP, SMB, and archives
+  with zero-prompt transfers and live status-bar progress.
+- **A customizable sidebar with Finder Color Tags.** Pin folders, browse by
+  Finder Color Tags, unify SMB/SFTP/Cloud under **Network**, or open
+  **Customize Sidebar…** for custom SF Symbols, colors, and category ordering.
 
 <p align="center">
   <a href="docs/media/tutorials/tabs-and-panes.gif"><img src="docs/media/tutorials/tabs-and-panes.gif" width="600" alt="Arrange tabs and folder panes in Traverse 0.2.0"></a>
@@ -128,18 +135,23 @@
 
 [Editor behavior and saved versions](docs/guides/features.md#text-editor)
 
-## Bring your servers into the workspace
+## Bring your cloud drives and servers into the workspace
 
-- **SFTP and SMB alongside local folders.** Browse, inspect properties and use
-  supported file, group and folder transfers and server actions.
-- **Open a saved server with one click.** Use the sidebar or This Mac to connect
-  with retained settings. Missing credentials or a changed server identity ask
-  for attention instead of silently proceeding.
-- **Keep SSH setup explicit.** Select keys and OpenSSH user certificates, retain
-  their access when requested, and reread a refreshed certificate on reconnect.
-  Remembered servers and saved passwords remain separate choices.
+- **9 direct cloud providers alongside SFTP and SMB.** Connect Google Drive,
+  Microsoft OneDrive, Dropbox, pCloud, kDrive, Koofr, WebDAV/Nextcloud,
+  Seafile, and S3-compatible object storage right next to SFTP/SMB servers and
+  local drives.
+- **Zero-prompt cross-pane transfers and live cloud editing.** Drag files
+  between any two panes (local, cloud, or server), preview with Quick Look,
+  rename inline, and edit cloud text files directly in Traverse Editor.
+- **Open a saved connection with one click.** Use This Mac or the unified
+  **Network** sidebar section to reconnect with isolated Keychain credentials.
 
-[Connections, reconnect and transfer scope](docs/guides/features.md#sftp-and-smb)
+<p align="center">
+  <a href="docs/media/screenshots/this-mac-dark.png"><img src="docs/media/screenshots/this-mac-dark.png" width="760" alt="Traverse 0.6.0 This Mac overview showing mounted drives, Network Storage, and Finder Color Tags"></a>
+</p>
+
+[Connections, cloud drives and transfer scope](docs/guides/features.md#sftp-and-smb)
 
 ## See where your storage goes
 
@@ -195,9 +207,8 @@ If Homebrew asks for permission to load the cask, run
 then run the install command again.
 
 Requires macOS 15 or later. Choose the Apple Silicon or Intel download, or let
-Homebrew pick for you. The signed 0.5.0 installers passed startup and quit checks
-on native Apple Silicon and Intel macOS 15 runners. We'd love to hear how
-Traverse runs on your own Intel Mac. [Installer checks](https://github.com/Respawn-Studios/Traverse/actions/runs/46891146676)
+Homebrew pick for you. Both signed, notarized Apple Silicon (`arm64`) and Intel
+(`x86_64`) direct installers are built and verified for macOS 15 or later.
 
 Coming from a private beta? Finish pending operations there and quit it before
 installing. The direct edition keeps its settings and recovery records in a

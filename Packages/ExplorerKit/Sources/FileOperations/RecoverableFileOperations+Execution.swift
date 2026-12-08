@@ -141,6 +141,10 @@ extension RecoverableFileOperations {
                 let canMerge = !protectedDestination && source != destination && kind == .folders
                 var conflict = TransferConflict(id: id, source: source, destination: destination, canMerge: canMerge)
                 conflict.kind = kind
+                conflict.sourceModifiedAt = Date(timeIntervalSince1970: TimeInterval(sourceSnapshot.modifiedSeconds) + TimeInterval(sourceSnapshot.modifiedNanos) / 1_000_000_000.0)
+                conflict.destinationModifiedAt = Date(timeIntervalSince1970: TimeInterval(existing.modifiedSeconds) + TimeInterval(existing.modifiedNanos) / 1_000_000_000.0)
+                conflict.sourceSize = Int64(sourceSnapshot.size)
+                conflict.destinationSize = Int64(existing.size)
                 conflict.destinationHistoryProtected = protectedDestination
                 conflicts.append(conflict)
                 if canMerge {
@@ -733,8 +737,10 @@ extension RecoverableFileOperations {
                     // A plain same-volume rename needs no staging or retained original.
                     let observeUncreatedArea: ((URL) -> Void)? = privateStorage != nil && externalStorage == nil
                         ? { uncreatedPrivateArea = $0 } : nil
+                    let systemStage = (privateStorage == nil && prefersPrivateTransferStorage)
+                        ? systemReplacementStageAnchor(near: destinationParent) : nil
                     let area = try needsArea
-                        ? recoveryArea(in: privateStorage?.root ?? destinationParent, record: record,
+                        ? recoveryArea(in: privateStorage?.root ?? systemStage ?? destinationParent, record: record,
                                        journal: store, ordinaryCloudAccess: cloud,
                                        onUncreatedPrivateArea: observeUncreatedArea) : nil
                     preparedArea = area
@@ -942,7 +948,8 @@ extension RecoverableFileOperations {
                         let sourceParent = try DirectoryAnchor(entry.source.deletingLastPathComponent(), resolve: false)
                         guard sourceParent.identity.sameObject(as: entry.sourceParent) else { throw FileOperationFailure.sourceChanged }
                         let sourceStorage = try localStaging(for: sourceParent)
-                        let backup = try recoveryArea(in: sourceStorage?.root ?? sourceParent, record: record,
+                        let backupParent = sourceStorage?.root ?? systemReplacementStageAnchor(near: sourceParent) ?? sourceParent
+                        let backup = try recoveryArea(in: backupParent, record: record,
                                                       journal: store, ordinaryCloudAccess: cloud)
                         let validatePublishedMove: (() throws -> Void)?
                         if original.identity.type == S_IFREG, entry.destinationIdentity == nil,
@@ -1088,7 +1095,8 @@ extension RecoverableFileOperations {
                 let expected = try verifiedTree(container.source, cancellation: cancellation, ordinaryCloudAccess: cloud)
                 guard expected.identity == start else { throw FileOperationFailure.sourceChanged }
                 let sourceStorage = try localStaging(for: parent)
-                let area = try recoveryArea(in: sourceStorage?.root ?? parent, record: record, journal: store, ordinaryCloudAccess: cloud)
+                let mergeParent = sourceStorage?.root ?? systemReplacementStageAnchor(near: parent) ?? parent
+                let area = try recoveryArea(in: mergeParent, record: record, journal: store, ordinaryCloudAccess: cloud)
                 try renameStep(container.source, area.url.appendingPathComponent("merged-source"), expectedTree: expected,
                                record: record, journal: store, cancellation: cancellation, protection: protection,
                                ordinaryCloudAccess: cloud, privateTransferRename: sourceStorage.map { .init(storage: $0, entry: .mergedSource) })
@@ -1269,6 +1277,25 @@ extension RecoverableFileOperations {
         let parent = try DirectoryAnchor(entry.destination.deletingLastPathComponent(), resolve: false)
         guard parent.identity.sameObject(as: entry.destinationParent) else { throw FileOperationFailure.destinationChanged }
         return parent
+    }
+
+    internal func systemReplacementStageAnchor(near target: DirectoryAnchor) -> DirectoryAnchor? {
+        guard prefersPrivateTransferStorage else { return nil }
+        guard let stageURL = try? FileManager.default.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: target.url,
+            create: true
+        ) else { return nil }
+        guard let anchor = try? DirectoryAnchor(stageURL, resolve: false) else {
+            try? FileManager.default.removeItem(at: stageURL)
+            return nil
+        }
+        guard anchor.identity.device == target.identity.device else {
+            try? FileManager.default.removeItem(at: stageURL)
+            return nil
+        }
+        return anchor
     }
 
     internal func recoveryArea(in parent: DirectoryAnchor, record: JournalEditSession, journal: OperationJournal,
@@ -2025,7 +2052,8 @@ extension RecoverableFileOperations {
                 if prefersPrivateTransferStorage, let ordinaryCloudAccess {
                     storage = PrivateTransferStorage.prepare(for: destination, journal: store, cloud: ordinaryCloudAccess)
                 }
-                let area = try recoveryArea(in: storage?.root ?? destination, record: value, journal: store,
+                let stageParent = storage?.root ?? (ordinaryCloudAccess == nil ? systemReplacementStageAnchor(near: destination) : nil) ?? destination
+                let area = try recoveryArea(in: stageParent, record: value, journal: store,
                                             ordinaryCloudAccess: ordinaryCloudAccess)
                 try ordinaryCloudAccess?.requireDirectory(area)
                 guard mkdirat(area.fd, "payload", 0o755) == 0 else { throw posixFailure() }

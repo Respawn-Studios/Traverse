@@ -21,3 +21,8 @@ Distribution/LicenseSupplements/** -text
 # The pinned crash-engine tree is checked byte-for-byte against its provenance.
 # Preserve upstream line endings and whitespace rather than normalizing a copy.
 Vendor/PLCrashReporter/** -text -whitespace
+
+# Exclude vendored third-party libraries and package tests from GitHub language stats.
+Vendor/** linguist-vendored
+Packages/ExplorerKit/Tests/** linguist-generated
+App/MacExplorer/Development/** linguist-generated

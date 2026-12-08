@@ -312,8 +312,10 @@ enum TextSyntaxLanguage: String, Codable, Equatable, Sendable, CaseIterable {
         case .webAssembly: .doubleSemicolon
         case .systemdUnit, .desktopEntry, .gitConfig, .dotenv, .nginx, .r, .julia, .gherkin, .ninja: .hash
         case .tcl: nil // A hash only starts a comment where a new command can begin.
-        // Do not insert invalid line comments into strict JSON or markup.
-        case .plain, .json, .jsonLines, .css, .html, .xml, .astro, .vue, .svelte, .markdown, .httpRequest, .justfile, .windowsBatch,
+        case .html, .xml, .astro, .vue, .svelte: .html
+        case .css: .cssBlock
+        // Do not insert invalid line comments into strict JSON or plain prose.
+        case .plain, .json, .jsonLines, .markdown, .httpRequest, .justfile, .windowsBatch,
              .csv, .tsv, .log, .patch, .gitIgnore, .gitAttributes, .javaProperties, .ocaml, .latex, .bibtex, .asciidoc, .restructuredText, .gettext,
              .php, .subRip, .webVTT, .iCalendar, .vCard: nil
         }

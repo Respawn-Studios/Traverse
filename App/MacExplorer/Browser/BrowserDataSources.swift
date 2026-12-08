@@ -46,8 +46,11 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
 
     func decorateFilenameCell(_ cell: FileNameCellView, for entry: FileEntry, opening: FileOpeningAppearance, cut: Bool) {
         let git = gitControls.badge(for: entry)
-        cell.showCutMarker(cut); cell.showNameBadge(git?.text)
-        let details = ([cut ? "Cut: ready to move when pasted" : nil, opening.explanation].compactMap { $0 }) + (git?.details ?? [])
+        cell.showCutMarker(cut)
+        cell.showNameBadge(git?.text, color: git?.semanticColor)
+        cell.showFinderTags(settings.showsFinderTagDots ? entry.finderTags : [])
+        let tagNote = entry.finderTags.isEmpty ? nil : "Tags: " + entry.finderTags.joined(separator: ", ")
+        let details = ([cut ? "Cut: ready to move when pasted" : nil, tagNote, opening.explanation].compactMap { $0 }) + (git?.details ?? [])
         let text = cell.textField?.stringValue ?? entry.name
         if metadataSearch.isShowingResults {
             cell.toolTip = ([entry.url.path, metadataSearch.savedNames.reason(entry.url)] + details).joined(separator: "\n")
@@ -68,7 +71,7 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
     }()
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !usesFileIcons else { return }
+        guard !usesFileIcons && !usesMillerColumns else { return }
         fileSelectionDidChange()
     }
 
@@ -105,7 +108,13 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             favorites.append(SidebarNode("Trash", icon: "trash", children: [],
                                          detail: "Restore items moved to Trash with Traverse", action: .openTrash))
         }
-        let remembered = sidebarLayoutRemembered(rememberedFolderSidebar.group(for: rememberedFolders))
+        let visibleRememberedFolders = TraverseAccessPolicy.requiresFolderSelection
+            ? rememberedFolders
+            : rememberedFolders.filter {
+                if case .unavailable = $0.state, $0.url == nil, $0.syncedDrive == nil { return false }
+                return true
+            }
+        let remembered = sidebarLayoutRemembered(rememberedFolderSidebar.group(for: visibleRememberedFolders))
         sidebarRoots = [
             sidebarLayout.bindRoot(SidebarNode("This Mac", location: .computer, icon: "desktopcomputer", children: []), to: .computer),
             sidebarLayout.bindRoot(SidebarNode("Places", group: true, children: favorites), to: .places)
@@ -116,22 +125,32 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         if remotePinned.children?.isEmpty == false { sidebarRoots.append(remotePinned) }
         sidebarRoots.append(sidebarLayout.bindRoot(SidebarNode("Locations", group: true, children: []), to: .locations))
         presentConnectedLocations(connectedLocationSnapshot, rebuilding: true)
-        if !rememberedFolders.isEmpty { sidebarRoots.append(remembered) }
-        updateSidebarVolumes()
+        if !visibleRememberedFolders.isEmpty { sidebarRoots.append(remembered) }
+        updateSidebarVolumes(rebuilding: true)
         sidebarLayoutOrderRoots()
+        var tagsGroup: SidebarNode?
+        let customization = sidebarCustomization.preferences
+        if settings.showsSidebarTags && !customization.isSectionHidden(.tags) {
+            let tagNodes = FinderTagPalette.standardNames.map { colorName in
+                SidebarNode(colorName, icon: "circle.fill", children: [],
+                            detail: "Show items tagged \(colorName)", action: .openFinderTag(colorName))
+            }
+            let title = customization.displayTitle(for: .tags, fallback: "Tags")
+            let group = SidebarNode(title, group: true, children: tagNodes)
+            sidebarRoots.append(group)
+            tagsGroup = group
+        }
+        applySidebarCustomizationToRoots()
+        applySidebarCustomizationAppearance()
         outline.reloadData()
         sidebarLayout.restoreExpansion()
+        if let tagsGroup { outline.expandItem(tagsGroup) }
+        for root in sidebarRoots where root.group && sidebarLayout.section(for: root) == nil && root !== tagsGroup {
+            outline.expandItem(root)
+        }
     }
 
-    func updateSidebarVolumes() {
-        guard let group = sidebarRoots.first(where: { $0.title == "Locations" }) else { return }
-        let wasUpdating = updatingSidebarSelection
-        updatingSidebarSelection = true
-        defer { updatingSidebarSelection = wasUpdating; syncSidebarSelection(); dragDrop.destinationsChanged() }
-        let observedNodes = volumes.map { volume in
-            SidebarNode(volume.name, location: .directory(volume.url),
-                        icon: volume.kind == .network ? "network" : volume.kind == .internalDisk ? "internaldrive" : "externaldrive")
-        }
+    func buildCloudConnectionRows() -> [SidebarNode] {
         let driveApp = ApplicationGoogleDrive.shared
         let oneDriveApp = ApplicationOneDrive.shared
         let dropboxApp = ApplicationDropbox.shared
@@ -219,12 +238,26 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             return target.map { BrowserCloudConnectionTile(target: $0, name: row.title,
                 detail: row.detail ?? "Connected", syncedDrive: row.syncedDrive) }
         })
+        return cloudRows
+    }
+
+    func updateSidebarVolumes(rebuilding: Bool = false) {
+        let wasUpdating = updatingSidebarSelection
+        updatingSidebarSelection = true
+        defer { updatingSidebarSelection = wasUpdating; if !rebuilding { syncSidebarSelection(); dragDrop.destinationsChanged() } }
+        let observedNodes = volumes.map { volume in
+            SidebarNode(volume.name, location: .directory(volume.url),
+                        icon: volume.kind == .network ? "network" : volume.kind == .internalDisk ? "internaldrive" : "externaldrive")
+        }
         let unavailable = workspace?.initialVolumeObservationUnavailable == true
-            ? [SidebarNode("Locations unavailable — open This Mac and Refresh to retry",
+            ? [SidebarNode("Locations unavailable. Open This Mac and Refresh to retry",
                            icon: "exclamationmark.triangle", children: [])] : []
-        group.children = sidebarLayoutVolumes(observedNodes) + unavailable + cloudRows
-        outline.reloadItem(group, reloadChildren: true)
-        sidebarLayout.restoreExpansion()
+        if let group = sidebarLayout.root(for: .locations) ?? sidebarRoots.first(where: { $0.title == "Locations" && $0.group }) {
+            group.children = sidebarLayoutVolumes(observedNodes) + unavailable
+            if !rebuilding { outline.reloadItem(group, reloadChildren: true) }
+        }
+        updateNetworkSidebarGroup(rebuilding: rebuilding)
+        if !rebuilding { sidebarLayout.restoreExpansion() }
     }
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -265,6 +298,7 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         guard let node = item as? SidebarNode else { return false }
         switch node.action {
         case .openTrash: return canShowOwnedTrash
+        case .openFinderTag: return true
         case .openSavedGoogleDrive: return canOpenGoogleDrive
         case .openSavedOneDrive: return canConnectOneDrive
         case .openSavedDropbox: return canConnectDropbox
@@ -313,9 +347,32 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         case .openSavedKoofrAPI: .webDAV(.koofr)
         default: node.syncedDrive.map(BrowserProviderMark.synced) ?? node.location.flatMap(BrowserProviderMark.forLocation)
         }
-        cell.imageView?.image = node.action == .openTrash ? TrashIndicator.images[trashStatus.level]
-            : provider?.image(maximumSize: 15) ?? symbol(node.icon, node.title)
-        cell.imageView?.contentTintColor = cell.imageView?.image?.isTemplate == false ? nil : .secondaryLabelColor
+        let customization = sidebarCustomization.preferences
+        if case .openFinderTag(let tagName) = node.action {
+            cell.imageView?.image = FinderTagPalette.sidebarDotImage(for: tagName)
+            cell.imageView?.contentTintColor = nil
+        } else if let customSymbol = node.customSymbolName, let customImage = symbol(customSymbol, node.title) {
+            cell.imageView?.image = customImage
+            if let customTint = node.customTintColor {
+                cell.imageView?.contentTintColor = customTint
+            } else if customization.iconStyle == .colorful {
+                cell.imageView?.contentTintColor = SidebarCustomizationPreferences.semanticColor(for: customSymbol)
+            } else {
+                cell.imageView?.contentTintColor = .secondaryLabelColor
+            }
+        } else {
+            cell.imageView?.image = node.action == .openTrash ? TrashIndicator.images[trashStatus.level]
+                : provider?.image(maximumSize: 15) ?? symbol(node.icon, node.title)
+            if cell.imageView?.image?.isTemplate == false {
+                cell.imageView?.contentTintColor = nil
+            } else if let customTint = node.customTintColor {
+                cell.imageView?.contentTintColor = customTint
+            } else if customization.iconStyle == .colorful {
+                cell.imageView?.contentTintColor = SidebarCustomizationPreferences.semanticColor(for: node.icon)
+            } else {
+                cell.imageView?.contentTintColor = .secondaryLabelColor
+            }
+        }
         cell.configureConnecting(node.serverBookmark.map { savedServerLocations.connectingPhase(for: $0) != nil } ?? false,
             animated: settings.motion.allows(.pages))
         cell.textField?.stringValue = node.title
@@ -335,20 +392,32 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !updatingSidebarSelection, outline.selectedRow >= 0, let node = outline.item(atRow: outline.selectedRow) as? SidebarNode else { return }
+        let fromMouse = NSApp.currentEvent.map { $0.type == .leftMouseDown || $0.type == .leftMouseUp } == true
         if let action = node.action {
             switch action {
             case .openTrash: showOwnedTrash(nil)
-            case .openSavedGoogleDrive(let shortcut): ApplicationGoogleDrive.shared.openSaved(shortcut, from: self)
-            case .openSavedOneDrive(let shortcut): ApplicationOneDrive.shared.openSaved(shortcut, from: self)
-            case .openSavedDropbox(let shortcut): ApplicationDropbox.shared.openSaved(shortcut, from: self)
-            case .openSavedWebDAV(let shortcut): ApplicationWebDAV.shared.openSaved(shortcut, from: self)
-            case .openSavedSeafile(let shortcut): ApplicationSeafile.shared.openSaved(shortcut, from: self)
-            case .openSavedS3(let shortcut): ApplicationS3Bucket.shared.openSaved(shortcut, from: self)
-            case .openSavedKDriveAPI(let shortcut): ApplicationKDriveAPI.shared.openSaved(shortcut, from: self)
-            case .openSavedPCloudAPI(let shortcut): ApplicationPCloudAPI.shared.openSaved(shortcut, from: self)
-            case .openSavedKoofrAPI(let shortcut): ApplicationKoofrAPI.shared.openSaved(shortcut, from: self)
+            case .openFinderTag(let tagName): openSidebarFinderTag(tagName)
+            case .openSavedGoogleDrive(let shortcut):
+                if ApplicationGoogleDrive.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("Google Drive") }
+            case .openSavedOneDrive(let shortcut):
+                if ApplicationOneDrive.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("OneDrive") }
+            case .openSavedDropbox(let shortcut):
+                if ApplicationDropbox.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("Dropbox") }
+            case .openSavedWebDAV(let shortcut):
+                if ApplicationWebDAV.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback(shortcut.provider.name) }
+            case .openSavedSeafile(let shortcut):
+                if ApplicationSeafile.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("Seafile") }
+            case .openSavedS3(let shortcut):
+                if ApplicationS3Bucket.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback(shortcut.provider.service.name) }
+            case .openSavedKDriveAPI(let shortcut):
+                if ApplicationKDriveAPI.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("kDrive") }
+            case .openSavedPCloudAPI(let shortcut):
+                if ApplicationPCloudAPI.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("pCloud") }
+            case .openSavedKoofrAPI(let shortcut):
+                if ApplicationKoofrAPI.shared.openSaved(shortcut, from: self) { beginCloudConnectionFeedback("Koofr") }
             }
             syncSidebarSelection()
+            if fromMouse { focusBrowserContent() }
             return
         }
         if let connection = node.connectionTarget { focusConnectedLocation(connection); return }
@@ -356,17 +425,19 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         if let id = node.remotePin { openRemotePin(id); return }
         if let id = rememberedFolderSidebar.referenceID(for: node) {
             openRememberedFolderReference(id)
+            if fromMouse { focusBrowserContent() }
             return
         }
         guard let location = node.location else { return }
         if case .googleDrive(let root) = location { focusGoogleDriveLocation(root); return }
         if location.isLiveCloudStorageRoute { focusCloudStorageLocation(location); return }
         if let url = location.directoryURL, isSyncedCloudLocation(url),
-           let group = outline.parent(forItem: node) as? SidebarNode, sidebarLayout.section(for: group) == .locations {
+           node.syncedDrive != nil {
             if !focusCloudStorageLocation(location) { syncSidebarSelection() }
             return
         }
         navigate(to: location)
+        if fromMouse { focusBrowserContent() }
     }
 
     func syncSidebarSelection() {
@@ -410,8 +481,7 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
             }
             if let root = node.location, root.isLiveCloudStorageRoute { return root.sharesCloudConnection(with: location) }
             if let root = node.location?.directoryURL, root == cloudAvailabilityFolder?.observation?.rootURL,
-               isSyncedCloudLocation(root),
-               let group = outline.parent(forItem: node) as? SidebarNode, sidebarLayout.section(for: group) == .locations {
+               isSyncedCloudLocation(root), node.syncedDrive != nil {
                 return true
             }
             if node.location == location { return true }

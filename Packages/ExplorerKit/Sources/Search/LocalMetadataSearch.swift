@@ -159,7 +159,8 @@ public final class LocalMetadataSearch: @unchecked Sendable {
             // published Swift values retain their normal strong ownership.
             let continueWalking = autoreleasepool { () -> Bool in
                 // A renamed/replaced parent must not redirect subsequent observation.
-                guard MetadataObservation.descriptorPath(descriptor) == url.path else {
+                guard let actualParent = MetadataObservation.descriptorPath(descriptor),
+                      actualParent == url.path || actualParent.caseInsensitiveCompare(url.path) == .orderedSame else {
                     state.issue(url, .changedDuringSearch); return false
                 }
                 errno = 0
@@ -195,16 +196,24 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                     return true
                 }
                 var kind = MetadataObservation.kind(observed)
+                // Fast-path: skip expensive LaunchServices resourceValues + second fstatat
+                // for regular files that cannot match the filename/size/date request.
+                if kind == .file {
+                    let preliminary = MetadataObservation.entry(child, name: name, kind: .file, observed: observed)
+                    if !request.matches(preliminary) { return true }
+                }
+                var finderTags: [String] = []
                 if kind == .symbolicLink {
                     state.issue(child, .symbolicLink)
                 } else {
                     do {
-                        let values = try child.resourceValues(forKeys: [.isPackageKey, .isUbiquitousItemKey, .isHiddenKey])
+                        let values = try child.resourceValues(forKeys: [.isPackageKey, .isUbiquitousItemKey, .isHiddenKey, .tagNamesKey])
                         if values.isUbiquitousItem == true && !includesCloudMetadata {
                             state.issue(child, .cloudItem); return true
                         }
                         if !scope.showHidden && values.isHidden == true { state.issue(child, .hidden); return true }
                         if kind == .directory && values.isPackage == true { kind = .package }
+                        if let tags = values.tagNames, !tags.isEmpty { finderTags = tags }
                     } catch {
                         // Do not descend when package/provider boundaries are unknown.
                         state.issue(child, .metadataUnavailable); return true
@@ -218,7 +227,7 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                         state.issue(child, .changedDuringSearch); return true
                     }
                 }
-                var entry = MetadataObservation.entry(child, name: name, kind: kind, observed: observed)
+                var entry = MetadataObservation.entry(child, name: name, kind: kind, observed: observed, finderTags: finderTags)
                 if inChosenCloudFolder {
                     if kind == .directory { entry.recordListedIdentity(observed) }
                     entry.listedSearchParent = parentIdentity
@@ -270,7 +279,7 @@ enum MetadataObservation {
         match.listedSearchParent = parentIdentity
         return match
     }
-    static func entry(_ url: URL, name: String, kind: FileKind, observed: stat) -> FileEntry {
+    static func entry(_ url: URL, name: String, kind: FileKind, observed: stat, finderTags: [String] = []) -> FileEntry {
         func date(_ time: timespec) -> Date {
             Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
         }
@@ -279,7 +288,7 @@ enum MetadataObservation {
                          byteCount: kind == .file || kind == .symbolicLink ? Int64(observed.st_size) : nil,
                          modifiedAt: date(observed.st_mtimespec),
                          createdAt: birth.tv_sec == 0 && birth.tv_nsec == 0 ? nil : date(birth),
-                         accessedAt: date(observed.st_atimespec), isDataless: isDataless(observed))
+                         accessedAt: date(observed.st_atimespec), isDataless: isDataless(observed), finderTags: finderTags)
         if kind == .file { entry.recordListedIdentity(observed) }
         return entry
     }

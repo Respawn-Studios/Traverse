@@ -1667,7 +1667,8 @@ public final class RecoverableFileOperations: @unchecked Sendable {
                     let preflightStop = stoppedBeforeRename && !inverseIntentAttempted
                     let preflightCloudRefusal = refusedCloudTransfer && !inverseIntentAttempted
                     transferIsSettled = (preflightStop && stoppedTransfer) || preflightCloudRefusal
-                    if !preflightAccessDenied && !preflightStop && !preflightCloudRefusal {
+                    let preflightRefusal = !inverseIntentAttempted && !activeReverseRenamed && !recovering
+                    if !preflightAccessDenied && !preflightStop && !preflightCloudRefusal && !preflightRefusal {
                         record.setState("needsReview"); try? journal.save(record)
                     }
                     outcomes.append(FileOperationOutcome(source: nil, destination: nil, status: status,

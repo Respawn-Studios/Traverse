@@ -12,7 +12,7 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
     case tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9
     case nextFocus, previousFocus, splitRight, splitBelow, closePane, nextPane, swapPaneSides, balancePaneSizes
     case enlargePane, shrinkPane, rotatePaneSplit, linkPaneNavigation, selectMatchingPaneItem
-    case previewPane, hiddenFiles, pathBar, compactRows, extensions, foldersFirst, details, list, icons
+    case previewPane, hiddenFiles, pathBar, compactRows, extensions, foldersFirst, details, list, icons, columns
     case queue, progress, stop, results, continueRemaining, recovery, openTrash, drives, driveManagement, driveBenchmark
     case rememberFolder, pinFolder, renamePin, removePin, pinUp, pinDown
     case launchProfiles, browseArchive, extractArchive, createZIP, batchRename, namesAndLabels, rememberedItems, storageAnalysis
@@ -53,7 +53,7 @@ public enum BrowserCommand: String, CaseIterable, Codable, Identifiable, Sendabl
         case .selectMatchingPaneItem: "Select Matching Item in Other Pane"
         case .previewPane: "Toggle Preview Pane"; case .hiddenFiles: "Toggle Hidden Files"; case .pathBar: "Toggle Path Bar"
         case .compactRows: "Toggle Compact Rows"; case .extensions: "Toggle Filename Extensions"; case .foldersFirst: "Toggle Folders First"
-        case .details: "Details View"; case .list: "List View"; case .icons: "Icons View"
+        case .details: "Details View"; case .list: "List View"; case .icons: "Icons View"; case .columns: "Columns View"
         case .queue: "Transfer Queue"; case .progress: "File Operation Details"; case .stop: "Stop File Operation"
         case .results: "Last Operation Results"; case .continueRemaining: "Continue Remaining"; case .recovery: "Operation Recovery"; case .drives: "Drives"
         case .openTrash: "Traverse Trash"
@@ -194,7 +194,7 @@ public struct BrowserShortcutMap: Sendable {
         for (action, keys) in preferences.overrides { values[action] = keys }
         // Adding a new preset must not invalidate an older user's explicit key.
         // Explicit new bindings still participate in normal conflicts.
-        for introduced in [BrowserCommand.connectServer, .switchLaunchProfile, .findCommand, .nextFocus, .previousFocus, .selectionMenu, .nextTab, .previousTab] {
+        for introduced in [BrowserCommand.connectServer, .switchLaunchProfile, .findCommand, .nextFocus, .previousFocus, .selectionMenu, .nextTab, .previousTab, .batchRename] {
             if preferences.overrides[introduced] == nil, let proposed = values[introduced],
                preferences.overrides.contains(where: { $0.key != introduced && !$0.value.filter(proposed.contains).isEmpty }) {
                 values[introduced] = []
@@ -229,9 +229,9 @@ public struct BrowserShortcutMap: Sendable {
         }
         for (action, key): (BrowserCommand, String) in [(.newTab, "t"), (.closeTab, "w"), (.copy, "c"), (.cut, "x"),
             (.paste, "v"), (.undo, "z"), (.selectAll, "a"), (.address, "l"), (.filter, "f"), (.refresh, "r"),
-            (.properties, "i"), (.quickLook, "y"), (.back, "["), (.forward, "]")] { character(action, key) }
+            (.properties, "i"), (.quickLook, "y"), (.open, "o"), (.back, "["), (.forward, "]")] { character(action, key) }
         for (action, key): (BrowserCommand, String) in [(.reopenTab, "t"), (.newFolder, "n"), (.search, "f"),
-            (.previewPane, "p"), (.hiddenFiles, "."), (.computer, "c"), (.home, "h")] { character(action, key, [.command, .shift]) }
+            (.previewPane, "p"), (.hiddenFiles, "."), (.computer, "c"), (.home, "h"), (.batchRename, "r")] { character(action, key, [.command, .shift]) }
         character(.directFilter, "f", [.command, .option])
         character(.duplicate, "d")
         character(.connectServer, "k")

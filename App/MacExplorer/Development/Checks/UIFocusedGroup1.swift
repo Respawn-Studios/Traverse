@@ -17,6 +17,11 @@ import StorageAnalysis
             }
             return args[index + 1]
         }
+            if args.contains("--visual-qa-manifest") {
+                let manifest = try argument("--visual-qa-manifest")
+                try await VisualQASceneDriver.run(windowController: windowController, manifestPath: manifest)
+                NSApplication.shared.terminate(nil); return true
+            }
             if args.contains("--check-external-tools") {
                 let root = URL(fileURLWithPath: try argument("--analysis-source"))
                 let report = try await verifyNativeExternalTools(browser, root: root)

@@ -302,7 +302,7 @@ public struct DriveBenchmarkReport: Sendable, Encodable {
             "Read + verify: \(readAndVerify.completedBytes) bytes · \(Self.seconds(readAndVerify.elapsedSeconds))",
             "Flush: \(Self.seconds(flushSeconds)) · \(flushDescription)",
             "Filesystem cache: \(cacheMode == DriveBenchmarkCacheMode.normal.rawValue ? "normal policy; bypass not requested" : cacheBypassRequest == "enabled" ? "no-cache requested for the test file" : cacheBypassRequest == "unavailable" ? "no-cache request unavailable" : "no-cache request not reached")",
-            "Cleanup needed: \(cleanupNeeded ? "Yes — inspect the result in Traverse" : "No")"]
+            "Cleanup needed: \(cleanupNeeded ? "Yes, inspect the result in Traverse" : "No")"]
         if let failureCode { lines.append("Failure code: " + failureCode) }
         if outcome == .completed {
             for (title, phase) in [("Write + flush", writeAndFlush), ("Read + verify", readAndVerify)] {

@@ -471,7 +471,9 @@ def finalize_exported_product(case: Path, archive_app: Path, exported_app: Path,
         'MacExplorerDistributionChannel', 'MacExplorerStorageMode', 'MacExplorerAccessPolicy',
         'TraversePrivateUpdaterVersion', 'TraversePublicUpdaterVersion',
         'TraverseDirectPublicUpdaterVersion', 'TraverseDirectStorageNamespace',
-        'MacExplorerFolderServices', 'NSServices', SERVICE_VERSION_KEY)
+        'MacExplorerFolderServices', 'NSServices', 'CFBundleURLTypes',
+        'TraverseGoogleDriveClientID', 'TraverseOneDriveClientID',
+        'TraverseDropboxAppKey', 'TraversePCloudClientKey', SERVICE_VERSION_KEY)
     if any(info.get(key) != archive_info.get(key) for key in keys) or manifest != archived_manifest \
             or helper_symbols.uuids(binary) != helper_symbols.uuids(archived_binary):
         raise ValueError('Exported drive-health code or source manifest differs')

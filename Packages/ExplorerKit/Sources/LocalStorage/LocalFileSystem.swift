@@ -477,6 +477,14 @@ public final class LocalFileSystem: @unchecked Sendable {
         }
     }
 
+    public func checksums(for selection: LocalFileChecksumSelection,
+                          algorithms: Set<FileChecksumAlgorithm> = Set(FileChecksumAlgorithm.allCases),
+                          retaining lifetime: (any Sendable)? = nil) async throws -> FileChecksumReport {
+        try await enqueueRead(retaining: lifetime, didDrain: {}) { cancellation in
+            try selection.computeAll(algorithms: algorithms, check: cancellation.check)
+        }
+    }
+
     public func thumbnail(for entry: FileEntry, in directory: URL,
                           excludingCloudRoots: [URL] = [],
                           retaining lifetime: (any Sendable)? = nil) async throws -> CGImage? {
@@ -903,7 +911,11 @@ public final class LocalFileSystem: @unchecked Sendable {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
             }
             if name == "." || name == ".." || (!showHidden && name.hasPrefix("."))
-                || ExternalCopyStorageNames.containsComponent(name) { continue }
+                || ExternalCopyStorageNames.containsComponent(name)
+                || name.hasPrefix(".traverse-text-")
+                || name.hasPrefix(".mac-explorer-selection-")
+                || name.hasPrefix(".mac-explorer-group-")
+                || name.hasPrefix(".mac-explorer-stage-") { continue }
             let entryURL = url.appendingPathComponent(name)
             var observation = stat()
             let status = fstatat(dirfd(directory), name, &observation, AT_SYMLINK_NOFOLLOW)
@@ -913,6 +925,7 @@ public final class LocalFileSystem: @unchecked Sendable {
             var createdAt: Date?
             var accessedAt: Date?
             var isDataless = false
+            var finderTags: [String] = []
             if status == 0 {
                 if !showHidden && observation.st_flags & UInt32(UF_HIDDEN) != 0 { continue }
                 if let anchor, observation.st_dev != anchor.device || observation.st_flags & UInt32(SF_FIRMLINK) != 0
@@ -935,10 +948,11 @@ public final class LocalFileSystem: @unchecked Sendable {
                     + Double(observation.st_atimespec.tv_nsec) / 1_000_000_000)
                 if kind != .symbolicLink && !isDataless {
                     do {
-                        // Package and Finder-hidden flags need public URL resource metadata.
-                        let values = try entryURL.resourceValues(forKeys: [.isPackageKey, .isHiddenKey])
+                        // Package, Finder-hidden, and Finder tag flags use shallow URL resource metadata only.
+                        let values = try entryURL.resourceValues(forKeys: [.isPackageKey, .isHiddenKey, .tagNamesKey])
                         if !showHidden && values.isHidden == true { continue }
                         if kind == .directory && values.isPackage == true { kind = .package }
+                        if let tags = values.tagNames, !tags.isEmpty { finderTags = tags }
                     } catch { recordIssue(entryURL) }
                 }
             } else { recordIssue(entryURL) }
@@ -949,7 +963,7 @@ public final class LocalFileSystem: @unchecked Sendable {
             }
             var entry = FileEntry(url: entryURL, name: name, kind: kind,
                                   byteCount: byteCount, modifiedAt: modifiedAt,
-                                  createdAt: createdAt, accessedAt: accessedAt, isDataless: isDataless)
+                                  createdAt: createdAt, accessedAt: accessedAt, isDataless: isDataless, finderTags: finderTags)
             if status == 0 { entry.recordListedIdentity(observation) }
             batch.append(entry)
             if batch.count >= batchSize {

@@ -58,9 +58,22 @@ enum PaneTransferFeature {
         return "Copy to Other Pane"
     }
 
+    var universalRemoteTransferReceiver: (any RemoteTransferReceiver)? {
+        guard let source = activeRemoteTransferSource, let window = viewIfLoaded?.window else { return nil }
+        let peers = workspace?.browsers.values.filter { $0 !== self && $0.viewIfLoaded?.window === window } ?? []
+        for peer in peers {
+            if let receiver = peer.activeRemoteTransferReceiver,
+               RemoteTransferBridge.shared.canTransfer(from: source, to: receiver, intoFolderRow: nil) {
+                return receiver
+            }
+        }
+        return nil
+    }
+
     var canCopyToOtherPane: Bool {
         guard !isBrowserSuspended, view.window != nil, view.window?.attachedSheet == nil,
               !(view.window?.firstResponder is NSTextView), canRunExclusiveFileCommand else { return false }
+        if isArchiveLocation { return currentArchive?.canCopyToLocalPane == true }
         if isSFTPLocation {
             guard let owner = sftpTabs[activeID], owner.rows.onDownloadToPane != nil else { return false }
             return owner.rows.paneDownloadAllowed?() == true
@@ -73,34 +86,37 @@ enum PaneTransferFeature {
             return currentGoogleDriveTab?.canCopyToOneDrivePane == true || currentGoogleDriveTab?.canCopyFolderToNextcloudPane == true
                 || currentGoogleDriveTab?.canCopyToDropboxPane == true || currentGoogleDriveTab?.canCopyFolderToLocalPane == true
                 || currentGoogleDriveTab?.canCopyFilesToLocalPane == true || currentGoogleDriveTab?.canCopyToNextcloudPane == true
+                || universalRemoteTransferReceiver != nil
         }
         if isDropboxLocation {
             return currentDropboxTab?.canCopyToOneDrivePane == true || currentDropboxTab?.canCopyToNextcloudPane == true
-                || currentDropboxTab?.canCopyToLocalPane == true
+                || currentDropboxTab?.canCopyToLocalPane == true || universalRemoteTransferReceiver != nil
         }
         if isWebDAVLocation {
             return currentWebDAVTab?.canCopyToNextcloudPane == true || currentWebDAVTab?.canCopyToOwnCloudPane == true
                 || currentWebDAVTab?.canCopyToOneDrivePane == true
                 || currentWebDAVTab?.canCopyToAmazonS3Pane == true || currentWebDAVTab?.canCopyToDropboxPane == true
                 || currentWebDAVTab?.canCopyFolderToGoogleDrivePane == true
-                || currentWebDAVTab?.canCopyToLocalPane == true
+                || currentWebDAVTab?.canCopyToLocalPane == true || universalRemoteTransferReceiver != nil
         }
         if isOneDriveLocation {
             return currentOneDriveTab?.canCopyToGoogleDrivePane == true || currentOneDriveTab?.canCopyToDropboxPane == true
                 || currentOneDriveTab?.canCopyToNextcloudPane == true
                 || currentOneDriveTab?.canCopyToOneDrivePane == true || currentOneDriveTab?.canCopyToLocalPane == true
+                || universalRemoteTransferReceiver != nil
         }
         if isSeafileLocation {
             return currentSeafileTab?.canCopyToSeafilePane == true || currentSeafileTab?.canCopyToLocalPane == true
+                || universalRemoteTransferReceiver != nil
         }
         if isS3BucketLocation {
             return currentS3BucketTab?.canCopyToS3Pane == true || currentS3BucketTab?.canCopyToNextcloudPane == true
-                || currentS3BucketTab?.canCopyToLocalPane == true
+                || currentS3BucketTab?.canCopyToLocalPane == true || universalRemoteTransferReceiver != nil
         }
-        if isPCloudAPILocation { return currentPCloudAPITab?.canCopyToLocalPane == true }
-        if isKoofrAPILocation { return currentKoofrAPITab?.canCopyToLocalPane == true }
+        if isPCloudAPILocation { return currentPCloudAPITab?.canCopyToLocalPane == true || universalRemoteTransferReceiver != nil }
+        if isKoofrAPILocation { return currentKoofrAPITab?.canCopyToLocalPane == true || universalRemoteTransferReceiver != nil }
         if isKDriveAPILocation {
-            return currentKDriveAPITab?.canCopyToKDrivePane == true || currentKDriveAPITab?.canCopyToLocalPane == true
+            return currentKDriveAPITab?.canCopyToKDrivePane == true || currentKDriveAPITab?.canCopyToLocalPane == true || universalRemoteTransferReceiver != nil
         }
         if offersSyncedFileCopy { return !syncedFileCopyPeers.isEmpty }
         if chosenICloudTextFolder != nil { return !iCloudCopyPeers.isEmpty }
@@ -111,7 +127,8 @@ enum PaneTransferFeature {
     }
     @objc func copyToOtherPane(_ sender: Any?) {
         guard canCopyToOtherPane else { return }
-        if isSFTPLocation { sftpTabs[activeID]?.rows.onDownloadToPane?() }
+        if isArchiveLocation { currentArchive?.copySelectionToLocalPane() }
+        else if isSFTPLocation { sftpTabs[activeID]?.rows.onDownloadToPane?() }
         else if isSMBLocation { smbTabs[activeID]?.rows.onDownloadToPane?() }
         else if let owner = currentGoogleDriveTab, isGoogleDriveLocation {
             if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
@@ -119,12 +136,18 @@ enum PaneTransferFeature {
             else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
             else if owner.canCopyFolderToNextcloudPane { owner.copyFolderToNextcloudPane() }
             else if owner.canCopyFolderToLocalPane { owner.copyFolderToLocalPane() }
-            else { owner.downloadToPane() }
+            else if owner.canCopyFilesToLocalPane { owner.downloadToPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
         else if let owner = currentDropboxTab, isDropboxLocation {
             if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
             else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
-            else { owner.copyToLocalPane() }
+            else if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
         else if let owner = currentWebDAVTab, isWebDAVLocation {
             if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
@@ -133,29 +156,54 @@ enum PaneTransferFeature {
             else if owner.canCopyToAmazonS3Pane { owner.copyToAmazonS3Pane() }
             else if owner.canCopyToDropboxPane { owner.copyToDropboxPane() }
             else if owner.canCopyFolderToGoogleDrivePane { owner.copyFolderToGoogleDrivePane() }
-            else { owner.copyToLocalPane() }
+            else if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
         else if let owner = currentOneDriveTab, isOneDriveLocation {
             if owner.canCopyToGoogleDrivePane { owner.copyToGoogleDrivePane() }
             else if owner.canCopyToDropboxPane { owner.copyToDropboxPane() }
             else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
             else if owner.canCopyToOneDrivePane { owner.copyToOneDrivePane() }
-            else { owner.copyToLocalPane() }
+            else if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
         else if let owner = currentSeafileTab, isSeafileLocation {
             if owner.canCopyToSeafilePane { owner.copyToSeafilePane() }
-            else { owner.copyToLocalPane() }
+            else if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
         else if let owner = currentS3BucketTab, isS3BucketLocation {
             if owner.canCopyToS3Pane { owner.copyToS3Pane() }
             else if owner.canCopyToNextcloudPane { owner.copyToNextcloudPane() }
-            else { owner.copyToLocalPane() }
+            else if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
-        else if isPCloudAPILocation { currentPCloudAPITab?.copyToLocalPane() }
-        else if isKoofrAPILocation { currentKoofrAPITab?.copyToLocalPane() }
+        else if let owner = currentPCloudAPITab, isPCloudAPILocation {
+            if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
+        }
+        else if let owner = currentKoofrAPITab, isKoofrAPILocation {
+            if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
+        }
         else if let owner = currentKDriveAPITab, isKDriveAPILocation {
             if owner.canCopyToKDrivePane { owner.copyToKDrivePane() }
-            else { owner.copyToLocalPane() }
+            else if owner.canCopyToLocalPane { owner.copyToLocalPane() }
+            else if let receiver = universalRemoteTransferReceiver {
+                _ = RemoteTransferBridge.shared.transfer(from: owner, to: receiver, intoFolderRow: nil) { [weak self] msg in self?.status.stringValue = msg }
+            }
         }
         else if offersSyncedFileCopy { copySyncedFileToLocalPane() }
         else if chosenICloudTextFolder != nil { copyICloudFileToLocalPane() }

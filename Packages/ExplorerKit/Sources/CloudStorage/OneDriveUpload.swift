@@ -21,7 +21,7 @@ public struct OneDriveUploadSelection: Sendable, CustomReflectable {
             let maximum = allowsStagedFile ? maximumSingleFileBytes : maximumBytes
             let source = try ResidentLocalFileSource.observe(url, maximumBytes: maximum, excluding: cloudRoots,
                 matching: observation, listedRow: listedRow, check: { try Task.checkCancellation() })
-            guard source.byteCount > 0 else { throw OneDriveFailure.localUploadUnavailable }
+            guard source.byteCount >= 0 else { throw OneDriveFailure.localUploadUnavailable }
             return .init(source: source, access: access)
         }
     }
@@ -30,7 +30,7 @@ public struct OneDriveUploadSelection: Sendable, CustomReflectable {
         guard byteCount <= Self.maximumBytes else { throw OneDriveFailure.responseLimit }
         return try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: cloudRoots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: cloudRoots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -38,7 +38,7 @@ public struct OneDriveUploadSelection: Sendable, CustomReflectable {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
             let check: () throws -> Void = { try Task.checkCancellation() }
-            let body = try source.withRegularFile(excluding: roots, check: check) { try spool.capture($0, check: check) }
+            let body = try source.withRegularFile(excluding: roots, requiresUnquarantinedSource: false, check: check) { try spool.capture($0, check: check) }
             return .init(body: body, fingerprint: try OneDriveUploadFingerprint(body, check: check))
         }
     }
@@ -46,7 +46,7 @@ public struct OneDriveUploadSelection: Sendable, CustomReflectable {
     func validate(excluding cloudRoots: [URL]) async throws {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            try source.validate(excluding: cloudRoots, check: { try Task.checkCancellation() })
+            try source.validate(excluding: cloudRoots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -54,7 +54,7 @@ public struct OneDriveUploadSelection: Sendable, CustomReflectable {
         let worker = Task.detached(priority: .userInitiated) {
             do { return try DatalessFilePolicy.withoutMaterialization { try operation() } }
             catch ResidentLocalFileSource.Failure.changed { throw OneDriveFailure.localUploadChanged }
-            catch ResidentLocalFileSource.Failure.tooLarge { throw OneDriveFailure.responseLimit }
+            catch ResidentLocalFileSource.Failure.tooLarge { throw OneDriveFailure.fileTooLarge }
             catch ResidentUploadFolder.Failure.changed { throw OneDriveFailure.localUploadChanged }
             catch let failure as OneDriveFailure { throw failure }
             catch is CancellationError { throw CancellationError() }
@@ -79,7 +79,7 @@ public struct OneDriveUploadFolder: Sendable, CustomReflectable {
             do {
                 return .init(folder: try ResidentUploadFolder.observe(url, excluding: roots, retaining: access,
                     acceptsName: OneDrivePublicationIntent.validName, matches: OneDrivePublicationIntent.matches,
-                    allowsEmptyFiles: false, matching: selection))
+                    allowsEmptyFiles: true, matching: selection))
             } catch ResidentUploadFolder.Failure.changed { throw OneDriveFailure.localUploadChanged }
             catch is CancellationError { throw CancellationError() }
             catch { throw OneDriveFailure.invalidUploadFolder }
@@ -145,7 +145,7 @@ struct OneDriveUploadFingerprint: Codable, Equatable, Sendable {
     }
 
     init(_ data: Data) throws {
-        guard (1...OneDriveUploadSelection.maximumBytes).contains(data.count) else { throw OneDriveFailure.localUploadUnavailable }
+        guard (0...OneDriveUploadSelection.maximumBytes).contains(data.count) else { throw OneDriveFailure.localUploadUnavailable }
         length = data.count
         sha256 = Data(SHA256.hash(data: data))
         quickXor = try OneDriveQuickXor.compute(data)
@@ -167,7 +167,7 @@ struct OneDriveUploadFingerprint: Codable, Equatable, Sendable {
     }
 
     var isValid: Bool {
-        (1...OneDriveUploadSelection.maximumBytes).contains(length) && hasValidDigests
+        (0...OneDriveUploadSelection.maximumBytes).contains(length) && hasValidDigests
     }
 
     var isValidStaged: Bool { OneDriveUploadSelection.stagedSizes.contains(length) && hasValidDigests }

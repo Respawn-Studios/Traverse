@@ -22,6 +22,20 @@ import Combine
             }
         }.store(in: &subscriptions)
         sidebarLayoutOwner.restoreIfNeeded()
+        sidebarCustomization.restoreIfNeeded()
+        sidebarCustomization.$preferences.dropFirst().sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isBrowserSuspended else { return }
+                self.updateMaterialSurfaces()
+                self.applySidebarCustomizationAppearance()
+            }
+        }.store(in: &subscriptions)
+        outline.onEmptySpaceMenu = { [weak self] in
+            guard let self else { return nil }
+            let menu = NSMenu(title: "Sidebar")
+            menu.addItem(BrowserMenus.item("Customize Sidebar…", #selector(BrowserViewController.showSidebarCustomization(_:)), target: self))
+            return menu
+        }
         // Run AFTER dragDrop.configureDestinationViews, which currently replaces
         // the registered list. Preserve every existing file/archive drag type.
         var types = outline.registeredDraggedTypes
@@ -35,6 +49,7 @@ import Combine
             guard let self else { return existing }
             let menu: NSMenu?
             if node.group && self.sidebarLayout.section(for: node) == .locations { menu = BrowserMenus.locationsMenu(target: self) }
+            else if node.group && self.sidebarLayout.section(for: node) == .servers { menu = self.networkCategoryMenu() }
             else if node.action == .openTrash { menu = self.trashSidebarMenu() }
             else if case .openSavedGoogleDrive(let shortcut) = node.action { menu = self.savedGoogleDriveMenu(shortcut) }
             else if case .openSavedOneDrive(let shortcut) = node.action { menu = self.savedOneDriveMenu(shortcut) }
@@ -45,8 +60,8 @@ import Combine
             else if case .openSavedKDriveAPI(let shortcut) = node.action { menu = self.savedKDriveAPIMenu(shortcut) }
             else if case .openSavedPCloudAPI(let shortcut) = node.action { menu = self.savedPCloudAPIMenu(shortcut) }
             else if case .openSavedKoofrAPI(let shortcut) = node.action { menu = self.savedKoofrAPIMenu(shortcut) }
-            else if let url = node.location?.directoryURL, let group = self.outline.parent(forItem: node) as? SidebarNode,
-                    self.sidebarLayout.section(for: group) == .locations, let driveMenu = self.syncedCloudLocationMenu(url) {
+            else if let url = node.location?.directoryURL, node.syncedDrive != nil,
+                    let driveMenu = self.syncedCloudLocationMenu(url) {
                 menu = driveMenu
             }
             else { menu = existing }
@@ -58,6 +73,23 @@ import Combine
         outline.onFileDragExited = { [weak self] in
             existingExit?(); self?.sidebarLayout.restoreExpansion()
         }
+    }
+
+    private func networkCategoryMenu() -> NSMenu {
+        let menu = NSMenu(title: "Network")
+        menu.autoenablesItems = false
+        let add = BrowserMenus.item("Add Connection…", #selector(addNetworkConnection(_:)), target: self)
+        add.isEnabled = canAddNetworkConnection
+        menu.addItem(add)
+        let cloud = BrowserMenus.item("Connect to Cloud Storage…", #selector(openCloudConnectionChooser(_:)), target: self)
+        cloud.isEnabled = canAddNetworkConnection
+        menu.addItem(cloud)
+        let folder = BrowserMenus.item("Open Cloud Folder…", #selector(openCloudFolder(_:)), target: self)
+        folder.isEnabled = canOpenCloudFolder
+        menu.addItem(folder)
+        menu.addItem(.separator())
+        menu.addItem(BrowserMenus.item("Customize Sidebar…", #selector(showSidebarCustomization(_:)), target: self))
+        return menu
     }
 
     private func trashSidebarMenu() -> NSMenu {

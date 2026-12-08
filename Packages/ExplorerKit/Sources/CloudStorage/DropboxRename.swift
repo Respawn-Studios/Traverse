@@ -144,7 +144,7 @@ extension DropboxClient {
     }
 
     func submitRelocation(_ intent: DropboxPublicationIntent, source: DropboxRenameSource) async throws -> RelocationReplyState {
-        guard allowsNewItems, intent.account == account, intent.relocationSource == source,
+        guard allowsNewItems || personalFileAccess.allowsNewFiles, intent.account == account, intent.relocationSource == source,
               intent.kind == .rename || intent.kind == .move else { throw DropboxFailure.renameUnavailable }
         let body = try JSONEncoder().encode(RenameArgument(from_path: source.id, to_path: intent.destination))
         try Task.checkCancellation()

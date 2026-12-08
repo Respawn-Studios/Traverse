@@ -58,7 +58,8 @@ public struct BatchRenameUndoResult: Sendable {
 extension RecoverableFileOperations {
     /// Entirely observational. No journal/state directory is created here.
     public func prepareBatchRename(sources: [URL], rule: BatchRenameRule,
-                                   observing selection: FileOperationSelection) async throws -> BatchRenamePlan {
+                                   observing selection: FileOperationSelection,
+                                   referenceDate: Date = Date()) async throws -> BatchRenamePlan {
         try await worker(preventingMaterialization: true) { cancellation in
             if case .generatedFixture = self.copyExecutionAuthorization { throw FileOperationFailure.unsupported }
             guard (2...512).contains(sources.count), selection.urls.count == sources.count,
@@ -82,7 +83,20 @@ extension RecoverableFileOperations {
                 try protection.requireEntry(parent: parent, name: entry.name, snapshot: entry.identity)
                 entries.append(entry)
             }
-            let names = try rule.names(for: entries.map { .init(name: $0.name, isDirectory: $0.identity.isDirectory) })
+            let parentName = parent.url.lastPathComponent
+            let names = try rule.names(for: entries.map {
+                let mod = Date(timeIntervalSince1970: TimeInterval($0.identity.modifiedSeconds))
+                let created = $0.identity.birthSeconds > 0
+                    ? Date(timeIntervalSince1970: TimeInterval($0.identity.birthSeconds))
+                    : mod
+                return BatchRenameName(
+                    name: $0.name,
+                    isDirectory: $0.identity.isDirectory,
+                    modifiedAt: mod,
+                    createdAt: created,
+                    parentName: parentName
+                )
+            }, referenceDate: referenceDate)
             let items = zip(entries, names).map { entry, name in
                 BatchRenameItem(id: UUID(), source: parent.url.appendingPathComponent(entry.name), destination: parent.url.appendingPathComponent(name),
                                 originalName: entry.name, newName: name, observation: entry.identity)

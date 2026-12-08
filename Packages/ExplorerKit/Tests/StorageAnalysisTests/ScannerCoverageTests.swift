@@ -52,4 +52,14 @@ struct ScannerCoverageTests {
         #expect(AnalysisScanCoverage.reason(code: "bulk_error", error: 1) == .accessDenied)
         #expect(AnalysisScanCoverage.gap(code: "future_fixed_code", error: 0) == .unavailable)
     }
+
+    @Test func accessDeniedDirectoryOpenDoesNotSynthesizeUnavailableTerminalReason() {
+        var coverage = AnalysisScanCoverage()
+        coverage.record(code: "directory_open", error: 13)
+        coverage.record(code: "directory_open", error: 13)
+        coverage.finish(reason: "directory_open", errors: 2)
+        #expect(coverage[.accessDenied] == 2)
+        #expect(coverage[.unavailable] == 0)
+        #expect(coverage.terminalReason == nil)
+    }
 }

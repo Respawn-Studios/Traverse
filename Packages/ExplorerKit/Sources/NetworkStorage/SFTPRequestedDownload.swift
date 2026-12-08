@@ -142,5 +142,8 @@ import Darwin
         }
         _ = await file.abandon(); return false
     }
+    @_spi(ApplicationOwnership) public func exportToStagedFile(at destinationURL: URL) async throws {
+        try await file.exportToStagedFile(at: destinationURL)
+    }
     public func retainForReview() async { _ = await file.abandon() }
 }

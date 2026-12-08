@@ -18,7 +18,7 @@ struct OneDriveVersionMetadata: Codable, Equatable, Sendable {
 
     func supportsRestore(upTo maximumBytes: Int) -> Bool {
         Self.validID(id) && timestamp != nil
-            && size.map { (1...Int64(maximumBytes)).contains($0) } == true
+            && size.map { (0...Int64(maximumBytes)).contains($0) } == true
     }
 }
 
@@ -82,7 +82,7 @@ public struct OneDrivePriorVersion: Identifiable, Sendable, CustomReflectable {
         byteCount.map { OneDriveSession.stagedDownloadSizes.contains(Int($0)) } == true
     }
     public var canReadText: Bool { byteCount.map { (0...Int64(OneDriveSession.maximumTextBytes)).contains($0) } == true }
-    public var canCopyToNewFile: Bool { byteCount.map { (1...Int64(OneDriveUploadSelection.maximumBytes)).contains($0) } == true }
+    public var canCopyToNewFile: Bool { byteCount.map { (0...Int64(OneDriveUploadSelection.maximumBytes)).contains($0) } == true }
     public var canRestore: Bool { metadata.supportsRestore(upTo: OneDriveSession.maximumVersionRestoreBytes) }
     public var customMirror: Mirror { Mirror(self, children: [:], displayStyle: .struct) }
 }

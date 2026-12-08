@@ -1,4 +1,5 @@
 import AppKit
+import ExplorerCore
 
 /// Discover the existing editor menu, not a parallel command implementation.
 /// No file names, document text, queries or command history are persisted.
@@ -56,13 +57,24 @@ import AppKit
             locale: Locale(identifier: "en_US_POSIX")).split(whereSeparator: \.isWhitespace)
         if text.unicodeScalars.prefix(257).count > 256 || terms.count > 8 {
             matches = []; status.stringValue = "Try a shorter action or shortcut."
+        } else if terms.isEmpty {
+            matches = Array(catalog.prefix(20))
+            status.stringValue = "↑ ↓ to choose · Return to run · Esc to close"
         } else {
-            matches = Array(catalog.filter { entry in
-                let haystack = (entry.item.title + " " + entry.category + " " + entry.shortcut).folding(
-                    options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
-                    locale: Locale(identifier: "en_US_POSIX"))
-                return terms.allSatisfy { haystack.contains($0) }
-            }.prefix(20))
+            let scored: [(entry: Entry, score: Int, index: Int)] = catalog.enumerated().compactMap { idx, entry in
+                guard let score = EditorTextTransform.fuzzyCommandScore(
+                    query: text,
+                    title: entry.item.title,
+                    category: entry.category,
+                    shortcut: entry.shortcut
+                ) else { return nil }
+                return (entry, score, idx)
+            }
+            matches = Array(scored.sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                if lhs.entry.enabled != rhs.entry.enabled { return lhs.entry.enabled }
+                return lhs.index < rhs.index
+            }.prefix(20).map(\.entry))
             status.stringValue = matches.isEmpty ? "No matching commands. Try Find, Lines or Save."
                 : "↑ ↓ to choose · Return to run · Esc to close"
         }

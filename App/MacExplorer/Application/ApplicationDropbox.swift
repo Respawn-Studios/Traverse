@@ -9,9 +9,35 @@ import AppKit
     static var availableModes: [DropboxAccess] { configurations.map(\.access) }
 
     private static var configurations: [(key: String, access: DropboxAccess)] {
-        guard AppFeatureAvailability.policy.edition == .development, !GeneratedArchiveDriveReview.requested else { return [] }
+        guard !GeneratedArchiveDriveReview.requested else { return [] }
+        if PreviewCloudConnections.profile != nil {
+            guard PreviewCloudConnections.hasNativeCallbacks(in: Bundle.main) else { return [] }
+            return configuredModes(
+                appFolder: Bundle.main.object(forInfoDictionaryKey: "TraverseDropboxPreviewAppFolderKey") as? String,
+                personal: Bundle.main.object(forInfoDictionaryKey: "TraverseDropboxPreviewAppKey") as? String
+            )
+        }
+        if DirectCloudConnections.available {
+            guard DirectCloudConnections.hasNativeCallbacks(in: Bundle.main) else { return [] }
+            return configuredModes(
+                appFolder: nil,
+                personal: Bundle.main.object(forInfoDictionaryKey: "TraverseDropboxAppKey") as? String
+            )
+        }
+        guard AppFeatureAvailability.policy.edition == .development else { return [] }
         return configuredModes(appFolder: Bundle.main.object(forInfoDictionaryKey: "TraverseDropboxAppFolderPilot") as? String,
             personal: Bundle.main.object(forInfoDictionaryKey: "TraverseDropboxPersonalPilotAppKey") as? String)
+    }
+
+    private static func makeVault(for key: String, access: DropboxAccess) throws -> DropboxSavedConnection {
+        if let profile = PreviewCloudConnections.profile {
+            return try DropboxSavedConnection.previewLoginKeychain(for: key, access: access,
+                profile: profile.id, storage: profile.storage)
+        }
+        if DirectCloudConnections.available {
+            return try DropboxSavedConnection.directLoginKeychain(for: key, access: access)
+        }
+        return try DropboxSavedConnection.developmentLoginKeychain(for: key, access: access)
     }
 
     private static func configuredModes(appFolder: String?, personal: String?) -> [(key: String, access: DropboxAccess)] {
@@ -47,7 +73,7 @@ import AppKit
             var shortcuts: [DropboxSavedConnection.SavedShortcut] = []
             for (key, access) in configurations {
                 guard !Task.isCancelled else { return }
-                if let vault = try? DropboxSavedConnection.developmentLoginKeychain(for: key, access: access),
+                if let vault = try? Self.makeVault(for: key, access: access),
                    let current = try? await vault.savedShortcuts() { shortcuts += current }
                 else { shortcuts += previous.filter { $0.access == access } }
             }
@@ -66,7 +92,7 @@ import AppKit
     func manage(_ shortcut: DropboxSavedConnection.SavedShortcut, from browser: BrowserViewController) {
         let mode = shortcut.access
         guard let config = Self.configurations.first(where: { $0.access == mode }),
-              let vault = try? DropboxSavedConnection.developmentLoginKeychain(for: config.key, access: mode) else { return }
+              let vault = try? Self.makeVault(for: config.key, access: mode) else { return }
         browser.manageSavedCloudConnection(named: shortcut.nickname ?? (mode == .appFolder ? "Dropbox App Folder" : "Personal Dropbox"), mark: .dropbox,
             checking: { [weak self] in self?.savedShortcuts.contains(shortcut) == true },
             adding: { [weak self, weak browser] in if let browser { self?.show(from: browser, access: mode) } },
@@ -104,7 +130,7 @@ import AppKit
                 return
             }
         } else {
-            guard let vault = try? DropboxSavedConnection.developmentLoginKeychain(for: key, access: access) else { return }
+            guard let vault = try? Self.makeVault(for: key, access: access) else { return }
             controller = DropboxConnectionWindow(appKey: key, settings: browser.settings, vault: vault,
                 replacing: replacing, setup: setup, access: access, forThisSession: forThisSession, usesConnectionCatalogue: true)
             windowController = controller
@@ -130,7 +156,7 @@ import AppKit
         guard savedShortcuts.contains(shortcut), openingShortcut == nil, windowController == nil, browser.canConnectDropbox,
               browser.isActiveCommandPane, browser.canOpenBrowserTab || browser.savedDropboxTab(for: shortcut) != nil,
               let key = Self.configurations.first(where: { $0.access == shortcut.access })?.key,
-              let vault = try? DropboxSavedConnection.developmentLoginKeychain(for: key, access: shortcut.access),
+              let vault = try? Self.makeVault(for: key, access: shortcut.access),
               let window = browser.viewIfLoaded?.window, window.isKeyWindow, window.attachedSheet == nil else { return false }
         let origin = browser.activeID, visit = browser.locationVisitID
         let stop = browser.currentStatusAction(title: "Stop", description: "Stop the Dropbox connection") { [weak self] _ in
@@ -242,7 +268,7 @@ import AppKit
     func verifyConnectionSurface(settings: BrowserSettings, capture: URL, replacing: DropboxReconnectVisit? = nil,
                                  access: DropboxAccess = .appFolder) async throws -> Bool {
         let key = "generatedappkey"
-        let vault = try DropboxSavedConnection.developmentLoginKeychain(for: key, access: access)
+        let vault = try Self.makeVault(for: key, access: access)
         let controller = DropboxConnectionWindow(appKey: key, settings: settings, vault: vault, replacing: replacing, access: access)
         guard let window = controller.window else { return false }
         var drain: Task<Void, Never>?
@@ -356,6 +382,14 @@ import AppKit
         super.init(window: window)
         window.delegate = self
         if forThisSession { savedState = .absent }
+        if !forThisSession && replacing == nil {
+            newItems.state = .on
+            if access == .personalDropbox {
+                personalFiles.state = .on
+                personalText.state = .on
+            }
+            remember.state = .on
+        }
         setup?.installNavigation(in: window) { [weak self] in
             self.map { $0.pending == nil && !$0.closed && $0.checkingSaved == nil } == true
         }

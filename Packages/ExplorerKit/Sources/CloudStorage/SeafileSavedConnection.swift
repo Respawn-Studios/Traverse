@@ -56,12 +56,14 @@ public actor SeafileSavedConnection {
     enum Namespace: Sendable {
         case development
         case preview(profile: UUID, storage: DevelopmentReviewProfile.Storage)
+        case direct
 
         var service: String {
             switch self {
             case .development: "com.respawnstudios.traverse.development.seafile.v1"
             case .preview(let profile, let storage):
                 "com.respawnstudios.traverse.preview.\(storage.rawValue).\(profile.uuidString.lowercased()).seafile.v1"
+            case .direct: "com.respawnstudios.traverse.direct.seafile.v1"
             }
         }
     }
@@ -80,11 +82,17 @@ public actor SeafileSavedConnection {
         .init(backend: LoginKeychainBackend(), namespace: .preview(profile: profile, storage: storage))
     }
 
+    public static func directLoginKeychain() -> SeafileSavedConnection {
+        .init(backend: LoginKeychainBackend(), namespace: .direct)
+    }
+
     init(backend: any VersionedLoginKeychainBackend, namespace: Namespace = .development) {
         self.backend = backend
         catalogue = VersionedLoginKeychainCatalogue(legacyService: namespace.service)
-        if case .development = namespace { remembersWritePreference = true }
-        else { remembersWritePreference = false }
+        switch namespace {
+        case .development, .direct: remembersWritePreference = true
+        case .preview: remembersWritePreference = false
+        }
     }
 
     /// The initial window needs only an attribute check.

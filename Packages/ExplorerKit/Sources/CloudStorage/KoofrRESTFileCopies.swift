@@ -53,7 +53,7 @@ public struct KoofrRESTUploadSelection: Sendable, CustomReflectable {
     func read(excluding roots: [URL]) async throws -> Data {
         try await Self.localWork {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: roots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 

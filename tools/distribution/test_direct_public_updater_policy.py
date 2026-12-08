@@ -221,6 +221,24 @@ class DirectPublicUpdaterPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):helper_symbols.health_service_declared(
             dict(self.info,TraverseDriveHealthServiceVersion=1))
 
+    def test_direct_public_oauth_metadata_and_preflight_boundaries(self):
+        info=self.info
+        self.assertTrue(release_candidate.shipping_cloud_pilots_absent(info))
+        self.assertTrue(release_candidate.shipping_oauth_callbacks_valid(info,direct_public=True))
+        self.assertIn('CFBundleURLTypes',info)
+        self.assertEqual(len(info['CFBundleURLTypes']),4)
+        # Non-direct builds must not inherit shipping OAuth keys or URL schemes.
+        scoped=sparkle.metadata(public=True,local_user=False)
+        self.assertTrue(release_candidate.shipping_oauth_callbacks_valid(scoped,direct_public=False))
+        self.assertNotIn('CFBundleURLTypes',scoped)
+        # Mismatched URL schemes or secret dicts must fail validation.
+        self.assertFalse(release_candidate.shipping_oauth_callbacks_valid(
+            dict(info,CFBundleURLTypes=[]),direct_public=True))
+        self.assertFalse(release_candidate.shipping_oauth_callbacks_valid(
+            dict(info,TraverseGoogleDriveClientID={'ClientSecret':'nope'}),direct_public=True))
+        self.assertFalse(release_candidate.shipping_cloud_pilots_absent(
+            dict(info,TraverseDropboxPreviewAppFolderKey='abcdefgh')))
+
 
 if __name__=='__main__':
     unittest.main()

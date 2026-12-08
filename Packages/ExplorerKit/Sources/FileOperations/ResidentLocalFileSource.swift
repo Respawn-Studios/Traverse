@@ -55,9 +55,13 @@ package struct ResidentLocalFileSource: Sendable {
                      excludedCloudRoots: cloudRoots, maximumBytes: maximumBytes)
     }
 
-    package func read(excluding additionalCloudRoots: [URL] = [], check: () throws -> Void,
+    package func read(excluding additionalCloudRoots: [URL] = [],
+                      requiresUnquarantinedSource: Bool = true,
+                      check: () throws -> Void,
                       validating: (Int32) throws -> Void = { _ in }) throws -> Data {
-        try withRegularFile(excluding: additionalCloudRoots, check: check) { fd in
+        try withRegularFile(excluding: additionalCloudRoots,
+                            requiresUnquarantinedSource: requiresUnquarantinedSource,
+                            check: check) { fd in
             try validating(fd)
             let contents = try boundedRegularFileBytes(fd, maximumBytes: maximumBytes, checkCancellation: check)
             try validating(fd)
@@ -65,9 +69,13 @@ package struct ResidentLocalFileSource: Sendable {
         }
     }
 
-    package func validate(excluding additionalCloudRoots: [URL] = [], check: () throws -> Void,
+    package func validate(excluding additionalCloudRoots: [URL] = [],
+                          requiresUnquarantinedSource: Bool = true,
+                          check: () throws -> Void,
                           validating: (Int32) throws -> Void = { _ in }) throws {
-        try withRegularFile(excluding: additionalCloudRoots, check: check, read: validating)
+        try withRegularFile(excluding: additionalCloudRoots,
+                            requiresUnquarantinedSource: requiresUnquarantinedSource,
+                            check: check, read: validating)
     }
 
     /// Borrow the same checked source descriptor for a bounded synchronous read.

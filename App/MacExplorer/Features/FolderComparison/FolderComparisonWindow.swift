@@ -726,11 +726,32 @@ private struct FolderComparisonContent: View {
                 let path = max(108, floor(available - 2 * detail - difference))
                 Table(rows, selection: $session.selectedRows) {
                     TableColumn("Relative path") { row in
-                        Text(row.relativePath).lineLimit(1).truncationMode(.middle).help(row.relativePath)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(differenceAccent(for: row))
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                            Text(row.relativePath).lineLimit(1).truncationMode(.middle)
+                        }
+                        .help(row.relativePath)
                     }.width(path)
                     TableColumn("Difference") { row in
                         let result = status(for: row)
-                        Text(result).lineLimit(1).help(result)
+                        let accent = differenceAccent(for: row)
+                        let textColor = differenceTextColor(for: row)
+                        HStack(spacing: 4) {
+                            Image(systemName: differenceSymbol(for: row))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(accent)
+                                .accessibilityHidden(true)
+                            Text(result)
+                                .lineLimit(1)
+                                .foregroundStyle(textColor)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(accent.opacity(0.11)))
+                        .help(result)
                     }.width(difference)
                     TableColumn("Left") { row in
                         itemCell(row.left, for: row.difference)
@@ -747,20 +768,193 @@ private struct FolderComparisonContent: View {
         }
     }
 
-    private func summary(_ report: FolderComparisonReport, differenceCount: Int) -> some View {
-        HStack(spacing: 12) {
-            Text(differenceCount == 1 ? "1 difference" : "\(differenceCount) differences")
-            if let contents = report.contentReview {
-                Text(contents.matches == 1 ? "1 byte match" : "\(contents.matches) byte matches")
-                if contents.unchecked > 0 { Text("\(contents.unchecked) unchecked") }
-            } else {
-                Text(report.matchingFiles == 1 ? "1 metadata match" : "\(report.matchingFiles) metadata matches")
+    private struct FolderDiffSummary {
+        let onlyOnLeft: Int
+        let onlyOnRight: Int
+        let modified: Int
+        let matched: Int
+        let unchecked: Int
+        let skipped: Int
+        let netByteDelta: Int64?
+
+        init(_ report: FolderComparisonReport) {
+            var left = 0, right = 0, changed = 0
+            var delta: Int64 = 0
+            var hasBytes = false
+            for row in report.rows {
+                switch row.difference {
+                case .onlyOnLeft:
+                    left += 1
+                    if let bytes = row.left?.byteCount { delta -= bytes; hasBytes = true }
+                case .onlyOnRight:
+                    right += 1
+                    if let bytes = row.right?.byteCount { delta += bytes; hasBytes = true }
+                case .differentKind, .differentSize, .differentModificationTime, .differentContents:
+                    changed += 1
+                    if row.left?.byteCount != nil || row.right?.byteCount != nil {
+                        delta += (row.right?.byteCount ?? 0) - (row.left?.byteCount ?? 0)
+                        hasBytes = true
+                    }
+                case .contentsNotChecked, .notCompared:
+                    break
+                }
             }
-            if report.omissions > 0 { Text("\(report.omissions) skipped") }
+            onlyOnLeft = left
+            onlyOnRight = right
+            modified = changed
+            matched = report.contentReview?.matches ?? report.matchingFiles
+            unchecked = report.contentReview?.unchecked ?? 0
+            skipped = report.omissions
+            netByteDelta = hasBytes ? delta : nil
         }
-        .interfaceFont(.subheadline)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
+    }
+
+    private func summary(_ report: FolderComparisonReport, differenceCount: Int) -> some View {
+        let stats = FolderDiffSummary(report)
+        return HStack(spacing: 6) {
+            if stats.onlyOnLeft > 0 {
+                summaryFilterPill(
+                    title: "Left only \(stats.onlyOnLeft)",
+                    symbol: "minus.circle.fill",
+                    color: InterfaceStatusTone.error.color,
+                    textColor: InterfaceStatusTone.error.textColor,
+                    target: .left
+                )
+            }
+            if stats.onlyOnRight > 0 {
+                summaryFilterPill(
+                    title: "Right only \(stats.onlyOnRight)",
+                    symbol: "plus.circle.fill",
+                    color: InterfaceStatusTone.success.color,
+                    textColor: InterfaceStatusTone.success.textColor,
+                    target: .right
+                )
+            }
+            if stats.modified > 0 {
+                summaryFilterPill(
+                    title: "Different \(stats.modified)",
+                    symbol: "pencil.circle.fill",
+                    color: InterfaceStatusTone.warning.color,
+                    textColor: InterfaceStatusTone.warning.textColor,
+                    target: .changed
+                )
+            }
+            if stats.onlyOnLeft == 0 && stats.onlyOnRight == 0 && stats.modified == 0 {
+                Text(differenceCount == 1 ? "1 difference" : "\(differenceCount) differences")
+                    .interfaceFont(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            summaryInfoPill(
+                title: report.contentReview != nil
+                    ? (stats.matched == 1 ? "1 byte match" : "\(stats.matched) byte matches")
+                    : (stats.matched == 1 ? "1 match" : "\(stats.matched) matches"),
+                symbol: "checkmark.circle",
+                color: InterfaceStatusTone.success.color.opacity(0.8)
+            )
+            if stats.unchecked > 0 {
+                summaryFilterPill(
+                    title: "\(stats.unchecked) unchecked",
+                    symbol: "questionmark.circle",
+                    color: .secondary,
+                    textColor: .secondary,
+                    target: .unchecked
+                )
+            }
+            if stats.skipped > 0 {
+                summaryFilterPill(
+                    title: "\(stats.skipped) skipped",
+                    symbol: "slash.circle",
+                    color: .secondary,
+                    textColor: .secondary,
+                    target: .skipped
+                )
+            }
+            if let delta = stats.netByteDelta {
+                let sign = delta > 0 ? "+" : delta < 0 ? "−" : ""
+                let magnitude = abs(delta).formatted(.byteCount(style: .file))
+                let deltaColor: Color = delta > 0 ? InterfaceStatusTone.success.textColor
+                    : delta < 0 ? InterfaceStatusTone.error.textColor : .secondary
+                Text("\(sign)\(magnitude)")
+                    .interfaceFont(.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(deltaColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(deltaColor.opacity(0.10)))
+                    .help("Net size difference (Right minus Left) across differing files")
+            }
+        }
+    }
+
+    private func summaryFilterPill(title: String, symbol: String, color: Color, textColor: Color,
+                                   target: FolderComparisonSession.Filter) -> some View {
+        let active = session.filter == target
+        return Button {
+            session.setFilter(active ? .all : target)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .interfaceFont(.caption.weight(active ? .semibold : .medium))
+                    .foregroundStyle(active ? textColor : .primary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(color.opacity(active ? 0.22 : 0.10))
+                    .overlay(Capsule().strokeBorder(color.opacity(active ? 0.55 : 0.20), lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
+        .help(active ? "Show all rows" : "Filter to \(target.rawValue.lowercased())")
+    }
+
+    private func summaryInfoPill(title: String, symbol: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(color)
+            Text(title)
+                .interfaceFont(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.secondary.opacity(0.08)))
+    }
+
+    private func differenceSymbol(for row: FolderComparisonReport.Row) -> String {
+        switch row.difference {
+        case .onlyOnLeft: "minus.circle.fill"
+        case .onlyOnRight: "plus.circle.fill"
+        case .differentKind: "exclamationmark.triangle.fill"
+        case .differentSize, .differentModificationTime, .differentContents: "pencil.circle.fill"
+        case .contentsNotChecked: "questionmark.circle"
+        case .notCompared: "slash.circle"
+        }
+    }
+
+    private func differenceAccent(for row: FolderComparisonReport.Row) -> Color {
+        switch row.difference {
+        case .onlyOnLeft: InterfaceStatusTone.error.color
+        case .onlyOnRight: InterfaceStatusTone.success.color
+        case .differentKind, .differentSize, .differentModificationTime, .differentContents:
+            row.matchedContents ? InterfaceStatusTone.success.color : InterfaceStatusTone.warning.color
+        case .contentsNotChecked, .notCompared: .secondary
+        }
+    }
+
+    private func differenceTextColor(for row: FolderComparisonReport.Row) -> Color {
+        switch row.difference {
+        case .onlyOnLeft: InterfaceStatusTone.error.textColor
+        case .onlyOnRight: InterfaceStatusTone.success.textColor
+        case .differentKind, .differentSize, .differentModificationTime, .differentContents:
+            row.matchedContents ? InterfaceStatusTone.success.textColor : InterfaceStatusTone.warning.textColor
+        case .contentsNotChecked, .notCompared: .secondary
+        }
     }
 
     @ViewBuilder private func filterPicker(_ report: FolderComparisonReport) -> some View {
@@ -807,7 +1001,10 @@ private struct FolderComparisonContent: View {
 
     private func itemCell(_ item: FolderComparisonReport.Item?, for result: FolderComparisonReport.Difference) -> some View {
         let detail = itemDetail(item, for: result)
-        return Text(detail).lineLimit(1).help(detail)
+        return Text(detail.isEmpty ? "—" : detail)
+            .foregroundStyle(detail.isEmpty ? .tertiary : .primary)
+            .lineLimit(1)
+            .help(detail)
     }
 
     private func itemDetail(_ item: FolderComparisonReport.Item?, for result: FolderComparisonReport.Difference) -> String {

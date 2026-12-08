@@ -198,6 +198,9 @@ public actor TARArchiveSession {
     public func selectionForImagePreview(_ id: TARItemID) throws -> TARTextPreviewSelection {
         try selectionForPreview(id, limits: .image, image: true)
     }
+    public func selectionForQuickLook(_ id: TARItemID) throws -> TARTextPreviewSelection {
+        try selectionForPreview(id, limits: .quickLook, image: false)
+    }
     private func selectionForPreview(_ id: TARItemID, limits: TARTextPreviewLimits, image: Bool) throws -> TARTextPreviewSelection {
         guard let storage else{throw TARArchiveFailure.closed}
         try Task.checkCancellation();try require(id,nodes:storage.nodes)

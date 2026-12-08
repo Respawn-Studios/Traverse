@@ -93,7 +93,7 @@ public struct OneDriveItem: Identifiable, Sendable, CustomReflectable {
     public var requiresDownloadStaging: Bool { searchParent == nil && entry.stagedWitness != nil }
     public var canReadText: Bool { searchParent == nil && entry.witness.map { $0.length <= OneDriveSession.maximumTextBytes } == true }
     public var canRestoreEarlierVersion: Bool {
-        canRename && entry.witness.map { (1...OneDriveSession.maximumVersionRestoreBytes).contains($0.length) } == true
+        canRename && entry.witness.map { (0...OneDriveSession.maximumVersionRestoreBytes).contains($0.length) } == true
     }
     public var canPreviewImage: Bool {
         canDownload && CloudRasterSnapshot.supports(name, byteCount: byteCount) || previewsProviderThumbnail
@@ -139,6 +139,15 @@ public struct OneDriveItem: Identifiable, Sendable, CustomReflectable {
 }
 
 @_spi(ApplicationOwnership)
+public enum OneDriveDriveKind: String, Equatable, Sendable {
+    case personal, business
+
+    public var label: String {
+        self == .business ? "OneDrive (Work / School)" : "OneDrive"
+    }
+}
+
+@_spi(ApplicationOwnership)
 public struct OneDrivePage: Identifiable, Sendable, CustomReflectable {
     public let id: UUID
     public let path: [OneDriveFolderLocation]
@@ -146,6 +155,7 @@ public struct OneDrivePage: Identifiable, Sendable, CustomReflectable {
     public let isIncomplete: Bool
     public let canCreateFolder: Bool
     public let reconnectIdentity: OneDriveReconnectIdentity
+    public internal(set) var driveKind: OneDriveDriveKind = .personal
     public internal(set) var accountDisplayName: String? = nil
     public internal(set) var connectionNickname: String? = nil
     public internal(set) var storageAtSignIn: OneDriveStorageStatus? = nil
@@ -169,7 +179,7 @@ public struct OneDrivePage: Identifiable, Sendable, CustomReflectable {
               let row = items.first(where: { $0.id == original.id }),
               row.canDownload, row.entry.renameRevision == revision, let length = row.entry.witness?.length
         else { return false }
-        return (1...OneDriveSession.maximumTextBytes).contains(length)
+        return (0...OneDriveSession.maximumTextBytes).contains(length)
     }
 
     public func draftReplacementCopyName(for original: OneDriveItem) -> String? {

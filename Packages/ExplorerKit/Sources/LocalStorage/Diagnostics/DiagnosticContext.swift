@@ -20,6 +20,7 @@ public enum DiagnosticCheckpoint: String, Codable, Sendable {
     case driveBenchmark, driveHealth, newTextFile
     case ownedTrashRead, ownedTrashRestore, ownedTrashDelete
     case incomingFolderService
+    case backgroundRecoverySettle
 }
 
 public enum DiagnosticStateFlag: String, Codable, Sendable, CaseIterable {

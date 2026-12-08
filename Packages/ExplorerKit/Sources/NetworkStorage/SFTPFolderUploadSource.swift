@@ -97,7 +97,7 @@ final class SFTPFolderUploadSource: @unchecked Sendable {
             var filesystem = statfs()
             guard fstatfs(descriptor, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else { throw SFTPUploadSourceFailure.unsupported }
             let type = withUnsafePointer(to: &filesystem.f_fstypename) { $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) } }
-            guard type == "apfs" else { throw SFTPUploadSourceFailure.unsupported }
+            guard ["apfs", "hfs", "exfat", "msdos"].contains(type.lowercased()) else { throw SFTPUploadSourceFailure.unsupported }
             let inventory = try Self.inventory(descriptor, url: url, excluding: excluding, check: {
                 if cancellation.cancelled { throw SFTPUploadSourceFailure.stopped }
                 try inventoryProbe?()

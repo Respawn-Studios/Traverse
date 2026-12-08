@@ -311,7 +311,7 @@ import Testing
         let url = try #require(URLComponents(url: consent.authorizationURL, resolvingAgainstBaseURL: false))
         let query = Dictionary(uniqueKeysWithValues: try #require(url.queryItems).map { ($0.name, $0.value) })
         let redirect = "msauth.local.macexplorer.development://auth"
-        #expect(url.host == "login.microsoftonline.com" && url.path == "/consumers/oauth2/v2.0/authorize")
+        #expect(url.host == "login.microsoftonline.com" && url.path == "/common/oauth2/v2.0/authorize")
         #expect(query["redirect_uri"] == redirect && query["scope"] == OneDriveConsent.scope)
         #expect(query["code_challenge"] == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
         #expect(query["code_challenge_method"] == "S256" && query["prompt"] == "select_account")
@@ -321,8 +321,13 @@ import Testing
         #expect(request.url == OneDriveConsent.tokenEndpoint && request.httpMethod == "POST")
         #expect(body.contains("code=a%2Bb") && body.contains("code_verifier=" + verifier))
         #expect(!body.contains("client_secret") && !body.contains("offline_access"))
+        let trailingSlash = try #require(URL(string: redirect + "/?code=ok&state=generated-state&session_state=opaque"))
+        #expect((try? consent.tokenRequest(for: trailingSlash)) != nil)
+        let emptyFragment = try #require(URL(string: redirect + "?code=ok&state=generated-state#"))
+        #expect((try? consent.tokenRequest(for: emptyFragment)) != nil)
         for invalid in [
-            redirect + "/?code=ok&state=generated-state",
+            redirect + "/extra?code=ok&state=generated-state",
+            redirect + "?code=ok&state=generated-state#access_token=bad",
             redirect + "?code=ok&state=another-state",
             redirect + "?code=one&code=two&state=generated-state",
             redirect + "?code=ok&state=generated-state&access_token=unwanted",
@@ -381,11 +386,107 @@ import Testing
         }
         #expect(await broad.remaining == 0)
         let external = Script([.init(OneDriveConsent.tokenEndpoint.path, Self.token),
-            .init("/v1.0/me/drives", #"{"value":[{"id":"external","driveType":"business"}]}"#)])
+            .init("/v1.0/me/drives", #"{"value":[{"id":"external","driveType":"documentLibrary"}]}"#)])
         await #expect(throws: OneDriveFailure.personalDriveUnavailable) {
             try await Self.session(external).connect(consent.consent, callback: consent.callback)
         }
         #expect(await external.remaining == 0)
+    }
+
+    @Test func supportsBusinessWorkOrSchoolDriveWithEntraScopesAndSharePointURLs() async throws {
+        let businessDriveID = "b!ContosoWorkDrive123"
+        let businessRootID = "01WORKROOTID123456"
+        let businessRoot = #"{"id":"\#(businessRootID)","name":"root","root":{},"folder":{"childCount":0},"parentReference":{"driveId":"\#(businessDriveID)","driveType":"business"}}"#
+        let entraToken = #"{"token_type":"Bearer","scope":"User.Read https://graph.microsoft.com/Files.ReadWrite offline_access","expires_in":3600,"access_token":"generated-token","refresh_token":"work-refresh-token"}"#
+        let drivesReply = #"{"value":[{"id":"\#(businessDriveID)","driveType":"business","owner":{"user":{"displayName":"Alex (Contoso)"}},"quota":{"used":512,"total":1024,"remaining":512,"state":"normal"}},{"id":"b!SharedTeamSite","driveType":"documentLibrary"}]}"#
+        let script = Script([
+            .init(OneDriveConsent.tokenEndpoint.path, entraToken,
+                  consentScope: OneDriveConsent.requestedScope(allowsChanges: true, remembersSignIn: true)),
+            .init("/v1.0/me/drives", drivesReply),
+            .init("/v1.0/drives/\(businessDriveID)/root", businessRoot),
+            .init("/v1.0/drives/\(businessDriveID)/root", businessRoot),
+            .init("/v1.0/drives/\(businessDriveID)/items/\(businessRootID)/children", #"{"value":[]}"#),
+            .init("/v1.0/drives/\(businessDriveID)/root", businessRoot),
+            .init("/v1.0/drives/\(businessDriveID)", #"{"id":"\#(businessDriveID)","driveType":"business","quota":{"used":512,"total":1024,"remaining":512,"state":"normal"}}"#),
+        ])
+        let session = Self.session(script)
+        let signIn = try OneDriveConsent.generated(allowingChanges: true, rememberingSignIn: true)
+        let page = try await session.connect(signIn.consent, callback: signIn.callback)
+        #expect(page.driveKind == .business)
+        #expect(page.accountDisplayName == "Alex (Contoso)")
+        let storage = try await session.checkStorage(in: page)
+        #expect(storage.used == 512 && storage.total == 1024)
+        #expect(OneDriveGraph.isUploadAddress(URL(string: "https://contoso-my.sharepoint.com/personal/alex_contoso_com/_api/v2.0/drives/b!1/items/01/uploadSession?guid=1")!))
+        #expect(OneDriveGraph.isConsumerContentURL(URL(string: "https://contoso-my.sharepoint.com/personal/alex_contoso_com/_layouts/15/download.aspx?tempauth=1")!))
+        #expect(OneDriveGraph.isConsumerContentURL(URL(string: "https://my.microsoftpersonalcontent.com/personal/1234/_layouts/15/download.aspx?tempauth=1")!))
+        #expect(OneDriveGraph.browserAddress("https://contoso-my.sharepoint.com/personal/alex_contoso_com/Documents/Spec.docx", itemID: "01ITEM", driveKind: .business) != nil)
+        #expect(OneDriveGraph.browserAddress("https://evil.example.com/Documents/Spec.docx", itemID: "01ITEM", driveKind: .business) == nil)
+        #expect(!OneDriveGraph.isUploadAddress(URL(string: "https://evil.example.com/_api/v2.0/uploadSession")!))
+        #expect(!OneDriveGraph.isConsumerContentURL(URL(string: "https://evil.example.com/download")!))
+        #expect(await script.remaining == 0)
+    }
+
+    @Test func handlesEntraMultipleBusinessDrivesAndPersonalMSAHexCasingAndQuarantinedUploads() async throws {
+        // 1. Multiple business drives in /v1.0/me/drives falls back to /v1.0/me/drive
+        let primaryID = "b!PrimaryWorkDrive"
+        let primaryRootID = "01PRIMARYROOT123"
+        let primaryRoot = #"{"id":"\#(primaryRootID)","name":"root","root":{},"folder":{"childCount":0},"parentReference":{"driveId":"\#(primaryID)","driveType":"business"}}"#
+        let multiReply = #"{"value":[{"id":"b!OtherWorkDrive","driveType":"business"},{"id":"\#(primaryID)","driveType":"business"}]}"#
+        let primaryReply = #"{"id":"\#(primaryID)","driveType":"business","owner":{"user":{"displayName":"Primary Org User"}}}"#
+        let entraToken = #"{"token_type":"Bearer","scope":"Files.ReadWrite https://graph.microsoft.com/Files.ReadWrite User.Read","expires_in":3600,"access_token":"generated-token","refresh_token":"work-refresh-token"}"#
+        let multiScript = Script([
+            .init(OneDriveConsent.tokenEndpoint.path, entraToken,
+                  consentScope: OneDriveConsent.requestedScope(allowsChanges: true, remembersSignIn: true)),
+            .init("/v1.0/me/drives", multiReply),
+            .init("/v1.0/me/drive", primaryReply),
+            .init("/v1.0/drives/\(primaryID)/root", primaryRoot),
+            .init("/v1.0/drives/\(primaryID)/root", primaryRoot),
+            .init("/v1.0/drives/\(primaryID)/items/\(primaryRootID)/children", #"{"value":[]}"#),
+            .init("/v1.0/drives/\(primaryID)/root", primaryRoot),
+        ])
+        let signIn = try OneDriveConsent.generated(allowingChanges: true, rememberingSignIn: true)
+        let page = try await Self.session(multiScript).connect(signIn.consent, callback: signIn.callback)
+        #expect(page.driveKind == .business && page.accountDisplayName == "Primary Org User")
+        #expect(await multiScript.remaining == 0)
+
+        // 2. Personal hex CID casing tolerance (uppercase in /me/drives, lowercase in parentReference)
+        #expect(OneDriveGraph.matchesDriveID("a1b2c3d4e5f6", "A1B2C3D4E5F6"))
+        #expect(!OneDriveGraph.matchesDriveID("b!primaryworkdrive", "b!PrimaryWorkDrive"))
+
+        // 3. Quarantined local file (e.g. ~/Downloads / AirDrop) can be observed, validated, and read for OneDrive upload
+        let fixture = try LocalStorageTestFixtures.directory()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let file = fixture.appendingPathComponent("AirDropped.txt")
+        let body = Data("quarantined upload body\n".utf8)
+        try body.write(to: file, options: .withoutOverwriting)
+        let quarantine = "0081;6adfa9c1;sharingd;FB757FC2-E198-44DD-834F-F60F58E133FC"
+        let setStatus = quarantine.withCString { setxattr(file.path, "com.apple.quarantine", $0, strlen($0), 0, 0) }
+        #expect(setStatus == 0)
+        let selected = try await OneDriveUploadSelection.observe(file, excluding: [], retaining: true)
+        try await selected.validate(excluding: [])
+        #expect(try await selected.read(excluding: []) == body)
+        #expect(getxattr(file.path, "com.apple.quarantine", nil, 0, 0, 0) > 0)
+
+        // 4. /v1.0/me/drives returning 400/403 on School/IT Entra tenant falls back cleanly to /v1.0/me/drive
+        let schoolScript = Script([
+            .init(OneDriveConsent.tokenEndpoint.path, entraToken,
+                  consentScope: OneDriveConsent.requestedScope(allowsChanges: true, remembersSignIn: true)),
+            .init("/v1.0/me/drives", #"{"error":{"code":"invalidRequest"}}"#, status: 400),
+            .init("/v1.0/me/drive", primaryReply),
+            .init("/v1.0/drives/\(primaryID)/root", primaryRoot),
+            .init("/v1.0/drives/\(primaryID)/root", primaryRoot),
+            .init("/v1.0/drives/\(primaryID)/items/\(primaryRootID)/children", #"{"value":[]}"#),
+            .init("/v1.0/drives/\(primaryID)/root", primaryRoot),
+        ])
+        let schoolSignIn = try OneDriveConsent.generated(allowingChanges: true, rememberingSignIn: true)
+        let schoolPage = try await Self.session(schoolScript).connect(schoolSignIn.consent, callback: schoolSignIn.callback)
+        #expect(schoolPage.driveKind == .business && schoolPage.accountDisplayName == "Primary Org User")
+        #expect(await schoolScript.remaining == 0)
+
+        // 5. SharePoint OData function-syntax @odata.nextLink is accepted by continuation()
+        let nextLink = "https://graph.microsoft.com/v1.0/drives('\(primaryID)')/items('\(primaryRootID)')/children?$top=100&$skipToken=abc123"
+        let parsedNext = try OneDriveGraph.continuation(nextLink, for: "/v1.0/drives/\(primaryID)/items/\(primaryRootID)/children", pageSize: 100)
+        #expect(parsedNext.absoluteString == nextLink)
     }
 
     @Test func filenameSearchStaysInTheCheckedTreeAndReopensOnlyTheSameID() async throws {
@@ -1497,7 +1598,7 @@ import Testing
         let bytes = first + last
         let length = bytes.count
         try bytes.write(to: input, options: .withoutOverwriting)
-        await #expect(throws: OneDriveFailure.responseLimit) {
+        await #expect(throws: OneDriveFailure.fileTooLarge) {
             try await OneDriveUploadSelection.observe(input, excluding: [], retaining: UUID())
         }
         let source = try await OneDriveUploadSelection.observe(input, excluding: [], retaining: UUID(), allowsStagedFile: true)
@@ -2050,6 +2151,39 @@ import Testing
         #expect(await sourceWire.remaining == 0)
         #expect(await targetWire.writes == (reply == .confirmed || reply == .lostResponse ? 1 : 0))
         #expect(try await targetSession.pendingPublications(in: targetPage, history: history).count == (reply == .lostResponse ? 1 : 0))
+    }
+
+    @Test func oneDriveCopyPublishesIntoPersonalDropboxFolder() async throws {
+        let bytes = Data("Generated OneDrive note\n".utf8)
+        let name = "OneDrive Copy.txt"
+        let steps = Self.connection
+            + [.init(Self.rootChildren, Self.list([Self.readableFile])), .init(Self.graphRoot, Self.root)]
+            + Self.contentRead(media: Self.renamePath, entry: Self.readableFile, bytes: bytes)
+            + [.init(Self.graphRoot, Self.root), .init(Self.renamePath, Self.readableFile)]
+        let sourceWire = Script(steps)
+        let sourceSession = Self.session(sourceWire)
+        let oneDrive = try OneDriveConsent.generated()
+        let sourcePage = try await sourceSession.connect(oneDrive.consent, callback: oneDrive.callback)
+        let row = try #require(sourcePage.items.first)
+        let source = try await sourceSession.dropboxCopySource(row, in: sourcePage)
+
+        let targetWire = try DropboxTargetFixture(.confirmed, name: name, bytes: bytes, personalFolder: true)
+        let targetSession = DropboxSession(generatedRequest: { request, limit in
+            try await targetWire.send(request, limit: limit)
+        })
+        let dropbox = try DropboxConsent.generated(rememberingSignIn: true, access: .personalDropbox, personalFileAccess: .personalFolders)
+        let home = try await targetSession.connect(dropbox.consent, callback: dropbox.callback)
+        let folder = try #require(home.items.first)
+        let targetPage = try await targetSession.openFolder(folder, from: home)
+        #expect(targetPage.canAddPersonalFiles && !targetPage.canCreateFiles)
+        let directory = try LocalStorageTestFixtures.directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = DropboxPublicationHistory(stateDirectory: directory)
+        let outcome = try await targetSession.copyFromOneDrive(source, named: name, in: targetPage, history: history) { true }
+        #expect(outcome == .created)
+        #expect(await sourceWire.remaining == 0)
+        #expect(await targetWire.writes == 1)
+        #expect(try await targetSession.pendingPublications(in: targetPage, history: history).isEmpty)
     }
 
     @Test(arguments: [true, false])
@@ -3347,43 +3481,65 @@ import Testing
         private let hash: String
         private let asset: String
         private let checksPublishedName: Bool
+        private let personalFolder: Bool
         private var nameChecks = 0
         private(set) var writes = 0
 
-        init(_ reply: Reply, name: String, bytes: Data, checksPublishedName: Bool = false) throws {
+        init(_ reply: Reply, name: String, bytes: Data, checksPublishedName: Bool = false, personalFolder: Bool = false) throws {
             self.reply = reply
             self.name = name
             self.bytes = bytes
             self.checksPublishedName = checksPublishedName
+            self.personalFolder = personalFolder
             hash = try DropboxContentHash.compute(bytes)
+            let pathLower = personalFolder ? "/reports/\(name.lowercased())" : "/\(name.lowercased())"
+            let sharing = personalFolder ? #","has_explicit_shared_members":false"# : ""
             asset = """
-                {"name":"\(name)","id":"id:one-drive-copy","path_lower":"/\(name.lowercased())","size":\(bytes.count),
-                 "rev":"0123456789abcdef","content_hash":"\(hash)"}
+                {"name":"\(name)","id":"id:one-drive-copy","path_lower":"\(pathLower)","size":\(bytes.count),
+                 "rev":"0123456789abcdef","content_hash":"\(hash)"\(sharing)}
                 """
         }
 
         func send(_ request: URLRequest, limit: Int) throws -> (Int, Data, String?) {
             let result: (Int, String)
             let row = "{\".tag\":\"file\"," + asset.dropFirst()
+            let folderRow = #"{".tag":"folder","id":"id:reports","name":"Reports","path_lower":"/reports"}"#
+            let targetPath = personalFolder ? "id:reports/" + name : "/" + name
             switch request.url {
             case DropboxEndpoint.token.url:
-                result = (200, #"{"access_token":"generated-bearer","token_type":"bearer","expires_in":600,"scope":"account_info.read files.metadata.read files.content.read files.content.write","account_id":"dbid:target"}"#)
+                let refresh = personalFolder ? #","refresh_token":"generated-file-grant""# : ""
+                result = (200, #"{"access_token":"generated-bearer","token_type":"bearer","expires_in":600,"scope":"account_info.read files.metadata.read files.content.read files.content.write"\#(refresh),"account_id":"dbid:target"}"#)
             case DropboxEndpoint.account.url:
-                result = (200, #"{"account_id":"dbid:target","disabled":false}"#)
+                if personalFolder {
+                    result = (200, #"{"account_id":"dbid:target","disabled":false,"team":null,"is_paired":true,"account_type":{".tag":"pro"},"root_info":{".tag":"user","root_namespace_id":"1842","home_namespace_id":"1842"}}"#)
+                } else {
+                    result = (200, #"{"account_id":"dbid:target","disabled":false}"#)
+                }
             case DropboxEndpoint.list.url:
-                result = (200, #"{"entries":[],"cursor":"end","has_more":false}"#)
+                if personalFolder, let body = request.httpBody,
+                   let fields = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   fields["path"] as? String == "" {
+                    result = (200, #"{"entries":[\#(folderRow)],"cursor":"end","has_more":false}"#)
+                } else {
+                    result = (200, #"{"entries":[],"cursor":"end","has_more":false}"#)
+                }
             case DropboxEndpoint.metadata.url:
                 let body = try #require(request.httpBody)
-                let fields = try JSONDecoder().decode([String: String].self, from: body)
-                if fields["path"] == "/" + name {
+                let fields = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                let path = fields["path"] as? String
+                if personalFolder, path == "id:reports" {
+                    result = (200, folderRow)
+                } else if path == targetPath {
                     nameChecks += 1
                     result = reply == .occupied || reply == .lateOccupied && nameChecks == 2
-                        || checksPublishedName && reply == .confirmed && writes == 1
+                        || (checksPublishedName || personalFolder) && reply == .confirmed && writes == 1
                         ? (200, row) : (409, #"{"error":{".tag":"path","path":{".tag":"not_found"}}}"#)
                 } else {
-                    #expect(fields["path"] == "id:one-drive-copy" && writes == 1 && reply == .confirmed)
+                    #expect(path == "id:one-drive-copy" && writes == 1 && reply == .confirmed)
                     result = (200, row)
                 }
+            case DropboxEndpoint.download.url where personalFolder:
+                return (200, bytes, asset)
             case DropboxEndpoint.upload.url:
                 writes += 1
                 let header = try #require(request.value(forHTTPHeaderField: "Dropbox-API-Arg"))
@@ -3393,7 +3549,7 @@ import Testing
                 let strictConflict = fields["strict_conflict"] as? Bool
                 let autorename = fields["autorename"] as? Bool
                 let contentHash = fields["content_hash"] as? String
-                #expect(mode == [".tag": "add"] && path == "/" + name)
+                #expect(mode == [".tag": "add"] && path == targetPath)
                 #expect(strictConflict == true && autorename == false && contentHash == hash && request.httpBody == bytes)
                 result = reply == .lostResponse ? (503, "") : (200, asset)
             default:
@@ -3593,10 +3749,14 @@ import Testing
                 #expect((body["folder"] as? [String: Any])?.isEmpty == true && body["@microsoft.graph.conflictBehavior"] as? String == "fail")
             } else if let name = step.uploadSessionFor {
                 let data = try #require(request.httpBody)
+                let raw = try #require(String(data: data, encoding: .utf8))
                 let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
                 let item = try #require(body["item"] as? [String: Any])
-                #expect(body.count == 1 && item["name"] as? String == name && item["fileSize"] as? Int == step.uploadLength)
+                #expect(body.count == 1 && item["name"] as? String == name && item["fileSize"] == nil)
                 #expect(item["@microsoft.graph.conflictBehavior"] as? String == "fail")
+                let conflictRange = try #require(raw.range(of: "@microsoft.graph.conflictBehavior"))
+                let nameRange = try #require(raw.range(of: "\"name\""))
+                #expect(conflictRange.lowerBound < nameRange.lowerBound)
             } else if let name = step.renameName {
                 renameWrites += 1
                 let body = try #require(request.httpBody)

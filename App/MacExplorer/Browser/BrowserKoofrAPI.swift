@@ -4,7 +4,7 @@ import AppKit
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-@MainActor final class KoofrAPITabController: NSView {
+@MainActor final class KoofrAPITabController: NSView, RemoteTransferSource, RemoteTransferReceiver {
     private struct Visit: Equatable {
         let id: UUID
         let window: ObjectIdentifier?
@@ -182,6 +182,14 @@ import FileOperations
             selected: { [weak self] in
                 guard let self, let page, let item = selectedLocalDownload else { return nil }
                 return .init(page: page.id, item: item.id, name: item.name)
+            }, selectedItems: { [weak self] in
+                guard let self, let page else { return [] }
+                return listing.selectedSourceIndices.compactMap { idx -> CloudLocalFileDrag.Item? in
+                    guard page.items.indices.contains(idx) else { return nil }
+                    let item = page.items[idx]
+                    guard item.canOfferDownload else { return nil }
+                    return .init(page: page.id, item: item.id, name: item.name)
+                }
             }, isIdle: { [weak self] in
                 guard let self else { return false }
                 return request == nil && failure == nil
@@ -260,6 +268,26 @@ import FileOperations
         )
         localFileDrag.install()
         localUploadDrop.install()
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
+        let existingAllows = listing.allowsFileDrop
+        let existingAccept = listing.acceptFileDrop
+        listing.allowsFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.allowsUniversalTransfer(to: self, intoFolderRow: nil)
+            }
+            return existingAllows?(info) == true
+        }
+        listing.acceptFileDrop = { [weak self] info in
+            guard let self else { return false }
+            if let remote = RemoteDownloadDrag.capture(info) {
+                return remote.admitUniversalTransfer(to: self, intoFolderRow: nil) { [weak self] msg in
+                    self?.notice = msg
+                    self?.currentBrowser?.renderKoofrStatus()
+                }
+            }
+            return existingAccept?(info) == true
+        }
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFile == true }
         table.onPaste = { [weak self] in self?.pasteLocalCopy() }
         table.nameClickRenameEnabled = { [weak self] in
@@ -267,6 +295,8 @@ import FileOperations
             return browser.settings.renamesSelectedNameOnClick && canRenameFile
         }
         table.onNameClickRename = { [weak self] in self?.renameSelectedFile() }
+        table.onRename = { [weak self] in self?.renameSelectedFile() }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -345,6 +375,10 @@ import FileOperations
               window.isKeyWindow || browser.isControlledVerification,
               let page, let index = listing.selectedSourceIndex else { return }
         let selected = page.items[index]
+        if !selected.isFolder, canEditLocalCopy {
+            editLocalCopy()
+            return
+        }
         let remainsSelected = listing.selectionIsCurrent(in: browser) { [weak self, weak window] in
             guard let self, let window, let browser = currentBrowser, browser.isActiveCommandPane,
                   window.attachedSheet == nil, window.isKeyWindow || browser.isControlledVerification else { return false }
@@ -1002,8 +1036,60 @@ import FileOperations
         return requestFileUpload(offer)
     }
 
-    private func requestFileUpload(_ copyOffer: BrowserLocalCopyOffer? = nil) -> Bool {
-        runFileAction("Preparing a Koofr upload…", permission: .file) { [weak self] browser, window, shown, directory, history, current in
+    var transferProviderID: String { "koofr:\(root.connectionID.uuidString)" }
+    var transferProviderName: String { "Koofr" }
+    var transferHostBrowser: BrowserViewController? { currentBrowser }
+    func clearTransferNotice() {
+        notice = nil
+        currentBrowser?.renderKoofrStatus()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard let shown = page else { return nil }
+        let items = listing.selectedSourceIndices.compactMap { shown.items.indices.contains($0) ? shown.items[$0] : nil }
+            .filter { $0.canOfferDownload }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let shown = page else { return [] }
+        let items = listing.selectedSourceIndices.compactMap { shown.items.indices.contains($0) ? shown.items[$0] : nil }
+            .filter { $0.canOfferDownload }
+        var staged: [URL] = []
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in self?.page?.id == shown.id }
+        for item in items {
+            progress("Staging “\(item.name)” from Koofr…")
+            let data = try await session.readPreviewBytes(id: item.id, in: shown, confirming: current)
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { handle in
+                try handle.write(contentsOf: data)
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        fileCount > 0 && !includesFolders && canReceiveLocalFile
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard !urls.isEmpty, canReceiveLocalFile else { return false }
+        if let browser = currentBrowser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        guard requestFileUpload(offer, fromStagedTransfer: true) else { return false }
+        let activeTask = request
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
+    private func requestFileUpload(_ copyOffer: BrowserLocalCopyOffer? = nil, fromStagedTransfer: Bool = false) -> Bool {
+        runFileAction("Preparing a Koofr upload…", permission: .file, fromStagedTransfer: fromStagedTransfer) { [weak self] browser, window, shown, directory, history, current in
             guard let self else { return nil }
             try copyOffer?.requireCurrent()
             let files: [URL]?
@@ -1033,17 +1119,20 @@ import FileOperations
             }
             guard let source = sources.first, current() else { return nil }
             let suggested = KoofrRESTSession.acceptsNewFileName(source.name) ? source.name : "Uploaded File"
-            let reviewed: String?
-            if let prompt = browser.operationNamePrompt {
-                reviewed = await prompt("Upload File to Koofr", suggested)
-            } else {
-                let form = NativeTextInputSheet(title: "Upload File to Koofr", confirmTitle: "Upload Copy",
-                    message: "Save a new file in \(Self.folderTitle(for: shown)). Existing files stay in place.",
-                    initial: suggested, fieldLabel: "Name in Koofr",
-                    validate: { KoofrRESTSession.acceptsNewFileName($0) ? nil : "Enter a valid Koofr filename." })
-                reviewed = await form.choose(in: window)
-                if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
-            }
+            let hasConflict = shown.items.contains { $0.name.caseInsensitiveCompare(suggested) == .orderedSame }
+            let reviewed = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: suggested,
+                title: "Upload File to Koofr",
+                detail: "Save a new file in \(Self.folderTitle(for: shown)). Existing files stay in place.",
+                fieldLabel: "Name in Koofr",
+                confirmTitle: "Upload Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionPreferenceKey,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid Koofr filename.",
+                acceptsName: KoofrRESTSession.acceptsNewFileName
+            )
             guard let name = reviewed else { return nil }
             try copyOffer?.requireCurrent()
             return try await sendUpload(source, to: name, original: chosen, roots: roots, browser: browser,
@@ -1071,7 +1160,8 @@ import FileOperations
                 && files.allSatisfy { !KnownCloudLocation.contains($0, including: roots + browser.chosenCloudRoots) }
         }
         guard canSubmit(), await CloudUploadPresentation.review(sources.map(\.name), bytes: sources.map(\.byteCount),
-            destination: "Koofr Primary Storage", in: browser, window: window), canSubmit() else { return nil }
+            destination: "Koofr Primary Storage", in: browser, window: window,
+            connectionKey: connectionPreferenceKey), canSubmit() else { return nil }
         try await AppStoragePreparation.owner(for: directory).prepare()
         guard canSubmit() else { return nil }
         setRootActionCaption("Uploading and verifying Koofr files…")
@@ -1142,6 +1232,51 @@ import FileOperations
         }
     }
 
+    private let inlineRename = RemoteInlineRenameController()
+
+    var canShowProperties: Bool { selectedListedItem != nil }
+
+    private var selectedListedItem: KoofrRESTListedItem? {
+        guard let shown = page, let idx = listing.selectedSourceIndex, shown.items.indices.contains(idx) else { return nil }
+        return shown.items[idx]
+    }
+
+    @objc func showProperties() {
+        guard let item = selectedListedItem, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = item.name
+        var facts: [String] = [item.isFolder ? "Koofr folder" : "Koofr file"]
+        if let bytes = item.byteCount { facts.append(FileSizeText.string(bytes)) }
+        if let ms = item.modifiedMilliseconds {
+            facts.append(Date(timeIntervalSince1970: Double(ms) / 1000.0).formatted(date: .abbreviated, time: .shortened))
+        }
+        alert.informativeText = facts.joined(separator: "\n")
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window)
+    }
+
+    @objc func quickLookSelection() {
+        guard let item = selectedDownload, let shown = page, let browser = currentBrowser else { return }
+        if browser.quickLook.isActive {
+            browser.quickLook.endSession()
+            return
+        }
+        let key = "koofr:\(root.connectionID.uuidString):\(item.id.uuidString):\(item.modifiedMilliseconds ?? 0)"
+        let remainsSelected = listing.selectionIsCurrent(in: browser) { [weak self] in
+            self?.page?.id == shown.id && self?.selectedDownload?.id == item.id
+        }
+        runFileAction("Preparing Quick Look for “\(item.name)”…", permission: .read) { [weak self, weak browser] _, _, shown, _, _, current in
+            guard let self, let browser, remainsSelected() else { return nil }
+            let url = try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: item.name) { [session] in
+                try await session.readPreviewBytes(id: item.id, in: shown, confirming: current)
+            }
+            guard current() else { return nil }
+            browser.quickLook.previewStagedURL(url)
+            return nil
+        }
+    }
+
     @objc func renameSelectedFile() {
         guard canRenameFile, let browser = currentBrowser, let shown = page, let item = selectedDownload else { return }
         let remainsSelected = listing.selectionIsCurrent(in: browser) { [weak self] in
@@ -1150,18 +1285,30 @@ import FileOperations
         runFileAction("Renaming the Koofr file…", permission: .rename) { [weak self] _, window, shown, directory, _, current in
             guard let self, remainsSelected() else { return nil }
             let mayRename: @MainActor @Sendable () -> Bool = { current() && remainsSelected() }
-            let folder = shown.folderNames.joined(separator: " › ")
-            let message = folder.isEmpty ? "Choose an unused name in Koofr." : "Choose an unused name in “\(folder)”."
-            let form = NativeTextInputSheet(title: "Rename File", confirmTitle: "Rename",
-                message: message, initial: item.name, fieldLabel: "Filename",
-                validate: {
-                    guard shown.acceptsFileRenameName($0, differingFrom: item.name) else {
-                        return "Enter a different, valid filename."
-                    }
-                    return shown.showsName($0) ? KoofrRESTFileRenameFailure.nameInUse.userMessage : nil
-                })
-            guard let name = await form.choose(in: window) else { return nil }
-            if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+            let name: String?
+            if !browser.isControlledVerification, table.selectedRow >= 0 {
+                let proposed = await inlineRename.prompt(in: table, row: table.selectedRow, currentName: item.name, isFolder: false)
+                if let proposed, shown.acceptsFileRenameName(proposed, differingFrom: item.name), !shown.showsName(proposed) {
+                    name = proposed
+                } else {
+                    name = nil
+                }
+            } else {
+                let folder = shown.folderNames.joined(separator: " › ")
+                let message = folder.isEmpty ? "Choose an unused name in Koofr." : "Choose an unused name in “\(folder)”."
+                let form = NativeTextInputSheet(title: "Rename File", confirmTitle: "Rename",
+                    message: message, initial: item.name, fieldLabel: "Filename",
+                    validate: {
+                        guard shown.acceptsFileRenameName($0, differingFrom: item.name) else {
+                            return "Enter a different, valid filename."
+                        }
+                        return shown.showsName($0) ? KoofrRESTFileRenameFailure.nameInUse.userMessage : nil
+                    })
+                let chosen = await form.choose(in: window)
+                if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+                name = chosen
+            }
+            guard let name else { return nil }
             guard mayRename() else { return nil }
             try await AppStoragePreparation.owner(for: directory).prepare()
             guard mayRename() else { return nil }
@@ -1385,11 +1532,12 @@ import FileOperations
     private enum FileActionPermission { case read, file, emptyFile, folder, rename, move }
 
     @discardableResult private func runFileAction(_ caption: String, permission: FileActionPermission,
+        fromStagedTransfer: Bool = false,
         _ work: @escaping @MainActor (BrowserViewController, NSWindow, KoofrRESTFolderPage, URL, KoofrRESTFileCopyHistory,
             @escaping @MainActor @Sendable () -> Bool) async throws -> String?) -> Bool {
         let available = switch permission {
         case .read: canReviewFileCopies
-        case .file: canCreateFiles
+        case .file: fromStagedTransfer ? canReceiveLocalFile : canCreateFiles
         case .emptyFile: canCreateEmptyFile
         case .folder: canCreateFolder
         case .rename: canRenameFile
@@ -1403,7 +1551,7 @@ import FileOperations
             guard let self, let browser, let window, self.visit == origin, self.currentBrowser === browser,
                   browser.isActiveCommandPane, permission == .read || !browser.isReadOnlyFileSession,
                   browser.viewIfLoaded?.window === window, window.attachedSheet == nil,
-                  window.isKeyWindow || browser.isControlledVerification, self.page?.id == shown.id else { return false }
+                  (fromStagedTransfer || window.isKeyWindow || browser.isControlledVerification), self.page?.id == shown.id else { return false }
             return !Task.isCancelled && !ApplicationFileActivity.gate.isClosed
         }
         activityRead?.task.cancel()
@@ -1447,6 +1595,7 @@ import FileOperations
         guard currentBrowser?.isActiveCommandPane == true else { return nil }
         let menu = NSMenu()
         if canOpenSelection { menu.addItem(BrowserMenus.item("Open Folder", #selector(activateSelection), target: self)) }
+        if canShowProperties { menu.addItem(BrowserMenus.item("Get Info", #selector(showProperties), target: self)) }
         if canEditLocalCopy { menu.addItem(BrowserMenus.item("Edit a Local Copy…", #selector(editLocalCopy), target: self)) }
         if canDownloadSelection { menu.addItem(BrowserMenus.item("Download from Koofr…", #selector(downloadSelection), target: self)) }
         if canDownloadFolder { menu.addItem(BrowserMenus.item("Download Folder from Koofr…", #selector(downloadFolderSelection), target: self)) }
@@ -1464,7 +1613,24 @@ import FileOperations
             if canPasteLocalFile { menu.addItem(BrowserMenus.item("Paste", #selector(pasteLocalCopy), target: self)) }
         }
         if canReviewFileCopies { menu.addItem(BrowserMenus.item("Koofr Activity…", #selector(reviewFileCopies), target: self)) }
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        menu.addItem(BrowserMenus.item("Connection Preferences…", #selector(openConnectionPreferences), target: self))
         return menu.items.isEmpty ? nil : menu
+    }
+
+    private var connectionPreferenceKey: String {
+        "koofr:\(root.connectionID.uuidString.lowercased())"
+    }
+
+    @objc private func openConnectionPreferences() {
+        guard let browser = currentBrowser, let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: connectionPreferenceKey,
+            displayName: "Koofr",
+            providerMark: .webDAV(.koofr),
+            settings: browser.settings,
+            in: window
+        )
     }
 
     private func location(of page: KoofrRESTFolderPage) -> KoofrFolderLocation {

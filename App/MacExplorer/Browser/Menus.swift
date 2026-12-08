@@ -3,6 +3,7 @@ import AppKit
 @_spi(ApplicationOwnership) import CloudStorage
 import GitStorage
 import ExplorerCore
+import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
 @MainActor
@@ -680,7 +681,8 @@ enum BrowserMenus {
             menu.addItem(item(target.moveToOtherPaneTitle,
                 #selector(BrowserViewController.moveToOtherPane(_:)), target: target))
             menu.addItem(item("Rename…", #selector(BrowserViewController.renameSelection(_:)), target: target))
-            menu.addItem(item("Rename Items…", #selector(BrowserViewController.batchRenameSelection(_:)), target: target))
+            menu.addItem(item("Rename Items…", #selector(BrowserViewController.batchRenameSelection(_:)),
+                key: "r", modifiers: [.command, .shift], target: target))
             menu.addItem(item(target.trashCommandTitle, #selector(BrowserViewController.trashSelection(_:)), target: target))
             if SFTPRemoteActionFeature.available || SMBRemoteActionFeature.available {
                 menu.addItem(item("Delete Permanently…", #selector(BrowserViewController.deleteRemoteFilePermanently(_:)), target: target))
@@ -742,8 +744,11 @@ enum BrowserMenus {
             menu.addItem(item(target.isGoogleDriveLocation ? "Find by Name in Drive…" : "Search Folder",
                 #selector(BrowserViewController.chooseFolderSearch(_:)), target: target))
             menu.addItem(item("Search This Mac", #selector(BrowserViewController.chooseThisMacSearch(_:)), target: target))
+            menu.addItem(item("Find in Folder Contents…", #selector(BrowserViewController.findInFolderContents(_:)), key: "f", modifiers: [.command, .option], target: target))
+            menu.addItem(item("Smart Storage Cleanup & Duplicates…", #selector(BrowserViewController.openSmartStorageCleanup(_:)), target: target))
             menu.addItem(item("Preview Pane", #selector(BrowserViewController.toggleInlinePreview(_:)), key: "p", modifiers: [.command, .shift], target: target))
             menu.addItem(item("Hide Sidebar", #selector(BrowserViewController.toggleSidebar(_:)), target: target))
+            menu.addItem(item("Customize Sidebar…", #selector(BrowserViewController.showSidebarCustomization(_:)), target: target))
             if target.showsComputerVolumes {
                 menu.addItem(item("Show Empty Network Storage Section",
                     #selector(BrowserViewController.toggleEmptyNetworkStorage(_:)), target: target))
@@ -945,6 +950,19 @@ enum BrowserMenus {
         if target.selectedItemCount == 1 && target.commandEnabled(#selector(BrowserViewController.openSelectedFileInDefaultApp(_:))) {
             menu.addItem(openWithItem(target: target))
         }
+        var creationEntries = [newFolderItem(target: target)]
+        if !target.isRemoteLocation && !target.isArchiveLocation {
+            creationEntries.append(newFolderItem(target: target, named: true))
+        }
+        creationEntries.append(command(FilenamePrompt.newFileTitle + "…", #selector(BrowserViewController.createTextFile(_:))))
+        let enabledCreation = creationEntries.filter { target.commandEnabled($0.action) }
+        if !enabledCreation.isEmpty {
+            let newItem = NSMenuItem(title: "New", action: nil, keyEquivalent: "")
+            let newSubmenu = NSMenu(title: "New")
+            for entry in enabledCreation { newSubmenu.addItem(entry) }
+            newItem.submenu = newSubmenu
+            group([newItem])
+        }
         group([command("Cut", #selector(BrowserViewController.cutFileURLs(_:))),
             command("Copy", #selector(BrowserViewController.copyFileURLs(_:))),
             command("Copy Path", #selector(BrowserViewController.copyPath(_:))),
@@ -967,7 +985,11 @@ enum BrowserMenus {
         let rename = target.orderedSelectedURLs.count > 1
             ? command("Rename Items…", #selector(BrowserViewController.batchRenameSelection(_:)))
             : command("Rename…", #selector(BrowserViewController.renameSelection(_:)))
-        group([rename, command(target.trashCommandTitle, #selector(BrowserViewController.trashSelection(_:)))])
+        let permanentDelete = command("Delete Permanently…", #selector(BrowserViewController.deleteSelectionPermanently(_:)))
+        permanentDelete.keyEquivalent = "\u{8}"
+        permanentDelete.keyEquivalentModifierMask = [.command, .option]
+        permanentDelete.isAlternate = true
+        group([rename, command(target.trashCommandTitle, #selector(BrowserViewController.trashSelection(_:))), permanentDelete])
         let copy = NSMenuItem(title: "Copy Details", action: nil, keyEquivalent: "")
         let details = NSMenu()
         for entry in [command("Copy Names", #selector(BrowserViewController.copyNames(_:))),
@@ -979,6 +1001,34 @@ enum BrowserMenus {
             command("Review Recovery Folder…", #selector(BrowserViewController.reviewSelectedRecoveryFolder(_:))),
             command("Names & Labels…", #selector(BrowserViewController.editPrivateNames(_:))),
             command("Open Containing Folder", #selector(BrowserViewController.openContainingFolder(_:)))]
+        if target.location.directoryURL != nil, !target.orderedSelectedURLs.isEmpty {
+            let tagsItem = NSMenuItem()
+            let urls = target.orderedSelectedURLs
+            let bar = FinderTagMenuItemView(
+                onSelectTag: { [weak target, weak tagsItem] colorName in
+                    tagsItem?.menu?.cancelTracking()
+                    target?.toggleFinderTagByName(colorName)
+                },
+                onOpenTagsPanel: { [weak target, weak tagsItem] in
+                    tagsItem?.menu?.cancelTracking()
+                    target?.showProperties(nil)
+                }
+            )
+            tagsItem.view = bar
+            Task { @MainActor [weak bar] in
+                let commonTags = await Task.detached(priority: .userInitiated) {
+                    var intersection: Set<String>?
+                    for url in urls.prefix(32) {
+                        let tags = Set(LocalMetadataMutation.readFinderTags(at: url))
+                        intersection = intersection.map { $0.intersection(tags) } ?? tags
+                        if intersection?.isEmpty == true { break }
+                    }
+                    return intersection ?? []
+                }.value
+                bar?.setActiveTags(commonTags)
+            }
+            information.insert(tagsItem, at: 0)
+        }
         if copy.submenu != nil { information.insert(copy, at: 0) }
         group(information)
         return menu
@@ -1032,5 +1082,135 @@ enum BrowserMenus {
         let entry = NSMenuItem(title: menu.title, action: nil, keyEquivalent: "")
         entry.submenu = menu
         parent.addItem(entry)
+    }
+}
+
+/// Finder-style inline color tag dot bar embedded inside right-click context menus.
+@MainActor
+final class FinderTagMenuItemView: NSView {
+    private let onSelectTag: (String) -> Void
+    private let onOpenTagsPanel: () -> Void
+    private var activeTags: Set<String> = []
+    private var hoveredIndex: Int?
+    private let captionLabel = NSTextField(labelWithString: "Tags")
+    private var tracking: NSTrackingArea?
+    private let dotDiameter: CGFloat = 14
+    private let dotSpacing: CGFloat = 8
+    private let leadingInset: CGFloat = 14
+
+    init(onSelectTag: @escaping (String) -> Void, onOpenTagsPanel: @escaping () -> Void) {
+        self.onSelectTag = onSelectTag
+        self.onOpenTagsPanel = onOpenTagsPanel
+        super.init(frame: NSRect(x: 0, y: 0, width: 224, height: 42))
+        captionLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        captionLabel.textColor = .secondaryLabelColor
+        captionLabel.frame = NSRect(x: leadingInset, y: 4, width: 150, height: 14)
+        addSubview(captionLabel)
+
+        let moreButton = NSButton(title: "Tags…", target: self, action: #selector(openTagsPanel(_:)))
+        moreButton.isBordered = false
+        moreButton.font = .systemFont(ofSize: 11, weight: .medium)
+        moreButton.contentTintColor = .secondaryLabelColor
+        moreButton.frame = NSRect(x: bounds.width - 54, y: 2, width: 42, height: 18)
+        moreButton.setAccessibilityLabel("Manage custom tags")
+        addSubview(moreButton)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func setActiveTags(_ tags: Set<String>) {
+        activeTags = Set(tags.map { $0.lowercased() })
+        updateCaption()
+        needsDisplay = true
+    }
+
+    private func dotRect(at index: Int) -> NSRect {
+        let x = leadingInset + CGFloat(index) * (dotDiameter + dotSpacing)
+        return NSRect(x: x, y: 22, width: dotDiameter, height: dotDiameter)
+    }
+
+    private func hitDotIndex(at point: NSPoint) -> Int? {
+        for index in FinderTagPalette.standardNames.indices {
+            if dotRect(at: index).insetBy(dx: -3, dy: -3).contains(point) { return index }
+        }
+        return nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let next = hitDotIndex(at: point)
+        if next != hoveredIndex {
+            hoveredIndex = next
+            updateCaption()
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredIndex != nil {
+            hoveredIndex = nil
+            updateCaption()
+            needsDisplay = true
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if let index = hitDotIndex(at: point) {
+            onSelectTag(FinderTagPalette.standardNames[index])
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    @objc private func openTagsPanel(_ sender: Any?) {
+        onOpenTagsPanel()
+    }
+
+    private func updateCaption() {
+        guard let index = hoveredIndex else {
+            captionLabel.stringValue = "Tags"
+            return
+        }
+        let name = FinderTagPalette.standardNames[index]
+        let isApplied = activeTags.contains(name.lowercased())
+        captionLabel.stringValue = isApplied ? "Remove “\(name)”" : "Add “\(name)”"
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        for (index, name) in FinderTagPalette.standardNames.enumerated() {
+            let rect = dotRect(at: index)
+            let isApplied = activeTags.contains(name.lowercased())
+            let isHovered = hoveredIndex == index
+            if isHovered || isApplied {
+                let ringRect = rect.insetBy(dx: -2.2, dy: -2.2)
+                (isHovered ? NSColor.labelColor.withAlphaComponent(0.55) : NSColor.secondaryLabelColor.withAlphaComponent(0.7)).setStroke()
+                let ring = NSBezierPath(ovalIn: ringRect)
+                ring.lineWidth = isHovered ? 1.5 : 1.1
+                ring.stroke()
+            }
+            (FinderTagPalette.color(for: name) ?? .systemGray).setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            if isApplied {
+                NSColor.white.withAlphaComponent(0.9).setStroke()
+                let check = NSBezierPath()
+                check.lineWidth = 1.4
+                check.lineCapStyle = .round
+                check.move(to: NSPoint(x: rect.minX + 4, y: rect.midY))
+                check.line(to: NSPoint(x: rect.midX - 0.5, y: rect.minY + 4.2))
+                check.line(to: NSPoint(x: rect.maxX - 3.6, y: rect.maxY - 4.2))
+                check.stroke()
+            }
+        }
     }
 }

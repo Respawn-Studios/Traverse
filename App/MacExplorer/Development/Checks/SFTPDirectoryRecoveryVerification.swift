@@ -54,7 +54,7 @@ import ExplorerCore
             try await wait { owner.connectedLocationSnapshot.count == 1 }
             let connected = owner.connectedLocationSnapshot[0]
             try require(connected.id.connection == session.id && connected.status == "Folder unavailable"
-                && owner.sidebarRoots.first { $0.title == "Servers" }?.children?.first?.connectionTarget == connected.id
+                && (owner.sidebarLayout.root(for: .servers) ?? owner.sidebarRoots.first { $0.title == "Network" })?.children?.first?.connectionTarget == connected.id
                 && owner.volumeBrowser.connectedServers.values.count == 1)
             checks.append("A live denied session remains visible in Servers and This Mac without pretending it is a mounted volume")
             let beforeRetry = await transport.counts()
@@ -119,7 +119,7 @@ import ExplorerCore
             let counts = await transport.counts(); try require(counts[2] == 1 && ApplicationFileActivity.gate.activeCount == 0)
             checks.append("One transport owner closes once, releasing the directory/paging lifetime")
             try require(owner.connectedLocationSnapshot.isEmpty && owner.volumeBrowser.connectedServers.values.isEmpty
-                && !owner.sidebarRoots.contains { $0.title == "Servers" })
+                && !owner.sidebarRoots.contains { $0.title == "Network" || $0.title == "Servers" })
             checks.append("Actual session closure removes the live entries; it does not leave a mounted-drive placeholder")
         } catch {
             if case let Failure.check(line) = error { failure = line } else { failure = 0 }; kind = String(reflecting: type(of: error))

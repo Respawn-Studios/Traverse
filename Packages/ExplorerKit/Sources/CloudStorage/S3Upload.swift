@@ -24,7 +24,7 @@ public struct S3UploadSource: Sendable, CustomReflectable {
             let source = try ResidentLocalFileSource.observe(url, maximumBytes: maximum, excluding: roots,
                 matching: selection, listedRow: listedRow,
                 check: { try Task.checkCancellation() })
-            guard source.byteCount > 0 else { throw S3Failure.localUploadUnavailable }
+            guard source.byteCount >= 0 else { throw S3Failure.localUploadUnavailable }
             return .init(source: source, access: access)
         }
     }
@@ -33,7 +33,7 @@ public struct S3UploadSource: Sendable, CustomReflectable {
         guard byteCount <= Self.maximumSingleFileBytes else { throw S3Failure.responseLimit }
         return try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: roots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
@@ -41,14 +41,14 @@ public struct S3UploadSource: Sendable, CustomReflectable {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
             let check: () throws -> Void = { try Task.checkCancellation() }
-            return try source.withRegularFile(excluding: roots, check: check) { try spool.capture($0, check: check) }
+            return try source.withRegularFile(excluding: roots, requiresUnquarantinedSource: false, check: check) { try spool.capture($0, check: check) }
         }
     }
 
     func validate(excluding roots: [URL]) async throws {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            try source.validate(excluding: roots, check: { try Task.checkCancellation() })
+            try source.validate(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 

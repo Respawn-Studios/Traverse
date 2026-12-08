@@ -314,7 +314,7 @@ private struct TARBrowserView:View {
             cell.textField?.stringValue = item.modification?.displayText ?? "—"
             cell.toolTip = item.modification?.explanation
             return cell
-        case "kind":cell.textField?.stringValue=ArchiveMemberObservation.Kind(tar: item.kind).title
+        case "kind":cell.textField?.stringValue = item.kind == .file ? FileKindText.string(name: item.name, kind: "file") : ArchiveMemberObservation.Kind(tar: item.kind).title
         default:return nil
         }
         cell.toolTip=item.path;return cell

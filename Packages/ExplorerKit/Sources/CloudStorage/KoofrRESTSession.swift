@@ -281,6 +281,7 @@ public actor KoofrRESTSession: CustomReflectable {
                 permittingOriginalTextSaveInFolders: Bool = false, permittingFileRename: Bool = false,
                 permittingFileRenameInFolders: Bool = false, permittingFileMove: Bool = false) throws {
         let transport = BoundedProviderHTTPS()
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
         client = try .init(email: email, appPassword: appPassword, permitsNewFiles: permittingNewFiles,
                            permitsNewFolders: permittingNewFolders, permitsNewFilesInFolders: permittingNewFilesInFolders,
                            permitsFileCopiesInFolders: permittingFileCopiesInFolders,
@@ -289,16 +290,16 @@ public actor KoofrRESTSession: CustomReflectable {
                            permitsFileRename: permittingFileRename, permitsFileRenameInFolders: permittingFileRenameInFolders,
                            permitsFileMove: permittingFileMove,
                            receive: { request, length, verify, consume in
-            let transport = BoundedProviderHTTPS(resourceTimeout: 120)
             do {
-                try await transport.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
+                try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
                     headers: ["Content-Length", "Content-Encoding", "Content-Range", "Transfer-Encoding"],
                     verify: verify, consume: consume)
             } catch BoundedProviderHTTPS.Failure.responseLimit { throw KoofrRESTFailure.responseLimit }
             catch BoundedProviderHTTPS.Failure.unavailable { throw KoofrRESTFailure.unavailable }
             catch is BoundedProviderHTTPS.Failure { throw KoofrRESTFailure.unexpectedReply }
         }) { request, limit in
-            try await transport.send(request, reading: [200], limit: limit,
+            let client = (request.httpMethod == "POST" || request.httpMethod == "PUT") ? streaming : transport
+            return try await client.send(request, reading: [200], limit: limit,
                 headers: ["Content-Length", "Content-Encoding", "Content-Range", "Transfer-Encoding"])
         }
     }
@@ -961,6 +962,17 @@ extension KoofrRESTSession {
 
     public static func acceptsTextCopyName(_ name: String, differingFrom original: String) -> Bool {
         acceptsNewFileName(name) && KoofrRESTFileCopyIntent.comparisonName(name) != KoofrRESTFileCopyIntent.comparisonName(original)
+    }
+
+    public func readPreviewBytes(id: UUID, in expected: KoofrRESTFolderPage,
+        confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> Data {
+        let shown = try checkedPage(expected)
+        guard let item = shown.items.first(where: { $0.id == id && $0.canOfferDownload }) else {
+            throw KoofrRESTFailure.changed
+        }
+        return try await runFileCopyWork(in: shown, allowingNestedFolder: true) { client, binding in
+            try await client.download(item, beneath: shown.folderNames, binding: binding, confirming: current)
+        }
     }
 
     public func readEditorDraft(id: UUID, in expected: KoofrRESTFolderPage,

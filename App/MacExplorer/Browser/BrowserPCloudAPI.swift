@@ -4,7 +4,7 @@ import AppKit
 import FileOperations
 @_spi(ApplicationOwnership) import LocalStorage
 
-@MainActor final class PCloudAPITabController: NSView {
+@MainActor final class PCloudAPITabController: NSView, RemoteTransferSource, RemoteTransferReceiver {
     private struct Visit: Equatable {
         let id: UUID
         let location: PCloudFolderLocation
@@ -70,7 +70,8 @@ import FileOperations
     var canOpenSelection: Bool {
         guard request == nil, folderAction == nil, let page, let index = listing.selectedSourceIndex,
               page.items.indices.contains(index) else { return false }
-        return page.items[index].folderID != nil
+        let item = page.items[index]
+        return item.folderID != nil || item.fileID != nil
     }
     var canCreateFolder: Bool {
         guard request == nil, folderAction == nil, page?.canOfferFolderCreation == true, history != nil,
@@ -96,11 +97,19 @@ import FileOperations
         return canPresent(in: window)
     }
 
+    private var selectedTrashableItems: [PCloudRESTListedItem] {
+        guard canReviewTrash, let page, let browser = currentBrowser, !browser.isReadOnlyFileSession,
+              let window = browser.viewIfLoaded?.window, !(window.firstResponder is NSTextView),
+              trashHistory != nil else { return [] }
+        return listing.selectedSourceIndices.compactMap { index -> PCloudRESTListedItem? in
+            guard page.items.indices.contains(index) else { return nil }
+            let item = page.items[index]
+            return page.canMoveFileToTrash(item.id) ? item : nil
+        }
+    }
+
     var canMoveSelectedFileToTrash: Bool {
-        guard canReviewTrash, let page, let index = listing.selectedSourceIndex, page.items.indices.contains(index),
-              let browser = currentBrowser, !browser.isReadOnlyFileSession, let window = browser.viewIfLoaded?.window,
-              !(window.firstResponder is NSTextView), trashHistory != nil else { return false }
-        return page.canMoveFileToTrash(page.items[index].id)
+        !selectedTrashableItems.isEmpty
     }
 
     init(session: PCloudRESTSession, root: PCloudRESTFolderPage, savedShortcut: PCloudRESTSavedConnection.SavedShortcut?) {
@@ -117,9 +126,22 @@ import FileOperations
         table.onOpen = { [weak self] in self?.activateSelection() }
         table.onBack = { [weak self] in self?.currentBrowser?.goBack(nil) }
         table.onUp = { [weak self] in self?.currentBrowser?.goUp(nil) }
+        table.onRename = { [weak self] in self?.renameFolder() }
+        table.nameClickRenameEnabled = { [weak self] in
+            guard let self, let browser = currentBrowser else { return false }
+            return browser.settings.renamesSelectedNameOnClick && canRenameFolder
+        }
+        table.onNameClickRename = { [weak self] in self?.renameFolder() }
+        table.onTrash = { [weak self] in self?.moveSelectedFileToTrash() }
+        table.onPermanentDelete = { [weak self] in self?.moveSelectedFileToTrash() }
+        table.onQuickLook = { [weak self] in self?.quickLookSelection() }
         table.pasteAllowed = { [weak self] in self?.canPasteLocalFile == true }
         table.onPaste = { [weak self] in self?.pasteLocalCopy() }
-        localUploadDrop.install()
+        table.registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
+        listing.targetedFileDrop = (
+            validate: { [weak self] info, folder in folder == nil && self?.validateCloudOrLocalDrop(info) == true },
+            accept: { [weak self] info, folder in folder == nil && self?.acceptCloudOrLocalDrop(info) == true }
+        )
         localFileDrag.install()
         table.onFocus = { [weak self] in
             if let browser = self?.currentBrowser { browser.workspace?.activate(browser) }
@@ -237,8 +259,33 @@ import FileOperations
         guard canOpenSelection, let browser = currentBrowser, browser.isActiveCommandPane, let shown = page,
               let index = listing.selectedSourceIndex else { return }
         let item = shown.items[index]
-        let remainsSelected = listing.selectionIsCurrent(in: browser) { [weak self] in self?.listing.selectedSourceIndex == index }
-        read(navigating: remainsSelected) { [session] in try await session.openFolder(item.id, in: shown) }
+        if item.folderID != nil {
+            let remainsSelected = listing.selectionIsCurrent(in: browser) { [weak self] in self?.listing.selectedSourceIndex == index }
+            read(navigating: remainsSelected) { [session] in try await session.openFolder(item.id, in: shown) }
+            return
+        }
+        if canEditLocalCopy {
+            editLocalCopy()
+            return
+        }
+        quickLookSelection()
+    }
+
+    @objc func quickLookSelection() {
+        guard request == nil, folderAction == nil, let shown = page, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window, let entry = selectedDownload else { return }
+        let key = "pcloud:\(root.connectionID.uuidString):\(entry.id):\(entry.modified)"
+        beginFolderAction(in: shown, window: window) { [weak self, weak browser] current in
+            guard let self, let browser else { return nil }
+            let url = try await self.requestAction("Preparing Quick Look for “\(entry.name)”…", in: shown) { [session] in
+                try await ManagedCloudCache.shared.stageForQuickLook(key: key, filename: entry.name) {
+                    try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
+                }
+            }
+            guard current() else { return nil }
+            browser.quickLook.previewStagedURL(url)
+            return nil
+        }
     }
 
     func refresh() {
@@ -328,7 +375,9 @@ import FileOperations
         if canCreateFolder { menu.addItem(BrowserMenus.item("New Folder…", #selector(createFolder), target: self)) }
         if canDuplicateFile { menu.addItem(BrowserMenus.item("Duplicate…", #selector(duplicateFile), target: self)) }
         if canMoveSelectedFileToTrash {
-            menu.addItem(BrowserMenus.item("Move to pCloud Trash…", #selector(moveSelectedFileToTrash), target: self))
+            let count = selectedTrashableItems.count
+            let title = count > 1 ? "Move \(count) Files to pCloud Trash…" : "Move to pCloud Trash…"
+            menu.addItem(BrowserMenus.item(title, #selector(moveSelectedFileToTrash), target: self))
         }
         if canDownloadSelection { menu.addItem(BrowserMenus.item("Download from pCloud…", #selector(downloadSelection), target: self)) }
         if canDownloadFolder { menu.addItem(BrowserMenus.item("Download Folder…", #selector(downloadFolderSelection), target: self)) }
@@ -343,7 +392,26 @@ import FileOperations
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             menu.addItem(BrowserMenus.item("pCloud Activity…", #selector(reviewActivity), target: self))
         }
+        if page != nil {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(BrowserMenus.item("Connection Preferences…", #selector(openConnectionPreferences), target: self))
+        }
         return menu.items.isEmpty ? nil : menu
+    }
+
+    private var connectionPreferenceKey: String {
+        "pcloud:\(root.connectionID.uuidString.lowercased())"
+    }
+
+    @objc private func openConnectionPreferences() {
+        guard let browser = currentBrowser, let window = browser.viewIfLoaded?.window, window.attachedSheet == nil else { return }
+        CloudConnectionPreferencesSheet.present(
+            connectionKey: connectionPreferenceKey,
+            displayName: "pCloud",
+            providerMark: .webDAV(.pCloud),
+            settings: browser.settings,
+            in: window
+        )
     }
 
     var canEditLocalCopy: Bool {
@@ -638,9 +706,247 @@ import FileOperations
         }
     }
 
+    private func validateCloudOrLocalDrop(_ info: NSDraggingInfo) -> Bool {
+        if let remote = RemoteDownloadDrag.capture(info) {
+            return remote.allowsUniversalTransfer(to: self, intoFolderRow: nil)
+        }
+        guard canReceiveLocalFile, let browser = currentBrowser, page != nil else { return false }
+        return BrowserDragDropController.captureLocalFileCopies(
+            info, upTo: CloudUploadGroupReport.maximumFiles, excluding: browser.chosenCloudRoots,
+            controlAliases: listing.table.behavior.controlAliasesEnabled, allowingSingleFolder: canReceiveLocalFolder
+        ) != nil
+    }
+
+    private func acceptCloudOrLocalDrop(_ info: NSDraggingInfo) -> Bool {
+        if let remote = RemoteDownloadDrag.capture(info) {
+            return remote.admitUniversalTransfer(to: self, intoFolderRow: nil) { [weak self] msg in
+                self?.notice = msg
+                self?.currentBrowser?.renderPCloudStatus()
+            }
+        }
+        guard canReceiveLocalFile, let browser = currentBrowser, let page,
+              let copy = BrowserDragDropController.captureLocalFileCopies(
+                  info, upTo: CloudUploadGroupReport.maximumFiles, excluding: browser.chosenCloudRoots,
+                  controlAliases: listing.table.behavior.controlAliasesEnabled, allowingSingleFolder: canReceiveLocalFolder
+              ) else { return false }
+        return receiveLocalPaneFiles(.init(drop: copy), on: page.id)
+    }
+
+    func uploadStagedExternalFile(_ url: URL) -> Bool {
+        uploadStagedExternalFiles([url])
+    }
+
+    func uploadStagedExternalFiles(_ urls: [URL], fromStagedTransfer: Bool = false) -> Bool {
+        guard !urls.isEmpty, canReceiveLocalFile, let page else { return false }
+        if let browser = currentBrowser, !browser.isActiveCommandPane {
+            browser.workspace?.activate(browser, focus: false)
+        }
+        let offer = BrowserLocalCopyOffer(urls: urls)
+        return receiveLocalPaneFiles(offer, on: page.id, fromStagedTransfer: fromStagedTransfer)
+    }
+
+    private static func uniqueLocalDestination(in directory: URL, preferredName: String) -> URL {
+        let fm = FileManager.default
+        let candidate = directory.appendingPathComponent(preferredName, isDirectory: false)
+        if !fm.fileExists(atPath: candidate.path) { return candidate }
+        let ns = preferredName as NSString
+        let stem = ns.deletingPathExtension
+        let ext = ns.pathExtension
+        for index in 2...1_000 {
+            let renamed = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
+            let url = directory.appendingPathComponent(renamed, isDirectory: false)
+            if !fm.fileExists(atPath: url.path) { return url }
+        }
+        return directory.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8))" + (ext.isEmpty ? "" : ".\(ext)"), isDirectory: false)
+    }
+
+    var transferProviderID: String { "pcloud:\(root.connectionID.uuidString)" }
+    var transferProviderName: String { "pCloud" }
+    var transferHostBrowser: BrowserViewController? { currentBrowser }
+    func clearTransferNotice() {
+        notice = nil
+        currentBrowser?.renderPCloudStatus()
+    }
+
+    func canExportSelectedItems() -> RemoteTransferDescriptor? {
+        guard let page else { return nil }
+        let items = listing.selectedSourceIndices.compactMap { page.items.indices.contains($0) ? page.items[$0] : nil }
+            .filter { $0.fileID != nil }
+        guard !items.isEmpty else { return nil }
+        return RemoteTransferDescriptor(providerName: transferProviderName, itemCount: items.count, includesFolders: false)
+    }
+
+    func exportSelectedItems(into jobID: UUID, progress: @escaping @MainActor (String) -> Void) async throws -> [URL] {
+        guard let shown = page else { return [] }
+        let items = listing.selectedSourceIndices.compactMap { shown.items.indices.contains($0) ? shown.items[$0] : nil }
+            .filter { $0.fileID != nil }
+        var staged: [URL] = []
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in self?.page?.id == shown.id }
+        for item in items {
+            progress("Staging “\(item.name)” from pCloud…")
+            let data = try await session.readPreviewBytes(id: item.id, in: shown, confirming: current)
+            let url = try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: item.name) { handle in
+                try handle.write(contentsOf: data)
+            }
+            staged.append(url)
+        }
+        return staged
+    }
+
+    func canAcceptStagedTransfer(fileCount: Int, includesFolders: Bool, intoFolderRow: Int?) -> Bool {
+        fileCount > 0 && !includesFolders && canReceiveLocalFile
+    }
+
+    func acceptStagedTransfer(urls: [URL], intoFolderRow: Int?, onComplete: @escaping @MainActor () -> Void) -> Bool {
+        guard uploadStagedExternalFiles(urls, fromStagedTransfer: true) else { return false }
+        let activeTask = folderAction?.task
+        Task { @MainActor in
+            defer { onComplete() }
+            await activeTask?.value
+        }
+        return true
+    }
+
+    func allowsDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: OneDriveTabController) -> Bool {
+        guard let page, source.items.allSatisfy({ $0.page == page.id }), receiver.canReceiveExternalStagedFile else { return false }
+        return source.items.allSatisfy { item in
+            page.items.first(where: { $0.id == item.providerItem })?.fileID != nil
+        }
+    }
+
+    func copyDraggedItem(_ source: CloudLocalFileDrag.Selection, to receiver: OneDriveTabController) -> Bool {
+        guard allowsDraggedCopy(source, to: receiver), let shown = page, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window else { return false }
+        let entries = source.items.compactMap { item in shown.items.first(where: { $0.id == item.providerItem }) }
+        guard !entries.isEmpty else { return false }
+        beginFolderAction(in: shown, window: window) { [weak self, weak receiver] current in
+            guard let self, let receiver else { return nil }
+            var staged: [URL] = []
+            for entry in entries {
+                guard current() else { break }
+                let url = try await self.requestAction("Staging “\(entry.name)” for OneDrive…", in: shown) { [session] in
+                    let data = try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
+                    return try await ManagedCloudCache.shared.stageManagedDraft(filename: entry.name, data: data)
+                }
+                staged.append(url)
+            }
+            guard !staged.isEmpty, current() else { return nil }
+            return receiver.uploadStagedExternalFiles(staged) ? "Uploading \(staged.count) file(s) from pCloud to OneDrive…" : nil
+        }
+        return true
+    }
+
+    func allowsDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: DropboxTabController) -> Bool {
+        guard let page, source.items.allSatisfy({ $0.page == page.id }), receiver.canReceiveExternalStagedFile else { return false }
+        return source.items.allSatisfy { item in
+            page.items.first(where: { $0.id == item.providerItem })?.fileID != nil
+        }
+    }
+
+    func copyDraggedItem(_ source: CloudLocalFileDrag.Selection, to receiver: DropboxTabController) -> Bool {
+        guard allowsDraggedCopy(source, to: receiver), let shown = page, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window else { return false }
+        let entries = source.items.compactMap { item in shown.items.first(where: { $0.id == item.providerItem }) }
+        guard !entries.isEmpty else { return false }
+        beginFolderAction(in: shown, window: window) { [weak self, weak receiver] current in
+            guard let self, let receiver else { return nil }
+            var staged: [URL] = []
+            for entry in entries {
+                guard current() else { break }
+                let url = try await self.requestAction("Staging “\(entry.name)” for Dropbox…", in: shown) { [session] in
+                    let data = try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
+                    return try await ManagedCloudCache.shared.stageManagedDraft(filename: entry.name, data: data)
+                }
+                staged.append(url)
+            }
+            guard !staged.isEmpty, current() else { return nil }
+            return receiver.uploadStagedExternalFiles(staged) ? "Uploading \(staged.count) file(s) from pCloud to Dropbox…" : nil
+        }
+        return true
+    }
+
+    func allowsDraggedCopy(_ source: CloudLocalFileDrag.Selection, to receiver: PCloudAPITabController) -> Bool {
+        guard let page, source.items.allSatisfy({ $0.page == page.id }), receiver.canReceiveLocalFile else { return false }
+        return source.items.allSatisfy { item in
+            page.items.first(where: { $0.id == item.providerItem })?.fileID != nil
+        }
+    }
+
+    func copyDraggedItem(_ source: CloudLocalFileDrag.Selection, to receiver: PCloudAPITabController) -> Bool {
+        guard allowsDraggedCopy(source, to: receiver), let shown = page, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window else { return false }
+        let entries = source.items.compactMap { item in shown.items.first(where: { $0.id == item.providerItem }) }
+        guard !entries.isEmpty else { return false }
+        beginFolderAction(in: shown, window: window) { [weak self, weak receiver] current in
+            guard let self, let receiver else { return nil }
+            let jobID = UUID()
+            var staged: [URL] = []
+            for entry in entries {
+                guard current() else { break }
+                let url = try await self.requestAction("Staging “\(entry.name)” for pCloud…", in: shown) { [session] in
+                    let data = try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
+                    return try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: entry.name) { handle in
+                        try handle.write(contentsOf: data)
+                    }
+                }
+                staged.append(url)
+            }
+            guard !staged.isEmpty, current() else {
+                await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
+                return nil
+            }
+            if !receiver.uploadStagedExternalFiles(staged) {
+                await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
+                return nil
+            }
+            return "Uploading \(staged.count) file(s) to pCloud…"
+        }
+        return true
+    }
+
     @objc func moveSelectedFileToTrash() {
-        guard canMoveSelectedFileToTrash, let shown = page, let trashHistory, let browser = currentBrowser,
-              let window = browser.viewIfLoaded?.window, let index = listing.selectedSourceIndex else { return }
+        let items = selectedTrashableItems
+        guard !items.isEmpty, let shown = page, let trashHistory, let browser = currentBrowser,
+              let window = browser.viewIfLoaded?.window else { return }
+        if items.count > 1 {
+            beginFolderAction(in: shown, window: window) { [weak self, weak window] current in
+                guard let self, let window else { return nil }
+                if browser.settings.confirmCloudTrash {
+                    let alert = NSAlert()
+                    alert.messageText = "Move \(items.count) files to pCloud Trash?"
+                    alert.informativeText = "You can restore these files in pCloud before its Trash retention period ends."
+                    let move = alert.addButton(withTitle: "Move to Trash")
+                    move.hasDestructiveAction = true
+                    move.keyEquivalent = "\r"
+                    let cancel = alert.addButton(withTitle: "Cancel")
+                    cancel.keyEquivalent = "\u{1b}"
+                    guard await pCloudResponse(alert, in: window) == .alertFirstButtonReturn else { return nil }
+                }
+                guard current() else { return nil }
+                var moved = 0, failed = 0
+                let mayMove: @MainActor @Sendable () -> Bool = {
+                    current() && !browser.isReadOnlyFileSession && !ApplicationFileActivity.gate.isClosed
+                }
+                for item in items {
+                    guard current() else { break }
+                    do {
+                        let offer = try await requestAction("Moving “\(item.name)” to pCloud Trash (\(moved + 1) of \(items.count))…", in: shown) { [session] in
+                            try await session.prepareFileTrash(item.id, in: shown, history: trashHistory, confirming: mayMove)
+                        }
+                        let outcome = try await requestAction("Moving “\(item.name)” to pCloud Trash…", in: shown, settling: true) { [session] in
+                            try await session.moveFileToTrash(offer, in: shown, history: trashHistory, confirming: mayMove)
+                        }
+                        if case .moved = outcome { moved += 1 } else { failed += 1 }
+                    } catch { failed += 1 }
+                }
+                if moved > 0 { _ = await refreshAfterVerifiedWrite(in: shown, whileCurrent: mayMove) }
+                return failed == 0
+                    ? "Moved \(moved) files to pCloud Trash."
+                    : "Moved \(moved) of \(moved + failed) files to pCloud Trash."
+            }
+            return
+        }
+        guard let index = listing.selectedSourceIndex else { return }
         let item = shown.items[index]
         let remainsSelected = listing.selectionIsCurrent(in: browser) { [weak self] in
             self?.page?.id == shown.id && self?.listing.selectedSourceIndex == index
@@ -654,14 +960,19 @@ import FileOperations
                 try await session.prepareFileTrash(item.id, in: shown, history: trashHistory, confirming: mayMove)
             }
             guard mayMove() else { return nil }
-            let alert = NSAlert()
-            alert.messageText = "Move “\(offer.name)” to pCloud Trash?"
-            alert.informativeText = "You can restore the file in pCloud before its Trash retention period ends."
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            alert.addButton(withTitle: "Move to Trash").hasDestructiveAction = true
-            guard await pCloudResponse(alert, in: window) == .alertSecondButtonReturn else { return nil }
-            if remainsSelected(), window.isVisible, NSApp.keyWindow === alert.window, window.attachedSheet == nil {
-                window.makeKeyAndOrderFront(nil)
+            if browser.settings.confirmCloudTrash {
+                let alert = NSAlert()
+                alert.messageText = "Move “\(offer.name)” to pCloud Trash?"
+                alert.informativeText = "You can restore the file in pCloud before its Trash retention period ends."
+                let move = alert.addButton(withTitle: "Move to Trash")
+                move.hasDestructiveAction = true
+                move.keyEquivalent = "\r"
+                let cancel = alert.addButton(withTitle: "Cancel")
+                cancel.keyEquivalent = "\u{1b}"
+                guard await pCloudResponse(alert, in: window) == .alertFirstButtonReturn else { return nil }
+                if remainsSelected(), window.isVisible, NSApp.keyWindow === alert.window, window.attachedSheet == nil {
+                    window.makeKeyAndOrderFront(nil)
+                }
             }
             guard mayMove() else { return nil }
             let outcome = try await requestAction("Moving the file to pCloud Trash…", in: shown, settling: true) { [session] in
@@ -737,14 +1048,50 @@ import FileOperations
     private func makeLocalFileDrag() -> CloudLocalFileDrag {
         CloudLocalFileDrag(listing: listing, browser: { [weak self] in self?.currentBrowser },
             selected: { [weak self] in
-                guard let self, let page, let entry = selectedDownload else { return nil }
+                guard let self, let page, let entry = selectedLocalDownload else { return nil }
                 return .init(page: page.id, providerItem: entry.id, name: entry.name)
+            }, selectedItems: { [weak self] in
+                guard let self, let page else { return [] }
+                return listing.selectedSourceIndices.compactMap { index -> CloudLocalFileDrag.Item? in
+                    guard page.items.indices.contains(index) else { return nil }
+                    let entry = page.items[index]
+                    guard entry.fileID != nil, let size = entry.byteCount, size <= PCloudRESTSession.maximumSingleDownloadBytes else { return nil }
+                    return .init(page: page.id, providerItem: entry.id, name: entry.name)
+                }
             }, isIdle: { [weak self] in
                 guard let self else { return false }
                 return request == nil && folderAction == nil
+            }, hasConnectedDestination: { [weak self] in
+                guard let self, let browser = currentBrowser, let window = browser.viewIfLoaded?.window else { return false }
+                return canCopyToPCloudPane
+                    || canCopyToNextcloudPane
+                    || !OneDriveTabController.copyDestinations(from: browser, in: window).isEmpty
+                    || !DropboxTabController.copyDestinations(from: browser, in: window).isEmpty
             }, submit: { [weak self] item, observed, publish in
-                guard let self, page?.id == item.page, let entry = selectedDownload, entry.id == item.providerItem else { return false }
+                guard let self, let page, page.id == item.page,
+                      let entry = page.items.first(where: { $0.id == item.providerItem }) else { return false }
                 return receiveSelectedFile(entry, observing: observed, completed: "Copied to the local pane.", using: publish)
+            }, submitBatch: { [weak self] items, paneDestination, _ in
+                guard let self, let shown = page, items.allSatisfy({ $0.page == shown.id }), !items.isEmpty else { return false }
+                let entries = items.compactMap { item in shown.items.first(where: { $0.id == item.providerItem }) }
+                guard entries.count == items.count,
+                      let browser = currentBrowser, let window = browser.viewIfLoaded?.window else { return false }
+                beginFolderAction(in: shown, window: window) { [weak self] current in
+                    guard let self else { return nil }
+                    var copied = 0
+                    for entry in entries {
+                        guard current() else { break }
+                        let body = try await self.requestAction("Copying “\(entry.name)” (\(copied + 1) of \(entries.count))…", in: shown) { [session] in
+                            try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
+                        }
+                        let dest = Self.uniqueLocalDestination(in: paneDestination.directory, preferredName: entry.name)
+                        try body.write(to: dest, options: .atomic)
+                        copied += 1
+                    }
+                    browser.operationCoordinator.reloadLocalDirectory(paneDestination.directory)
+                    return "Copied \(copied) of \(entries.count) files from pCloud to the local pane."
+                }
+                return true
             })
     }
 
@@ -1126,6 +1473,8 @@ import FileOperations
         }
     }
 
+    private let inlineRename = RemoteInlineRenameController()
+
     @objc func renameFolder() {
         guard canRenameFolder, let shown = page, let renameHistory, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window, let index = listing.selectedSourceIndex else { return }
@@ -1140,12 +1489,20 @@ import FileOperations
             }
             guard mayRename() else { return nil }
             let original = item.name
-            let form = NativeTextInputSheet(title: "Rename Empty Folder", confirmTitle: "Rename Folder",
-                message: "Choose a new name for “\(original)” in pCloud.", initial: original, fieldLabel: "Folder name") {
-                    PCloudRESTSession.acceptsFolderRenameName($0, differingFrom: original) ? nil : "Enter a different, valid folder name."
-                }
-            guard let name = await form.choose(in: window) else { return nil }
-            if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+            let name: String?
+            if !browser.isControlledVerification, table.selectedRow >= 0 {
+                let proposed = await inlineRename.prompt(in: table, row: table.selectedRow, currentName: original, isFolder: true)
+                name = (proposed.map { PCloudRESTSession.acceptsFolderRenameName($0, differingFrom: original) } == true) ? proposed : nil
+            } else {
+                let form = NativeTextInputSheet(title: "Rename Empty Folder", confirmTitle: "Rename Folder",
+                    message: "Choose a new name for “\(original)” in pCloud.", initial: original, fieldLabel: "Folder name") {
+                        PCloudRESTSession.acceptsFolderRenameName($0, differingFrom: original) ? nil : "Enter a different, valid folder name."
+                    }
+                let chosen = await form.choose(in: window)
+                if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+                name = chosen
+            }
+            guard let name else { return nil }
             guard mayRename() else { return nil }
             let outcome = try await requestAction("Renaming and verifying the pCloud folder…", in: shown, settling: true) { [session] in
                 let offer = try await session.prepareEmptyFolderRename(item.id, named: name, in: shown, confirming: mayRename)
@@ -1241,10 +1598,10 @@ import FileOperations
         }
     }
 
-    func receiveLocalPaneFiles(_ offer: BrowserLocalCopyOffer, on pageID: UUID) -> Bool {
+    func receiveLocalPaneFiles(_ offer: BrowserLocalCopyOffer, on pageID: UUID, fromStagedTransfer: Bool = false) -> Bool {
         guard page?.id == pageID, canReceiveLocalPaneFiles(offer.urls.count), offer.isCurrent else { return false }
         if offer.urls.count == 1, offer.urls.first?.hasDirectoryPath == true { return requestFolderUpload(offer) }
-        return requestFileUpload(offer)
+        return requestFileUpload(offer, fromStagedTransfer: fromStagedTransfer)
     }
 
     @objc func createTextFile() {
@@ -1296,7 +1653,8 @@ import FileOperations
                 retaining: FileAccessLifetimes(leases: (offer?.access.leases ?? []) + [lease]), matching: offer?.observation)
             guard admit(), let name = await CloudUploadPresentation.reviewFolder(folder.name, names: folder.fileNames,
                 bytes: folder.byteCount, title: "Upload Folder to pCloud", destination: "“\(shown.location.name)” in pCloud",
-                in: browser, window: window, acceptsName: PCloudRESTSession.validNewFolderName), admit() else { return nil }
+                in: browser, window: window, connectionKey: connectionPreferenceKey,
+                acceptsName: PCloudRESTSession.validNewFolderName), admit() else { return nil }
             let roots = initialRoots + browser.chosenCloudRoots
             let report = try await requestAction("Creating the new pCloud folder…", in: shown, settling: true) { [self] in
                 try await session.uploadLocalFolder(folder, named: name, in: shown, excluding: roots,
@@ -1326,9 +1684,13 @@ import FileOperations
             message: "Choose an empty local folder or one with up to eight files of at most 4 MiB each.")
     }
 
-    private func requestFileUpload(_ copyOffer: BrowserLocalCopyOffer? = nil) -> Bool {
-        guard canUploadFile, let shown = page, let history = uploadHistory, let browser = currentBrowser,
+    private func requestFileUpload(_ copyOffer: BrowserLocalCopyOffer? = nil, fromStagedTransfer: Bool = false) -> Bool {
+        guard let shown = page, let history = uploadHistory, let browser = currentBrowser,
               let window = browser.viewIfLoaded?.window else { return false }
+        let allowed = fromStagedTransfer
+            ? (canReceiveLocalFile && !browser.isBrowserSuspended && window.attachedSheet == nil)
+            : canUploadFile
+        guard allowed else { return false }
         let initialRoots = browser.chosenCloudRoots
         beginFolderAction(in: shown, window: window) { [weak self, weak browser, weak window] current in
             guard let self, let browser, let window else { return nil }
@@ -1360,7 +1722,8 @@ import FileOperations
             guard let source = sources.first, canSubmit() else { return nil }
             if sources.count > 1 {
                 guard await CloudUploadPresentation.review(sources.map(\.name), bytes: sources.map(\.byteCount),
-                    destination: shown.location.name, in: browser, window: window, kind: .pCloud), canSubmit() else { return nil }
+                    destination: shown.location.name, in: browser, window: window, kind: .pCloud,
+                    connectionKey: connectionPreferenceKey), canSubmit() else { return nil }
                 let roots = Array(Set(initialRoots + browser.chosenCloudRoots))
                 let report = try await requestAction("Uploading and verifying pCloud files…", in: shown, settling: true) { [self] in
                     try await session.uploadFiles(sources, in: shown, excluding: roots, history: history,
@@ -1376,12 +1739,20 @@ import FileOperations
                 return feedback.message
             }
             let suggested = PCloudRESTSession.acceptsFileUploadName(source.name) ? source.name : "Uploaded File"
-            let form = NativeTextInputSheet(title: "Upload File to pCloud", confirmTitle: "Upload Copy",
-                message: "Upload a copy into \(shown.location.name). If that file name is in use, pCloud can choose a new name and keep both files.",
-                initial: suggested, fieldLabel: "Name in pCloud",
-                validate: { PCloudRESTSession.acceptsFileUploadName($0) ? nil : "Enter a valid pCloud filename." })
-            guard let name = await form.choose(in: window) else { return nil }
-            if form.isReturningKeyFocus { window.makeKeyAndOrderFront(nil) }
+            let hasConflict = shown.items.contains { $0.name.caseInsensitiveCompare(suggested) == .orderedSame }
+            guard let name = await CloudUploadPresentation.resolveSingleUploadName(
+                suggestedName: suggested,
+                title: "Upload File to pCloud",
+                detail: "Upload a copy into \(shown.location.name). If that file name is in use, pCloud can choose a new name and keep both files.",
+                fieldLabel: "Name in pCloud",
+                confirmTitle: "Upload Copy",
+                in: browser,
+                window: window,
+                connectionKey: connectionPreferenceKey,
+                hasConflict: hasConflict,
+                invalidNameMessage: "Enter a valid pCloud filename.",
+                acceptsName: PCloudRESTSession.acceptsFileUploadName
+            ) else { return nil }
             try copyOffer?.requireCurrent()
             guard canSubmit() else { return nil }
             let outcome = try await requestAction("Uploading and verifying the pCloud copy…", in: shown, settling: true) { [self] in

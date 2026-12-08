@@ -133,7 +133,7 @@ import ExplorerCore
         table.columnAutoresizingStyle = .noColumnAutoresizing
         for (key, title, width) in [("name", "Name", 350.0), ("modified", "Date Modified", 170.0), ("kind", "Kind", 100.0), ("size", "Size", 110.0)] {
             let column = NSTableColumn(identifier: .init(key)); column.title = title; column.width = width
-            if key != "kind" { column.sortDescriptorPrototype = NSSortDescriptor(key: key, ascending: true) }
+            column.sortDescriptorPrototype = NSSortDescriptor(key: key, ascending: true)
             table.addTableColumn(column)
         }
         table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
@@ -183,7 +183,7 @@ import ExplorerCore
         unavailableMenu = info
         table.menu = menu
         table.contextMenuProvider = { [weak self] in self?.contextMenu() }
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes([.fileURL, RemoteDownloadDrag.pasteboardType])
         scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false; addSubview(scroll)
         NSLayoutConstraint.activate([scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16), scroll.trailingAnchor.constraint(equalTo: trailingAnchor), scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: bottomAnchor)])

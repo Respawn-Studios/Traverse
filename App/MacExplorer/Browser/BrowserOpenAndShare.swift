@@ -348,7 +348,8 @@ final class BrowserOpenAndShareController: NSObject, NSMenuDelegate {
         guard let browser else { return false }
         return !ApplicationFileActivity.gate.isClosed && ApplicationNativeSharing.canPrepare
             && browser.isActiveCommandPane && !browser.isBrowserSuspended && !browser.isRemoteLocation
-            && !browser.isArchiveLocation && browser.location.directoryURL != nil && browser.hasFileCommandFocus
+            && !browser.isArchiveLocation && !browser.metadataSearch.showsChosenCloudResults
+            && browser.location.directoryURL != nil && browser.hasFileCommandFocus
             && browser.view.window?.attachedSheet == nil && !(browser.view.window?.firstResponder is NSTextView)
     }
     fileprivate var preparationCount: Int { retiringPreparations.count + (preparation == nil ? 0 : 1) }
@@ -609,7 +610,7 @@ final class BrowserOpenAndShareController: NSObject, NSMenuDelegate {
                 let items = try await reader.observe(urls)
                 guard items.allSatisfy({ $0.identity.mode & S_IFMT == S_IFDIR }) else { throw OpenShareFailure.unavailable }
                 let application = try await reader.applicationForHandoff(
-                    URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true), excludingTraverse: true)
+                    Self.resolvedTerminalApplicationURL(preferred: browser.settings.preferredTerminalApp), excludingTraverse: true)
                 try await reader.revalidate(items)
                 guard !Task.isCancelled, revision == token, current(request), browser.folderAccess.isCurrent(accessPreparation) else { return }
                 launchPreparedChoice(.init(request: request, items: items, access: access, application: application), application: application)
@@ -619,6 +620,14 @@ final class BrowserOpenAndShareController: NSObject, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    private static func resolvedTerminalApplicationURL(preferred: ExternalTerminalApp) -> URL {
+        if let bundleID = preferred.bundleIdentifier,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            return url
+        }
+        return URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
     }
 
     func compareSelection() {

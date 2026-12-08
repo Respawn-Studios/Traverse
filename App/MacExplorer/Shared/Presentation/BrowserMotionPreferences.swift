@@ -42,6 +42,7 @@ enum BrowserMotionEffect: String, CaseIterable, Codable, Identifiable, Sendable 
     case pages = "Pages and details"
     case sortIndicators = "Column sort arrows"
     case charts = "Storage chart transitions"
+    case microAnimations = "Button & card micro-animations"
     var id: Self { self }
 }
 
@@ -56,10 +57,12 @@ struct BrowserMotionPreferences: Codable, Equatable, Sendable {
     var windowClosing = true, connectionStatus = true
     var sortIndicators = true
     var charts = true
+    var microAnimations = true
     init(
         mode: BrowserMotionMode = .full, reduceMotion: Bool? = nil,
         tabStrip: Bool = true, tabContent: Bool = true, folders: Bool = true, panes: Bool = true,
         windows: Bool = true, pages: Bool = true, sortIndicators: Bool = true, charts: Bool = true,
+        microAnimations: Bool = true,
         windowClosing: Bool = true, connectionStatus: Bool = true
     ) {
         self.mode = reduceMotion.map { $0 ? .off : .full } ?? mode
@@ -72,6 +75,7 @@ struct BrowserMotionPreferences: Codable, Equatable, Sendable {
         self.pages = pages
         self.sortIndicators = sortIndicators
         self.charts = charts
+        self.microAnimations = microAnimations
     }
     func selected(_ effect: BrowserMotionEffect) -> Bool {
         switch effect {
@@ -85,6 +89,7 @@ struct BrowserMotionPreferences: Codable, Equatable, Sendable {
         case .pages: pages
         case .sortIndicators: sortIndicators
         case .charts: charts
+        case .microAnimations: microAnimations
         }
     }
     func allows(_ effect: BrowserMotionEffect) -> Bool { mode != .off && selected(effect) }
@@ -100,13 +105,14 @@ struct BrowserMotionPreferences: Codable, Equatable, Sendable {
         case .pages: pages = enabled
         case .sortIndicators: sortIndicators = enabled
         case .charts: charts = enabled
+        case .microAnimations: microAnimations = enabled
         }
     }
 }
 
 extension BrowserMotionPreferences {
     private enum CodingKeys: String, CodingKey {
-        case mode, reduceMotion, tabStrip, tabContent, folders, panes, windows, windowClosing, connectionStatus, pages, sortIndicators, charts
+        case mode, reduceMotion, tabStrip, tabContent, folders, panes, windows, windowClosing, connectionStatus, pages, sortIndicators, charts, microAnimations
     }
     init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -122,6 +128,7 @@ extension BrowserMotionPreferences {
         pages = try values.decodeIfPresent(Bool.self, forKey: .pages) ?? true
         sortIndicators = try values.decodeIfPresent(Bool.self, forKey: .sortIndicators) ?? true
         charts = try values.decodeIfPresent(Bool.self, forKey: .charts) ?? true
+        microAnimations = try values.decodeIfPresent(Bool.self, forKey: .microAnimations) ?? true
     }
     func encode(to encoder: any Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -138,5 +145,6 @@ extension BrowserMotionPreferences {
         try values.encode(pages, forKey: .pages)
         try values.encode(sortIndicators, forKey: .sortIndicators)
         try values.encode(charts, forKey: .charts)
+        try values.encode(microAnimations, forKey: .microAnimations)
     }
 }

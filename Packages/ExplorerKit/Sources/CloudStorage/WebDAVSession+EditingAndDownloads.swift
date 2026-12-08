@@ -412,6 +412,16 @@ extension WebDAVSession {
         return snapshot
     }
 
+    public func readPreviewBytes(_ item: WebDAVItem, in expected: WebDAVFolderPage, limit: Int = 25 * 1024 * 1024) async throws -> Data {
+        let (connection, _, resource) = try checkedItem(item, in: expected)
+        let bytes = try await run {
+            try await connection.checkSearchScope(expected.folder)
+            return try await connection.dav.readFile(resource, upTo: limit, requiringFavorite: expected.folder.isFavorites)
+        }
+        _ = try checkedItem(item, in: expected)
+        return bytes
+    }
+
     public func versionHistory(for item: WebDAVItem, in expected: WebDAVFolderPage) async throws -> WebDAVVersionHistory {
         let (connection, selected, resource) = try checkedItem(item, in: expected)
         guard expected.canBrowseVersions(of: selected) else {

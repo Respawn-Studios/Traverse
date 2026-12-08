@@ -243,6 +243,10 @@ extension BrowserViewController {
             guard let self, !self.isBrowserSuspended else { return false }
             return self.operationCoordinator.transfers.moveWaiting(ids, offset: offset, expectedOrder: order)
         }
+        transferQueueDetails.onMoveWaitingToFront = { [weak self] ids, order in
+            guard let self, !self.isBrowserSuspended else { return false }
+            return self.operationCoordinator.transfers.moveWaitingToFront(ids, expectedOrder: order)
+        }
         transferQueueDetails.onPauseOrResume = { [weak self] resume, pauseID in
             guard let self, !self.isBrowserSuspended else { return }
             let queue = self.operationCoordinator.transfers

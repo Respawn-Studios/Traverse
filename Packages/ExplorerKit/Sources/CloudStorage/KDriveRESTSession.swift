@@ -243,14 +243,15 @@ public actor KDriveRESTSession {
 
     public init() {
         let transport = BoundedProviderHTTPS()
+        let streaming = BoundedProviderHTTPS(resourceTimeout: 300)
         send = { request, reading, limit in
-            try await transport.send(request, reading: reading, limit: limit,
+            let client = (request.httpMethod == "POST" || request.httpMethod == "PUT") ? streaming : transport
+            return try await client.send(request, reading: reading, limit: limit,
                 headers: KDriveRESTClient.contentHeaders)
         }
         receive = { request, length, verify, consume in
-            let transport = BoundedProviderHTTPS(resourceTimeout: 120)
             do {
-                try await transport.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
+                try await streaming.receive(request, exactly: length, chunkBytes: ProviderTransferSpool.chunkBytes,
                     headers: KDriveRESTClient.contentHeaders, verify: verify, consume: consume)
             } catch BoundedProviderHTTPS.Failure.responseLimit { throw KDriveRESTFailure.responseLimit }
             catch BoundedProviderHTTPS.Failure.unavailable { throw KDriveRESTFailure.unavailable }
@@ -1085,6 +1086,17 @@ extension KDriveRESTSession {
         return draft
     }
 
+    public func readPreviewBytes(id: Int64, in expected: KDriveRESTPage, limit: Int = 25 * 1024 * 1024,
+                                 confirming current: @escaping @MainActor @Sendable () -> Bool) async throws -> Data {
+        let (client, page) = try checkedPage(expected)
+        guard let item = page.items.first(where: { $0.id == id && !$0.isFolder }) else {
+            throw KDriveRESTFailure.changed
+        }
+        return try await run {
+            try await client.readPreviewBytes(id: item.id, limit: limit, confirming: current)
+        }
+    }
+
     public func readCurrentOriginalText(from draft: KDriveRESTTextDraft, in expected: KDriveRESTPage) async throws -> TextDocumentValue {
         let (client, page) = try checkedPage(expected)
         guard page.canOfferTextDraft, draft.account == page.account, draft.connectionID == page.connectionID,
@@ -1758,6 +1770,12 @@ private extension KDriveRESTClient {
 
     private func contentMetadata(_ id: Int64) async throws -> Reply<TextEntry> {
         try await get(itemPath(id), query: [.init(name: "with", value: "capabilities,etag,lock")], limit: 64 << 10)
+    }
+
+    func readPreviewBytes(id: Int64, limit: Int, confirming current: (@MainActor @Sendable () -> Bool)?) async throws -> Data {
+        let reply = try await contentBody(id, limit: limit, confirming: current)
+        guard reply.status == 200 else { throw KDriveRESTFailure.unexpectedReply }
+        return reply.body
     }
 
     private func contentBody(_ id: Int64, limit: Int, confirming current: (@MainActor @Sendable () -> Bool)? = nil)

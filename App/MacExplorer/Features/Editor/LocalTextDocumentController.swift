@@ -285,7 +285,10 @@ final class LocalTextDocumentController {
         window.didClose = { [weak self] in
             self?.nativeDidClose = true
         }
-        window.surface.onEdit = { [weak self] _, _ in self?.edited() }
+        window.surface.onEdit = { [weak self] _, _ in
+            self?.edited()
+            self?.window.refreshGitDiffGutter(force: false, debounceMilliseconds: 400)
+        }
         window.surface.onPresentationOptionsChanged = { [weak self] in
             guard let self, !closing else { return }
             submitPresentation()
@@ -450,6 +453,7 @@ final class LocalTextDocumentController {
                 self.observedFileEvent?(.openFailed, nil, nil, .failed(.unsupported))
             }
             self.fileTask = nil; self.refresh()
+            self.window.refreshGitDiffGutter(force: true)
         }
     }
 
@@ -458,6 +462,8 @@ final class LocalTextDocumentController {
         state = TextDocumentState(value: opened.contents, binding: opened.binding)
         pendingFileJump = nil
         window.surface.install(opened.contents)
+        window.window?.representedURL = currentURL
+        window.refreshGitDiffGutter(force: true)
         if !languageWasOverridden { language = editorPreferences.language(forFilename: opened.url.lastPathComponent) }
         window.selectLanguage(language)
         window.surface.textView.isEditable = true
@@ -973,6 +979,7 @@ final class LocalTextDocumentController {
             if let permit { self.interactions.finishMutation(permit) }
             let announcement = self.accept(reply, for: snapshot)
             self.fileTask = nil; self.refresh()
+            self.window.refreshGitDiffGutter(force: true)
             if !self.closed, !self.closing, !self.closeAfterSave, let announcement {
                 self.window.announceSaveResult(announcement, attempt: snapshot.id)
             }
@@ -1232,6 +1239,7 @@ final class LocalTextDocumentController {
         let detail = [explanation, notice?.text, textCopyNotice].compactMap { $0 }.joined(separator: "\n")
         window.canPublishCloudCopy = canCaptureComparison && state?.draftFormat.encoding == .utf8
         window.canReviewCloudCopies = !working && !closed
+        window.window?.representedURL = currentURL
         window.update(displayName: currentURL.lastPathComponent, dirty: state?.isDirty ?? false,
             status: message, documentFormat: state?.draftFormat ?? .init(bom: false, lineEnding: .lf),
             canSave: state != nil && !working && state?.unresolvedSave == nil && unresolvedPublication == nil && !files.mustReloadBeforeOriginalSave && historyReviewReason != .checkpointRequired && !closed,

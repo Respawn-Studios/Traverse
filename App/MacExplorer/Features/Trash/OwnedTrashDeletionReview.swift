@@ -14,8 +14,7 @@ enum OwnedTrashDeletionReview {
         let remove = alert.addButton(withTitle: "Permanently Delete Group")
         let cancel = alert.addButton(withTitle: "Cancel")
         remove.hasDestructiveAction = true; remove.keyEquivalent = ""
-        cancel.keyEquivalent = "\r"
-        alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
+        cancel.keyEquivalent = "\u{1b}"
         alert.window.initialFirstResponder = cancel
         return alert
     }

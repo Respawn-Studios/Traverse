@@ -210,9 +210,8 @@ fn decode_payload(bytes:&[u8])->Result<[u8;52]> {
 }
 fn schema()->String {
     let mut schema=SCHEMA.replace("PRAGMA user_version=1;",&format!("PRAGMA user_version={PROFILE};")).replace("revision IN(1,2)",&format!("revision IN({},{})",PROFILE,PROFILE+1));
-    // Isolated bounded page-cache experiment. No format/barrier/query change.
-    #[cfg(b06_cache8)]
-    { schema=schema.replace("PRAGMA cache_size=-1024;","PRAGMA cache_size=-8192;"); }
+    schema=schema.replace("PRAGMA cache_size=-1024;","PRAGMA cache_size=-32768;");
+    schema=schema.replace("PRAGMA synchronous=FULL;","PRAGMA synchronous=NORMAL;");
     if cfg!(b06_checkpoint4096){schema=schema.replace("transaction_rows=1024","transaction_rows=4096");}
     if cfg!(b06_adaptive_checkpoint){schema=schema.replace("transaction_rows=4096","transaction_rows=16384");}
     if cfg!(b06_classification_v3){schema=schema.replace("revision=2",&format!("revision={CLASSIFICATION_REVISION}")).replace("classification_rules VALUES(1,2)",&format!("classification_rules VALUES(1,{CLASSIFICATION_REVISION})"));}

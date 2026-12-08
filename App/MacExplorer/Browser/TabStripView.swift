@@ -83,6 +83,7 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
     override init(frame: NSRect) {
         super.init(frame: frame)
         addButton.wantsLayer = true
+        addButton.microHoverScale = true
         heightAnchor.constraint(equalToConstant: 36).isActive = true
         scroll.drawsBackground = false
         scroll.contentView.drawsBackground = false
@@ -144,6 +145,8 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         items = tabs.map { tab in
             let item = existing[tab.id] ?? BrowserTabView(id: tab.id)
             item.isGlassEnabled = isGlassEnabled
+            item.motionEnabled = motionEnabled
+            item.motionMode = motionMode
             item.configure(tab: tab, selected: tab.id == activeID, details: connectionDetails?(tab) ?? [])
             item.choose.actionHandler = { [weak self] in self?.onSelect?(tab.id) }
             item.close.actionHandler = { [weak self] in self?.motion.finish(); self?.onClose?(tab.id) }
@@ -208,13 +211,21 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         let oldFrames = Dictionary(uniqueKeysWithValues: items.map { ($0.id, motion.visualFrame(of: $0)) })
         let oldAddFrame = motion.visualFrame(of: addButton)
         if resized || !motionEnabled || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { motion.finish() }
-        profileButton.isHidden = profileName == nil || bounds.width < 280
+        let hideProfile = profileName == nil || bounds.width < 280
+        if profileButton.isHidden != hideProfile { profileButton.isHidden = hideProfile }
         let title = bounds.width < 420 ? "" : profileName ?? ""
-        if profileButton.title != title { profileButton.title = title }
-        let profileWidth = profileButton.isHidden ? 0 : min(164, max(title.isEmpty ? 28 : 68, profileButton.intrinsicContentSize.width))
+        if profileButton.title != title {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.profileButton.title != title else { return }
+                self.profileButton.title = title
+                self.needsLayout = true
+            }
+        }
+        let profileWidth = hideProfile ? 0 : min(164, max(title.isEmpty ? 28 : 68, profileButton.intrinsicContentSize.width))
         let reserved = profileWidth > 0 ? profileWidth + 8 : 0
         let available = max(0, bounds.width - 24 - reserved)
-        profileButton.frame = NSRect(x: max(0, bounds.width - profileWidth - 6), y: 5, width: profileWidth, height: max(26, bounds.height - 10))
+        let profileFrame = NSRect(x: max(0, bounds.width - profileWidth - 6), y: 5, width: profileWidth, height: max(26, bounds.height - 10))
+        if profileButton.frame != profileFrame { profileButton.frame = profileFrame }
         let width = min(InterfaceMetrics.points(196), max(InterfaceMetrics.points(144), (available - 36) / CGFloat(max(1, items.count))))
         tabWidth = width
         let externalGap = hasInsertion && !insertionIsLocal ? width : 0
@@ -223,8 +234,10 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         let controls: CGFloat = isOverflowing ? 40 : 0
         let viewport = min(total, max(0, available - 36 - controls))
         let x: CGFloat = isOverflowing ? 32 : 12
-        scroll.frame = NSRect(x: x, y: 0, width: viewport, height: bounds.height)
-        document.frame = NSRect(x: 0, y: 0, width: max(total, viewport), height: bounds.height)
+        let scrollFrame = NSRect(x: x, y: 0, width: viewport, height: bounds.height)
+        if scroll.frame != scrollFrame { scroll.frame = scrollFrame }
+        let docFrame = NSRect(x: 0, y: 0, width: max(total, viewport), height: bounds.height)
+        if document.frame != docFrame { document.frame = docFrame }
         var arranged = items
         if hasInsertion, insertionIsLocal, let id = insertionSourceID,
            let moving = arranged.first(where: { $0.id == id }) {
@@ -238,26 +251,35 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         if animate { motion.beginLayout() }
         for (index, item) in arranged.enumerated() {
             let offset = externalGap > 0 && index >= gapIndex ? externalGap : 0
-            item.frame = NSRect(x: CGFloat(index) * width + offset, y: 0, width: width, height: max(0, bounds.height - 2))
-            item.alphaValue = item.id == activeDragID ? 0.3 : 1
+            let nextFrame = NSRect(x: CGFloat(index) * width + offset, y: 0, width: width, height: max(0, bounds.height - 2))
+            if item.frame != nextFrame { item.frame = nextFrame }
+            let alpha: CGFloat = item.id == activeDragID ? 0.3 : 1
+            if item.alphaValue != alpha { item.alphaValue = alpha }
             if animate { motion.place(item, from: oldFrames[item.id] ?? item.frame, entering: enteringTabIDs.contains(item.id)) }
         }
         if hasInsertion {
             let index = insertionIsLocal ? arranged.firstIndex(where: { $0.id == insertionSourceID }) ?? gapIndex : gapIndex
             insertionX = convert(NSPoint(x: CGFloat(index) * width, y: 0), from: document).x
         }
-        previous.isHidden = !isOverflowing
-        next.isHidden = !isOverflowing
-        previous.frame = NSRect(x: 10, y: 5, width: 20, height: max(26, bounds.height - 10))
-        next.frame = NSRect(x: scroll.frame.maxX + 2, y: 5, width: 20, height: max(26, bounds.height - 10))
-        addButton.frame = NSRect(x: scroll.frame.maxX + (isOverflowing ? 24 : 4), y: 5, width: 28, height: max(26, bounds.height - 10))
+        if previous.isHidden != !isOverflowing { previous.isHidden = !isOverflowing }
+        if next.isHidden != !isOverflowing { next.isHidden = !isOverflowing }
+        let prevFrame = NSRect(x: 10, y: 5, width: 20, height: max(26, bounds.height - 10))
+        let nextFrame = NSRect(x: scroll.frame.maxX + 2, y: 5, width: 20, height: max(26, bounds.height - 10))
+        let addFrame = NSRect(x: scroll.frame.maxX + (isOverflowing ? 24 : 4), y: 5, width: 28, height: max(26, bounds.height - 10))
+        if previous.frame != prevFrame { previous.frame = prevFrame }
+        if next.frame != nextFrame { next.frame = nextFrame }
+        if addButton.frame != addFrame { addButton.frame = addFrame }
         if animate { motion.place(addButton, from: oldAddFrame); motion.endLayout() }
         animateNextLayout = false; enteringTabIDs.removeAll()
-        if revealActive || resized, let active = items.first(where: { $0.id == activeID }) {
-            active.scrollToVisible(active.bounds)
-            revealActive = false
+        let shouldReveal = revealActive || resized
+        if shouldReveal { revealActive = false }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if shouldReveal, let active = self.items.first(where: { $0.id == self.activeID }) {
+                active.scrollToVisible(active.bounds)
+            }
+            self.scroll.reflectScrolledClipView(self.scroll.contentView)
         }
-        scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     func selectionButton(for id: UUID) -> NSButton? { items.first { $0.id == id }?.choose }
@@ -592,7 +614,9 @@ final class TabSelectionButton: ActionButton {
 
     override func mouseDown(with event: NSEvent) {
         onInteraction?()
-        guard event.type == .leftMouseDown, let window else { super.mouseDown(with: event); return }
+        guard event.type == .leftMouseDown, !event.modifierFlags.contains(.control), let window else {
+            super.mouseDown(with: event); return
+        }
         let start = event.locationInWindow
         // Native event tracking is confined to this app's tab. Filesystem work
         // and tab navigation do not occur until a click or drop is committed.
@@ -638,8 +662,11 @@ private final class BrowserTabView: NSView {
     private var selected = false
     private var hovering = false
     private var tracking: NSTrackingArea?
+    private let hoverHighlightLayer = CAShapeLayer()
     var onContextMenu: (() -> NSMenu?)?
     var isGlassEnabled = false { didSet { needsDisplay = true } }
+    var motionEnabled = true
+    var motionMode = BrowserMotionMode.full
 
     init(id: UUID) {
         self.id = id
@@ -660,8 +687,11 @@ private final class BrowserTabView: NSView {
         ])
         if let cell = choose.cell as? NSButtonCell { cell.lineBreakMode = .byTruncatingTail }
         close.isBordered = false
+        close.microHoverScale = true
         close.bezelStyle = .recessed
         close.image = close.image?.withSymbolConfiguration(.init(pointSize: 9, weight: .regular))
+        hoverHighlightLayer.opacity = 0
+        layer?.insertSublayer(hoverHighlightLayer, at: 0)
         addSubview(choose)
         addSubview(close)
     }
@@ -694,10 +724,10 @@ private final class BrowserTabView: NSView {
         super.layout()
         choose.frame = NSRect(x: 12, y: 3, width: max(0, bounds.width - 48), height: max(28, bounds.height - 6))
         close.frame = NSRect(x: bounds.width - 31, y: 6, width: 22, height: 22)
+        updateHoverLayerGeometry()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard selected || hovering else { return }
+    private func tabShapePath() -> NSBezierPath {
         let path = NSBezierPath()
         let r: CGFloat = 7
         let right = bounds.width - 0.5
@@ -708,17 +738,54 @@ private final class BrowserTabView: NSView {
         path.line(to: NSPoint(x: right - r, y: top))
         path.curve(to: NSPoint(x: right, y: top - r), controlPoint1: NSPoint(x: right, y: top), controlPoint2: NSPoint(x: right, y: top))
         path.line(to: NSPoint(x: right, y: 0))
+        return path
+    }
+
+    private func updateHoverLayerGeometry() {
+        guard bounds.width > 2, bounds.height > 2 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hoverHighlightLayer.frame = bounds
+        hoverHighlightLayer.path = tabShapePath().cgPath
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            hoverHighlightLayer.fillColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.11).cgColor
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateHoverLayerGeometry()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard selected else { return }
+        let path = tabShapePath()
         let translucent = BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-        let selectedColor = translucent ? NSColor.controlBackgroundColor.withAlphaComponent(0.22) : .controlBackgroundColor
-        (selected ? selectedColor : NSColor.quaternaryLabelColor.withAlphaComponent(0.08)).setFill()
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let selectedColor: NSColor = translucent
+            ? (dark ? NSColor.controlBackgroundColor.withAlphaComponent(0.24) : NSColor.white.withAlphaComponent(0.68))
+            : .controlBackgroundColor
+        selectedColor.setFill()
         path.fill()
-        if selected {
-            NSColor.separatorColor.setStroke()
-            path.lineWidth = 1
-            path.stroke()
+        if translucent, bounds.width > 18 {
+            let topRim = NSBezierPath()
+            topRim.move(to: NSPoint(x: 8, y: bounds.height - 1.5))
+            topRim.line(to: NSPoint(x: bounds.width - 8, y: bounds.height - 1.5))
+            NSColor.white.withAlphaComponent(dark ? 0.09 : 0.65).setStroke()
+            topRim.lineWidth = 1
+            topRim.stroke()
         }
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let borderColor: NSColor = dark
+            ? NSColor.white.withAlphaComponent(contrast ? 0.36 : 0.12)
+            : NSColor.black.withAlphaComponent(contrast ? 0.32 : 0.14)
+        borderColor.setStroke()
+        path.lineWidth = 1
+        path.stroke()
     }
 
     override func updateTrackingAreas() {
@@ -728,8 +795,29 @@ private final class BrowserTabView: NSView {
         addTrackingArea(area)
         tracking = area
     }
-    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+        setHoverOpacity(selected ? 0 : 1)
+        close.contentTintColor = .labelColor
+    }
+    override func mouseExited(with event: NSEvent) {
+        hovering = false
+        setHoverOpacity(0)
+        close.contentTintColor = nil
+    }
+    private func setHoverOpacity(_ target: Float) {
+        updateHoverLayerGeometry()
+        let shouldAnimate = motionEnabled && motionMode != .off
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        CATransaction.begin()
+        CATransaction.setDisableActions(!shouldAnimate)
+        if shouldAnimate {
+            CATransaction.setAnimationDuration(0.14 * motionMode.durationScale)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        }
+        hoverHighlightLayer.opacity = target
+        CATransaction.commit()
+    }
     override func mouseDown(with event: NSEvent) { choose.performClick(nil) }
     override func menu(for event: NSEvent) -> NSMenu? { onContextMenu?() }
     override func otherMouseUp(with event: NSEvent) {

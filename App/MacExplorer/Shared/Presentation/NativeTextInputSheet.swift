@@ -23,21 +23,26 @@ import AppKit
         let cancel = alert.addButton(withTitle: cancelTitle)
         if cancelTitle != "Cancel" { cancel.keyEquivalent = "\u{1b}" }
         field.delegate = self
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
         field.setAccessibilityLabel(fieldLabel)
         InterfaceMetrics.setFont(field, base: .systemFont(ofSize: NSFont.systemFontSize))
         InterfaceMetrics.setFont(feedback, base: .systemFont(ofSize: 11))
         feedback.maximumNumberOfLines = 2
 
+        let width = InterfaceMetrics.points(360)
         let controls = [field as NSView, feedback] + (additionalControl.map { [$0] } ?? [])
         let content = NSStackView(views: controls)
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 6
         let controlsHeight = additionalControl.map { max(InterfaceMetrics.points(30), $0.fittingSize.height + InterfaceMetrics.points(6)) } ?? 0
-        content.frame = .init(x: 0, y: 0, width: InterfaceMetrics.points(360),
+        content.frame = .init(x: 0, y: 0, width: width,
             height: InterfaceMetrics.points(58) + controlsHeight)
-        field.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
-        feedback.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        field.widthAnchor.constraint(equalToConstant: width).isActive = true
+        feedback.widthAnchor.constraint(equalToConstant: width).isActive = true
+        feedback.preferredMaxLayoutWidth = width
         feedback.heightAnchor.constraint(greaterThanOrEqualToConstant: InterfaceMetrics.points(26)).isActive = true
         alert.accessoryView = content
         alert.window.initialFirstResponder = field

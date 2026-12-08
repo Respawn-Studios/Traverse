@@ -235,6 +235,10 @@ def info_checks(info,expected_bundle,expected_channel='app-store'):
         check('portable_storage',info.get('MacExplorerStorageMode')=='portable','Portable Application Support/Caches composition is required.'),
         check('no_development_cloud_pilots',release_candidate.shipping_cloud_pilots_absent(info),
             'Local Cloud pilot configuration must be absent from shipping builds.'),
+        check('shipping_oauth_callbacks',release_candidate.shipping_oauth_callbacks_valid(
+            info,direct_public=(direct_public_updater and expected_channel=='developer-id' and info.get('MacExplorerAccessPolicy')=='local-user-v1'),
+            bundle_id=expected_bundle or release_candidate.DIRECT_PUBLIC_BUNDLE_ID),
+            'Shipping OAuth client IDs and callback schemes belong only to the direct public edition and must match exact public-client rules.'),
         check('no_development_qualifications',not any(k in ('MacExplorerDevelopmentStateRoot','MacExplorerDevelopmentCacheRoot')
             or k.startswith('MacExplorerCopyPreview') for k in info),
             'Machine state/cache paths and development Copy-preview qualifications must be absent.'),

@@ -299,6 +299,9 @@ public actor ZIPArchiveSession {
     public func selectionForImagePreview(_ id: ZIPItemID) throws -> ZIPTextPreviewSelection {
         try selectionForPreview(id, limits: .image, image: true)
     }
+    public func selectionForQuickLook(_ id: ZIPItemID) throws -> ZIPTextPreviewSelection {
+        try selectionForPreview(id, limits: .quickLook, image: false)
+    }
     private func selectionForPreview(_ id: ZIPItemID, limits: ZIPTextPreviewLimits, image: Bool) throws -> ZIPTextPreviewSelection {
         guard let storage else { throw ZIPArchiveFailure.closed }
         guard let binding, id.owner == root.owner, id.node > 0, storage.nodes.indices.contains(id.node) else {

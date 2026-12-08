@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// Reparents the existing pane controls; no second editor, query owner or path
 /// value. Bottom layout keeps each pane's address visible independently.
@@ -18,6 +19,16 @@ final class BrowserAddressLayout {
     init(browser: BrowserViewController, addressRow: NSStackView, pathArea: AddressSurfaceView) {
         self.browser = browser; self.addressRow = addressRow; self.pathArea = pathArea
         bottomSurface = NavigationGlassSurface(contentView: bottomRow, embedsContentInGlass: false)
+        let hairline = NSBox()
+        hairline.boxType = .separator
+        hairline.translatesAutoresizingMaskIntoConstraints = false
+        bottomSurface.addSubview(hairline)
+        NSLayoutConstraint.activate([
+            hairline.leadingAnchor.constraint(equalTo: bottomSurface.leadingAnchor),
+            hairline.trailingAnchor.constraint(equalTo: bottomSurface.trailingAnchor),
+            hairline.topAnchor.constraint(equalTo: bottomSurface.topAnchor),
+            hairline.heightAnchor.constraint(equalToConstant: 1)
+        ])
         bottomRow.edgeInsets = .init(top: 3, left: 8, bottom: 3, right: 8)
         bottomRow.heightAnchor.constraint(equalToConstant: Self.bottomRowHeight).interfaceScaled.isActive = true
         tabRow.heightAnchor.constraint(equalToConstant: 36).interfaceScaled.isActive = true
@@ -37,7 +48,18 @@ final class BrowserAddressLayout {
         guard let browser else { return }
         let next = browser.settings.showsPathBar
         guard bottom != next else { return }
-        if bottom != nil { browser.cancelLocationEditing(restoringFocus: false); browser.folderFilter.contextWillChange() }
+        let isToggle = bottom != nil
+        if isToggle { browser.cancelLocationEditing(restoringFocus: false); browser.folderFilter.contextWillChange() }
+        if isToggle, browser.viewIfLoaded?.window?.isVisible == true,
+           browser.settings.motion.allows(.panes),
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let transition = CATransition()
+            transition.type = .fade
+            transition.duration = 0.16 * browser.settings.motion.mode.durationScale
+            transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            browser.paneBody?.wantsLayer = true
+            browser.paneBody?.layer?.add(transition, forKey: "addressBarPositionFade")
+        }
         bottom = next
         let controls = browser.navigationButtons.map(\.0)
         for view in controls + [browser.tabStrip, pathArea, browser.folderFilter.view, browser.navigationOperationButton] { detach(view) }
@@ -59,7 +81,8 @@ final class BrowserAddressLayout {
             tabRow.addArrangedSubview(browser.tabStrip)
             for view in controls + [pathArea, browser.folderFilter.view, browser.navigationOperationButton] { addressRow.addArrangedSubview(view) }
         }
-        browser.folderFilter.prefersCompact = next
+        let paneWidth = browser.viewIfLoaded?.bounds.width ?? 0
+        browser.folderFilter.prefersCompact = next && (paneWidth > 0 && paneWidth < 600)
         browser.pathContainer.isHidden = next
         bottomSurface.isHidden = !next
         bottomSurface.isGlassEnabled = browser.settings.navigationStyle == .glass && browser.settings.glassNavigation

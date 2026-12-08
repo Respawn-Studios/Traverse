@@ -27,6 +27,7 @@ RELEASE_INPUTS = (
     'Distribution/DeveloperIDExportOptions.plist',
     'Distribution/DeveloperIDNotarizeOptions.plist',
     'Distribution/DirectParent.entitlements',
+    'Distribution/DirectPublicOAuth.json',
     'Distribution/DirectPublicUpdates.json',
     'Distribution/ExportOptions.plist',
     'Distribution/HelperInherit.entitlements',

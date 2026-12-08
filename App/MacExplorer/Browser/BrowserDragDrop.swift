@@ -344,7 +344,12 @@ final class BrowserDragDropController {
         let upper = min(browser.outline.numberOfRows, lower + min(rows.length, Self.maximumTargets))
         let sidebar = lower < upper ? (lower..<upper).compactMap { sidebarDestination(for: browser.outline.item(atRow: $0)) } : []
         let drives = browser.showsComputerVolumes ? browser.volumeBrowser.visibleDropURLs : []
-        return Array((sidebar + drives).filter { seen.insert($0).inserted }.prefix(Self.maximumTargets))
+        let breadcrumbs: [URL] = browser.pathControl.displayedLocations.indices.compactMap { idx in
+            guard let url = browser.pathControl.location(forDisplayedIndex: idx)?.directoryURL,
+                  browser.volumes.first(where: { $0.url == url })?.isReadOnly != true else { return nil }
+            return url
+        }
+        return Array((sidebar + drives + breadcrumbs).filter { seen.insert($0).inserted }.prefix(Self.maximumTargets))
     }
 
     private func cancelTargetPreparation() {
@@ -417,21 +422,25 @@ final class BrowserDragDropController {
     }
 
     func acceptTrashDrop(_ info: NSDraggingInfo, onto item: Any?) -> Bool {
-        guard let browser, let source = trashDropSource(info, onto: item), let view = source.view,
-              browser.moveLocalSelectionToTrash(matching: source.prepared.selection, retaining: source.prepared.access)
+        guard let source = trashDropSource(info, onto: item),
+              let sourceBrowser = source.owner?.browser, let view = source.view,
+              sourceBrowser.moveLocalSelectionToTrash(matching: source.prepared.selection, retaining: source.prepared.access)
         else { return false }
         Self.activeSources.removeValue(forKey: ObjectIdentifier(view))
         return true
     }
 
     private func trashDropSource(_ info: NSDraggingInfo, onto item: Any?) -> ActiveSource? {
-        guard enabled, let browser, browser.canShowOwnedTrash, browser.canTrashCurrentSelection,
+        guard enabled, let browser, browser.canShowOwnedTrash,
               let node = item as? SidebarNode, node.action == .openTrash,
-              browser.sidebarLayout.root(for: .places)?.children?.contains(where: { $0 === node }) == true,
+              (browser.sidebarLayout.root(for: .places)?.children?.contains(where: { $0 === node }) == true
+               || browser.sidebarRoots.contains(where: { $0.children?.contains(where: { $0 === node }) == true })),
               let window = browser.viewIfLoaded?.window, info.draggingDestinationWindow === window,
               let view = info.draggingSource as? NSView, let source = Self.activeSources[ObjectIdentifier(view)],
-              source.view === view, source.owner === self, source.sequence == info.draggingSequenceNumber,
-              source.prepared.selection.urls == browser.orderedSelectedURLs, sourceIsCurrent(source),
+              source.view === view, let sourceOwner = source.owner, let sourceBrowser = sourceOwner.browser,
+              sourceBrowser.viewIfLoaded?.window === window, sourceBrowser.canTrashCurrentSelection,
+              source.sequence == info.draggingSequenceNumber,
+              source.prepared.selection.urls == sourceBrowser.orderedSelectedURLs, sourceOwner.sourceIsCurrent(source),
               Self.operation(internalSource: true, sameFileSystem: true, modifiers: NSEvent.modifierFlags,
                   allowed: info.draggingSourceOperationMask, controlAliases: browser.settings.behavior.controlAliasesEnabled) == .move
         else { return nil }

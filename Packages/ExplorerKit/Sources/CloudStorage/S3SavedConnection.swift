@@ -111,6 +111,11 @@ public actor S3SavedConnection {
             service: "com.respawnstudios.traverse.preview.\(storage.rawValue).\(profile.uuidString.lowercased()).\(provider.rawValue).v1")
     }
 
+    public static func directLoginKeychain(for provider: Provider = .amazon) -> S3SavedConnection {
+        .init(backend: LoginKeychainBackend(), provider: provider,
+            service: "com.respawnstudios.traverse.direct.\(provider.rawValue).v1")
+    }
+
     init(backend: any VersionedLoginKeychainBackend, provider: Provider = .amazon, service: String? = nil) {
         self.backend = backend
         self.provider = provider

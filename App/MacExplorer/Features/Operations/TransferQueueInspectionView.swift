@@ -14,6 +14,7 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     var onPauseOrResume: ((_ resume: Bool, _ pauseID: UUID?) -> Void)?
     var onStop: ((UUID) -> Void)?
     var onMoveWaiting: (([UUID], Int, [UUID]) -> Bool)?
+    var onMoveWaitingToFront: (([UUID], [UUID]) -> Bool)?
     var onResult: ((UUID) -> Void)?
     var onClearFinished: ((Set<UUID>) -> Void)?
     private let titleField = label("Transfer queue", size: 13, weight: .semibold)
@@ -297,6 +298,12 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
             item.target = self; item.representedObject = PriorityIntent(ids: ids, offset: offset, order: displayedWaitingOrder)
             item.isEnabled = canMove(ids, offset: offset)
         }
+        if onMoveWaitingToFront != nil {
+            let topItem = menu.addItem(withTitle: "Run Next (Move to Top)", action: #selector(performMoveToFront(_:)), keyEquivalent: "")
+            topItem.target = self
+            topItem.representedObject = PriorityIntent(ids: ids, offset: 0, order: displayedWaitingOrder)
+            topItem.isEnabled = canMove(ids, offset: -1)
+        }
         if ids.count > 1, onCancelSelectedWaiting != nil {
             menu.addItem(.separator())
             let item = menu.addItem(withTitle: "Cancel \(ids.count) Waiting Transfers",
@@ -319,6 +326,13 @@ final class TransferQueueInspectionView: NSView, NSTableViewDataSource, NSTableV
     @objc private func performPriority(_ item: NSMenuItem) {
         guard item.isEnabled, let intent = item.representedObject as? PriorityIntent, selectedWaitingIDs == intent.ids else { return }
         _ = move(intent)
+    }
+    @objc private func performMoveToFront(_ item: NSMenuItem) {
+        guard item.isEnabled, let intent = item.representedObject as? PriorityIntent,
+              onMoveWaitingToFront?(intent.ids, intent.order) == true else {
+            sessionNote.stringValue = "Queue changed. Select the waiting transfers again."
+            return
+        }
     }
     @objc private func earlier(_ sender: Any?) { _ = moveSelection(offset: -1) }
     @objc private func later(_ sender: Any?) { _ = moveSelection(offset: 1) }

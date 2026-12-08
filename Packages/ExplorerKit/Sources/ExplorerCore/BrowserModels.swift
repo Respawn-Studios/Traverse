@@ -322,6 +322,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     public let createdAt: Date?
     public let accessedAt: Date?
     public let isDataless: Bool
+    public let finderTags: [String]
     package var listedIdentity: ListedEntryIdentity?
     package var listedSearchParent: ListedEntryIdentity?
 
@@ -333,7 +334,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     }
 
     public init(url: URL, name: String, kind: FileKind, byteCount: Int64? = nil, modifiedAt: Date? = nil,
-                createdAt: Date? = nil, accessedAt: Date? = nil, isDataless: Bool = false) {
+                createdAt: Date? = nil, accessedAt: Date? = nil, isDataless: Bool = false, finderTags: [String] = []) {
         self.url = url
         self.name = name
         self.kind = kind
@@ -342,6 +343,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
         self.createdAt = createdAt
         self.accessedAt = accessedAt
         self.isDataless = isDataless
+        self.finderTags = finderTags
     }
 
     @_spi(ApplicationOwnership)

@@ -145,6 +145,10 @@ extension RecoverableFileOperations {
                             destination: entry.destination, canMerge: entry.children != nil)
                         conflict.kind = try TransferConflictKind.observe(source: entry.source, destination: entry.destination,
                             sourceIdentity: entry.sourceIdentity, destinationIdentity: destination)
+                        conflict.sourceModifiedAt = Date(timeIntervalSince1970: TimeInterval(entry.sourceIdentity.modifiedSeconds) + TimeInterval(entry.sourceIdentity.modifiedNanos) / 1_000_000_000.0)
+                        conflict.destinationModifiedAt = Date(timeIntervalSince1970: TimeInterval(destination.modifiedSeconds) + TimeInterval(destination.modifiedNanos) / 1_000_000_000.0)
+                        conflict.sourceSize = Int64(entry.sourceIdentity.size)
+                        conflict.destinationSize = Int64(destination.size)
                         conflicts.append(conflict)
                     }
                     try entry.children?.forEach(visit)

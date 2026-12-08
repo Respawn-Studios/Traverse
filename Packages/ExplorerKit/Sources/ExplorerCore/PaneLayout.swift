@@ -202,7 +202,7 @@ public struct PaneWorkspaceSnapshot: Codable, Equatable, Sendable {
             }
         }
         for pane in panes {
-            guard ["Details", "List", "Icons"].contains(pane.viewMode) else { throw PaneLayout.Failure.invalidLayout }
+            guard DirectoryViewMode(rawValue: pane.viewMode) != nil else { throw PaneLayout.Failure.invalidLayout }
             guard pane.tabs.version <= version else { throw PaneLayout.Failure.invalidLayout }
             try pane.tabs.validate()
         }

@@ -25,9 +25,9 @@ public struct TextDocumentFormat: Equatable, Sendable {
 }
 
 public struct TextDocumentValue: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
-    public static let maximumBytes = 1_048_576
-    public static let maximumLines = 20_000
-    public static let maximumLineBytes = 65_536
+    public static let maximumBytes = 16_777_216
+    public static let maximumLines = 200_000
+    public static let maximumLineBytes = 262_144
     private static let utf32LEMarker: [UInt8] = [0xff, 0xfe, 0, 0]
     private static let utf32BEMarker: [UInt8] = [0, 0, 0xfe, 0xff]
     public let text: String                 // Canonical native editor text uses LF.

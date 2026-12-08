@@ -4,9 +4,15 @@ import FileOperations
 #endif
 
 enum EditorFindMatchMode: String, Equatable, Sendable, CaseIterable {
-    case contains, startsWord, wholeWord, endsWord
+    case contains, startsWord, wholeWord, endsWord, regex
     var title: String {
-        switch self { case .contains: "Contains"; case .startsWord: "Starts a Word"; case .wholeWord: "Whole Words"; case .endsWord: "Ends a Word" }
+        switch self {
+        case .contains: "Contains"
+        case .startsWord: "Starts a Word"
+        case .wholeWord: "Whole Words"
+        case .endsWord: "Ends a Word"
+        case .regex: "Regular Expression"
+        }
     }
 }
 
@@ -17,7 +23,7 @@ struct EditorFindOptions: Equatable, Sendable {
 }
 
 enum EditorFindFailure: Error, Equatable, Sendable {
-    case queryTooLong, documentTooLarge, tooManyMatches, invalidRanges, cancelled
+    case queryTooLong, documentTooLarge, tooManyMatches, invalidRanges, invalidRegex, cancelled
 }
 
 /// An immutable, in-memory observation of the already-open editor buffer.
@@ -174,6 +180,46 @@ enum EditorFindPlan {
         guard !query.isEmpty else { return ([], true) }
         guard query.utf8.count <= maximumQueryBytes else { throw .queryTooLong }
         guard (1...maximumMatches).contains(limit) else { throw .invalidRanges }
+        if options.matchMode == .regex {
+            var rxOptions: NSRegularExpression.Options = []
+            if !options.matchesCase { rxOptions.insert(.caseInsensitive) }
+            guard let regex = try? NSRegularExpression(pattern: query, options: rxOptions) else {
+                throw .invalidRegex
+            }
+            var ranges: [NSRange] = []
+            ranges.reserveCapacity(min(256, limit))
+            var priorEnd = 0
+            var wasCancelled = false
+            var hitLimit = false
+            var seen = 0
+            for scope in scopes {
+                guard scope.location >= priorEnd, scope.location <= source.length,
+                      scope.length >= 0, scope.length <= source.length - scope.location,
+                      scalarBoundary(scope.location, in: source), scalarBoundary(NSMaxRange(scope), in: source) else {
+                    throw .invalidRanges
+                }
+                priorEnd = NSMaxRange(scope)
+                regex.enumerateMatches(in: source as String, options: [], range: scope) { match, _, stop in
+                    seen += 1
+                    if seen % 256 == 0 && cancelled() {
+                        wasCancelled = true
+                        stop.pointee = true
+                        return
+                    }
+                    guard let r = match?.range, r.location != NSNotFound, r.length > 0 else { return }
+                    if ranges.count == limit {
+                        hitLimit = true
+                        stop.pointee = true
+                        return
+                    }
+                    ranges.append(r)
+                }
+                if wasCancelled { throw .cancelled }
+                if hitLimit { return (ranges, false) }
+            }
+            if cancelled() { throw .cancelled }
+            return (ranges, true)
+        }
         let compare: String.CompareOptions = options.matchesCase ? [] : [.caseInsensitive]
         let needsStart = options.matchMode == .startsWord || options.matchMode == .wholeWord
         let needsEnd = options.matchMode == .endsWord || options.matchMode == .wholeWord
@@ -251,13 +297,30 @@ enum EditorFindPlan {
         }
         // Append forward once. Repeated reverse mutations can repeatedly move a
         // large suffix when a document contains many tiny matches.
+        let compiledRegex: NSRegularExpression?
+        if matches.options.matchMode == .regex {
+            var rxOpts: NSRegularExpression.Options = []
+            if !matches.options.matchesCase { rxOpts.insert(.caseInsensitive) }
+            compiledRegex = try? NSRegularExpression(pattern: matches.query, options: rxOpts)
+        } else {
+            compiledRegex = nil
+        }
         var proposed = ""
         proposed.reserveCapacity(retainedBytes + added.partialValue)
         var start = 0
+        var firstExpandedLength = replacement.utf16.count
         for (ordinal, range) in ranges.enumerated() {
             if ordinal % 256 == 0 && cancelled() { return .refused(.cancelled) }
             proposed += source.substring(with: .init(location: start, length: range.location - start))
-            proposed += replacement
+            let expanded: String
+            if let compiledRegex,
+               let match = compiledRegex.firstMatch(in: matches.text, options: [], range: range) {
+                expanded = compiledRegex.replacementString(for: match, in: matches.text, offset: 0, template: replacement)
+            } else {
+                expanded = replacement
+            }
+            if ordinal == 0 { firstExpandedLength = expanded.utf16.count }
+            proposed += expanded
             start = NSMaxRange(range)
         }
         proposed += source.substring(from: start)
@@ -267,7 +330,7 @@ enum EditorFindPlan {
             let value = try TextDocumentValue.edited(proposed, format: format)
             let first = ranges[0].location
             let span = NSRange(location: first, length: end - first)
-            let selection = NSRange(location: first, length: replacement.utf16.count)
+            let selection = NSRange(location: first, length: firstExpandedLength)
             let edit: EditorIndentationReplacement
             if Range(span, in: matches.text) != nil, value.text.utf16.elementsEqual(proposed.utf16) {
                 let inserted = NSRange(location: first, length: value.utf16Count - first - (source.length - end))

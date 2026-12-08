@@ -212,7 +212,14 @@ public final class LocalFileOperations: @unchecked Sendable {
                     // Remove only our now-empty staging directory using its anchored parent.
                     do {
                         try stage.validate(in: destination)
-                        if unlinkat(destination.fd, stage.name, AT_REMOVEDIR) == 0 { recovery = [] }
+                        let cleanup = TransientPOSIXRetry.retryTransient(
+                            maxAttempts: 5,
+                            retryableErrors: [EINTR, EBUSY, EAGAIN],
+                            cancellation: cancellation
+                        ) {
+                            unlinkat(destination.fd, stage.name, AT_REMOVEDIR)
+                        }
+                        if cleanup.succeeded { recovery = [] }
                         else { recovery = stage.currentURL.map { [$0] } ?? [] }
                     } catch { recovery = stage.currentURL.map { [$0] } ?? [] }
                 case .rename, .move:
@@ -740,12 +747,16 @@ package struct EntrySnapshot: Equatable, Sendable, Codable {
 
     package init(fd: Int32) throws {
         var value = stat()
-        guard fstat(fd, &value) == 0 else { throw posixFailure() }
+        guard TransientPOSIXRetry.retryingInterrupt({ fstat(fd, &value) }, isFailure: { $0 != 0 }) == 0 else {
+            throw posixFailure()
+        }
         self.init(value)
     }
     package init(parent: Int32, name: String) throws {
         var value = stat()
-        guard fstatat(parent, name, &value, AT_SYMLINK_NOFOLLOW) == 0 else { throw posixFailure() }
+        guard TransientPOSIXRetry.retryingInterrupt({ fstatat(parent, name, &value, AT_SYMLINK_NOFOLLOW) }, isFailure: { $0 != 0 }) == 0 else {
+            throw posixFailure()
+        }
         self.init(value)
     }
     package init(_ value: stat) {
@@ -813,7 +824,10 @@ internal func requireAbsent(_ name: String, in parent: Int32) throws {
 }
 
 internal func exclusiveRename(from source: Int32, name sourceName: String, to destination: Int32, name destinationName: String) throws {
-    guard renameatx_np(source, sourceName, destination, destinationName, UInt32(RENAME_EXCL)) == 0 else { throw posixFailure() }
+    let outcome = TransientPOSIXRetry.retryTransient(maxAttempts: 4, retryableErrors: [EINTR, EBUSY, EAGAIN]) {
+        renameatx_np(source, sourceName, destination, destinationName, UInt32(RENAME_EXCL))
+    }
+    guard outcome.succeeded else { throw posixFailure(outcome.lastErrno) }
 }
 
 internal func posixFailure(_ code: Int32 = errno) -> FileOperationFailure {

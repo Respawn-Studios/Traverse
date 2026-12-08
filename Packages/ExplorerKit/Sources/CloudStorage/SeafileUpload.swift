@@ -16,7 +16,7 @@ public struct SeafileUploadSelection: Sendable, CustomReflectable {
         try await work {
             let source = try ResidentLocalFileSource.observe(url, maximumBytes: maximumBytes, excluding: roots,
                 matching: observation, listedRow: listedRow, check: { try Task.checkCancellation() })
-            guard source.byteCount > 0 else { throw SeafileFailure.localUploadUnavailable }
+            guard source.byteCount >= 0 else { throw SeafileFailure.localUploadUnavailable }
             return .init(source: source, access: access)
         }
     }
@@ -24,14 +24,14 @@ public struct SeafileUploadSelection: Sendable, CustomReflectable {
     func read(excluding roots: [URL]) async throws -> Data {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            return try source.read(excluding: roots, check: { try Task.checkCancellation() })
+            return try source.read(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 
     func validate(excluding roots: [URL]) async throws {
         try await Self.work {
             defer { withExtendedLifetime(access) {} }
-            try source.validate(excluding: roots, check: { try Task.checkCancellation() })
+            try source.validate(excluding: roots, requiresUnquarantinedSource: false, check: { try Task.checkCancellation() })
         }
     }
 

@@ -24,6 +24,25 @@ struct OperationResultDescription {
             $0.recoveryURLs.isEmpty && $0.status != .failed(.recoveryUncertain)
         }
     }
+    /// Clean cancellations or pre-mutation input refusals (other than accessDenied,
+    /// which benefits from the Choose Folder Access sheet) with zero recovery locations
+    /// and zero partial changes can remain calmly in the status bar + Results button
+    /// instead of interrupting the user with a modal NSAlert sheet.
+    var isQuietRoutineRefusal: Bool {
+        guard recoveryAction == nil, !offersFolderAccess, !hasUnconfirmedChanges,
+              result.disposition != .partial, !result.items.isEmpty else { return false }
+        return result.items.allSatisfy { item in
+            guard item.recoveryURLs.isEmpty, item.role != .mergeContainer else { return false }
+            switch item.status {
+            case .cancelled, .notStarted, .skipped:
+                return true
+            case .failed(let failure):
+                return failure.isTransferInputRefusal && failure != .accessDenied
+            case .succeeded:
+                return false
+            }
+        }
+    }
     var isUnattemptedFATTransfer: Bool {
         recoveryAction == nil && result.items.contains(where: { $0.status == .failed(.fatTransferDestinationUnsupported) })
             && result.items.allSatisfy { $0.recoveryURLs.isEmpty && ($0.status == .notStarted || $0.status == .failed(.fatTransferDestinationUnsupported)) }

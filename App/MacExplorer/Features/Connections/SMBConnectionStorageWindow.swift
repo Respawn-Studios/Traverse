@@ -211,7 +211,7 @@ private struct SMBConnectionStorageView: View {
                             if model.catalogs.isEmpty { Text("No temporary browsing data.").interfaceFont(.callout).foregroundStyle(.secondary) }
                             ForEach(model.catalogs, id: \.id) { value in
                                 HStack {
-                                    Image(systemName: value.active ? "network" : "exclamationmark.folder")
+                                    Image(systemName: value.active ? "network" : "folder.badge.minus")
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(value.active ? "Active connection" : "Incomplete browsing session")
                                         Text(size(value.observedBytes)).interfaceFont(.caption).foregroundStyle(.secondary)

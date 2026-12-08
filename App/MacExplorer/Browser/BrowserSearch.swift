@@ -847,7 +847,7 @@ final class BrowserSearchController: NSObject {
         let menu = NSMenu(title: "Search scope")
         menu.autoenablesItems = false
         for (title, action, selected) in [("This Folder and subfolders", #selector(selectFolder(_:)), scopePopup.indexOfSelectedItem == 0),
-                                           ("This Mac — indexed filenames", #selector(selectMac(_:)), scopePopup.indexOfSelectedItem == 1)] {
+                                           ("This Mac (indexed filenames)", #selector(selectMac(_:)), scopePopup.indexOfSelectedItem == 1)] {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             item.state = selected ? .on : .off

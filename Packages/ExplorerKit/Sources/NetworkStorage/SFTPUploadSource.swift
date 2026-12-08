@@ -60,9 +60,10 @@ final class SFTPUploadSource: @unchecked Sendable {
                  readProbe: (@Sendable () throws -> Void)?, edited: SFTPEditedTextSnapshot? = nil,
                  lease: DownloadPublicationLease? = nil, digest: Data? = nil) throws {
         var filesystem = statfs()
-        guard fstatfs(source.descriptor, &filesystem) == 0 else { throw SFTPUploadSourceFailure.unavailable }
+        guard fstatfs(source.descriptor, &filesystem) == 0,
+              filesystem.f_flags & UInt32(MNT_LOCAL) != 0 else { throw SFTPUploadSourceFailure.unsupported }
         let type = withUnsafePointer(to: &filesystem.f_fstypename) { $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) } }
-        guard type == "apfs" else { throw SFTPUploadSourceFailure.unsupported }
+        guard ["apfs", "hfs", "exfat", "msdos"].contains(type.lowercased()) else { throw SFTPUploadSourceFailure.unsupported }
         // The initial SFTP lane transfers one data fork, not an AppleDouble or
         // resource-fork bundle. Refuse a nonempty extra fork before body reads.
         errno = 0
