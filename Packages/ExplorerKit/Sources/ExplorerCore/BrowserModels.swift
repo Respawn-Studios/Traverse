@@ -323,6 +323,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     public let accessedAt: Date?
     public let isDataless: Bool
     public let finderTags: [String]
+    public var finderTagItems: [FinderTagItem]
     package var listedIdentity: ListedEntryIdentity?
     package var listedSearchParent: ListedEntryIdentity?
 
@@ -334,7 +335,8 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     }
 
     public init(url: URL, name: String, kind: FileKind, byteCount: Int64? = nil, modifiedAt: Date? = nil,
-                createdAt: Date? = nil, accessedAt: Date? = nil, isDataless: Bool = false, finderTags: [String] = []) {
+                createdAt: Date? = nil, accessedAt: Date? = nil, isDataless: Bool = false, finderTags: [String] = [],
+                finderTagItems: [FinderTagItem]? = nil) {
         self.url = url
         self.name = name
         self.kind = kind
@@ -343,7 +345,13 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
         self.createdAt = createdAt
         self.accessedAt = accessedAt
         self.isDataless = isDataless
-        self.finderTags = finderTags
+        if let finderTagItems {
+            self.finderTagItems = finderTagItems
+            self.finderTags = finderTags.isEmpty ? finderTagItems.map(\.name) : finderTags
+        } else {
+            self.finderTags = finderTags
+            self.finderTagItems = finderTags.map { FinderTagItem(name: $0) }
+        }
     }
 
     @_spi(ApplicationOwnership)

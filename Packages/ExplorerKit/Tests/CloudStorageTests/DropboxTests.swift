@@ -419,7 +419,8 @@ private extension DropboxConsent {
             _ = try await cold.uploadNewFile(source, named: "Unwanted.txt", excluding: [], in: nested, history: history)
         }
         let records = try await cold.pendingPublications(in: nested, history: history)
-        #expect(try await cold.checkPublication(#require(records.first), in: nested, history: history) == .requestedShapeVisible)
+        let firstRecord = try #require(records.first)
+        #expect(try await cold.checkPublication(firstRecord, in: nested, history: history) == .requestedShapeVisible)
         let checked = await (coldWire.count, coldWire.writes)
         #expect(checked == (0, 0))
     }

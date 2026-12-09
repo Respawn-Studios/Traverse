@@ -56,26 +56,44 @@ import Testing
         let folder = Self.trashed(62, "Older folder", type: "dir", deleted: 1_795_000_050)
         let shared = Self.trashed(63, "Team report", visibility: "is_in_team_space_folder")
         let inherited = Self.trashed(64, "Inside a deleted folder", status: "trash_inherited")
-        let calls: [Step] = switch reply {
+        var calls: [Step] = []
+        switch reply {
         case .privateRows:
-            Self.connection + [Self.trash([file, shared], next: "trash-next"),
-                Self.trash([folder, inherited], after: "trash-next")] + Self.connection
+            calls += Self.connection
+            calls.append(Self.trash([file, shared], next: "trash-next"))
+            calls.append(Self.trash([folder, inherited], after: "trash-next"))
+            calls += Self.connection
         case .empty:
-            Self.connection + [Self.trash([])] + Self.connection
+            calls += Self.connection
+            calls.append(Self.trash([]))
+            calls += Self.connection
         case .wrongDrive:
-            Self.connection + [Self.trash([Self.trashed(61, "Wrong drive", drive: 89)])]
+            calls += Self.connection
+            calls.append(Self.trash([Self.trashed(61, "Wrong drive", drive: 89)]))
         case .changedAccount:
-            Self.connection + [Self.trash([file]), Self.savedProfile(userID: 18)]
+            calls += Self.connection
+            calls.append(Self.trash([file]))
+            calls.append(Self.savedProfile(userID: 18))
         case .duplicateItem:
-            Self.connection + [Self.trash([file], next: "trash-next"), Self.trash([file], after: "trash-next")]
+            calls += Self.connection
+            calls.append(Self.trash([file], next: "trash-next"))
+            calls.append(Self.trash([file], after: "trash-next"))
         case .repeatedCursor:
-            Self.connection + [Self.trash([file], next: "trash-next"), Self.trash([folder], after: "trash-next", next: "trash-next")]
+            calls += Self.connection
+            calls.append(Self.trash([file], next: "trash-next"))
+            calls.append(Self.trash([folder], after: "trash-next", next: "trash-next"))
         case .capped:
-            Self.connection + (0..<4).map { index in
-                Self.trash([Self.trashed(Int64(61 + index), "Item \(index)")],
-                    after: index == 0 ? nil : "page-\(index)", next: "page-\(index + 1)")
-            } + Self.connection
-        case .retired: []
+            calls += Self.connection
+            for index in 0..<4 {
+                calls.append(Self.trash(
+                    [Self.trashed(Int64(61 + index), "Item \(index)")],
+                    after: index == 0 ? nil : "page-\(index)",
+                    next: "page-\(index + 1)"
+                ))
+            }
+            calls += Self.connection
+        case .retired:
+            break
         }
         let wire = Script(Self.checkedRoot() + calls)
         let session = Self.session(wire)

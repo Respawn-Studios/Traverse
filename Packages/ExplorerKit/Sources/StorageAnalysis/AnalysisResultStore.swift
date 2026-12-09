@@ -775,8 +775,17 @@ private final class AnalysisStoreDiscard: @unchecked Sendable {
         let lock = openat(pool, "pool.lock", O_RDWR | O_CLOEXEC | O_NOFOLLOW)
         guard lock >= 0 else { return }; defer { close(lock) }
         var lockStat = stat(), namedLock = stat()
-        guard fstat(lock, &lockStat) == 0, AnalysisStoreFiles.isPrivateFile(lockStat),
-              flock(lock, LOCK_EX | LOCK_NB) == 0,
+        guard fstat(lock, &lockStat) == 0, AnalysisStoreFiles.isPrivateFile(lockStat) else { return }
+        var acquiredLock = false
+        for attempt in 0..<3 {
+            if flock(lock, LOCK_EX | LOCK_NB) == 0 {
+                acquiredLock = true
+                break
+            }
+            if errno != EWOULDBLOCK || attempt == 2 { break }
+            usleep(50_000)
+        }
+        guard acquiredLock,
               fstatat(pool, "pool.lock", &namedLock, AT_SYMLINK_NOFOLLOW) == 0,
               namedLock.st_dev == lockStat.st_dev, namedLock.st_ino == lockStat.st_ino else { return }
         do {

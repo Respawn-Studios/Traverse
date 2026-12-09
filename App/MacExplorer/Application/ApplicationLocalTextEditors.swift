@@ -1333,7 +1333,7 @@ final class ApplicationLocalTextEditors {
                     dropboxOrigin: dropboxOrigin, connectedDraft: connectedDraft, localDraftURL: url),
                 openedOriginal: openedOriginal, installChrome: { native in
                     native.isRestorable = false
-                    ToolWindowChrome.install(in: native, settings: context.settings)
+                    ToolWindowChrome.install(in: native, settings: context.settings, section: .editorChrome)
                 })
             document.window.bindPreferences(to: context.settings)
             document.window.surface.find.motion = { [weak settings = context.settings] in settings?.motion ?? .init() }
@@ -1348,6 +1348,9 @@ final class ApplicationLocalTextEditors {
             document.didClose = { [weak self] id in
                 self?.documents.removeValue(forKey: id)
                 self?.openFilesChanged.send()
+                Task.detached(priority: .utility) {
+                    await ManagedCloudCache.shared.removeDraft(at: url)
+                }
             }
             document.didChangeURL = { [weak self, weak document] _, url in
                 if url != canonical { dropboxOrigin?.retire() }
@@ -1467,7 +1470,7 @@ final class ApplicationLocalTextEditors {
             let files = LocalEditorFileSession(engine: engine, retaining: access, selectedHistoricalRecordID: record.id)
             let review = NativeTextVersionsWindow(files: files, settings: context.settings, interactions: self.versionInteractions(context),
                 installChrome: { native in
-                    native.isRestorable = false; ToolWindowChrome.install(in: native, settings: context.settings)
+                    native.isRestorable = false; ToolWindowChrome.install(in: native, settings: context.settings, section: .editorChrome)
                 })
             self.reviewControllers[id] = review
             await review.present(from: host, focus: record.id)
@@ -1670,7 +1673,10 @@ final class ApplicationLocalTextEditors {
             filename: suggestedName,
             data: contents.encoded
         )
-        guard isCurrent(), window.isKeyWindow, window.attachedSheet == nil else { return nil }
+        guard isCurrent(), window.isKeyWindow, window.attachedSheet == nil else {
+            await ManagedCloudCache.shared.removeDraft(at: stagedURL)
+            return nil
+        }
         let hasOriginal = connectedDraft != nil || driveOrigin != nil || dropboxOrigin != nil
         let base = hasOriginal && EditorDraftChanges.canRetain(contents) ? contents : nil
         var notice = "Opened “\(suggestedName)” in Traverse Editor."
@@ -1744,7 +1750,7 @@ final class ApplicationLocalTextEditors {
                 let review = NativeTextVersionsWindow(files: document.files, publication: document.unresolvedPublication,
                     settings: context.settings, interactions: self.versionInteractions(context), installChrome: { native in
                         native.isRestorable = false
-                        ToolWindowChrome.install(in: native, settings: context.settings)
+                        ToolWindowChrome.install(in: native, settings: context.settings, section: .editorChrome)
                     })
                 await review.present(from: parent, focus: record)
             }, acquireInspection: { [weak self] in

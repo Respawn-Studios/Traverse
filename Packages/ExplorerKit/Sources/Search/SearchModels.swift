@@ -39,6 +39,7 @@ public struct SearchRequest: Sendable, Equatable {
     public let dateField: DateField
     public let dateRange: ClosedRange<Date>?
     public let symbolTolerant: Bool
+    public let finderTag: String?
     private let filenameAllowlist: FilenameAllowlist?
     private let normalizedFilename: String
     private let navigationQuery: FilenameMatching.NavigationQuery?
@@ -46,7 +47,8 @@ public struct SearchRequest: Sendable, Equatable {
     public init(filename: String, filenameMatch: FilenameMatch = .contains, kind: FileKind? = nil,
                 filenameExtension: String? = nil, byteRange: ClosedRange<Int64>? = nil,
                 dateField: DateField = .modified, dateRange: ClosedRange<Date>? = nil,
-                symbolTolerant: Bool = true, filenameAllowlist: FilenameAllowlist? = nil) throws {
+                symbolTolerant: Bool = true, filenameAllowlist: FilenameAllowlist? = nil,
+                finderTag: String? = nil) throws {
         guard filename.utf8.count <= 2_048, !filename.utf8.contains(0),
               !filename.contains("/"), !filename.contains("\n"),
               byteRange.map({ $0.lowerBound >= 0 }) ?? true else { throw SearchValidationError.invalidRequest }
@@ -56,6 +58,17 @@ public struct SearchRequest: Sendable, Equatable {
                 throw SearchValidationError.invalidRequest
             }
         }
+        let cleanedTag: String?
+        if let finderTag {
+            let trimmed = finderTag.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.utf8.count <= 128,
+                  !trimmed.contains("/"), !trimmed.contains("\n"), !trimmed.contains("\r"), !trimmed.utf8.contains(0) else {
+                throw SearchValidationError.invalidRequest
+            }
+            cleanedTag = trimmed
+        } else {
+            cleanedTag = nil
+        }
         self.filename = filename
         self.filenameMatch = filenameMatch
         self.kind = kind
@@ -64,6 +77,7 @@ public struct SearchRequest: Sendable, Equatable {
         self.dateField = dateField
         self.dateRange = dateRange
         self.symbolTolerant = symbolTolerant
+        self.finderTag = cleanedTag
         self.filenameAllowlist = filenameAllowlist
         normalizedFilename = FilenameMatching.folded(filename, symbolTolerant: symbolTolerant)
         navigationQuery = filenameMatch == .navigation ? .init(filename, symbolTolerant: symbolTolerant) : nil
@@ -108,6 +122,11 @@ public struct SearchRequest: Sendable, Equatable {
             case .accessed: date = entry.accessedAt
             }
             guard let date, dateRange.contains(date) else { return false }
+        }
+        if let finderTag {
+            guard entry.finderTags.contains(where: { $0.compare(finderTag, options: options, locale: locale) == .orderedSame }) else {
+                return false
+            }
         }
         return true
     }

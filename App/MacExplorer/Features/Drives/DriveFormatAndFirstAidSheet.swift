@@ -9,6 +9,7 @@ struct DriveFormatAndFirstAidView: View {
     let currentName: String
     let onDidComplete: () -> Void
     let onClose: () -> Void
+    var onWorkingChanged: ((Bool) -> Void)? = nil
 
     @State private var selectedFormat: TraverseDiskFormat = .apfs
     @State private var selectedScheme: TraversePartitionScheme = .gpt
@@ -30,7 +31,9 @@ struct DriveFormatAndFirstAidView: View {
         }
     }
 
-    private var isWholeDisk: Bool { !target.bsdDevice.contains("s") }
+    private var isWholeDisk: Bool {
+        target.bsdDevice.range(of: #"^disk\d+$"#, options: .regularExpression) != nil
+    }
 
     private var availableFirstAidModes: [VolumeFirstAid.Mode] {
         isWholeDisk ? [.verifyDisk, .repairDisk] : [.verifyVolume, .repairVolume]
@@ -54,6 +57,7 @@ struct DriveFormatAndFirstAidView: View {
     }
 
     var body: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -155,8 +159,12 @@ struct DriveFormatAndFirstAidView: View {
             }
         }
         .padding(18)
+        }
         .frame(minWidth: 520, idealWidth: 580, maxWidth: 680)
         .interactiveDismissDisabled(isWorking)
+        .onChange(of: isWorking) { _, working in
+            onWorkingChanged?(working)
+        }
         .onAppear {
             if newName.isEmpty { newName = currentName }
             wholeDiskErase = isWholeDisk
@@ -225,6 +233,7 @@ struct DriveFormatAndFirstAidView: View {
 @MainActor
 final class DriveFormatAndFirstAidWindowController: NSWindowController, NSWindowDelegate {
     private static var activeControllers: [ObjectIdentifier: DriveFormatAndFirstAidWindowController] = [:]
+    private var isWorking = false
 
     static func present(target: DiskMutationTarget, currentName: String,
                         settings: BrowserSettings?, owner: NSWindow?,
@@ -240,11 +249,13 @@ final class DriveFormatAndFirstAidWindowController: NSWindowController, NSWindow
                  settings: BrowserSettings?, owner: NSWindow?,
                  onDidComplete: @escaping () -> Void) {
         var closeWindow: (() -> Void)?
+        var setWorking: ((Bool) -> Void)?
         let view = DriveFormatAndFirstAidView(
             target: target,
             currentName: currentName,
             onDidComplete: onDidComplete,
-            onClose: { closeWindow?() }
+            onClose: { closeWindow?() },
+            onWorkingChanged: { setWorking?($0) }
         )
         let size = NSSize(width: 580, height: 470)
         let window = ToolWindowChrome.makeWindow(
@@ -256,12 +267,17 @@ final class DriveFormatAndFirstAidWindowController: NSWindowController, NSWindow
         )
         super.init(window: window)
         closeWindow = { [weak window] in window?.performClose(nil) }
+        setWorking = { [weak self] working in self?.isWorking = working }
         window.delegate = self
         ToolWindowChrome.install(in: window, settings: settings)
         ToolWindowChrome.position(window, relativeTo: owner ?? NSApp.keyWindow ?? NSApp.mainWindow)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        !isWorking
+    }
 
     func windowWillClose(_ notification: Notification) {
         Self.activeControllers.removeValue(forKey: ObjectIdentifier(self))

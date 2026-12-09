@@ -90,21 +90,22 @@ enum FinderTagPalette {
     private static var dotCache: [String: NSImage] = [:]
 
     static func color(for name: String) -> NSColor? {
-        switch name.lowercased() {
-        case "red": .systemRed
-        case "orange": .systemOrange
-        case "yellow": .systemYellow
-        case "green": .systemGreen
-        case "blue": .systemBlue
-        case "purple": .systemPurple
-        case "gray", "grey": .systemGray
-        default: nil
+        let index = FinderTagCatalogStore.shared.colorIndex(forTagNamed: name)
+        if index > 0 {
+            return FinderTagCatalogStore.nsColor(forColorIndex: index)
         }
+        return nil
     }
 
-    static func sidebarDotImage(for name: String) -> NSImage {
-        if let cached = dotCache[name] { return cached }
-        let color = self.color(for: name) ?? .systemGray
+    static func color(for item: FinderTagItem) -> NSColor {
+        FinderTagCatalogStore.shared.color(for: item)
+    }
+
+    static func sidebarDotImage(for name: String, colorIndex: Int? = nil) -> NSImage {
+        let resolvedIndex = colorIndex ?? FinderTagCatalogStore.shared.colorIndex(forTagNamed: name)
+        let key = "\(name.lowercased())#\(resolvedIndex)"
+        if let cached = dotCache[key] { return cached }
+        let color = resolvedIndex > 0 ? FinderTagCatalogStore.nsColor(forColorIndex: resolvedIndex) : .systemGray
         let size = NSSize(width: 15, height: 15)
         let image = NSImage(size: size, flipped: false) { _ in
             let rect = NSRect(x: 2.5, y: 2.5, width: 10, height: 10)
@@ -117,7 +118,7 @@ enum FinderTagPalette {
             return true
         }
         image.isTemplate = false
-        dotCache[name] = image
+        dotCache[key] = image
         return image
     }
 }
@@ -126,10 +127,15 @@ enum FinderTagPalette {
 final class FinderTagDotsView: NSView {
     private var colors: [NSColor] = [] { didSet { invalidateIntrinsicContentSize(); needsDisplay = true } }
     private let dotSize: CGFloat = 8
-    private let overlap: CGFloat = 3
+    private let overlap: CGFloat = 2.5
 
     func configure(tags: [String]) {
-        let resolved = tags.compactMap(FinderTagPalette.color(for:))
+        let items = tags.map { FinderTagItem(name: $0, colorIndex: FinderTagCatalogStore.shared.colorIndex(forTagNamed: $0)) }
+        configure(items: items)
+    }
+
+    func configure(items: [FinderTagItem]) {
+        let resolved = items.map { FinderTagPalette.color(for: $0) }
         let capped = Array(resolved.prefix(3))
         colors = capped
         isHidden = capped.isEmpty
@@ -147,15 +153,11 @@ final class FinderTagDotsView: NSView {
         for (index, color) in colors.enumerated() {
             let x = 1 + CGFloat(index) * (dotSize - overlap)
             let rect = NSRect(x: x, y: y, width: dotSize, height: dotSize)
-            if index > 0 {
-                NSColor.controlBackgroundColor.setFill()
-                NSBezierPath(ovalIn: rect.insetBy(dx: -1, dy: -1)).fill()
-            }
             color.setFill()
             NSBezierPath(ovalIn: rect).fill()
-            NSColor.black.withAlphaComponent(0.18).setStroke()
-            let stroke = NSBezierPath(ovalIn: rect.insetBy(dx: 0.3, dy: 0.3))
-            stroke.lineWidth = 0.6
+            NSColor.white.withAlphaComponent(0.32).setStroke()
+            let stroke = NSBezierPath(ovalIn: rect.insetBy(dx: 0.35, dy: 0.35))
+            stroke.lineWidth = 0.65
             stroke.stroke()
         }
     }
@@ -205,8 +207,7 @@ final class FileNameCellView: NSTableCellView {
         guard let text else {
             if let badgeLabel, !badgeLabel.isHidden {
                 badgeLabel.isHidden = true
-                nameToBadge?.isActive = false
-                nameTrailing?.isActive = true
+                updateTrailingAccessories()
             }
             return
         }
@@ -231,10 +232,14 @@ final class FileNameCellView: NSTableCellView {
     }
 
     func showFinderTags(_ tags: [String]) {
-        let colors = tags.compactMap(FinderTagPalette.color(for:))
-        guard !colors.isEmpty else {
+        let items = tags.map { FinderTagItem(name: $0, colorIndex: FinderTagCatalogStore.shared.colorIndex(forTagNamed: $0)) }
+        showFinderTagItems(items)
+    }
+
+    func showFinderTagItems(_ items: [FinderTagItem]) {
+        guard !items.isEmpty else {
             if let tagDots, !tagDots.isHidden {
-                tagDots.configure(tags: [])
+                tagDots.configure(items: [])
                 updateTrailingAccessories()
             }
             return
@@ -252,7 +257,7 @@ final class FileNameCellView: NSTableCellView {
             tagDotsTrailing = trailing
             nameToTagDots = textField.trailingAnchor.constraint(equalTo: dots.leadingAnchor, constant: -6)
         }
-        tagDots?.configure(tags: tags)
+        tagDots?.configure(items: items)
         updateTrailingAccessories()
     }
 
@@ -559,6 +564,25 @@ class ActionButton: NSButton {
         addTrackingArea(area); hoverTracking = area
     }
 
+    override var isEnabled: Bool {
+        didSet {
+            if !isEnabled { resetMicroScale() }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { resetMicroScale() }
+    }
+
+    private func resetMicroScale() {
+        guard let layer else { return }
+        layer.removeAnimation(forKey: "actionMicroScale")
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        CATransaction.commit()
+    }
+
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
         applyMicroScale(hovered: true)
@@ -685,13 +709,24 @@ final class AddressSurfaceView: NSView {
     }
     @objc private func editPath(_ sender: Any?) { onEdit?() }
     var isGlassEnabled = false { didSet { needsDisplay = true } }
+    var themeStyle: TraverseResolvedSurfaceStyle? { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
         let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let shape = NSBezierPath(roundedRect: insetRect, xRadius: 7, yRadius: 7)
         let translucent = BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-        (translucent ? NSColor.textBackgroundColor.withAlphaComponent(0.22) : .textBackgroundColor).setFill()
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let fill: NSColor
+        if translucent {
+            fill = (themeStyle?.tintColor ?? NSColor.textBackgroundColor).withAlphaComponent(0.22)
+        } else if let style = themeStyle, style.tintColor != nil {
+            let shift = dark ? NSColor.black : NSColor.white
+            fill = style.opaqueColor.blended(withFraction: dark ? 0.14 : 0.25, of: shift) ?? style.opaqueColor
+        } else {
+            fill = .textBackgroundColor
+        }
+        fill.setFill()
         shape.fill()
         if translucent {
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -755,6 +790,7 @@ final class BrowserToolbarSearchField: NSSearchField {
         isHovered = false
         needsDisplay = true
     }
+    var themeStyle: TraverseResolvedSurfaceStyle? { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
         if isGlassEnabled {
             let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
@@ -763,7 +799,10 @@ final class BrowserToolbarSearchField: NSSearchField {
             let translucent = BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
                 reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
                 increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-            (translucent ? NSColor.textBackgroundColor.withAlphaComponent(0.22) : .textBackgroundColor).setFill()
+            let fill = translucent
+                ? (themeStyle?.tintColor ?? NSColor.textBackgroundColor).withAlphaComponent(0.22)
+                : (themeStyle?.opaqueColor ?? .textBackgroundColor)
+            fill.setFill()
             capsule.fill()
             if translucent, rect.width > 2 * radius + 2 {
                 let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -895,7 +934,7 @@ final class SidebarNode: NSObject {
         case openSavedKoofrAPI(KoofrRESTSavedConnection.SavedShortcut)
     }
     let acceptsFolderPins: Bool
-    let title: String
+    var title: String
     let location: BrowserLocation?
     let icon: String
     let group: Bool
@@ -906,6 +945,7 @@ final class SidebarNode: NSObject {
     let action: Action?
     let syncedDrive: MacSyncedCloudDrive?
     var customSymbolName: String?
+    var customIcon: SidebarCustomIcon?
     var customTintColor: NSColor?
     var customizationKey: String?
     var children: [SidebarNode]?

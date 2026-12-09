@@ -244,10 +244,44 @@ private enum DiagnosticTaskTrace {
                context: DiagnosticContext? = nil, causes: [DiagnosticErrorCode]? = nil, runtime: DiagnosticRuntime? = nil,
                relatedTrace: UUID? = nil) {
         let correlation = trace ?? currentTrace ?? UUID()
+        let resolvedLevel = level ?? (phase == .failed ? .error : [.blocked,.interrupted,.partial,.gap].contains(phase) ? .warning : .information)
         recorder?.record(.init(session: session, trace: correlation, action: action, phase: phase,
-            level: level ?? (phase == .failed ? .error : [.blocked,.interrupted,.partial,.gap].contains(phase) ? .warning : .information),
+            level: resolvedLevel,
             count: count, durationMilliseconds: duration, error: error, build: build,
             command: command ?? commands[correlation], relatedTrace: relatedTrace, context: context, causes: causes, runtime: runtime))
+        var meta: [String: String] = ["phase": phase.rawValue]
+        if let checkpoint = context?.checkpoint.rawValue { meta["checkpoint"] = checkpoint }
+        if let duration { meta["ms"] = String(duration) }
+        if let count { meta["count"] = String(count) }
+        if let error { meta["error"] = error.symbol ?? "\(error.domain.rawValue):\(error.code)" }
+        let appLogLevel: AppLogLevel = switch resolvedLevel {
+        case .error: .error
+        case .warning: .warning
+        case .information: .info
+        }
+        let appLogCategory: AppLogCategory = switch action {
+        case .application, .shutdown, .diagnostics, .historyGap: .lifecycle
+        case .browse, .back, .forward, .up, .thisMac, .home, .refresh, .reveal: .navigation
+        case .newTab, .closeTab, .switchTab, .duplicateTab, .reorderTab, .reopenTab: .tabs
+        case .splitPane, .closePane, .focusPane: .splitPane
+        case .search, .searchOpen, .filter, .privateSearch: .search
+        case .analysis, .analysisQuery, .analyzeSelection, .scanStop: .storage
+        case .driveOverview, .driveDetails, .driveProtection, .driveBenchmark, .driveHealth, .eject: .drives
+        case .connect, .disconnect, .remoteBrowse, .remoteDownload, .remoteUpload, .credentials, .hostKey: .network
+        case .updates, .releaseNotes: .updates
+        case .settings, .shortcuts, .appearance, .motion, .privacy, .onboarding, .tutorial: .settings
+        case .fileOperation, .copy, .cut, .paste, .move, .duplicate, .newFolder, .rename, .batchRename, .trash, .undo, .recovery, .cleanup, .queue, .drag, .drop: .fileOp
+        default: .ui
+        }
+        AppLog.record(
+            category: appLogCategory,
+            level: appLogLevel,
+            event: "\(action.rawValue).\(phase.rawValue)",
+            message: context?.checkpoint.rawValue ?? "",
+            metadata: meta,
+            function: "ApplicationDiagnostics.event",
+            file: "ApplicationDiagnostics.swift"
+        )
     }
     func flush() async { await recorder?.flush() }
     /// Wrap an app-owned workflow without giving diagnostics its inputs or

@@ -5922,7 +5922,8 @@ struct GoogleDrivePickerTests {
                     try #require(field("supportsAllDrives") == "true" && field("alt") == nil)
                     if request.httpMethod == "PATCH" {
                         try #require(field("fields") == "id,trashed" && limit == 4_096)
-                        #expect(try JSONDecoder().decode([String: Bool].self, from: #require(request.httpBody)) == ["trashed": false])
+                        let requestBody = try #require(request.httpBody)
+                        #expect(try JSONDecoder().decode([String: Bool].self, from: requestBody) == ["trashed": false])
                         sharedRestoreSubmissions += 1
                         sharedRestored = true
                         if mode == .uncertainThenCold { throw URLError(.timedOut) }

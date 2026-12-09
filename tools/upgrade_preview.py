@@ -104,6 +104,10 @@ def refresh_native(artifact_path,expected_build):
         retain_and_publish(i.DESTINATION.parent,stage,i.DESTINATION.name,backup,old,new)
         receipt['passed']=i.production_snapshot()==production
         if not receipt['passed']:raise RuntimeError('Protected Traverse changed during Preview refresh')
+        import shutil
+        for stale in i.DESTINATION.parent.iterdir():
+            if stale.name != backup and stale.name.startswith('.Traverse Preview-rollback-') and stale.name.endswith('.app'):
+                shutil.rmtree(stale, ignore_errors=True)
     finally:
         receipt['observedState']=inspect(i.DESTINATION.parent,stage,i.DESTINATION.name,backup,old,new)
         report.write_text(json.dumps(receipt,indent=2)+'\n')

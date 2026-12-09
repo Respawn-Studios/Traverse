@@ -10,6 +10,9 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
     var isGlassEnabled = false {
         didSet { for item in items { item.isGlassEnabled = isGlassEnabled }; needsDisplay = true }
     }
+    var themeStyle: TraverseResolvedSurfaceStyle? {
+        didSet { for item in items { item.themeStyle = themeStyle }; needsDisplay = true }
+    }
     private let scroll = NSScrollView()
     private let document = NSView()
     let addButton = ActionButton(title: "", image: symbol("plus", "New tab"), action: {})
@@ -145,6 +148,7 @@ final class TabStripView: NSView, NSDraggingSource, NSMenuDelegate {
         items = tabs.map { tab in
             let item = existing[tab.id] ?? BrowserTabView(id: tab.id)
             item.isGlassEnabled = isGlassEnabled
+            item.themeStyle = themeStyle
             item.motionEnabled = motionEnabled
             item.motionMode = motionMode
             item.configure(tab: tab, selected: tab.id == activeID, details: connectionDetails?(tab) ?? [])
@@ -665,6 +669,7 @@ private final class BrowserTabView: NSView {
     private let hoverHighlightLayer = CAShapeLayer()
     var onContextMenu: (() -> NSMenu?)?
     var isGlassEnabled = false { didSet { needsDisplay = true } }
+    var themeStyle: TraverseResolvedSurfaceStyle? { didSet { needsDisplay = true } }
     var motionEnabled = true
     var motionMode = BrowserMotionMode.full
 
@@ -766,9 +771,19 @@ private final class BrowserTabView: NSView {
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let selectedColor: NSColor = translucent
-            ? (dark ? NSColor.controlBackgroundColor.withAlphaComponent(0.24) : NSColor.white.withAlphaComponent(0.68))
-            : .controlBackgroundColor
+        let selectedColor: NSColor
+        if translucent {
+            if let tint = themeStyle?.tintColor {
+                selectedColor = tint.withAlphaComponent(dark ? 0.30 : 0.42)
+            } else {
+                selectedColor = dark ? NSColor.controlBackgroundColor.withAlphaComponent(0.24) : NSColor.white.withAlphaComponent(0.68)
+            }
+        } else if let style = themeStyle, style.tintColor != nil {
+            let lift = dark ? NSColor.white : NSColor.black
+            selectedColor = style.opaqueColor.blended(withFraction: dark ? 0.08 : 0.04, of: lift) ?? style.opaqueColor
+        } else {
+            selectedColor = .controlBackgroundColor
+        }
         selectedColor.setFill()
         path.fill()
         if translucent, bounds.width > 18 {

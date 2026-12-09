@@ -31,15 +31,6 @@
 </p>
 
 <p align="center">
-  <strong>Built with help from OpenAI Codex</strong><br>
-  I'm building Traverse with substantial assistance from Codex for coding,<br>
-  debugging and testing. Its help has brought this project to life much sooner<br>
-  than the months it would have taken me working alone.<br>
-  I'm using this project to learn Swift-based app development as I go.<br>
-  I still guide the project and take responsibility for what ships.
-</p>
-
-<p align="center">
   <a href="https://github.com/Respawn-Studios/Traverse/releases">Releases</a> ·
   <a href="docs/guides/features.md">Feature guide</a> ·
   <a href="https://github.com/Respawn-Studios/Traverse/wiki">Wiki</a> ·
@@ -76,9 +67,21 @@
 - **Direct handoffs across local, cloud, and servers.** Drag and drop smoothly
   between local folders, 9 cloud storage providers, SFTP, SMB, and archives
   with zero-prompt transfers and live status-bar progress.
-- **A customizable sidebar with Finder Color Tags.** Pin folders, browse by
-  Finder Color Tags, unify SMB/SFTP/Cloud under **Network**, or open
-  **Customize Sidebar…** for custom SF Symbols, colors, and category ordering.
+- **A customizable sidebar with Finder Color Tags.** Pin folders, attach standard
+  or custom Finder Color Tags, search tagged files globally across your Mac
+  (including hidden folders when Show Hidden Files is enabled), tint tagged
+  folder icons automatically, unify SMB/SFTP/Cloud under **Network**, or open
+  **Customize Sidebar…** for custom SF Symbols, custom image icons, colors, and
+  category ordering.
+- **Full Theme Engine and Live Theme Studio.** Customize Liquid Glass
+  transparency and Solid color tones globally or per section (Title and Tabs,
+  Navigation Bar, Sidebar, File Canvas, Status Bar, Editor Chrome, and Cards)
+  with an automatic WCAG AA readability guard and live dynamic previews in
+  Onboarding and Settings.
+- **Default Folder App and Desktop double-click integration.** Set Traverse as
+  your macOS default folder app (`NSFileViewer`) to route Show in Finder actions
+  and optionally open Desktop folders, mounted drives, and aliases on
+  double-click, with one-click Restore Previous and Restore Finder options.
 
 <p align="center">
   <a href="docs/media/tutorials/tabs-and-panes.gif"><img src="docs/media/tutorials/tabs-and-panes.gif" width="600" alt="Arrange tabs and folder panes in Traverse 0.2.0"></a>
@@ -177,9 +180,18 @@
 - **Find without opening everything.** Filter loaded items as you type, search
   filenames or indexed metadata, and use current-folder Find on servers.
   Quick Look and Properties remain close to the selection.
-- **Choose how it looks and moves.** Use shared native Glass presentation,
-  appearance choices, an enlarged interface and Full, Reduced or Off motion.
-  System Reduce Motion takes priority.
+- **Choose how it looks and moves.** Use the Live Theme Studio with independent
+  Liquid Glass transparency or Solid tones, appearance choices, an enlarged
+  interface, and Full, Reduced, or Off motion. System Reduce Motion and Reduce
+  Transparency take priority.
+- **Editable Properties (`⌘I`).** Identify files and folders at a glance with a
+  prominent icon and name header, edit Finder tags and comments, adjust POSIX
+  permissions and locks, and pick either a per-file or global Open With app.
+- **Privacy-first App Logs and automatic storage hygiene.** Rolling local
+  operational logs expire automatically (1, 3, or 7 days within a 16 MiB cap),
+  redact usernames and personal paths by default, and optionally attach redacted
+  pre-crash breadcrumbs to Crash Reports. Automatic background maintenance cleans
+  up finished Sparkle update archives, cloud preview caches, and stale temp files.
 
 <p align="center">
   <a href="docs/media/tutorials/address-bar-suggestions.gif"><img src="docs/media/tutorials/address-bar-suggestions.gif" width="480" alt="Type a folder address, choose a dropdown suggestion and navigate with breadcrumbs"></a>
@@ -238,6 +250,16 @@ python3 -B tools/dev.py run --skip-build
 Bug fixes, clearer documentation and feature ideas are welcome.
 
 You keep your copyright. Contributions use GPLv3; no CLA is required.
+
+## AI-assisted development
+
+Traverse is built with assistance from AI tools for coding, debugging, and
+testing, while product direction, architectural decisions, final review, and
+responsibility for every shipped release remain human-led.
+
+Contributors are welcome to use AI tools when working on Traverse as well. We
+simply ask that you review, test, and stand behind the quality, clarity, and
+reliability of any code or documentation you submit.
 
 ## License and community
 

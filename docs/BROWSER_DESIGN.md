@@ -37,10 +37,13 @@ Remote folders use the same file-type icons and selection conventions where
 supported. Remembering a server is separate from saving credentials or trusting
 a changed identity.
 
-Details, List and Icons share selection and command owners. Name remains visible
+Details, List, Icons and native Miller Columns share selection and command owners. Name remains visible
 and takes priority over default metadata columns in narrow panes. User-resized
 columns keep their choices, with horizontal scrolling when necessary. Empty
-space supports the same live selection rectangle as the icon-side gap.
+space supports the same live selection rectangle as the icon-side gap. Finder
+Color Tags work across Details, List, Icons, Columns and global Spotlight tag
+searches, and `ExternalFileViewerRouter` coordinates incoming `NSFileViewer`
+folder opens, file reveals and Desktop double-click handoffs.
 
 ## Commands and focus
 
@@ -62,8 +65,9 @@ completion and cleanup. Existing files are not silently replaced.
 
 ## Shared presentation
 
-Use the existing `Shared/Presentation` window, navigation, typography, material
-and motion components. Tool windows may have different layouts while retaining
+Use the existing `Shared/Presentation` window, navigation, typography, material,
+theme (`TraverseThemeConfiguration` and `BrowserThemeResolver`) and motion
+components. Tool windows may have different layouts while retaining
 the same theme, sizing, accessibility and close behavior. Keep text readable at
 larger interface sizes and inspect actual visible transitions after functional
 checks. See [file-operation semantics](FILE_OPERATIONS.md) for integrity rules.

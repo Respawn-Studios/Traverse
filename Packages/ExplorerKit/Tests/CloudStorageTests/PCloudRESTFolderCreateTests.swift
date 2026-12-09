@@ -8,7 +8,7 @@ import Testing
 @Suite struct PCloudRESTFolderCreateTests {
     @Test(arguments: [false, true])
     func oneCreateUsesExactParentNameAndReadbackBeforeCompletion(loseFocus: Bool) async throws {
-        let focused = Mutex(true)
+        let focused = LockedBox(true)
         let fixture = try Fixture {
             if loseFocus { focused.withLock { $0 = false } }
         }

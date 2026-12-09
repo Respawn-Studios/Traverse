@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ExplorerCore
 
 @MainActor
 extension BrowserViewController {
@@ -53,8 +54,9 @@ extension BrowserViewController {
             (self.table.headerView as? FileTableHeaderView)?.motionEnabled = value.allows(.sortIndicators)
             (self.detailsHeader as? FileTableHeaderView)?.motionMode = value.mode
             (self.table.headerView as? FileTableHeaderView)?.motionMode = value.mode
-            for owner in self.smbTabs.values { owner.rows.configure(glass: self.contentSurface?.isGlassEnabled == true, motion: value.allows(.sortIndicators), mode: value.mode) }
-            for owner in self.sftpTabs.values { owner.rows.configure(glass: self.contentSurface?.isGlassEnabled == true, motion: value.allows(.sortIndicators), mode: value.mode) }
+            let contentStyle = BrowserThemeResolver.resolve(section: .fileContent, configuration: self.settings.theme, appAppearance: self.settings.appearance)
+            for owner in self.smbTabs.values { owner.rows.configure(glass: contentStyle.isGlass, motion: value.allows(.sortIndicators), mode: value.mode, themeStyle: contentStyle) }
+            for owner in self.sftpTabs.values { owner.rows.configure(glass: contentStyle.isGlass, motion: value.allows(.sortIndicators), mode: value.mode, themeStyle: contentStyle) }
             self.canvasTransition?.finish()
             if let split = self.standaloneSidebarSplit, split.motion != value {
                 split.motion = value
@@ -102,23 +104,29 @@ extension BrowserViewController {
         settings.$appearance.removeDuplicates().sink { value in
             BrowserAppearanceController.apply(value)
         }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: FinderTagCatalogStore.tagsDidMutateNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] notification in
+                guard let self, let map = notification.userInfo?["tagsByURL"] as? [URL: [FinderTagItem]] else { return }
+                self.applyMutatedFinderTags(map)
+            }.store(in: &subscriptions)
+        FinderTagCatalogStore.shared.$customTags.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildSidebar()
+            }.store(in: &subscriptions)
         let materials = [
             settings.$navigationStyle.map { _ in () }.eraseToAnyPublisher(),
             settings.$glassNavigation.map { _ in () }.eraseToAnyPublisher(),
             settings.$glassSidebar.map { _ in () }.eraseToAnyPublisher(),
             settings.$glassStatusBar.map { _ in () }.eraseToAnyPublisher(),
             settings.$glassFileContent.map { _ in () }.eraseToAnyPublisher(),
+            settings.$theme.map { _ in () }.eraseToAnyPublisher(),
+            settings.$appearance.map { _ in () }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(materials).sink { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let navigation = self.settings.navigationStyle == .glass && self.settings.glassNavigation
-                self.navigationSurface?.isGlassEnabled = navigation
-                self.addressLayout?.bottomSurface.isGlassEnabled = navigation
-                self.tabStrip.isGlassEnabled = navigation
-                (self.pathField.superview as? AddressSurfaceView)?.isGlassEnabled = navigation
-                self.pathContainer.drawsSolidBackground = false
-                self.tabStrip.drawsSolidBackground = false
                 self.updateMaterialSurfaces()
             }
         }.store(in: &subscriptions)
@@ -142,6 +150,7 @@ extension BrowserViewController {
             settings.$showsFileExtensions.map { _ in () }.eraseToAnyPublisher(),
             settings.$showsFileThumbnails.map { _ in () }.eraseToAnyPublisher(),
             settings.$showsFinderTagDots.map { _ in () }.eraseToAnyPublisher(),
+            settings.$tintsTaggedFolders.map { _ in () }.eraseToAnyPublisher(),
             settings.$editorPreferences.removeDuplicates(by: {
                 $0.openingIndicator == $1.openingIndicator && $0.openingRules == $1.openingRules
             }).map { _ in () }.eraseToAnyPublisher(),
@@ -170,6 +179,8 @@ extension BrowserViewController {
 
     func applyDisplayPreferences() {
         updateFileViewControl()
+        iconBrowser.tintsTaggedFolders = settings.tintsTaggedFolders
+        columnBrowser.tintsTaggedFolders = settings.tintsTaggedFolders
         for owner in sftpTabs.values { owner.rows.refreshOpeningPresentation() }
         if isArchiveLocation { currentArchive?.render(); updateFilePresentationVisibility(); return }
         let selection = selectedURLs

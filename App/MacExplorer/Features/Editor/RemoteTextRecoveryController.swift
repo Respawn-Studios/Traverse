@@ -43,7 +43,7 @@ import FileOperations
         self.locationContext = locationContext
         self.choose = choose; self.publish = publish; self.showResult = showResult
         window = .init(displayName: "Retained " + (viewed?.protocolName ?? "Server") + " Text", installChrome: { native in
-            native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings)
+            native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings, section: .editorChrome)
         })
         window.configureLocalCopyPresentation()
         window.surface.install(contents); window.surface.textView.isEditable = false

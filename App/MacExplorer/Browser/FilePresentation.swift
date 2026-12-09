@@ -197,12 +197,18 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
     var columnMenu: NSMenu?
     var usesGlass = false {
         didSet {
-            backdrop.isHidden = !usesGlass
             needsDisplay = true
         }
     }
-    private let backdrop = FileHeaderBackdrop()
+    private var themeStyle: TraverseResolvedSurfaceStyle?
     var motionEnabled = true { didSet { updateIndicators() } }
+
+    func applyThemeStyle(_ style: TraverseResolvedSurfaceStyle) {
+        themeStyle = style
+        usesGlass = style.isGlass
+        appearance = style.appearanceOverride
+        needsDisplay = true
+    }
     var motionMode = BrowserMotionMode.full { didSet {
         if motionMode != oldValue {
             for indicator in indicators.values { indicator.finishMotion() }
@@ -226,19 +232,8 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
     // A stable sibling material supplies the translucent header's backing even
     // while native labels redraw. AppKit retains every column interaction.
     override var isOpaque: Bool { !usesGlass }
-    override func viewDidMoveToSuperview() {
-        super.viewDidMoveToSuperview()
-        backdrop.removeFromSuperview()
-        if let superview {
-            backdrop.frame = frame
-            backdrop.autoresizingMask = autoresizingMask
-            backdrop.isHidden = !usesGlass
-            superview.addSubview(backdrop, positioned: .below, relativeTo: self)
-        }
-    }
     override func layout() {
         super.layout()
-        if backdrop.frame != frame { backdrop.frame = frame }
         reconcileIndicatorLayers(); updateIndicators(allowRelayout: false)
     }
     override func viewDidChangeBackingProperties() {
@@ -341,7 +336,13 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
     func indicatorForVerification(_ column: NSTableColumn) -> FileHeaderSortIndicator? { indicators[column.identifier] }
     #endif
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlBackgroundColor.withAlphaComponent(usesGlass ? 0.12 : 1).setFill()
+        let isGlass = themeStyle?.isGlass ?? usesGlass
+        if !isGlass {
+            (themeStyle?.opaqueColor ?? .controlBackgroundColor).setFill()
+            NSBezierPath.fill(dirtyRect)
+        }
+        // Subtle header wash matching ThemedTableCornerView identically across the full row width.
+        NSColor.labelColor.withAlphaComponent(isGlass ? 0.055 : 0.04).setFill()
         NSBezierPath.fill(dirtyRect)
         guard let tableView else { return }
         // AppKit establishes the drawing appearance here. Resolve the color
@@ -350,6 +351,7 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
         // NSTableHeaderView's full draw includes an opaque floating background.
         // Draw native labels and decorative chevrons over our material instead.
         // The original header still owns tracking, geometry and accessibility.
+        let lastVisibleIndex = tableView.tableColumns.lastIndex(where: { !$0.isHidden })
         for (index, column) in tableView.tableColumns.enumerated() where !column.isHidden {
             let rect = headerRect(ofColumn: index)
             guard rect.intersects(dirtyRect) else { continue }
@@ -365,27 +367,52 @@ final class FileTableHeaderView: ColumnSizingHeaderView {
             label.isBordered = false; label.drawsBackground = false
             label.lineBreakMode = .byTruncatingTail; label.usesSingleLineMode = true
             label.drawInterior(withFrame: title, in: self)
-            NSColor.separatorColor.setStroke()
-            let line = NSBezierPath()
-            line.move(to: NSPoint(x: rect.maxX - 0.5, y: 5))
-            line.line(to: NSPoint(x: rect.maxX - 0.5, y: bounds.height - 5))
-            line.stroke()
+            if index != lastVisibleIndex {
+                NSColor.separatorColor.setStroke()
+                let line = NSBezierPath()
+                line.move(to: NSPoint(x: rect.maxX - 0.5, y: 5))
+                line.line(to: NSPoint(x: rect.maxX - 0.5, y: bounds.height - 5))
+                line.stroke()
+            }
         }
         NSColor.separatorColor.setFill()
         NSBezierPath.fill(NSRect(x: bounds.minX, y: bounds.maxY - 1, width: bounds.width, height: 1))
     }
 }
 
+/// Themed corner view (top-right above vertical scrollbar) and leading gutter
+/// continuation view matching `FileTableHeaderView` identically in both Liquid
+/// Glass and Solid themes without separate glass-capsule seams.
 @MainActor
-private final class FileHeaderBackdrop: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    override func isAccessibilityElement() -> Bool { false }
+final class ThemedTableCornerView: NSView {
+    private var themeStyle: TraverseResolvedSurfaceStyle?
+
     override init(frame: NSRect) {
         super.init(frame: frame)
-        let surface = NavigationGlassSurface(contentView: NSView(), opaqueColor: .controlBackgroundColor)
-        pin(surface, inside: self)
+        wantsLayer = true
     }
     required init?(coder: NSCoder) { nil }
+    override var isOpaque: Bool { !(themeStyle?.isGlass ?? false) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
+
+    func applyThemeStyle(_ style: TraverseResolvedSurfaceStyle) {
+        themeStyle = style
+        appearance = style.appearanceOverride
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isGlass = themeStyle?.isGlass ?? false
+        if !isGlass {
+            (themeStyle?.opaqueColor ?? .controlBackgroundColor).setFill()
+            NSBezierPath.fill(dirtyRect)
+        }
+        NSColor.labelColor.withAlphaComponent(isGlass ? 0.055 : 0.04).setFill()
+        NSBezierPath.fill(dirtyRect)
+        NSColor.separatorColor.setFill()
+        NSBezierPath.fill(NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 1))
+    }
 }
 
 /// A fixed template canvas prevents NSPathControl from stretching symbol

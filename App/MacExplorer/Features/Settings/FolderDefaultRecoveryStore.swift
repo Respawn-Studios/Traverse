@@ -16,7 +16,7 @@ enum FolderDefaultWriteAdmissionFailure: Error, Sendable {
 }
 
 struct FolderDefaultRecoveryRecord: Codable, Equatable, Sendable {
-    enum Direction: String, Codable, Equatable, Sendable { case makeTraverse, restorePrevious }
+    enum Direction: String, Codable, Equatable, Sendable { case makeTraverse, restorePrevious, restoreFinder }
     enum Stage: String, Codable, Equatable, Sendable {
         // Written before dispatch. A cold reader cannot distinguish no dispatch
         // from an in-flight/lost callback, so it must not infer an outcome.
@@ -31,7 +31,13 @@ struct FolderDefaultRecoveryRecord: Codable, Equatable, Sendable {
     var stage: Stage
     var callback: FolderDefaultCallback? = nil
     var observed: FolderDefaultApplication? = nil
-    var destination: FolderDefaultApplication { direction == .makeTraverse ? traverse : previous }
+    var destination: FolderDefaultApplication {
+        switch direction {
+        case .makeTraverse: return traverse
+        case .restorePrevious: return previous
+        case .restoreFinder: return FolderDefaultApplication.systemFinder
+        }
+    }
 
     func validate() throws {
         try traverse.validate(); try previous.validate(); try observed?.validate()

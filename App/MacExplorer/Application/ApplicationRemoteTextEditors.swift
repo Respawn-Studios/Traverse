@@ -313,7 +313,7 @@ import FileOperations
         refreshAfterLastClose: @escaping @MainActor () -> Void) {
         let document = RemoteTextDocumentController(backend: backend, contents: contents, connectionID: key.connection,
             displayName: displayName, locationContext: location, interactions: interactions, installChrome: { native in
-                native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings)
+                native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings, section: .editorChrome)
             })
         document.window.bindPreferences(to: settings)
         let observation = settings.$editorPreferences.removeDuplicates().sink { [weak document, weak settings] value in

@@ -1543,7 +1543,7 @@ import FileOperations
             }
             return staged
         }) { [weak receiver] urls, _ in
-            guard let receiver, receiver.uploadStagedExternalFiles(urls) else {
+            guard let receiver, receiver.uploadStagedExternalFiles(urls, fromStagedTransfer: true) else {
                 Task { await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID) }
                 return
             }

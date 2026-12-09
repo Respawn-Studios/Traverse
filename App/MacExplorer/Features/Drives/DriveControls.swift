@@ -279,12 +279,18 @@ extension BrowserViewController {
         let ownerWindow = view.window
         let settings = settings
         Task { @MainActor [weak self] in
-            guard let snapshot = try? await VolumeLifecycle.shared.readTopology() else { return }
+            guard let snapshot = try? await VolumeLifecycle.shared.readTopology() else {
+                self?.status.stringValue = "Could not inspect drive topology for Quick Format."
+                return
+            }
             guard let node = snapshot.nodes.first(where: {
                 (volume.mediaID != nil && $0.volume.mediaID == volume.mediaID)
                     || (volume.volumeUUID != nil && $0.volume.volumeUUID == volume.volumeUUID)
                     || (volume.url != nil && $0.volume.url?.standardizedFileURL == volume.url?.standardizedFileURL)
-            }) else { return }
+            }) else {
+                self?.status.stringValue = "Could not match “\(volume.name)” to a mounted disk for Quick Format."
+                return
+            }
             let subtree = snapshot.subtree(at: node.id)
             let subtreeMounts = subtree.compactMap { $0.volume.url }
             let isKnownRemovableOrImage = node.volume.deviceKind == .externalDisk || node.volume.deviceKind == .diskImage

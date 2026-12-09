@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ExplorerCore
 import SwiftUI
 
 /// One connected material behind a tool's existing controller. This owns no
@@ -11,6 +12,8 @@ final class ToolWindowChrome: NSViewController {
     private weak var toolWindow: NSWindow?
     private var preferenceObservation: AnyCancellable?
     private var style = NavigationStyle.glass
+    private var theme = TraverseThemeConfiguration.systemNative
+    private var themeSection = TraverseThemeSection.popoversAndCards
     private(set) var motion = BrowserMotionPreferences()
     private var appliedMotion: BrowserMotionPreferences?
     private var appliedAppearance: BrowserAppearance?
@@ -102,6 +105,7 @@ final class ToolWindowChrome: NSViewController {
 
     @discardableResult
     static func install(in window: NSWindow, settings: BrowserSettings? = nil,
+                        section: TraverseThemeSection = .popoversAndCards,
                         initialContentSize: NSSize? = nil,
                         minimumContentSize: NSSize? = nil) -> ToolWindowChrome {
         let chrome: ToolWindowChrome
@@ -124,6 +128,7 @@ final class ToolWindowChrome: NSViewController {
             window.contentViewController = chrome
         }
         chrome.toolWindow = window
+        chrome.themeSection = section
         // A later layout-only install must not reset a previously bound theme.
         // Recovery windows without an explicit owner use the app's same owner.
         if let settings {
@@ -149,12 +154,21 @@ final class ToolWindowChrome: NSViewController {
     private func bind(_ settings: BrowserSettings?) {
         preferenceObservation?.cancel()
         style = settings?.navigationStyle ?? .glass
+        theme = settings?.theme ?? .systemNative
         motion = settings?.motion ?? .init()
         apply(appearance: settings?.appearance)
         if let settings {
-            preferenceObservation = Publishers.CombineLatest3(settings.$navigationStyle, settings.$appearance, settings.$motion)
-                .dropFirst().receive(on: RunLoop.main).sink { [weak self] style, appearance, motion in
-                    self?.style = style; self?.motion = motion; self?.apply(appearance: appearance)
+            preferenceObservation = Publishers.CombineLatest4(
+                settings.$navigationStyle,
+                settings.$appearance,
+                settings.$motion,
+                settings.$theme
+            )
+                .dropFirst().receive(on: RunLoop.main).sink { [weak self] style, appearance, motion, theme in
+                    self?.style = style
+                    self?.motion = motion
+                    self?.theme = theme
+                    self?.apply(appearance: appearance)
                 }
         }
     }
@@ -181,19 +195,23 @@ final class ToolWindowChrome: NSViewController {
             appliedAppearance = appearance
         }
         ToolContentMotion.finishCrossfade(in: contentHost, kind: .page)
-        let glass = BrowserMaterialPolicy.glassEnabled(style: style, enabled: true,
-            reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency,
-            increaseContrast: workspace.accessibilityDisplayShouldIncreaseContrast)
-        surface.isGlassEnabled = glass
+        let resolvedAppearance = appearance ?? appliedAppearance ?? .system
+        let resolvedStyle = BrowserThemeResolver.resolve(
+            section: themeSection,
+            configuration: theme,
+            appAppearance: resolvedAppearance
+        )
+        surface.applyThemeStyle(resolvedStyle)
+        let glass = resolvedStyle.isGlass
         // Extend our material behind native chrome, while the child controller
         // stays below the safe area. The window itself always keeps its opaque
         // background/hit region; glass must never create a click-through hole.
         toolWindow?.titlebarAppearsTransparent = glass
-        toolWindow?.backgroundColor = .windowBackgroundColor
+        toolWindow?.backgroundColor = resolvedStyle.opaqueColor
         toolWindow?.isOpaque = true
         toolWindow?.animationBehavior = reduceMotion || !motion.allows(.windows) || motion.mode != .full ? .none : .utilityWindow
         if let toolWindow { ToolWindowCloseMotion.finishIfDisabled(toolWindow, motion: motion) }
-        if let appearance { toolWindow?.appearance = appearance.nativeOverride }
+        if let appearance { toolWindow?.appearance = resolvedStyle.appearanceOverride ?? appearance.nativeOverride }
     }
     @objc nonisolated private func accessibilityChanged() {
         Task { @MainActor [weak self] in self?.apply() }

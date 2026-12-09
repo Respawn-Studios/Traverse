@@ -1,5 +1,116 @@
 import AppKit
+import ExplorerCore
 import SwiftUI
+
+extension ThemeRGBAColor {
+    var nsColor: NSColor {
+        NSColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    var swiftUIColor: Color {
+        Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
+    }
+
+    init?(nsColor: NSColor) {
+        guard let rgb = nsColor.usingColorSpace(.sRGB) else { return nil }
+        self.init(red: rgb.redComponent, green: rgb.greenComponent, blue: rgb.blueComponent, alpha: rgb.alphaComponent)
+    }
+}
+
+struct TraverseResolvedSurfaceStyle: Equatable {
+    let isGlass: Bool
+    let usesClearGlass: Bool
+    let tintColor: NSColor?
+    let veilColor: NSColor
+    let opaqueColor: NSColor
+    let appearanceOverride: NSAppearance?
+    let accentColor: NSColor?
+    let assessment: ThemeContrastEngine.ContrastAssessment
+}
+
+@MainActor
+enum BrowserThemeResolver {
+    static func isDarkAppearance(_ appAppearance: BrowserAppearance) -> Bool {
+        switch appAppearance {
+        case .dark: return true
+        case .light: return false
+        case .system:
+            let effective = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+            return effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+    }
+
+    static func resolve(
+        section: TraverseThemeSection,
+        configuration: TraverseThemeConfiguration,
+        appAppearance: BrowserAppearance,
+        reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+        increaseContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    ) -> TraverseResolvedSurfaceStyle {
+        let dark = isDarkAppearance(appAppearance)
+        let effective = configuration.effectiveTheme(for: section)
+        let forceOpaque = reduceTransparency || increaseContrast
+        let isGlass = effective.material == .liquidGlass && !forceOpaque
+        let assessment = ThemeContrastEngine.assess(
+            section: section,
+            theme: effective,
+            isDarkAppearance: dark,
+            enforceReadability: configuration.enforceReadability,
+            reduceTransparency: forceOpaque
+        )
+
+        let opaqueColor: NSColor
+        let tintColor: NSColor?
+        let veilColor: NSColor
+        let appearanceOverride: NSAppearance?
+
+        if let tone = effective.toneColor {
+            opaqueColor = assessment.effectiveBackground.nsColor
+            if isGlass {
+                let tintAlpha = min(max(effective.tintStrength * 0.72, 0.08), 0.78)
+                tintColor = tone.nsColor.withAlphaComponent(tintAlpha)
+                // Continuous veil modulated by independent transparency slider.
+                let veilAlpha = max(0, min(0.88, assessment.clampedVeilAlpha * max(0.35, effective.tintStrength)))
+                veilColor = assessment.effectiveBackground.nsColor.withAlphaComponent(veilAlpha)
+            } else {
+                tintColor = nil
+                veilColor = opaqueColor
+            }
+            if configuration.enforceReadability {
+                appearanceOverride = assessment.polarity == .lightText
+                    ? NSAppearance(named: .darkAqua)
+                    : NSAppearance(named: .aqua)
+            } else {
+                appearanceOverride = nil
+            }
+        } else {
+            opaqueColor = .controlBackgroundColor
+            if isGlass {
+                tintColor = nil
+                // Subtle neutral veil when user dials transparency below 50%.
+                let neutralBase: NSColor = dark ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 1) : NSColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 1)
+                let extraVeil = effective.transparency < 0.50 ? (0.50 - effective.transparency) * 1.45 : 0.0
+                veilColor = neutralBase.withAlphaComponent(min(0.85, max(0, extraVeil)))
+            } else {
+                tintColor = nil
+                veilColor = .controlBackgroundColor
+            }
+            appearanceOverride = nil
+        }
+
+        let accent = configuration.effectiveAccent(for: section)?.nsColor
+        return TraverseResolvedSurfaceStyle(
+            isGlass: isGlass,
+            usesClearGlass: assessment.usesClearGlass,
+            tintColor: tintColor,
+            veilColor: veilColor,
+            opaqueColor: opaqueColor,
+            appearanceOverride: appearanceOverride,
+            accentColor: accent,
+            assessment: assessment
+        )
+    }
+}
 
 enum BrowserAppearance: String, CaseIterable, Codable, Identifiable {
     case system, light, dark
@@ -84,8 +195,24 @@ enum InterfaceTextContrast {
 /// The accent for Traverse's controls, focus cues and active measurements.
 /// Platform controls still draw their native selection and focus treatment.
 enum InterfaceAccent {
-    static var nativeColor: NSColor { .controlAccentColor }
-    static var color: Color { .accentColor }
+    private final class Storage: @unchecked Sendable {
+        let lock = NSLock()
+        var override: ThemeRGBAColor?
+    }
+    private static let storage = Storage()
+
+    static var themeAccentOverride: ThemeRGBAColor? {
+        get { storage.lock.withLock { storage.override } }
+        set { storage.lock.withLock { storage.override = newValue } }
+    }
+
+    static var nativeColor: NSColor {
+        themeAccentOverride?.nsColor ?? .controlAccentColor
+    }
+
+    static var color: Color {
+        themeAccentOverride?.swiftUIColor ?? .accentColor
+    }
 }
 
 enum InterfaceStatusTone: CaseIterable, Sendable {
@@ -176,7 +303,10 @@ final class NavigationGlassSurface: NSView {
     private let notifications: NotificationCenter
     private var materialView: NSView?
     private var backdropView: NSVisualEffectView?
+    private var veilView: ThemeVeilView?
     private var appliedWindowBackdrop: Bool?
+    private var appliedClearGlass: Bool?
+    private var themeStyle: TraverseResolvedSurfaceStyle?
     private var contentConstraints: [NSLayoutConstraint] = []
     private(set) var isUsingOpaqueSurface = false
 
@@ -201,16 +331,62 @@ final class NavigationGlassSurface: NSView {
 
     deinit { notifications.removeObserver(self) }
 
+    func applyThemeStyle(_ style: TraverseResolvedSurfaceStyle) {
+        let structuralChange = themeStyle?.isGlass != style.isGlass
+            || themeStyle?.usesClearGlass != style.usesClearGlass
+        themeStyle = style
+        appearance = style.appearanceOverride
+        if isGlassEnabled != style.isGlass {
+            isGlassEnabled = style.isGlass
+            applyLiveThemeOverlay()
+            return
+        }
+        if structuralChange {
+            rebuildMaterial()
+        } else {
+            applyLiveThemeOverlay()
+        }
+    }
+
     @objc nonisolated private func accessibilityOptionsChanged(_ notification: Notification) {
         Task { @MainActor [weak self] in self?.rebuildMaterial() }
+    }
+
+    private func effectiveGlassTintColor() -> NSColor? {
+        if let tint = themeStyle?.tintColor { return tint }
+        if embedsContentInGlass, let veil = themeStyle?.veilColor, veil.alphaComponent > 0.005 {
+            return veil
+        }
+        return nil
+    }
+
+    private func applyLiveThemeOverlay() {
+        let activeOpaqueColor = themeStyle?.opaqueColor ?? opaqueColor
+        if let opaque = materialView as? OpaqueNavigationMaterial {
+            opaque.color = activeOpaqueColor
+        }
+        if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView {
+            glass.tintColor = effectiveGlassTintColor()
+        }
+        if let veil = veilView {
+            if isUsingOpaqueSurface {
+                veil.color = .clear
+            } else {
+                veil.color = themeStyle?.veilColor ?? .clear
+            }
+        }
     }
 
     private func rebuildMaterial() {
         let opaque = !BrowserMaterialPolicy.glassEnabled(style: .glass, enabled: isGlassEnabled,
             reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        let wantsClearGlass = themeStyle?.usesClearGlass ?? false
         if materialView != nil, opaque == isUsingOpaqueSurface,
-           opaque || appliedWindowBackdrop == usesWindowBackdrop { return }
+           opaque || (appliedWindowBackdrop == usesWindowBackdrop && appliedClearGlass == wantsClearGlass) {
+            applyLiveThemeOverlay()
+            return
+        }
 
         // Small controls that live in the material can need a new parent.
         // Window-sized forms already sit above it, so keep their responder live.
@@ -225,16 +401,20 @@ final class NavigationGlassSurface: NSView {
             if #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView { glass.contentView = nil }
             contentView.removeFromSuperview()
         }
+        veilView?.removeFromSuperview()
+        veilView = nil
         materialView?.removeFromSuperview()
         backdropView?.removeFromSuperview()
         backdropView = nil
 
         isUsingOpaqueSurface = opaque
         appliedWindowBackdrop = usesWindowBackdrop
+        appliedClearGlass = wantsClearGlass
         let material: NSView
         var glassOwnsContent = false
+        let activeOpaqueColor = themeStyle?.opaqueColor ?? opaqueColor
         if isUsingOpaqueSurface {
-            material = OpaqueNavigationMaterial(color: opaqueColor)
+            material = OpaqueNavigationMaterial(color: activeOpaqueColor)
         } else if #available(macOS 26.0, *) {
             if usesWindowBackdrop {
                 let backdrop = NSVisualEffectView()
@@ -252,8 +432,9 @@ final class NavigationGlassSurface: NSView {
                 backdropView = backdrop
             }
             let glass = NSGlassEffectView()
-            glass.style = .regular
+            glass.style = wantsClearGlass ? .clear : .regular
             glass.cornerRadius = radius
+            glass.tintColor = effectiveGlassTintColor()
             if embedsContentInGlass {
                 contentView.translatesAutoresizingMaskIntoConstraints = false
                 glass.contentView = contentView
@@ -283,6 +464,18 @@ final class NavigationGlassSurface: NSView {
             material.topAnchor.constraint(equalTo: topAnchor),
             material.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+        if !isUsingOpaqueSurface && !embedsContentInGlass {
+            let veil = ThemeVeilView(color: themeStyle?.veilColor ?? .clear, cornerRadius: radius)
+            veil.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(veil, positioned: .above, relativeTo: material)
+            NSLayoutConstraint.activate([
+                veil.leadingAnchor.constraint(equalTo: leadingAnchor),
+                veil.trailingAnchor.constraint(equalTo: trailingAnchor),
+                veil.topAnchor.constraint(equalTo: topAnchor),
+                veil.bottomAnchor.constraint(equalTo: bottomAnchor)
+            ])
+            veilView = veil
+        }
         // NSGlassEffectView owns layout when it embeds its content view.
         if embedsContentInGlass && !glassOwnsContent { installContent(in: material) }
         materialView = material
@@ -315,13 +508,39 @@ final class NavigationGlassSurface: NSView {
 
 @MainActor
 private final class OpaqueNavigationMaterial: NSView {
-    let color: NSColor
+    var color: NSColor {
+        didSet { needsDisplay = true }
+    }
     init(color: NSColor) { self.color = color; super.init(frame: .zero) }
     required init?(coder: NSCoder) { nil }
-    override var isOpaque: Bool { true }
-
+    override var isOpaque: Bool { color.alphaComponent >= 0.99 }
     override func draw(_ dirtyRect: NSRect) {
         color.setFill()
-        bounds.intersection(dirtyRect).fill()
+        dirtyRect.fill()
+    }
+}
+
+@MainActor
+private final class ThemeVeilView: NSView {
+    var color: NSColor {
+        didSet {
+            layer?.backgroundColor = color.cgColor
+            needsDisplay = true
+        }
+    }
+    init(color: NSColor, cornerRadius: CGFloat) {
+        self.color = color
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.backgroundColor = color.cgColor
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = color.cgColor
+        }
     }
 }

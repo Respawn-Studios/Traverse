@@ -153,9 +153,95 @@ actor ManagedCloudCache {
         try? FileManager.default.removeItem(at: dir)
     }
 
+    func removeStagedFileIfOwned(_ url: URL) {
+        let dir = url.deletingLastPathComponent().standardizedFileURL
+        let transfersPrefix = transfersURL.standardizedFileURL.path + "/"
+        guard dir.path.hasPrefix(transfersPrefix) else { return }
+        try? FileManager.default.removeItem(at: url)
+        if let contents = try? FileManager.default.contentsOfDirectory(atPath: dir.path), contents.isEmpty {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    nonisolated static var cacheRootURL: URL {
+        physicalTemporaryDirectory()
+            .appendingPathComponent("com.respawnstudios.traverse.cloud-cache", isDirectory: true)
+    }
+
     func cleanupAll() {
         try? FileManager.default.removeItem(at: rootURL)
         prepared = false
+    }
+
+    func sweepExpiredAndOrphans(
+        now: Date = Date(),
+        sweepActiveTransients: Bool,
+        quickLookTTLSeconds: TimeInterval = 7 * 86_400
+    ) -> (removed: Int, bytes: UInt64) {
+        let fm = FileManager.default
+        var removed = 0
+        var bytes: UInt64 = 0
+
+        let transientCutoff = now.addingTimeInterval(-3600)
+        for dir in [transfersURL, draftsURL] where fm.fileExists(atPath: dir.path) {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey]
+            ) else { continue }
+            for item in items {
+                let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if sweepActiveTransients || modified < transientCutoff {
+                    let size = Self.subtreeBytes(at: item)
+                    if (try? fm.removeItem(at: item)) != nil {
+                        removed += 1
+                        bytes += size
+                    }
+                }
+            }
+        }
+
+        if fm.fileExists(atPath: quickLookURL.path),
+           let items = try? fm.contentsOfDirectory(
+               at: quickLookURL,
+               includingPropertiesForKeys: [.contentModificationDateKey]
+           ) {
+            let qlCutoff = now.addingTimeInterval(-quickLookTTLSeconds)
+            for item in items {
+                let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if modified < qlCutoff {
+                    let size = Self.subtreeBytes(at: item)
+                    if (try? fm.removeItem(at: item)) != nil {
+                        removed += 1
+                        bytes += size
+                    }
+                }
+            }
+        }
+
+        evictQuickLookIfNeeded()
+        return (removed, bytes)
+    }
+
+    private static func subtreeBytes(at url: URL) -> UInt64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
+        if !isDir.boolValue {
+            return UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: []
+        ) else { return 0 }
+        var total: UInt64 = 0
+        while let item = enumerator.nextObject() as? URL {
+            if let values = try? item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+               values.isRegularFile == true, let size = values.fileSize, size > 0 {
+                total += UInt64(size)
+            }
+        }
+        return total
     }
 
     private func evictQuickLookIfNeeded() {

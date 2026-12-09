@@ -821,17 +821,27 @@ import FileOperations
         guard !entries.isEmpty else { return false }
         beginFolderAction(in: shown, window: window) { [weak self, weak receiver] current in
             guard let self, let receiver else { return nil }
+            let jobID = UUID()
             var staged: [URL] = []
             for entry in entries {
                 guard current() else { break }
                 let url = try await self.requestAction("Staging “\(entry.name)” for OneDrive…", in: shown) { [session] in
                     let data = try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
-                    return try await ManagedCloudCache.shared.stageManagedDraft(filename: entry.name, data: data)
+                    return try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: entry.name) { handle in
+                        try handle.write(contentsOf: data)
+                    }
                 }
                 staged.append(url)
             }
-            guard !staged.isEmpty, current() else { return nil }
-            return receiver.uploadStagedExternalFiles(staged) ? "Uploading \(staged.count) file(s) from pCloud to OneDrive…" : nil
+            guard !staged.isEmpty, current() else {
+                await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
+                return nil
+            }
+            if !receiver.uploadStagedExternalFiles(staged, fromStagedTransfer: true) {
+                await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
+                return nil
+            }
+            return "Uploading \(staged.count) file(s) from pCloud to OneDrive…"
         }
         return true
     }
@@ -850,17 +860,27 @@ import FileOperations
         guard !entries.isEmpty else { return false }
         beginFolderAction(in: shown, window: window) { [weak self, weak receiver] current in
             guard let self, let receiver else { return nil }
+            let jobID = UUID()
             var staged: [URL] = []
             for entry in entries {
                 guard current() else { break }
                 let url = try await self.requestAction("Staging “\(entry.name)” for Dropbox…", in: shown) { [session] in
                     let data = try await session.readPreviewBytes(id: entry.id, in: shown, confirming: current)
-                    return try await ManagedCloudCache.shared.stageManagedDraft(filename: entry.name, data: data)
+                    return try await ManagedCloudCache.shared.stageStreamingFile(jobID: jobID, filename: entry.name) { handle in
+                        try handle.write(contentsOf: data)
+                    }
                 }
                 staged.append(url)
             }
-            guard !staged.isEmpty, current() else { return nil }
-            return receiver.uploadStagedExternalFiles(staged) ? "Uploading \(staged.count) file(s) from pCloud to Dropbox…" : nil
+            guard !staged.isEmpty, current() else {
+                await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
+                return nil
+            }
+            if !receiver.uploadStagedExternalFiles(staged, fromStagedTransfer: true) {
+                await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
+                return nil
+            }
+            return "Uploading \(staged.count) file(s) from pCloud to Dropbox…"
         }
         return true
     }
@@ -895,7 +915,7 @@ import FileOperations
                 await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
                 return nil
             }
-            if !receiver.uploadStagedExternalFiles(staged) {
+            if !receiver.uploadStagedExternalFiles(staged, fromStagedTransfer: true) {
                 await ManagedCloudCache.shared.cleanupTransfer(jobID: jobID)
                 return nil
             }

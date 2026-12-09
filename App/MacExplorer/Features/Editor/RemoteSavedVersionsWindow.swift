@@ -46,7 +46,7 @@ import FileOperations
         super.init(window: native)
         native.delegate = self
         buildContent(in: native)
-        ToolWindowChrome.install(in: native, settings: context.settings)
+        ToolWindowChrome.install(in: native, settings: context.settings, section: .editorChrome)
         ToolWindowChrome.position(native, relativeTo: NSApp.mainWindow); update()
     }
     required init?(coder: NSCoder) { nil }

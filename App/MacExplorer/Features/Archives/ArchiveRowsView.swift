@@ -321,17 +321,32 @@ import SwiftUI
 
     override func layout() { super.layout(); table.columnSizing.fit(table) }
 
-    func configure(glass: Bool, motion: BrowserMotionPreferences, order: ZIPArchiveOrder?) {
+    func configure(glass: Bool, motion: BrowserMotionPreferences, order: ZIPArchiveOrder?, themeStyle: TraverseResolvedSurfaceStyle? = nil) {
+        let isGlass = themeStyle?.isGlass ?? glass
+        let solidColor = themeStyle?.opaqueColor ?? .controlBackgroundColor
         if let header = table.headerView as? FileTableHeaderView {
-            if header.usesGlass != glass { header.usesGlass = glass }
+            if let themeStyle {
+                header.applyThemeStyle(themeStyle)
+            } else if header.usesGlass != isGlass {
+                header.usesGlass = isGlass
+            }
             header.motionEnabled = motion.allows(.sortIndicators)
             header.motionMode = motion.mode
         }
-        table.backgroundColor = glass ? .clear : .controlBackgroundColor
-        table.usesAlternatingRowBackgroundColors = !glass
-        scroll.drawsBackground = !glass
-        scroll.contentView.drawsBackground = !glass
-        scroll.backgroundColor = .controlBackgroundColor
+        if let themeStyle {
+            if let corner = table.cornerView as? ThemedTableCornerView {
+                corner.applyThemeStyle(themeStyle)
+            } else {
+                let corner = ThemedTableCornerView()
+                corner.applyThemeStyle(themeStyle)
+                table.cornerView = corner
+            }
+        }
+        table.backgroundColor = isGlass ? .clear : solidColor
+        table.usesAlternatingRowBackgroundColors = !isGlass && themeStyle?.tintColor == nil
+        scroll.drawsBackground = !isGlass
+        scroll.contentView.drawsBackground = !isGlass
+        scroll.backgroundColor = solidColor
         presentOrder(order)
     }
     func setExternalExportsReady(_ ready: Bool) {

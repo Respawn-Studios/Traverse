@@ -16,10 +16,28 @@ import Foundation
         fileprivate let direction: FolderDefaultRecoveryRecord.Direction
         fileprivate let current: FolderDefaultApplication, traverse: FolderDefaultApplication
         fileprivate let recovery: FolderDefaultRecoveryRecord?
-        var destination: FolderDefaultApplication { direction == .makeTraverse ? traverse : recovery!.previous }
+        var destination: FolderDefaultApplication {
+            switch direction {
+            case .makeTraverse: return traverse
+            case .restorePrevious: return recovery!.previous
+            case .restoreFinder: return FolderDefaultApplication.systemFinder
+            }
+        }
         private var targetName: String { traverse.bundleIdentifier == FolderDefaultIdentityPolicy.previewIdentifier ? "Traverse Preview" : "Traverse" }
-        var title: String { direction == .makeTraverse ? "Make \(targetName) the default folder app?" : "Restore the previous folder app?" }
-        var button: String { direction == .makeTraverse ? "Make \(targetName) Default" : "Restore Previous" }
+        var title: String {
+            switch direction {
+            case .makeTraverse: return "Make \(targetName) the default folder app?"
+            case .restorePrevious: return "Restore the previous folder app?"
+            case .restoreFinder: return "Restore Finder as the default folder app?"
+            }
+        }
+        var button: String {
+            switch direction {
+            case .makeTraverse: return "Make \(targetName) Default"
+            case .restorePrevious: return "Restore Previous"
+            case .restoreFinder: return "Restore Finder"
+            }
+        }
         var explanation: String {
             var text = "This asks macOS to open folders with \(destination.name) instead of \(current.name). macOS may ask for confirmation."
             if direction == .makeTraverse {
@@ -31,7 +49,11 @@ import Foundation
             if recovery?.stage == .pending || recovery?.stage == .unreadable {
                 text += " The earlier request was not confirmed. This is a new request using the current observation."
             }
-            return text + " This routes “Show in Finder” and compatible folder actions from other apps to \(destination.name). Double-clicking drives or folders directly on the Desktop is still handled by Finder (use Finder → Services → Open in Traverse, or drag onto Traverse in the Dock). Open and Save dialogs keep their usual behavior."
+            if direction == .makeTraverse {
+                return text + " This routes “Show in Finder” and compatible folder actions from other apps to \(destination.name). When Desktop double-click handling is enabled with Accessibility permission, double-clicking Desktop folders, mounted drives, and folder aliases also opens \(destination.name) (hold Option to open in Finder). Already-open apps such as Chrome or Safari may need a restart to pick up the change. Open and Save dialogs keep their usual behavior."
+            } else {
+                return text + " Folder actions and “Show in Finder” from other apps will return to \(destination.name). Already-open apps such as Chrome or Safari may need a restart to pick up the change."
+            }
         }
     }
     @Published private(set) var phase = Phase.idle
@@ -70,6 +92,16 @@ import Foundation
         ready && current != nil && traverse != nil && !isCurrent && !isAnotherTraverseCopy && !hasForeignRestoreChoice
     }
     var canRestorePrevious: Bool { ready && isCurrent && recovery != nil && !hasForeignRestoreChoice }
+    var canRestoreFinder: Bool {
+        ready && current != nil && current?.bundleIdentifier != "com.apple.finder" && !hasForeignRestoreChoice
+    }
+    var showsSeparateRestoreFinderButton: Bool {
+        guard current?.bundleIdentifier != "com.apple.finder" else { return false }
+        if let prev = recovery?.previous, prev.bundleIdentifier == "com.apple.finder", canRestorePrevious {
+            return false
+        }
+        return true
+    }
     private var ready: Bool {
         permitsChanges && accepting && !presentations.isEmpty && work == nil
             && observationIsFresh && recoveryIsLoaded
@@ -105,7 +137,7 @@ import Foundation
         if recovery?.stage == .pending || recovery?.stage == .unreadable {
             return "An earlier request has an unconfirmed outcome. Refresh checks the current choice; it does not confirm that earlier request."
         }
-        return "Routes “Show in Finder” and compatible folder actions from other apps to Traverse. Double-clicking drives or folders on the Desktop is handled directly by macOS Finder. Use Finder → Services → Open in Traverse or drag them onto Traverse in the Dock."
+        return "Routes “Show in Finder” and compatible folder actions from other apps to Traverse. Enable Desktop double-click handling below (with Accessibility permission) to also open Desktop folders, mounted drives, and folder aliases directly in Traverse."
     }
 
     func attach() -> UUID {
@@ -149,8 +181,12 @@ import Foundation
         }
     }
     func consent(for direction: FolderDefaultRecoveryRecord.Direction, in presentation: UUID) -> Consent? {
-        guard presentations.contains(presentation), let current, let traverse,
-              direction == .makeTraverse ? canMakeDefault : canRestorePrevious else { return nil }
+        let allowed: Bool = switch direction {
+        case .makeTraverse: canMakeDefault
+        case .restorePrevious: canRestorePrevious
+        case .restoreFinder: canRestoreFinder
+        }
+        guard presentations.contains(presentation), let current, let traverse, allowed else { return nil }
         let consent = Consent(owner: owner, nonce: UUID(), generation: generation, presentation: presentation,
             direction: direction, current: current, traverse: traverse, recovery: recovery)
         issuedConsent = consent
@@ -158,10 +194,15 @@ import Foundation
     }
     func discard(_ consent: Consent) { if issuedConsent == consent { issuedConsent = nil } }
     @discardableResult func confirm(_ consent: Consent) -> Bool {
+        let allowed: Bool = switch consent.direction {
+        case .makeTraverse: canMakeDefault
+        case .restorePrevious: canRestorePrevious
+        case .restoreFinder: canRestoreFinder
+        }
         guard issuedConsent == consent, consent.owner == owner, consent.generation == generation,
               presentations.contains(consent.presentation), ready,
               consent.current == current, consent.traverse == traverse, consent.recovery == recovery,
-              consent.direction == .makeTraverse ? canMakeDefault : canRestorePrevious else {
+              allowed else {
             if work == nil { notice = .changed; observationIsFresh = false }
             return false
         }
@@ -185,10 +226,23 @@ import Foundation
                   try await system.runningApplication().identifies(consent.traverse),
                   try await system.currentApplication()?.identifies(consent.current) == true,
                   accepting, presentations.contains(consent.presentation) else { notice = .changed; return }
+            let recordID: UUID
+            let previousApp: FolderDefaultApplication
+            switch consent.direction {
+            case .makeTraverse:
+                recordID = UUID()
+                previousApp = consent.current
+            case .restorePrevious:
+                recordID = consent.recovery!.recordID
+                previousApp = consent.recovery!.previous
+            case .restoreFinder:
+                recordID = consent.recovery?.recordID ?? UUID()
+                previousApp = consent.recovery?.previous ?? FolderDefaultApplication.systemFinder
+            }
             pending = FolderDefaultRecoveryRecord(
-                recordID: consent.direction == .makeTraverse ? UUID() : consent.recovery!.recordID,
+                recordID: recordID,
                 traverse: consent.traverse,
-                previous: consent.direction == .makeTraverse ? consent.current : consent.recovery!.previous,
+                previous: previousApp,
                 attemptID: UUID(), direction: consent.direction, stage: .pending)
             try await store.replace(expected: consent.recovery, with: pending)
             recovery = pending; recoveryIsLoaded = true
@@ -256,6 +310,7 @@ import Foundation
         }
         diagnostics.event(settled.stage == .matched ? .completed : settled.callback == .cancelled ? .cancelled : .partial,
             context: .init(.nativeStatus))
+        ApplicationDesktopInterception.shared.refreshState()
         // Keep one bounded previous-app record even after a verified restore.
         // Only another explicit Make Default consent may replace it.
     }

@@ -105,10 +105,27 @@ enum AppStorageInventory {
             savedComponent("folder-views", title: "Saved folder views", root: descriptor, snapshot: snapshot),
             savedComponent("drive-protection", title: "Drive protection", root: descriptor, snapshot: snapshot),
             savedComponent("profile-workspaces", title: "Remembered profile workspaces", root: descriptor, snapshot: snapshot),
+            savedComponent("sidebar-icons", title: "Custom sidebar icons", root: descriptor, snapshot: snapshot),
             savedComponent(ApplicationStorageLayout.smbInPlaceRecoveryDirectory(
                 metadata: root.appendingPathComponent("connection-workspace", isDirectory: true)).lastPathComponent,
                 title: "SMB editor saved versions", root: descriptor, snapshot: snapshot),
             privateNames(descriptor),
+            externalOwnedDirectory(
+                AppStorageLocations.appLogsV2Directory,
+                title: "Operational app logs (rolling)",
+                note: "Daily local activity logs capped at 16 MiB and auto-deleted after 1 to 7 days (default 3 days)."
+            ),
+            externalOwnedDirectory(
+                ManagedCloudCache.cacheRootURL,
+                title: "Cloud preview and transfer cache",
+                note: "Temporary Quick Look previews (7-day TTL, 256 MiB cap) and transfer spools cleaned automatically."
+            ),
+            externalOwnedDirectory(
+                FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("org.sparkle-project.Sparkle/PersistentDownloads", isDirectory: true),
+                title: "Downloaded update packages",
+                note: "Sparkle installer archives cleaned automatically after updates finish."
+            ),
             .init(title: "Content index", logical: "Not created", allocation: "—", note: "Saved-name search keys are reported with the private catalog above. No file-content index exists. Spotlight storage belongs to macOS and is not included."),
             .init(title: "Folder-summary cache", logical: "Session memory only", allocation: "—", note: "Bounded in-memory observations; no disk cache is created by this feature."),
             .init(title: "Installed app / developer tooling", logical: "Outside this scan", allocation: "—", note: "The app bundle, repo fixtures, compiler/toolchain caches and build products are separate from local app state."),
@@ -158,6 +175,15 @@ enum AppStorageInventory {
         }
         return .init(title: title, logical: FileSizeText.string(logical), allocation: FileSizeText.string(allocated),
             note: "Names, native references and rebuildable search keys share a normally backed-up database. These are live shallow observations, not exclusive or reclaimable bytes. Settings → Privacy provides numeric counts and page estimates; no database was opened here.")
+    }
+
+    private static func externalOwnedDirectory(_ url: URL?, title: String, note: String) -> AppStorageComponent {
+        guard let url, FileManager.default.fileExists(atPath: url.path) else {
+            return .init(title: title, logical: "Not created", allocation: "—", note: note)
+        }
+        let bytes = TraverseStorageMaintenance.directoryOrFileBytes(at: url)
+        let sizeText = bytes <= UInt64(Int64.max) ? FileSizeText.string(Int64(bytes)) : "\(bytes) bytes"
+        return .init(title: title, logical: sizeText, allocation: "—", note: note)
     }
 
     private static func unavailable(_ note: String) -> [AppStorageComponent] {

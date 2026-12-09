@@ -55,10 +55,17 @@ final class BrowserFolderSummaryController {
             observations.append(BrowserNotificationObservation(name: NSView.boundsDidChangeNotification,
                 object: scroll.contentView) { [weak self] _ in MainActor.assumeIsolated { self?.cancel(reason: .scrolled) } })
         }
-        for name in [NSApplication.didResignActiveNotification, NSWindow.didResignKeyNotification,
-                     NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
-            observations.append(BrowserNotificationObservation(name: name) { [weak self] _ in
-                MainActor.assumeIsolated { self?.cancel(reason: .windowDeactivated) }
+        observations.append(BrowserNotificationObservation(name: NSApplication.didResignActiveNotification) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancel(reason: .windowDeactivated) }
+        })
+        for name in [NSWindow.didResignKeyNotification, NSWindow.didResizeNotification, NSWindow.didMoveNotification] {
+            observations.append(BrowserNotificationObservation(name: name) { [weak self] note in
+                let senderID = note.object.map { ObjectIdentifier($0 as AnyObject) }
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.browser?.view.window,
+                          senderID == ObjectIdentifier(window) else { return }
+                    self.cancel(reason: .windowDeactivated)
+                }
             })
         }
     }
@@ -222,7 +229,8 @@ final class BrowserFolderSummaryController {
         fade?.cancel(); fadingCard?.removeFromSuperview(); fadingCard = nil
         let host = browser.view
         let icon = NSWorkspace.shared.icon(forFile: entry.url.path)
-        let card = FolderSummaryCard(name: entry.name, icon: icon, isDirectory: entry.kind == .directory)
+        let popoverStyle = BrowserThemeResolver.resolve(section: .popoversAndCards, configuration: browser.settings.theme, appAppearance: browser.settings.appearance)
+        let card = FolderSummaryCard(name: entry.name, icon: icon, isDirectory: entry.kind == .directory, style: popoverStyle)
         InterfacePresentation.shared.register(card)
         host.addSubview(card, positioned: .above, relativeTo: nil)
         self.card = card
@@ -354,11 +362,22 @@ final class FolderSummaryCard: NSVisualEffectView {
     }
     #endif
 
-    init(name: String, icon: NSImage? = nil, isDirectory: Bool = true) {
+    init(name: String, icon: NSImage? = nil, isDirectory: Bool = true, style: TraverseResolvedSurfaceStyle? = nil) {
         super.init(frame: .zero)
         material = .popover; blendingMode = .withinWindow; state = .active
         wantsLayer = true; layer?.cornerRadius = 12
         layer?.borderWidth = 1
+        if let style {
+            appearance = style.appearanceOverride
+            if style.isGlass {
+                if let tint = style.tintColor {
+                    layer?.backgroundColor = tint.withAlphaComponent(0.16).cgColor
+                }
+            } else {
+                state = .inactive
+                layer?.backgroundColor = style.opaqueColor.cgColor
+            }
+        }
         shadow = {
             let s = NSShadow()
             s.shadowColor = NSColor.black.withAlphaComponent(0.28)
@@ -377,7 +396,9 @@ final class FolderSummaryCard: NSVisualEffectView {
         iconView.widthAnchor.constraint(equalToConstant: 24).interfaceScaled.isActive = true
         iconView.heightAnchor.constraint(equalToConstant: 24).interfaceScaled.isActive = true
 
-        title.stringValue = name; title.lineBreakMode = .byTruncatingMiddle
+        title.usesSingleLineMode = true
+        title.maximumNumberOfLines = 1
+        title.stringValue = name.singleLineDisplayName; title.lineBreakMode = .byTruncatingMiddle
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         InterfaceMetrics.setFont(sizeLabel, base: .monospacedDigitSystemFont(ofSize: 12, weight: .medium))
         sizeLabel.lineBreakMode = .byTruncatingTail

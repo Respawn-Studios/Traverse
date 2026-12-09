@@ -26,6 +26,7 @@ import Combine
         sidebarCustomization.$preferences.dropFirst().sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.isBrowserSuspended else { return }
+                self.rebuildSidebar()
                 self.updateMaterialSurfaces()
                 self.applySidebarCustomizationAppearance()
             }
@@ -51,6 +52,7 @@ import Combine
             if node.group && self.sidebarLayout.section(for: node) == .locations { menu = BrowserMenus.locationsMenu(target: self) }
             else if node.group && self.sidebarLayout.section(for: node) == .servers { menu = self.networkCategoryMenu() }
             else if node.action == .openTrash { menu = self.trashSidebarMenu() }
+            else if case .openFinderTag(let tagName) = node.action { menu = self.finderTagSidebarMenu(tagName) }
             else if case .openSavedGoogleDrive(let shortcut) = node.action { menu = self.savedGoogleDriveMenu(shortcut) }
             else if case .openSavedOneDrive(let shortcut) = node.action { menu = self.savedOneDriveMenu(shortcut) }
             else if case .openSavedDropbox(let shortcut) = node.action { menu = self.savedDropboxMenu(shortcut) }
@@ -73,6 +75,87 @@ import Combine
         outline.onFileDragExited = { [weak self] in
             existingExit?(); self?.sidebarLayout.restoreExpansion()
         }
+    }
+
+    private func finderTagSidebarMenu(_ tagName: String) -> NSMenu {
+        let menu = NSMenu(title: tagName)
+        menu.autoenablesItems = false
+        let openItem = BrowserMenus.item("Open “\(tagName)” Tag", #selector(openSidebarFinderTagFromMenu(_:)), target: self)
+        openItem.representedObject = tagName
+        menu.addItem(openItem)
+        let newTabItem = BrowserMenus.item("Open Tag in New Tab", #selector(openSidebarFinderTagInNewTab(_:)), target: self)
+        newTabItem.representedObject = tagName
+        menu.addItem(newTabItem)
+        menu.addItem(.separator())
+        menu.addItem(BrowserMenus.item("New Custom Tag…", #selector(promptNewCustomFinderTag(_:)), target: self))
+        if FinderTagCatalogStore.shared.isCustomTag(tagName) {
+            let removeItem = BrowserMenus.item("Remove Custom Tag “\(tagName)”", #selector(removeCustomFinderTag(_:)), target: self)
+            removeItem.representedObject = tagName
+            menu.addItem(removeItem)
+        }
+        menu.addItem(.separator())
+        menu.addItem(BrowserMenus.item("Customize Sidebar…", #selector(showSidebarCustomization(_:)), target: self))
+        return menu
+    }
+
+    @objc private func openSidebarFinderTagFromMenu(_ sender: NSMenuItem) {
+        guard let tagName = sender.representedObject as? String else { return }
+        openSidebarFinderTag(tagName)
+    }
+
+    @objc private func openSidebarFinderTagInNewTab(_ sender: NSMenuItem) {
+        guard let tagName = sender.representedObject as? String else { return }
+        openNewTab(at: .computer)
+        openSidebarFinderTag(tagName)
+    }
+
+    @objc func promptNewCustomFinderTag(_ sender: Any?) {
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "New Custom Finder Tag"
+        alert.informativeText = "Choose a name and color dot. Custom tags appear in your Sidebar and Properties."
+        alert.addButton(withTitle: "Create Tag")
+        alert.addButton(withTitle: "Cancel")
+
+        let container = NSStackView()
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 8
+        container.frame = NSRect(x: 0, y: 0, width: 260, height: 58)
+
+        let nameField = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        nameField.placeholderString = "Tag name (e.g. Client Work)"
+        let colorPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 24), pullsDown: false)
+        for choice in FinderTagCatalogStore.colorChoices {
+            let item = NSMenuItem(title: choice.name, action: nil, keyEquivalent: "")
+            item.tag = choice.index
+            item.image = FinderTagPalette.sidebarDotImage(for: choice.name, colorIndex: choice.index)
+            colorPopup.menu?.addItem(item)
+        }
+        colorPopup.selectItem(withTag: 4) // Default Blue
+        container.addArrangedSubview(nameField)
+        container.addArrangedSubview(colorPopup)
+        alert.accessoryView = container
+
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let colorIndex = colorPopup.selectedTag()
+            Task { @MainActor [weak self] in
+                if let created = FinderTagCatalogStore.shared.addCustomTag(name: name, colorIndex: colorIndex) {
+                    self?.status.stringValue = "Created custom tag “\(created.name)”."
+                    self?.rebuildSidebar()
+                }
+            }
+        }
+        window.makeFirstResponder(nameField)
+    }
+
+    @objc private func removeCustomFinderTag(_ sender: NSMenuItem) {
+        guard let tagName = sender.representedObject as? String else { return }
+        FinderTagCatalogStore.shared.removeCustomTag(named: tagName)
+        status.stringValue = "Removed custom tag “\(tagName)” from Traverse."
+        rebuildSidebar()
     }
 
     private func networkCategoryMenu() -> NSMenu {

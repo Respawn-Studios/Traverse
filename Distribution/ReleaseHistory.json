@@ -2,6 +2,42 @@
   "schema": 2,
   "releases": [
     {
+      "version": "0.6.1",
+      "build": 158,
+      "state": "published",
+      "date": "2026-12-10",
+      "title": "Live Theme Studio, Desktop double-click integration, Finder tags, App Logs v2, and storage hygiene",
+      "summary": "Customize Liquid Glass and Solid themes per section with WCAG AA readability protection, open Desktop folders and drives on double-click, search hidden tagged folders with tag-tinted folder icons, inspect prominent Properties headers, trace crashes with redacted App Logs v2, and keep caches clean automatically.",
+      "sections": [
+        {
+          "title": "Live Theme Studio and Visual Polish",
+          "changes": [
+            "Customize Solid and Liquid Glass themes globally or per section (Title and Tabs, Navigation Bar, Sidebar, File Canvas, Status Bar, Editor Chrome, and Cards) with independent Liquid Glass transparency sliders and an automatic WCAG AA readability guard.",
+            "Switching presets now preserves your Solid vs. Liquid Glass layout choices and section overrides, with a dedicated Full Preset Reset option when you want to reset layout too.",
+            "Choose your Appearance and Theme Preset directly in Initial Setup, with live themed previews across Onboarding, Settings, Tours, and Sidebar Customization.",
+            "Unified Details table headers edge-to-edge across the full pane width without glass seams, and themed tabs, address/search fields, hover cards, and remote or archive tables."
+          ]
+        },
+        {
+          "title": "Default Folder App, Finder Tags, and Properties",
+          "changes": [
+            "Unified ExternalFileViewerRouter routes Show in Finder actions from other apps (highlighting target files cleanly) and optionally intercepts Desktop folder, mounted drive, and folder-alias double-clicks when Traverse is your default folder app (hold Option to open in Finder).",
+            "Added separate Restore Previous and Restore Finder actions plus a running-browser notice reminding you to quit (Cmd+Q) and reopen already-open browsers such as Chrome or Safari so macOS refreshes their cached NSFileViewer.",
+            "Global Spotlight tag searches now include hidden tagged folders such as .codex when Show Hidden Files is enabled (while keeping sensitive credential locations like .ssh excluded), and tagged folders tint their folder icon with their primary Finder tag color.",
+            "The Properties window (Cmd+I) now shows the selected file or folder's native icon, bold display name, kind, and parent location prominently at the top and in the window title bar, and Sidebar Customization supports custom image icons alongside SF Symbols."
+          ]
+        },
+        {
+          "title": "Operational App Logs v2 and Automatic Storage Hygiene",
+          "changes": [
+            "Recreated App Logs with rolling daily JSONL files (1, 3, or 7-day auto-deletion defaulting to 3 days, 16 MiB cap, opt-out enabled by default), Strict/Balanced/Off privacy redaction, and a searchable Live Operational Activity viewer in Help -> App Logs.",
+            "Crash Reports & Feedback now automatically appends recent redacted pre-crash breadcrumbs to the editable report with a live Include Recent Activity Logs toggle.",
+            "Added automatic launch, shutdown, and manual (Clean Temporary Caches Now) cleanup for finished Sparkle update packages, cloud Quick Look and transfer caches, orphaned Storage Analysis sessions, stale Git review checkouts, dead OpenWithPreferences entries, and orphaned sidebar icons."
+          ]
+        }
+      ]
+    },
+    {
       "version": "0.6.0",
       "build": 154,
       "state": "published",

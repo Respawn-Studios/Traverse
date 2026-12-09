@@ -926,6 +926,7 @@ public final class LocalFileSystem: @unchecked Sendable {
             var accessedAt: Date?
             var isDataless = false
             var finderTags: [String] = []
+            var finderTagItems: [FinderTagItem] = []
             if status == 0 {
                 if !showHidden && observation.st_flags & UInt32(UF_HIDDEN) != 0 { continue }
                 if let anchor, observation.st_dev != anchor.device || observation.st_flags & UInt32(SF_FIRMLINK) != 0
@@ -952,7 +953,10 @@ public final class LocalFileSystem: @unchecked Sendable {
                         let values = try entryURL.resourceValues(forKeys: [.isPackageKey, .isHiddenKey, .tagNamesKey])
                         if !showHidden && values.isHidden == true { continue }
                         if kind == .directory && values.isPackage == true { kind = .package }
-                        if let tags = values.tagNames, !tags.isEmpty { finderTags = tags }
+                        if let tags = values.tagNames, !tags.isEmpty {
+                            finderTags = tags
+                            finderTagItems = FinderTagItem.readFromExtendedAttribute(at: entryURL) ?? tags.map { FinderTagItem(name: $0) }
+                        }
                     } catch { recordIssue(entryURL) }
                 }
             } else { recordIssue(entryURL) }
@@ -963,7 +967,8 @@ public final class LocalFileSystem: @unchecked Sendable {
             }
             var entry = FileEntry(url: entryURL, name: name, kind: kind,
                                   byteCount: byteCount, modifiedAt: modifiedAt,
-                                  createdAt: createdAt, accessedAt: accessedAt, isDataless: isDataless, finderTags: finderTags)
+                                  createdAt: createdAt, accessedAt: accessedAt, isDataless: isDataless,
+                                  finderTags: finderTags, finderTagItems: finderTagItems)
             if status == 0 { entry.recordListedIdentity(observation) }
             batch.append(entry)
             if batch.count >= batchSize {

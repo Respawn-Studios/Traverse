@@ -198,11 +198,12 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                 var kind = MetadataObservation.kind(observed)
                 // Fast-path: skip expensive LaunchServices resourceValues + second fstatat
                 // for regular files that cannot match the filename/size/date request.
-                if kind == .file {
+                if kind == .file && request.finderTag == nil {
                     let preliminary = MetadataObservation.entry(child, name: name, kind: .file, observed: observed)
                     if !request.matches(preliminary) { return true }
                 }
                 var finderTags: [String] = []
+                var finderTagItems: [FinderTagItem] = []
                 if kind == .symbolicLink {
                     state.issue(child, .symbolicLink)
                 } else {
@@ -213,7 +214,13 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                         }
                         if !scope.showHidden && values.isHidden == true { state.issue(child, .hidden); return true }
                         if kind == .directory && values.isPackage == true { kind = .package }
-                        if let tags = values.tagNames, !tags.isEmpty { finderTags = tags }
+                        if let tags = values.tagNames, !tags.isEmpty {
+                            finderTags = tags
+                            finderTagItems = FinderTagItem.readFromExtendedAttribute(at: child) ?? tags.map { FinderTagItem(name: $0) }
+                        } else if request.finderTag != nil, let xattrItems = FinderTagItem.readFromExtendedAttribute(at: child), !xattrItems.isEmpty {
+                            finderTagItems = xattrItems
+                            finderTags = xattrItems.map(\.name)
+                        }
                     } catch {
                         // Do not descend when package/provider boundaries are unknown.
                         state.issue(child, .metadataUnavailable); return true
@@ -227,7 +234,8 @@ public final class LocalMetadataSearch: @unchecked Sendable {
                         state.issue(child, .changedDuringSearch); return true
                     }
                 }
-                var entry = MetadataObservation.entry(child, name: name, kind: kind, observed: observed, finderTags: finderTags)
+                var entry = MetadataObservation.entry(child, name: name, kind: kind, observed: observed,
+                                                      finderTags: finderTags, finderTagItems: finderTagItems)
                 if inChosenCloudFolder {
                     if kind == .directory { entry.recordListedIdentity(observed) }
                     entry.listedSearchParent = parentIdentity
@@ -279,7 +287,8 @@ enum MetadataObservation {
         match.listedSearchParent = parentIdentity
         return match
     }
-    static func entry(_ url: URL, name: String, kind: FileKind, observed: stat, finderTags: [String] = []) -> FileEntry {
+    static func entry(_ url: URL, name: String, kind: FileKind, observed: stat,
+                      finderTags: [String] = [], finderTagItems: [FinderTagItem]? = nil) -> FileEntry {
         func date(_ time: timespec) -> Date {
             Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
         }
@@ -288,7 +297,8 @@ enum MetadataObservation {
                          byteCount: kind == .file || kind == .symbolicLink ? Int64(observed.st_size) : nil,
                          modifiedAt: date(observed.st_mtimespec),
                          createdAt: birth.tv_sec == 0 && birth.tv_nsec == 0 ? nil : date(birth),
-                         accessedAt: date(observed.st_atimespec), isDataless: isDataless(observed), finderTags: finderTags)
+                         accessedAt: date(observed.st_atimespec), isDataless: isDataless(observed),
+                         finderTags: finderTags, finderTagItems: finderTagItems)
         if kind == .file { entry.recordListedIdentity(observed) }
         return entry
     }

@@ -4,7 +4,7 @@ import AppKit
 /// Native toolbar/traffic-light hit testing stays above this passive backdrop.
 @MainActor
 final class BrowserTitlebarMaterial: NSView {
-    let surface = NavigationGlassSurface(contentView: NSView())
+    let surface = NavigationGlassSurface(contentView: NSView(), embedsContentInGlass: false)
     override init(frame: NSRect) {
         super.init(frame: frame)
         pin(surface, inside: self)

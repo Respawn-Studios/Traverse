@@ -136,7 +136,6 @@ enum MacExplorerApplication {
 @MainActor
 final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private let folderDefaults: ApplicationFolderDefaults
-    private var pendingRevealURLs: [URL] = []
     #if DEBUG
     private var folderTerminationEventForVerification: (@MainActor () -> Void)?
     #endif
@@ -190,6 +189,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var terminationReady = false
     var isPreparingToTerminate: Bool { isFlushingForTermination || terminationReady }
     private let incomingFolders = IncomingFolderOpening()
+    private let externalFileViewerRouter = ExternalFileViewerRouter()
     private var incomingFolderService: IncomingFolderService?
     private var startupTask: Task<Void, Never>?
     #if DEBUG
@@ -809,6 +809,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         if !verification && !containerReviewVisit {
             ApplicationDiagnostics.shared.start(settings: settings)
+            AppLog.configure(from: settings)
+            AppLog.record(category: .lifecycle, level: .notice, event: "app.launch", message: "Traverse launched")
+            Task.detached(priority: .utility) {
+                await TraverseStorageMaintenance.shared.scheduleLaunchSweep()
+            }
         }
         #if TRAVERSE_SFTP_EDITOR_QA
         // Use the product recorder in this explicitly admitted local review,
@@ -830,11 +835,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             ApplicationCrashReports.shared.start(settings: settings, browser: controller.browser)
         }
         incomingFolders.attach(controller)
-        if !pendingRevealURLs.isEmpty {
-            let queued = pendingRevealURLs
-            pendingRevealURLs = []
-            performReveal(urls: queued, in: controller)
-        }
+        externalFileViewerRouter.markPendingOnWorkspaceIfNeeded(controller)
         if !verification, IncomingFolderService.available {
             let service = IncomingFolderService { [weak self] urls in
                 guard let self else { return }
@@ -867,6 +868,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         #else
         controller.beginBrowsing()
         #endif
+        externalFileViewerRouter.attachAndFlush(controller)
+        ApplicationDesktopInterception.shared.configure(
+            settings: settings,
+            router: externalFileViewerRouter,
+            permitsChanges: folderDefaults.coordinator?.permitsChanges == true,
+            isVerification: verification || containerReviewVisit
+        )
         #if TRAVERSE_SFTP_EDITOR_QA
         if GeneratedSandboxReview.zipOneFileAccessAdmitted {
             Task { await OperationAccessRecoverySignedVerification.run(controller: controller,
@@ -940,7 +948,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         if !didFinishForIncomingVerification { incomingBeforeDidFinishForVerification = true }
         #endif
-        incomingFolders.receive(fileURLs)
+        externalFileViewerRouter.receiveOpen(fileURLs)
     }
     func applicationDidBecomeActive(_ notification: Notification) {
         if GeneratedDriveImageReview.requested { return }
@@ -954,6 +962,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         #endif
         SystemShortcutSnapshot.shared.refresh()
         ApplicationUpdates.shared.becameActive()
+        ApplicationDesktopInterception.shared.refreshState()
+        AppLog.record(category: .lifecycle, level: .debug, event: "app.becameActive")
     }
 
     /// An editor can outlive its Explorer window. Explicit View Results may
@@ -968,84 +978,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleRevealAppleEvent(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
-        guard let direct = event.paramDescriptor(forKeyword: keyDirectObject) else { return }
-        var urls: [URL] = []
-        let maximum = IncomingFolderURLs.maximumBatch
-        if direct.descriptorType == typeAEList {
-            let count = min(direct.numberOfItems, maximum)
-            guard count > 0 else { return }
-            for index in 1...count {
-                if let item = direct.atIndex(index)?.coerce(toDescriptorType: typeFileURL),
-                   let data = item.data as Data?,
-                   let raw = String(data: data, encoding: .utf8),
-                   let url = URL(string: raw), url.isFileURL {
-                    urls.append(url.standardizedFileURL)
-                }
-            }
-        } else if let coerced = direct.coerce(toDescriptorType: typeFileURL),
-                  let data = coerced.data as Data?,
-                  let raw = String(data: data, encoding: .utf8),
-                  let url = URL(string: raw), url.isFileURL {
-            urls.append(url.standardizedFileURL)
-        }
+        let urls = externalFileViewerRouter.extractFileURLs(from: event)
         guard !urls.isEmpty else { return }
-        if let controller = browserWindow {
-            performReveal(urls: urls, in: controller)
-        } else {
-            for url in urls where !pendingRevealURLs.contains(url) && pendingRevealURLs.count < maximum {
-                pendingRevealURLs.append(url)
-            }
-        }
+        externalFileViewerRouter.receiveReveal(urls)
     }
 
-    private func performReveal(urls: [URL], in controller: BrowserWindowController) {
-        guard let first = urls.first else { return }
-        controller.workspace.hasIncomingFolderRequest = true
-        Task { @MainActor in
-            let isDirectory: Bool = await Task.detached(priority: .userInitiated) {
-                let values = try? first.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                return values?.isDirectory == true && values?.isPackage != true
-            }.value
-            let folder = isDirectory ? first : first.deletingLastPathComponent()
-            let revealTargets = isDirectory ? [] : urls
-            await controller.workspace.startupTask?.value
-            NSApplication.shared.activate(ignoringOtherApps: true)
-            controller.showWindow(nil)
-            if controller.workspace.isClosing { controller.resumeBrowsing() }
-            controller.window?.makeKeyAndOrderFront(nil)
-            let browser = controller.workspace.activeBrowser
-            let targetLocation = BrowserLocation.directory(folder)
-            if let existing = browser.tabs.first(where: { $0.location == targetLocation }) {
-                browser.selectTab(existing.id)
-            } else if browser.location == .computer {
-                browser.navigate(to: targetLocation)
-            } else if browser.location != targetLocation {
-                browser.saveViewState()
-                let fresh = BrowserTab(location: targetLocation)
-                browser.tabs.append(fresh)
-                browser.activeID = fresh.id
-                browser.loadLocation(animatingTab: true)
-            }
-            browser.focusBrowserContent()
-            guard !revealTargets.isEmpty else { return }
-            for _ in 0..<60 {
-                if browser.location == targetLocation && !browser.isLoading { break }
-                try? await Task.sleep(for: .milliseconds(40))
-            }
-            guard browser.location == targetLocation else { return }
-            let targetSet = Set(revealTargets)
-            if !browser.iconBrowser.isHidden {
-                browser.iconBrowser.setSelection(targetSet)
-            } else if !browser.columnBrowser.isHidden {
-                browser.columnBrowser.setSelection(targetSet)
-            } else {
-                let indexes = IndexSet(revealTargets.compactMap { browser.rowsByURL[$0] })
-                if !indexes.isEmpty {
-                    browser.table.selectRowIndexes(indexes, byExtendingSelection: false)
-                    if let firstRow = indexes.first { browser.table.scrollRowToVisible(firstRow) }
-                }
-            }
-        }
+    func applicationWillTerminate(_ notification: Notification) {
+        ApplicationDesktopInterception.shared.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -1134,6 +1073,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                     isFlushingForTermination = false; resumeTerminationPreparations(); return
                 }
                 await incomingFolders.closeAndDrain()
+                await externalFileViewerRouter.closeAndDrain()
+                ApplicationDesktopInterception.shared.stop()
                 terminationReady = true
                 requestTermination(sender)
             }
@@ -1229,6 +1170,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             await incomingFolders.closeAndDrain()
+            await externalFileViewerRouter.closeAndDrain()
             await ApplicationSMBConnections.shared.closeAndDrain()
             guard await SMBBrowserLifetimes.shared.closeAndDrain() else {
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
@@ -1236,6 +1178,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 isFlushingForTermination = false
                 ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
                 incomingFolders.resume()
+                externalFileViewerRouter.resume()
                 controller.resumeBrowsing()
                 browser.status.stringValue = "An SMB worker is still closing. Its resources remain retained; quitting has been deferred."
                 return
@@ -1244,7 +1187,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
                 resumeTerminationPreparations()
                 isFlushingForTermination = false; ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
-                incomingFolders.resume(); controller.resumeBrowsing()
+                incomingFolders.resume(); externalFileViewerRouter.resume(); controller.resumeBrowsing()
                 browser.status.stringValue = "A file promised from SFTP is still closing. Its resources remain retained; quitting has been deferred."
                 return
             }
@@ -1252,14 +1195,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
                 resumeTerminationPreparations()
                 isFlushingForTermination = false; ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
-                incomingFolders.resume(); controller.resumeBrowsing()
+                incomingFolders.resume(); externalFileViewerRouter.resume(); controller.resumeBrowsing()
                 browser.status.stringValue = "An SFTP worker is still closing. Its resources remain retained; quitting has been deferred."; return
             }
             guard await SFTPWorkerSession.pauseAndDrainOwned() else {
                 ApplicationLocalTextEditors.shared.resumeAfterCancelledTermination()
                 resumeTerminationPreparations()
                 isFlushingForTermination = false; ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
-                incomingFolders.resume(); controller.resumeBrowsing()
+                incomingFolders.resume(); externalFileViewerRouter.resume(); controller.resumeBrowsing()
                 browser.status.stringValue = "An SFTP setup worker is still closing. Its resources remain retained; quitting has been deferred."; return
             }
             await ApplicationStorageAnalysis.shared.stopAndDrain(shuttingDown: true)
@@ -1275,7 +1218,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 resumeTerminationPreparations()
                 ApplicationStorageAnalysis.shared.resumeAfterCancelledTermination()
                 ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
-                incomingFolders.resume(); controller.resumeBrowsing()
+                incomingFolders.resume(); externalFileViewerRouter.resume(); controller.resumeBrowsing()
                 reportDeferredArchiveQuit("Traverse couldn’t close a temporary archive copy. Completed operations are still available in Operation Recovery.", from: browser)
                 return
             }
@@ -1294,6 +1237,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 ApplicationStorageAnalysis.shared.resumeAfterCancelledTermination()
                 ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
                 incomingFolders.resume()
+                externalFileViewerRouter.resume()
                 controller.resumeBrowsing()
                 busyPane.explainPendingOperation()
             } else {
@@ -1304,13 +1248,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                     ApplicationUpdates.shared.resumeAfterCancelledTermination()
                     ApplicationStorageAnalysis.shared.resumeAfterCancelledTermination()
                     ApplicationSMBConnections.shared.resumeAfterCancelledTermination()
-                    incomingFolders.resume(); controller.resumeBrowsing()
+                    incomingFolders.resume(); externalFileViewerRouter.resume(); controller.resumeBrowsing()
                     browser.status.stringValue = "An update connection is still closing. Quit has been deferred until it finishes."
                     return
                 }
                 await browser.operationCoordinator.trashIndicator.closeAndDrain()
                 await ApplicationPrivateNames.shared.close()
+                await TraverseStorageMaintenance.shared.runShutdownSweep()
                 await ApplicationDiagnostics.shared.closeAndDrain()
+                AppLog.record(category: .lifecycle, level: .notice, event: "app.terminate", message: "Graceful shutdown")
+                await AppLog.flush()
+                ApplicationDesktopInterception.shared.stop()
                 #if TRAVERSE_SFTP_EDITOR_QA
                 if GeneratedSandboxReview.containerReviewRequested {
                     // Quit still completes; the host refuses a missing or
@@ -1544,7 +1492,13 @@ final class BrowserWindowController: NSWindowController, NSToolbarDelegate, NSWi
                 backdrop.topAnchor.constraint(equalTo: root.topAnchor),
                 backdrop.bottomAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor)
             ])
-            backdrop.surface.isGlassEnabled = settings.navigationStyle == .glass && settings.glassNavigation
+            let titleStyle = BrowserThemeResolver.resolve(
+                section: .titleAndTabs,
+                configuration: settings.theme,
+                appAppearance: settings.appearance
+            )
+            backdrop.surface.applyThemeStyle(titleStyle)
+            window.titlebarAppearsTransparent = titleStyle.isGlass
             window.titlebarMaterial = backdrop
         }
         settings.$showsCommandRow.removeDuplicates().sink { [weak window] visible in

@@ -1,4 +1,5 @@
 import AppKit
+import ExplorerCore
 import FileOperations
 import SwiftUI
 
@@ -7,11 +8,14 @@ struct EditableFileMetadataView: View {
     let item: FilePropertyObservation
     let onMetadataChanged: () -> Void
 
+    @ObservedObject private var tagCatalog = FinderTagCatalogStore.shared
     @State private var isLocked: Bool = false
     @State private var posixMode: UInt16 = 0o644
     @State private var octalText: String = "0644"
-    @State private var finderTags: [String] = []
+    @State private var finderTagItems: [FinderTagItem] = []
     @State private var customTag: String = ""
+    @State private var customTagColorIndex: Int = 4
+    @State private var isUpdatingTags: Bool = false
     @State private var showingTagPopover = false
     @State private var finderComment: String = ""
     @State private var savedComment: String = ""
@@ -150,51 +154,83 @@ struct EditableFileMetadataView: View {
                     .popover(isPresented: $showingTagPopover, arrowEdge: .trailing) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Toggle Finder Tags").interfaceFont(.callout.weight(.semibold))
-                            ForEach(Self.standardFinderTagColors, id: \.name) { entry in
-                                let active = finderTags.contains(entry.name)
-                                Button {
-                                    toggleTag(entry.name)
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Circle().fill(entry.color).frame(width: 9, height: 9)
-                                        Text(entry.name)
-                                        Spacer()
-                                        if active { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ForEach(tagCatalog.allTags, id: \.name) { entry in
+                                        let active = finderTagItems.contains { $0.name.caseInsensitiveCompare(entry.name) == .orderedSame }
+                                        Button {
+                                            toggleTag(entry)
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                Circle()
+                                                    .fill(Color(nsColor: tagCatalog.color(for: entry)))
+                                                    .frame(width: 9, height: 9)
+                                                Text(entry.name)
+                                                    .lineLimit(1)
+                                                Spacer()
+                                                if active { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isUpdatingTags)
                                     }
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
                             }
+                            .frame(maxHeight: 170)
                             Divider()
+                            Text("New Custom Tag").interfaceFont(.caption.weight(.medium)).foregroundStyle(.secondary)
                             HStack(spacing: 6) {
-                                TextField("Custom tag", text: $customTag)
+                                ForEach(FinderTagCatalogStore.colorChoices, id: \.index) { choice in
+                                    Button {
+                                        customTagColorIndex = choice.index
+                                    } label: {
+                                        Circle()
+                                            .fill(Color(nsColor: choice.color))
+                                            .frame(width: 14, height: 14)
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(Color.white, lineWidth: customTagColorIndex == choice.index ? 2 : 0)
+                                                    .padding(1)
+                                            )
+                                            .overlay(
+                                                Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(choice.name)
+                                }
+                            }
+                            HStack(spacing: 6) {
+                                TextField("Tag name", text: $customTag)
                                     .textFieldStyle(.roundedBorder)
                                     .onSubmit { addCustomTag() }
                                 Button("Add", action: addCustomTag)
-                                    .disabled(customTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    .disabled(customTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUpdatingTags)
                             }
                         }
                         .padding(12)
-                        .frame(width: 220)
+                        .frame(width: 244)
                     }
             }
-            if finderTags.isEmpty {
+            if finderTagItems.isEmpty {
                 Text("No Finder tags assigned.")
                     .interfaceFont(.caption)
                     .foregroundStyle(.secondary)
             } else {
                 PrivateNameChipLayout(spacing: 6) {
-                    ForEach(finderTags, id: \.self) { tag in
+                    ForEach(finderTagItems, id: \.name) { tag in
                         HStack(spacing: 5) {
-                            Circle().fill(tagColor(for: tag)).frame(width: 7, height: 7)
-                            Text(tag).interfaceFont(.caption)
+                            Circle().fill(Color(nsColor: tagCatalog.color(for: tag))).frame(width: 7, height: 7)
+                            Text(tag.name).interfaceFont(.caption)
                             Button {
                                 toggleTag(tag)
                             } label: {
                                 Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Remove \(tag) tag")
+                            .disabled(isUpdatingTags)
+                            .accessibilityLabel("Remove \(tag.name) tag")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -298,12 +334,12 @@ struct EditableFileMetadataView: View {
         let targetURL = item.url
         let isDir = item.isDirectory
         Task { @MainActor in
-            let (tags, comment) = await Task.detached(priority: .userInitiated) {
-                (LocalMetadataMutation.readFinderTags(at: targetURL),
+            let (tagItems, comment) = await Task.detached(priority: .userInitiated) {
+                (LocalMetadataMutation.readFinderTagItems(at: targetURL),
                  LocalMetadataMutation.readFinderComment(at: targetURL))
             }.value
             guard item.url == targetURL else { return }
-            finderTags = tags
+            finderTagItems = tagItems
             finderComment = comment
             savedComment = comment
             if !isDir {
@@ -354,22 +390,34 @@ struct EditableFileMetadataView: View {
         }
     }
 
-    private func toggleTag(_ tag: String) {
-        var next = finderTags
-        if let idx = next.firstIndex(of: tag) { next.remove(at: idx) } else { next.append(tag) }
+    private func toggleTag(_ tag: FinderTagItem) {
+        guard !isUpdatingTags else { return }
+        var next = finderTagItems
+        if let idx = next.firstIndex(where: { $0.name.caseInsensitiveCompare(tag.name) == .orderedSame }) {
+            next.remove(at: idx)
+        } else {
+            next.append(tag)
+        }
         let targetURL = item.url
         let desired = next
+        isUpdatingTags = true
         Task { @MainActor in
+            defer { isUpdatingTags = false }
             do {
                 let updated = try await Task.detached(priority: .userInitiated) {
-                    try LocalMetadataMutation.setFinderTags(desired, at: targetURL)
-                    return LocalMetadataMutation.readFinderTags(at: targetURL)
+                    try LocalMetadataMutation.setFinderTagItems(desired, at: targetURL)
+                    return LocalMetadataMutation.readFinderTagItems(at: targetURL)
                 }.value
                 guard item.url == targetURL else { return }
-                finderTags = updated
+                finderTagItems = updated
+                NotificationCenter.default.post(
+                    name: FinderTagCatalogStore.tagsDidMutateNotification,
+                    object: nil,
+                    userInfo: ["tagsByURL": [targetURL: updated]]
+                )
                 setFeedback("Updated Finder tags.")
             } catch {
-                setFeedback("Could not update Finder tags.", isError: true)
+                setFeedback("Could not update Finder tags. Check permissions or lock status.", isError: true)
             }
         }
     }
@@ -378,8 +426,10 @@ struct EditableFileMetadataView: View {
         let cleaned = customTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
         customTag = ""
-        if !finderTags.contains(cleaned) {
-            toggleTag(cleaned)
+        let created = tagCatalog.addCustomTag(name: cleaned, colorIndex: customTagColorIndex)
+            ?? FinderTagItem(name: cleaned, colorIndex: customTagColorIndex)
+        if !finderTagItems.contains(where: { $0.name.caseInsensitiveCompare(created.name) == .orderedSame }) {
+            toggleTag(created)
         }
     }
 

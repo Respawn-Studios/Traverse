@@ -1,5 +1,67 @@
+import AppKit
 import SwiftUI
 import ExplorerCore
+
+/// Shared dynamic theme resolver for SwiftUI mini-previews across Onboarding,
+/// Settings, Theme Studio, Sidebar Customizer, Traverse Tour, and Editor Tour.
+@MainActor
+struct ThemedPreviewPalette {
+    let configuration: TraverseThemeConfiguration
+    let appearance: BrowserAppearance
+
+    init(settings: BrowserSettings?) {
+        self.configuration = settings?.theme ?? .systemNative
+        self.appearance = settings?.appearance ?? .system
+    }
+
+    func surfaceFill(for section: TraverseThemeSection) -> Color {
+        let resolved = BrowserThemeResolver.resolve(
+            section: section,
+            configuration: configuration,
+            appAppearance: appearance
+        )
+        let base = resolved.assessment.effectiveBackground.swiftUIColor
+        return resolved.isGlass ? base.opacity(max(0.22, resolved.assessment.clampedVeilAlpha)) : base
+    }
+
+    func primaryText(for section: TraverseThemeSection) -> Color {
+        let resolved = BrowserThemeResolver.resolve(
+            section: section,
+            configuration: configuration,
+            appAppearance: appearance
+        )
+        return resolved.assessment.polarity == .lightText ? Color.white.opacity(0.92) : Color.black.opacity(0.88)
+    }
+
+    func secondaryText(for section: TraverseThemeSection) -> Color {
+        let resolved = BrowserThemeResolver.resolve(
+            section: section,
+            configuration: configuration,
+            appAppearance: appearance
+        )
+        return resolved.assessment.polarity == .lightText ? Color.white.opacity(0.60) : Color.black.opacity(0.55)
+    }
+
+    func accent(for section: TraverseThemeSection) -> Color {
+        configuration.effectiveAccent(for: section)?.swiftUIColor ?? InterfaceAccent.color
+    }
+
+    var usesAnyGlass: Bool {
+        configuration.anySectionUsesLiquidGlass
+    }
+
+    func usesGlass(for section: TraverseThemeSection) -> Bool {
+        configuration.effectiveTheme(for: section).material == .liquidGlass
+    }
+
+    var glassBackdropGradient: LinearGradient {
+        LinearGradient(
+            colors: [Color.blue.opacity(0.32), Color.purple.opacity(0.24), Color.teal.opacity(0.28)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+}
 
 /// Compact `?` help badge for Onboarding and Settings.
 /// Shows a native tooltip on hover and opens a crisp plain-language popover on click.
@@ -37,6 +99,7 @@ struct AddressBarLayoutPreviewView: View {
 
     var body: some View {
         let animate = settings.motion.allows(.pages) && !reduceMotion
+        let palette = ThemedPreviewPalette(settings: settings)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Live layout preview")
@@ -47,128 +110,131 @@ struct AddressBarLayoutPreviewView: View {
                     .interfaceFont(.caption2)
                     .foregroundStyle(.secondary)
             }
-            VStack(spacing: 0) {
-                // Titlebar / menu strip
-                HStack(spacing: 6) {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.red.opacity(0.75)).frame(width: 7, height: 7)
-                        Circle().fill(Color.yellow.opacity(0.75)).frame(width: 7, height: 7)
-                        Circle().fill(Color.green.opacity(0.75)).frame(width: 7, height: 7)
-                    }
-                    if settings.showsCommandRow {
-                        Text("File  View  Go  Settings")
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Text("Traverse")
-                        .font(.system(size: 8.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
+            ZStack {
+                if palette.usesAnyGlass {
+                    palette.glassBackdropGradient
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(settings.navigationStyle == .glass ? Color.primary.opacity(0.05) : Color(nsColor: .windowBackgroundColor))
-
-                Divider()
-
-                HStack(spacing: 0) {
-                    // Mini sidebar
-                    VStack(alignment: .leading, spacing: 4) {
-                        miniSidebarRow(icon: "desktopcomputer", title: "This Mac", selected: false)
-                        miniSidebarRow(icon: "house", title: "Home", selected: true)
-                        miniSidebarRow(icon: "arrow.down.circle", title: "Downloads", selected: false)
-                        if settings.showsSidebarTags {
-                            HStack(spacing: 3) {
-                                Circle().fill(Color.red).frame(width: 5, height: 5)
-                                Circle().fill(Color.blue).frame(width: 5, height: 5)
-                                Circle().fill(Color.green).frame(width: 5, height: 5)
-                            }
-                            .padding(.top, 3)
-                            .padding(.leading, 4)
+                VStack(spacing: 0) {
+                    // Titlebar / menu strip
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.red.opacity(0.82)).frame(width: 7, height: 7)
+                            Circle().fill(Color.yellow.opacity(0.82)).frame(width: 7, height: 7)
+                            Circle().fill(Color.green.opacity(0.82)).frame(width: 7, height: 7)
                         }
-                        Spacer(minLength: 0)
+                        if settings.showsCommandRow {
+                            Text("File  View  Go  Settings")
+                                .font(.system(size: 8.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryText(for: .titleAndTabs))
+                        }
+                        Spacer()
+                        Text("Traverse")
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(palette.secondaryText(for: .titleAndTabs).opacity(0.8))
                     }
-                    .padding(6)
-                    .frame(width: 74, alignment: .leading)
-                    .background(settings.navigationStyle == .glass && settings.glassSidebar
-                                ? Color.primary.opacity(0.04)
-                                : Color(nsColor: .windowBackgroundColor))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(palette.surfaceFill(for: .titleAndTabs))
 
                     Divider()
 
-                    // Mini browser pane
-                    VStack(spacing: 0) {
-                        if !settings.showsPathBar {
-                            miniAddressBar
-                            Divider()
-                        }
-
-                        // Mini file rows
-                        VStack(alignment: .leading, spacing: 3) {
-                            miniFileRow(icon: "folder.fill", name: "Projects", tagColor: .blue)
-                            miniFileRow(icon: "doc.text", name: settings.showsFileExtensions ? "Notes.md" : "Notes", tagColor: .green)
-                            miniFileRow(icon: "photo", name: settings.showsFileExtensions ? "Banner.png" : "Banner", tagColor: nil)
+                    HStack(spacing: 0) {
+                        // Mini sidebar
+                        VStack(alignment: .leading, spacing: 4) {
+                            miniSidebarRow(icon: "desktopcomputer", title: "This Mac", selected: false, palette: palette)
+                            miniSidebarRow(icon: "house", title: "Home", selected: true, palette: palette)
+                            miniSidebarRow(icon: "arrow.down.circle", title: "Downloads", selected: false, palette: palette)
+                            if settings.showsSidebarTags {
+                                HStack(spacing: 3) {
+                                    Circle().fill(Color.red).frame(width: 5, height: 5)
+                                    Circle().fill(Color.blue).frame(width: 5, height: 5)
+                                    Circle().fill(Color.green).frame(width: 5, height: 5)
+                                }
+                                .padding(.top, 3)
+                                .padding(.leading, 4)
+                            }
                             Spacer(minLength: 0)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(6)
+                        .frame(width: 74, alignment: .leading)
+                        .background(palette.surfaceFill(for: .sidebar))
 
-                        if settings.showsPathBar {
-                            Divider()
-                            miniAddressBar
+                        Divider()
+
+                        // Mini browser pane
+                        VStack(spacing: 0) {
+                            if !settings.showsPathBar {
+                                miniAddressBar(palette: palette)
+                                Divider()
+                            }
+
+                            // Mini file rows
+                            VStack(alignment: .leading, spacing: 3) {
+                                miniFileRow(icon: "folder.fill", name: "Projects", tagColor: .blue, isFolder: true, palette: palette)
+                                miniFileRow(icon: "doc.text", name: settings.showsFileExtensions ? "Notes.md" : "Notes", tagColor: .green, isFolder: false, palette: palette)
+                                miniFileRow(icon: "photo", name: settings.showsFileExtensions ? "Banner.png" : "Banner", tagColor: nil, isFolder: false, palette: palette)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                            if settings.showsPathBar {
+                                Divider()
+                                miniAddressBar(palette: palette)
+                            }
                         }
+                        .background(palette.surfaceFill(for: .fileContent))
                     }
-                    .background(settings.navigationStyle == .glass && settings.glassFileContent
-                                ? Color.primary.opacity(0.025)
-                                : Color(nsColor: .controlBackgroundColor))
+                    .frame(height: 98)
                 }
-                .frame(height: 98)
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75))
             .animation(animate ? .easeInOut(duration: 0.18 * settings.motion.mode.durationScale) : nil, value: settings.showsPathBar)
             .animation(animate ? .easeInOut(duration: 0.16 * settings.motion.mode.durationScale) : nil, value: settings.showsCommandRow)
             .animation(animate ? .easeInOut(duration: 0.16 * settings.motion.mode.durationScale) : nil, value: settings.showsFinderTagDots)
+            .animation(animate ? .easeInOut(duration: 0.16 * settings.motion.mode.durationScale) : nil, value: settings.theme)
         }
     }
 
-    private var miniAddressBar: some View {
+    private func miniAddressBar(palette: ThemedPreviewPalette) -> some View {
         HStack(spacing: 5) {
-            Image(systemName: "chevron.left").font(.system(size: 7.5)).foregroundStyle(.tertiary)
-            Image(systemName: "chevron.right").font(.system(size: 7.5)).foregroundStyle(.tertiary)
+            Image(systemName: "chevron.left").font(.system(size: 7.5)).foregroundStyle(palette.secondaryText(for: .navigationBar))
+            Image(systemName: "chevron.right").font(.system(size: 7.5)).foregroundStyle(palette.secondaryText(for: .navigationBar))
             HStack(spacing: 3) {
-                Image(systemName: "folder").font(.system(size: 8)).foregroundStyle(.secondary)
+                Image(systemName: "folder").font(.system(size: 8)).foregroundStyle(palette.secondaryText(for: .navigationBar))
                 Text("Macintosh HD ▸ Users ▸ Home")
                     .font(.system(size: 8.5))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(palette.primaryText(for: .navigationBar))
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+            .background(palette.primaryText(for: .navigationBar).opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
-        .background(InterfaceAccent.color.opacity(0.07))
+        .background(palette.surfaceFill(for: .navigationBar))
     }
 
-    private func miniSidebarRow(icon: String, title: String, selected: Bool) -> some View {
+    private func miniSidebarRow(icon: String, title: String, selected: Bool, palette: ThemedPreviewPalette) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: icon).font(.system(size: 8)).foregroundStyle(.secondary)
-            Text(title).font(.system(size: 8.5)).lineLimit(1)
+            Image(systemName: icon).font(.system(size: 8)).foregroundStyle(selected ? palette.accent(for: .sidebar) : palette.secondaryText(for: .sidebar))
+            Text(title).font(.system(size: 8.5)).foregroundStyle(palette.primaryText(for: .sidebar)).lineLimit(1)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? Color.primary.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+        .background(selected ? palette.accent(for: .sidebar).opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
     }
 
-    private func miniFileRow(icon: String, name: String, tagColor: Color?) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon).font(.system(size: 8.5)).foregroundStyle(.secondary)
-            Text(name).font(.system(size: 9)).lineLimit(1)
+    private func miniFileRow(icon: String, name: String, tagColor: Color?, isFolder: Bool, palette: ThemedPreviewPalette) -> some View {
+        let iconTint: Color = (isFolder && tagColor != nil) ? tagColor! : palette.secondaryText(for: .fileContent)
+        return HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 8.5)).foregroundStyle(iconTint)
+            Text(name).font(.system(size: 9)).foregroundStyle(palette.primaryText(for: .fileContent)).lineLimit(1)
             if settings.showsFinderTagDots, let tagColor {
                 Circle().fill(tagColor).frame(width: 5, height: 5)
             }
@@ -185,6 +251,7 @@ struct AddressDropdownLivePreviewView: View {
     var body: some View {
         let showsInline = settings.addressPresentation.showsInline
         let showsDropdown = settings.addressPresentation.showsDropdown
+        let palette = ThemedPreviewPalette(settings: settings)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -197,103 +264,124 @@ struct AddressDropdownLivePreviewView: View {
                     .foregroundStyle(.secondary)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 0) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .padding(.trailing, 6)
-                    Text("proj")
-                        .font(.system(size: 11.5, weight: .medium))
-                    if showsInline {
-                        Text("ects")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                    Text("Tab to complete")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.tertiary)
+            ZStack {
+                if palette.usesGlass(for: .navigationBar) || palette.usesGlass(for: .popoversAndCards) {
+                    palette.glassBackdropGradient
+                } else {
+                    palette.surfaceFill(for: .navigationBar)
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(InterfaceAccent.color.opacity(0.55), lineWidth: 1))
 
-                if showsDropdown {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if settings.ranksAddressVisits {
-                            previewSuggestionRow(
-                                name: "Projects",
-                                detail: "Mac folder · /Volumes/Workspace/Projects",
-                                badge: "Frequent",
-                                highlighted: true
-                            )
-                        } else {
-                            previewSuggestionRow(
-                                name: "Projects",
-                                detail: "Mac folder · ~/Projects",
-                                badge: nil,
-                                highlighted: true
-                            )
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 0) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.secondaryText(for: .navigationBar))
+                            .padding(.trailing, 6)
+                        Text("proj")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(palette.primaryText(for: .navigationBar))
+                        if showsInline {
+                            Text("ects")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(palette.secondaryText(for: .navigationBar).opacity(0.65))
                         }
-                        if settings.privateNamesAddressSuggestions {
-                            previewSuggestionRow(
-                                name: "Client Proposals",
-                                detail: "Saved folder name · ~/Documents/Proposals",
-                                badge: "Saved name",
-                                highlighted: false
-                            )
-                        }
-                        previewSuggestionRow(
-                            name: "Project Archive",
-                            detail: "Indexed folder · /Volumes/Workspace/Archive",
-                            badge: nil,
-                            highlighted: false
-                        )
+                        Spacer()
+                        Text("Tab to complete")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.secondaryText(for: .navigationBar).opacity(0.75))
                     }
-                    .padding(6)
-                    .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
-                } else if !showsInline {
-                    Text("Suggestions are off. Type a full path and press Return to open it.")
-                        .interfaceFont(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(palette.surfaceFill(for: .navigationBar), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(palette.accent(for: .navigationBar).opacity(0.65), lineWidth: 1))
+
+                    if showsDropdown {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if settings.ranksAddressVisits {
+                                previewSuggestionRow(
+                                    name: "Projects",
+                                    detail: "Mac folder · /Volumes/Workspace/Projects",
+                                    badge: "Frequent",
+                                    highlighted: true,
+                                    palette: palette
+                                )
+                            } else {
+                                previewSuggestionRow(
+                                    name: "Projects",
+                                    detail: "Mac folder · ~/Projects",
+                                    badge: nil,
+                                    highlighted: true,
+                                    palette: palette
+                                )
+                            }
+                            if settings.privateNamesAddressSuggestions {
+                                previewSuggestionRow(
+                                    name: "Client Proposals",
+                                    detail: "Saved folder name · ~/Documents/Proposals",
+                                    badge: "Saved name",
+                                    highlighted: false,
+                                    palette: palette
+                                )
+                            }
+                            previewSuggestionRow(
+                                name: "Project Archive",
+                                detail: "Indexed folder · /Volumes/Workspace/Archive",
+                                badge: nil,
+                                highlighted: false,
+                                palette: palette
+                            )
+                        }
+                        .padding(6)
+                        .background(palette.surfaceFill(for: .popoversAndCards), in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75))
+                    } else if !showsInline {
+                        Text("Suggestions are off. Type a full path and press Return to open it.")
+                            .interfaceFont(.caption)
+                            .foregroundStyle(palette.secondaryText(for: .navigationBar))
+                            .padding(.horizontal, 4)
+                    }
                 }
+                .padding(10)
             }
-            .padding(10)
-            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
         }
     }
 
-    private func previewSuggestionRow(name: String, detail: String, badge: String?, highlighted: Bool) -> some View {
+    private func previewSuggestionRow(
+        name: String,
+        detail: String,
+        badge: String?,
+        highlighted: Bool,
+        palette: ThemedPreviewPalette
+    ) -> some View {
         HStack(spacing: 7) {
             Image(systemName: "folder")
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondaryText(for: .popoversAndCards))
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
-                    Text(name).font(.system(size: 11, weight: .medium))
+                    Text(name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.primaryText(for: .popoversAndCards))
                     if let badge {
                         Text(badge)
                             .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondaryText(for: .popoversAndCards))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .background(palette.primaryText(for: .popoversAndCards).opacity(0.08), in: Capsule())
                     }
                 }
                 Text(detail)
                     .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText(for: .popoversAndCards))
                     .lineLimit(1)
             }
             Spacer()
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
-        .background(highlighted ? InterfaceAccent.color.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+        .background(highlighted ? palette.accent(for: .popoversAndCards).opacity(0.18) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
     }
 }

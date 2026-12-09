@@ -323,6 +323,52 @@ struct TraverseSetupView: View {
             }
             AddressBarLayoutPreviewView(settings: settings)
             Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Appearance & Theme").interfaceFont(.headline)
+                    Spacer()
+                    Button("Open Theme Studio…") {
+                        TraverseThemeStudioWindowController.shared.show(settings: settings, relativeTo: NSApp.keyWindow)
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                }
+                Picker("Appearance", selection: $settings.appearance) {
+                    ForEach(BrowserAppearance.allCases, id: \.self) { value in
+                        Text(value.displayName).tag(value)
+                    }
+                }.pickerStyle(.segmented)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 122), spacing: 6)], spacing: 6) {
+                    ForEach(TraverseThemeConfiguration.builtInPresets) { preset in
+                        let selected = settings.theme.presetID == preset.id
+                        Button {
+                            settings.theme = settings.theme.applying(preset: preset, mode: .palettePreservingLayout)
+                        } label: {
+                            HStack(spacing: 6) {
+                                ZStack {
+                                    Circle().fill(preset.swatchPrimary.swiftUIColor).frame(width: 15, height: 15)
+                                    Circle().fill(preset.swatchAccent.swiftUIColor).frame(width: 6, height: 6).offset(x: 4, y: 4)
+                                }
+                                Text(preset.name).interfaceFont(.caption).lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(selected ? InterfaceAccent.color.opacity(0.18) : Color.primary.opacity(0.05))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(selected ? InterfaceAccent.color : Color.primary.opacity(0.12), lineWidth: selected ? 1.5 : 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                Text("Theme presets update colors and accents while preserving your Liquid Glass or Solid surface choices below.")
+                    .interfaceFont(.caption).foregroundStyle(.secondary)
+            }
+            Divider()
             Picker("Surface style", selection: $settings.navigationStyle) {
                 Text("Liquid Glass").tag(NavigationStyle.glass)
                 Text("Solid").tag(NavigationStyle.solid)
@@ -466,7 +512,7 @@ struct TraverseSetupView: View {
                 TraverseFullDiskAccessOption(access: model.folderAccess, motion: settings.motion, showsDragShortcut: true)
             }
             if let coordinator = folderOpening.owner.coordinator {
-                FolderDefaultSettingsCard(owner: coordinator, presentation: folderOpening)
+                FolderDefaultSettingsCard(owner: coordinator, presentation: folderOpening, settings: settings)
             }
             if !TraverseAccessPolicy.requiresFolderSelection { StandardFolderAccessView() }
             if TraverseAccessPolicy.requiresFolderSelection || model.showsAdditionalAccess {

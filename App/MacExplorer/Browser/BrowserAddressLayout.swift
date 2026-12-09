@@ -85,7 +85,7 @@ final class BrowserAddressLayout {
         browser.folderFilter.prefersCompact = next && (paneWidth > 0 && paneWidth < 600)
         browser.pathContainer.isHidden = next
         bottomSurface.isHidden = !next
-        bottomSurface.isGlassEnabled = browser.settings.navigationStyle == .glass && browser.settings.glassNavigation
+        browser.updateMaterialSurfaces()
         updateCommandVisibility()
         browser.viewIfLoaded?.needsLayout = true
     }

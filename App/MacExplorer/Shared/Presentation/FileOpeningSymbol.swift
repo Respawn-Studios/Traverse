@@ -1,4 +1,5 @@
 import AppKit
+import ExplorerCore
 
 /// Finite role/capability combinations only. Neither names nor paths become
 /// image-cache keys. Selection colors remain owned by the surrounding list.
@@ -30,8 +31,18 @@ enum FileOpeningSymbol {
         badges[key] = result
         return result
     }
-    static func tint(_ appearance: FileOpeningAppearance, directory: Bool) -> NSColor {
-        if directory { return .systemYellow }
+    static func tint(
+        _ appearance: FileOpeningAppearance,
+        directory: Bool,
+        finderTagItems: [FinderTagItem] = [],
+        tintTaggedFolders: Bool = false
+    ) -> NSColor {
+        if directory {
+            if tintTaggedFolders, let primary = finderTagItems.first(where: { $0.colorIndex > 0 }) {
+                return FinderTagPalette.color(for: primary)
+            }
+            return .systemYellow
+        }
         return appearance.isEmphasized ? .labelColor : .secondaryLabelColor
     }
 }

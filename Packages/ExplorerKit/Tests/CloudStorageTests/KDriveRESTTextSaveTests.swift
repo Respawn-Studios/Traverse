@@ -296,7 +296,7 @@ import Testing
         let folder = try await browser.openFolder(40, in: root)
         #expect(!folder.permitsOriginalTextSave)
         await #expect(throws: KDriveRESTTextSaveFailure.unavailable) {
-            try await browser.readOriginalTextDraft(#require(folder.items.first), in: folder)
+            try await browser.readOriginalTextDraft(try #require(folder.items.first), in: folder)
         }
         let (optedIn, ownRoot) = try await fixture.connect()
         let partial = try await optedIn.openFolder(40, in: ownRoot)
@@ -304,7 +304,7 @@ import Testing
         let last = try await optedIn.nextPage(in: partial)
         #expect(!last.hasMore && !last.isCompleteListing && !last.canOfferOriginalTextDraft)
         await #expect(throws: KDriveRESTTextSaveFailure.unavailable) {
-            try await optedIn.readOriginalTextDraft(#require(last.items.first), in: last)
+            try await optedIn.readOriginalTextDraft(try #require(last.items.first), in: last)
         }
         #expect(await fixture.wire.downloads == 0)
         #expect(await fixture.wire.posts == 0)
@@ -841,7 +841,8 @@ private extension KDriveRESTTextSaveTests {
             folderPosts += 1
             let record = try #require(try copyRecords().first)
             let intent = try JSONDecoder().decode(KDriveRESTFileCopyIntent.self, from: Data(contentsOf: record))
-            let payload = try JSONDecoder().decode([String: String].self, from: #require(request.httpBody))
+            let body = try #require(request.httpBody)
+            let payload = try JSONDecoder().decode([String: String].self, from: body)
             #expect(!madeFolder && intent.createsFolder && intent.name == Fixture.newFolder)
             #expect(address.path == "/3/drive/88/files/40/directory" && address.query == nil && payload == ["name": Fixture.newFolder])
             #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")

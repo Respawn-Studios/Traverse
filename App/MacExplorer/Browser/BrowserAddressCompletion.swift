@@ -23,6 +23,7 @@ final class BrowserAddressCompletionController: NSObject {
     private var observers: [BrowserNotificationObservation] = []
     private let ghost = AddressGhostView()
     private let panel = AddressSuggestionPanel()
+    private let panelBackdrop = NSVisualEffectView()
     private let rows = NSStackView()
     private var buttons: [NSButton] = []
     private(set) var suggestions: [AddressSuggestion] = []
@@ -54,14 +55,13 @@ final class BrowserAddressCompletionController: NSObject {
         super.init()
         rows.orientation = .vertical; rows.alignment = .leading; rows.spacing = 2
         rows.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
-        let material = NSVisualEffectView()
-        material.material = .popover; material.state = .active; material.blendingMode = .withinWindow
-        material.wantsLayer = true; material.layer?.cornerRadius = 9; material.layer?.masksToBounds = true
-        panel.contentView = material
+        panelBackdrop.material = .popover; panelBackdrop.state = .active; panelBackdrop.blendingMode = .withinWindow
+        panelBackdrop.wantsLayer = true; panelBackdrop.layer?.cornerRadius = 9; panelBackdrop.layer?.masksToBounds = true
+        panel.contentView = panelBackdrop
         panel.hasShadow = true; panel.isOpaque = false; panel.backgroundColor = .clear
         panel.isReleasedWhenClosed = false; panel.hidesOnDeactivate = true
         panel.setAccessibilityLabel("Folder address suggestions")
-        pin(rows, inside: material)
+        pin(rows, inside: panelBackdrop)
     }
     isolated deinit { task?.cancel(); session?.cancel(); nameSession?.cancel(); savedOwner?.stopObserving(savedObserver); panel.orderOut(nil); ghost.removeFromSuperview() }
 
@@ -476,7 +476,14 @@ final class BrowserAddressCompletionController: NSObject {
         hidePresentation()
     }
     private func releaseSavedNames() { savedUse = nil; savedOwner?.stopObserving(savedObserver); savedOwner = nil }
-    private func hidePresentation() { panel.parent?.removeChildWindow(panel); panel.orderOut(nil); ghost.isHidden = true }
+    private func hidePresentation() {
+        panel.parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
+        ghost.isHidden = true
+        lastRenderedSuggestions = []
+        lastRenderedMessage = ""
+        lastRenderedSelectedIndex = nil
+    }
     func layout() {
         updateGhost()
         guard let field = browser?.pathField, let window = field.window, !rows.arrangedSubviews.isEmpty else { return }
@@ -491,6 +498,17 @@ final class BrowserAddressCompletionController: NSObject {
         let rawY = prefersAbove && above + height <= screen.maxY ? above
             : below >= screen.minY ? below : above
         let clampedY = min(max(screen.minY + 4, rawY), max(screen.minY + 4, screen.maxY - height - 4))
+        if let settings = browser?.settings {
+            let style = BrowserThemeResolver.resolve(section: .popoversAndCards, configuration: settings.theme, appAppearance: settings.appearance)
+            panel.appearance = style.appearanceOverride
+            if style.isGlass {
+                panelBackdrop.state = .active
+                panelBackdrop.layer?.backgroundColor = style.tintColor?.withAlphaComponent(0.16).cgColor ?? NSColor.clear.cgColor
+            } else {
+                panelBackdrop.state = .inactive
+                panelBackdrop.layer?.backgroundColor = style.opaqueColor.cgColor
+            }
+        }
         panel.setFrame(NSRect(x: x, y: clampedY, width: width, height: height), display: false)
     }
     private func render() {

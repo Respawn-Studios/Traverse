@@ -18,7 +18,7 @@ import Testing
         let state = try LocalStorageTestFixtures.directory()
         defer { try? FileManager.default.removeItem(at: state) }
         let history = PCloudRESTFileTrashHistory(stateDirectory: state)
-        let focused = Mutex(true)
+        let focused = LockedBox(true)
         let wire = Wire(state: state, scenario: scenario) {
             if scenario == .acknowledgedInBackground { focused.withLock { $0 = false } }
         }

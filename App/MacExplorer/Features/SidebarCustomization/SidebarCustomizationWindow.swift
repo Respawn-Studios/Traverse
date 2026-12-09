@@ -9,6 +9,7 @@ struct SidebarCustomizerItemSnapshot: Identifiable, Equatable {
     let title: String
     let defaultTitle: String
     let symbolName: String
+    var customIcon: SidebarCustomIcon? = nil
     let isGroup: Bool
     let sectionSlot: SidebarSectionSlot
     let isCustomItem: Bool
@@ -30,26 +31,28 @@ final class SidebarCustomizationWindowController: NSObject, NSWindowDelegate {
             existing.makeKeyAndOrderFront(nil)
             return
         }
-        let initialSize = NSSize(width: 860, height: 610)
-        let minSize = NSSize(width: 720, height: 500)
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: initialSize),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable],
-            backing: .buffered,
-            defer: false
+        let viewport = ToolWindowChrome.initialViewport(
+            size: NSSize(width: 860, height: 610),
+            minimum: NSSize(width: 720, height: 500),
+            scale: browser.settings.interfaceSize.scale
         )
-        window.title = "Customize Sidebar"
-        window.isReleasedWhenClosed = false
+        let host = InterfaceHostingController(
+            rootView: SidebarCustomizationRootView(
+                browser: browser,
+                controller: browser.sidebarCustomization,
+                settings: browser.settings,
+                onClose: { [weak self] in self?.window?.close() }
+            )
+        )
+        let window = ToolWindowChrome.makeWindow(
+            title: "Customize Sidebar",
+            size: viewport.size,
+            minimumSize: viewport.minimum,
+            content: host
+        )
         window.delegate = self
-        let view = SidebarCustomizationRootView(
-            browser: browser,
-            controller: browser.sidebarCustomization,
-            settings: browser.settings,
-            onClose: { [weak window] in window?.close() }
-        )
-        window.contentViewController = NSHostingController(rootView: view)
         ToolWindowChrome.install(in: window, settings: browser.settings,
-                                 initialContentSize: initialSize, minimumContentSize: minSize)
+                                 initialContentSize: viewport.size, minimumContentSize: viewport.minimum)
         self.window = window
         ToolWindowChrome.position(window, relativeTo: browser.view.window)
         window.makeKeyAndOrderFront(nil)
@@ -263,15 +266,21 @@ private struct SidebarCustomizationRootView: View {
 
     @ViewBuilder
     private var previewBackdrop: some View {
-        switch prefs.backgroundStyle {
-        case .glass:
-            Rectangle().fill(.ultraThinMaterial)
-        case .vibrant:
-            Rectangle().fill(.regularMaterial)
-        case .solid:
-            Rectangle().fill(Color(nsColor: .windowBackgroundColor))
-        case .tinted:
-            ZStack {
+        let palette = ThemedPreviewPalette(settings: settings)
+        ZStack {
+            if palette.usesGlass(for: .sidebar) || prefs.backgroundStyle != .solid {
+                palette.glassBackdropGradient
+            }
+            switch prefs.backgroundStyle {
+            case .glass:
+                Rectangle().fill(.ultraThinMaterial)
+                Rectangle().fill(palette.surfaceFill(for: .sidebar))
+            case .vibrant:
+                Rectangle().fill(.regularMaterial)
+                Rectangle().fill(palette.surfaceFill(for: .sidebar).opacity(0.65))
+            case .solid:
+                Rectangle().fill(palette.surfaceFill(for: .sidebar))
+            case .tinted:
                 Rectangle().fill(.ultraThinMaterial)
                 Rectangle().fill(prefs.tintColor.swiftUIColor.opacity(prefs.tintOpacity))
             }
@@ -603,10 +612,15 @@ private struct SidebarCustomizationRootView: View {
                 )
                 symbolPickerSection(
                     selectedSymbol: sectionSymbol(for: slot) ?? "folder",
-                    onSelect: { symbol in
+                    onSelectIcon: { icon in
                         controller.update { p in
                             if let idx = p.customCategories.firstIndex(where: { $0.id == id }) {
-                                p.customCategories[idx].symbolName = symbol
+                                p.customCategories[idx].customIcon = icon
+                                if case .sfSymbol(let sym) = icon {
+                                    p.customCategories[idx].symbolName = sym
+                                } else if icon == nil {
+                                    p.customCategories[idx].symbolName = nil
+                                }
                             }
                         }
                         browser.rebuildSidebar()
@@ -748,19 +762,32 @@ private struct SidebarCustomizationRootView: View {
 
             Divider()
 
-            symbolPickerSection(selectedSymbol: currentItemSymbol) { symbol in
-                controller.update { p in
-                    if let customID, let idx = p.customItems.firstIndex(where: { $0.id == customID }) {
-                        p.customItems[idx].symbolName = symbol
-                    } else {
-                        var ov = p.itemOverrides[key] ?? SidebarItemStyleOverride()
-                        ov.symbolName = symbol
-                        p.itemOverrides[key] = ov.isEmpty ? nil : ov
+            symbolPickerSection(
+                selectedSymbol: currentItemSymbol,
+                onSelectIcon: { icon in
+                    controller.update { p in
+                        if let customID, let idx = p.customItems.firstIndex(where: { $0.id == customID }) {
+                            p.customItems[idx].customIcon = icon
+                            if case .sfSymbol(let sym) = icon {
+                                p.customItems[idx].symbolName = sym
+                            } else if icon == nil {
+                                p.customItems[idx].symbolName = nil
+                            }
+                        } else {
+                            var ov = p.itemOverrides[key] ?? SidebarItemStyleOverride()
+                            ov.customIcon = icon
+                            if case .sfSymbol(let sym) = icon {
+                                ov.symbolName = sym
+                            } else if icon == nil {
+                                ov.symbolName = nil
+                            }
+                            p.itemOverrides[key] = ov.isEmpty ? nil : ov
+                        }
                     }
+                    browser.rebuildSidebar()
+                    revision += 1
                 }
-                browser.rebuildSidebar()
-                revision += 1
-            }
+            )
         }
     }
 
@@ -802,50 +829,91 @@ private struct SidebarCustomizationRootView: View {
         }
     }
 
-    private func symbolPickerSection(selectedSymbol: String, onSelect: @escaping (String?) -> Void) -> some View {
+    private func chooseCustomImageIcon(onSelectIcon: @escaping (SidebarCustomIcon?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Sidebar Icon Image"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .icns, .svg, .heic, .tiff]
+        let handle: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            if let filename = SidebarCustomIconStore.shared.importImage(from: url) {
+                onSelectIcon(.imageFile(filename))
+            }
+        }
+        if let win = NSApp.keyWindow {
+            panel.beginSheetModal(for: win, completionHandler: handle)
+        } else {
+            panel.begin(completionHandler: handle)
+        }
+    }
+
+    private func symbolPickerSection(selectedSymbol: String, onSelectIcon: @escaping (SidebarCustomIcon?) -> Void) -> some View {
         let query = symbolSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return VStack(alignment: .leading, spacing: 8) {
+        let filteredExpanded = query.isEmpty
+            ? SidebarCustomIconStore.expandedSymbols
+            : SidebarCustomIconStore.expandedSymbols.filter { $0.lowercased().contains(query) }
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Icon (SF Symbol)").interfaceFont(.subheadline.weight(.medium))
+                Text("Custom Icon").interfaceFont(.subheadline.weight(.medium))
                 Spacer()
-                Button("Reset Icon") { onSelect(nil) }
+                Button("Choose Image…") { chooseCustomImageIcon(onSelectIcon: onSelectIcon) }
+                    .controlSize(.small)
+                Button("Reset Icon") { onSelectIcon(nil) }
                     .buttonStyle(.link)
                     .controlSize(.small)
             }
             HStack(spacing: 8) {
-                TextField("Search icons or type an SF Symbol name…", text: $symbolSearch)
+                TextField("Search SF Symbols, or enter any symbol / emoji…", text: $symbolSearch)
                     .textFieldStyle(.roundedBorder)
-                if !query.isEmpty, NSImage(systemSymbolName: query, accessibilityDescription: nil) != nil {
-                    Button("Use “\(query)”") {
-                        onSelect(query)
+                if !query.isEmpty {
+                    if NSImage(systemSymbolName: query, accessibilityDescription: nil) != nil {
+                        Button("Use Symbol") { onSelectIcon(.sfSymbol(query)) }
+                            .controlSize(.small)
+                    } else if symbolSearch.trimmingCharacters(in: .whitespacesAndNewlines).count <= 4 {
+                        Button("Use Emoji") {
+                            onSelectIcon(.emoji(symbolSearch.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
             }
-            ForEach(SidebarCustomizationPreferences.curatedSymbols, id: \.category) { group in
-                let matches = query.isEmpty ? group.symbols : group.symbols.filter { $0.contains(query) }
-                if !matches.isEmpty {
-                    Text(group.category)
-                        .interfaceFont(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 6), count: 10), spacing: 6) {
-                        ForEach(matches, id: \.self) { name in
-                            let active = selectedSymbol == name
-                            Button {
-                                onSelect(name)
-                            } label: {
-                                Image(systemName: name)
-                                    .font(.system(size: 14))
-                                    .frame(width: 30, height: 28)
-                                    .background(active ? InterfaceAccent.color.opacity(0.22) : Color.primary.opacity(0.05),
-                                                in: RoundedRectangle(cornerRadius: 6))
-                                    .overlay(RoundedRectangle(cornerRadius: 6)
-                                        .strokeBorder(active ? InterfaceAccent.color : Color.clear, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .help(name)
-                        }
+            Text("Emoji")
+                .interfaceFont(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(30), spacing: 5), count: 12), spacing: 5) {
+                ForEach(SidebarCustomIconStore.curatedEmojis, id: \.self) { emoji in
+                    Button {
+                        onSelectIcon(.emoji(emoji))
+                    } label: {
+                        Text(emoji)
+                            .font(.system(size: 14))
+                            .frame(width: 28, height: 26)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
                     }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text("SF Symbols (\(filteredExpanded.count))")
+                .interfaceFont(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 6), count: 10), spacing: 6) {
+                ForEach(filteredExpanded, id: \.self) { name in
+                    let active = selectedSymbol == name
+                    Button {
+                        onSelectIcon(.sfSymbol(name))
+                    } label: {
+                        Image(systemName: name)
+                            .font(.system(size: 14))
+                            .frame(width: 30, height: 28)
+                            .background(active ? InterfaceAccent.color.opacity(0.22) : Color.primary.opacity(0.05),
+                                        in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(active ? InterfaceAccent.color : Color.clear, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help(name)
                 }
             }
         }
@@ -953,7 +1021,12 @@ private struct SidebarCustomizationRootView: View {
                         revision += 1
                     }
                 ))
-                Toggle("Show Color Tags section", isOn: $settings.showsSidebarTags)
+                Toggle("Show Color Tags section", isOn: Binding(
+                    get: { settings.showsSidebarTags && !prefs.isSectionHidden(.tags) },
+                    set: { show in
+                        toggleSectionHidden(.tags, hidden: !show)
+                    }
+                ))
                 Toggle("Show Eject buttons beside external drives", isOn: $settings.showsSidebarEject)
             }
         }

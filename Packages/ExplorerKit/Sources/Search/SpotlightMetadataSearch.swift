@@ -18,33 +18,33 @@ public final class SpotlightMetadataSearch: @unchecked Sendable {
 
     public init(activityGate: FileActivityGate? = nil) { self.activityGate = activityGate }
 
-    public func start(request: SearchRequest, includeExternalVolumes: Bool = false,
+    public func start(request: SearchRequest, includeExternalVolumes: Bool = false, showHidden: Bool = false,
                       policy: SearchPolicy = SearchPolicy(), retaining lifetime: (any Sendable)? = nil) -> SearchSession {
-        start(request: request, selectedScope: nil, includeExternalVolumes: includeExternalVolumes, policy: policy, retaining: lifetime)
+        start(request: request, selectedScope: nil, includeExternalVolumes: includeExternalVolumes, showHidden: showHidden, policy: policy, retaining: lifetime)
     }
 
     /// Query the existing index for one explicitly selected folder. No recursive
     /// fallback, index publication, indexing request, or materialization occurs.
     public func start(request: SearchRequest, scope: SearchScope,
                       policy: SearchPolicy = SearchPolicy(), retaining lifetime: (any Sendable)? = nil) -> SearchSession {
-        start(request: request, selectedScope: scope, includeExternalVolumes: true, policy: policy, retaining: lifetime)
+        start(request: request, selectedScope: scope, includeExternalVolumes: true, showHidden: scope.showHidden, policy: policy, retaining: lifetime)
     }
 
     #if DEBUG
     /// Candidate generation only; every result still passes fresh observation.
     public func startDirectoryHintForQualification(request: SearchRequest, scope: SearchScope? = nil,
         policy: SearchPolicy = SearchPolicy(), retaining lifetime: (any Sendable)? = nil) -> SearchSession {
-        start(request: request, selectedScope: scope, includeExternalVolumes: true,
+        start(request: request, selectedScope: scope, includeExternalVolumes: true, showHidden: scope?.showHidden ?? false,
               policy: policy, retaining: lifetime, directoryHint: true)
     }
     #endif
 
-    private func start(request: SearchRequest, selectedScope: SearchScope?, includeExternalVolumes: Bool,
+    private func start(request: SearchRequest, selectedScope: SearchScope?, includeExternalVolumes: Bool, showHidden: Bool,
                        policy: SearchPolicy, retaining lifetime: (any Sendable)?, directoryHint: Bool = true) -> SearchSession {
         lock.withLock {
             active?.cancel()
             let session = SearchSession(roots: [], policy: policy, source: .spotlightIndex)
-            let runner = SpotlightRunner(request: request, includeExternalVolumes: includeExternalVolumes,
+            let runner = SpotlightRunner(request: request, includeExternalVolumes: includeExternalVolumes, showHidden: showHidden,
                                          selectedScope: selectedScope, state: session.state, queue: queue, lifetime: lifetime,
                                          activityGate: activityGate, directoryHint: directoryHint)
             self.active = session
@@ -73,28 +73,43 @@ public final class SpotlightMetadataSearch: @unchecked Sendable {
 /// Fixed filename plan and a separately qualified fixed directory-type hint.
 /// Indexed types never substitute for actual kind/extension/access-time checks.
 enum SpotlightFilenamePlan {
-    static let predicateFields: Set<String> = ["kMDItemFSName", "kMDItemContentTypeTree"]
+    static let predicateFields: Set<String> = ["kMDItemFSName", "kMDItemContentTypeTree", "kMDItemUserTags"]
     static let returnedFields: Set<String> = ["kMDItemPath"]
 
-    static func expression(_ request: SearchRequest, directoryHint: Bool = false) -> String {
-        // The engine treats '*'/'?' as globs. Prefilter with the longest ordinary
-        // segment, then reapply the entire literal request to a typed observation.
-        // This avoids relying on undocumented wildcard escaping. A capped broad
-        // prefilter is explicitly incomplete, never presented as zero coverage.
-        let separators = CharacterSet(charactersIn: "*?\\\"'")
-        let fragment = FilenameMatching.indexedLiteralFragment(request.filename,
-            symbolTolerant: request.symbolTolerant && request.filenameMatch != .exact)
-        let escaped = fragment.replacingOccurrences(of: "\\", with: "\\\\")
+    private static func escapeLiteral(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let hasSpecial = request.filename.rangeOfCharacter(from: separators) != nil
-        let exact = request.filenameMatch == .exact && !hasSpecial
-        let pattern = exact ? escaped : "*" + escaped + "*"
-        // Live fixture qualification on the current MDQuery runtime requires
-        // this trailing-modifier spelling. MDQueryCreate also accepts the
-        // bracketed spelling, but parsing alone did not prove matching behavior.
-        let filename = "kMDItemFSName == \"" + pattern + "\"cd"
-        return directoryHint && request.kind == .directory
-            ? "(" + filename + ") && (kMDItemContentTypeTree == \"public.directory\") && (kMDItemContentTypeTree != \"com.apple.package\")" : filename
+    }
+
+    static func expression(_ request: SearchRequest, directoryHint: Bool = false) -> String {
+        var clauses: [String] = []
+        if let finderTag = request.finderTag {
+            let escapedTag = escapeLiteral(finderTag)
+            clauses.append("kMDItemUserTags == \"" + escapedTag + "\"cd")
+        }
+        if !request.filename.isEmpty {
+            // The engine treats '*'/'?' as globs. Prefilter with the longest ordinary
+            // segment, then reapply the entire literal request to a typed observation.
+            // This avoids relying on undocumented wildcard escaping. A capped broad
+            // prefilter is explicitly incomplete, never presented as zero coverage.
+            let separators = CharacterSet(charactersIn: "*?\\\"'")
+            let fragment = FilenameMatching.indexedLiteralFragment(request.filename,
+                symbolTolerant: request.symbolTolerant && request.filenameMatch != .exact)
+            let escaped = escapeLiteral(fragment)
+            let hasSpecial = request.filename.rangeOfCharacter(from: separators) != nil
+            let exact = request.filenameMatch == .exact && !hasSpecial
+            let pattern = exact ? escaped : "*" + escaped + "*"
+            // Live fixture qualification on the current MDQuery runtime requires
+            // this trailing-modifier spelling. MDQueryCreate also accepts the
+            // bracketed spelling, but parsing alone did not prove matching behavior.
+            clauses.append("kMDItemFSName == \"" + pattern + "\"cd")
+        }
+        if directoryHint && request.kind == .directory {
+            clauses.append("kMDItemContentTypeTree == \"public.directory\"")
+            clauses.append("kMDItemContentTypeTree != \"com.apple.package\"")
+        }
+        if clauses.count == 1 { return clauses[0] }
+        return clauses.map { "(" + $0 + ")" }.joined(separator: " && ")
     }
 }
 
@@ -102,6 +117,7 @@ private final class SpotlightRunner: @unchecked Sendable {
     private let request: SearchRequest
     private let directoryHint: Bool
     private let includeExternalVolumes: Bool
+    private let showHidden: Bool
     private let selectedScope: SearchScope?
     private let state: SearchSessionState
     private let queue: DispatchQueue
@@ -114,9 +130,9 @@ private final class SpotlightRunner: @unchecked Sendable {
     private let activityGate: FileActivityGate?
     private var activity: FileActivityGate.Lease?
 
-    init(request: SearchRequest, includeExternalVolumes: Bool, selectedScope: SearchScope?, state: SearchSessionState,
+    init(request: SearchRequest, includeExternalVolumes: Bool, showHidden: Bool = false, selectedScope: SearchScope?, state: SearchSessionState,
          queue: DispatchQueue, lifetime: (any Sendable)?, activityGate: FileActivityGate?, directoryHint: Bool) {
-        self.request = request; self.includeExternalVolumes = includeExternalVolumes
+        self.request = request; self.includeExternalVolumes = includeExternalVolumes; self.showHidden = showHidden
         self.selectedScope = selectedScope
         self.state = state; self.queue = queue; self.lifetime = lifetime
         self.activityGate = activityGate
@@ -132,11 +148,19 @@ private final class SpotlightRunner: @unchecked Sendable {
         state.onCancel { [self, queue] in queue.async { self.stop() } }
         // An empty global query is not a useful first search and must not become
         // a system-wide wildcard scan as a side effect of entering search mode.
-        // Initials have no reliable literal Spotlight prefilter.
-        guard !request.filename.isEmpty, request.filenameMatch != .navigation else { state.finish(.failed); stop(); return }
-        let literalFragment = FilenameMatching.indexedLiteralFragment(request.filename,
-            symbolTolerant: request.symbolTolerant && request.filenameMatch != .exact)
-        guard !literalFragment.isEmpty else { state.finish(.failed); stop(); return }
+        // Tag-only Spotlight searches (request.finderTag != nil) are explicitly bounded
+        // to kMDItemUserTags. Initials have no reliable literal Spotlight prefilter.
+        guard request.filenameMatch != .navigation else { state.finish(.failed); stop(); return }
+        if request.finderTag == nil {
+            guard !request.filename.isEmpty else { state.finish(.failed); stop(); return }
+            let literalFragment = FilenameMatching.indexedLiteralFragment(request.filename,
+                symbolTolerant: request.symbolTolerant && request.filenameMatch != .exact)
+            guard !literalFragment.isEmpty else { state.finish(.failed); stop(); return }
+        } else if !request.filename.isEmpty {
+            let literalFragment = FilenameMatching.indexedLiteralFragment(request.filename,
+                symbolTolerant: request.symbolTolerant && request.filenameMatch != .exact)
+            guard !literalFragment.isEmpty else { state.finish(.failed); stop(); return }
+        }
         if let selectedScope { roots = [selectedScope.root] }
         else {
         let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .volumeIsInternalKey]
@@ -190,7 +214,7 @@ private final class SpotlightRunner: @unchecked Sendable {
                       seen.insert(path).inserted else { continue }
                 guard state.visit() else { break }
                 IndexedResultGate.observe(URL(fileURLWithPath: path), roots: roots, request: request,
-                                          includeExternalVolumes: includeExternalVolumes, state: state, scope: selectedScope)
+                                          includeExternalVolumes: includeExternalVolumes, showHidden: showHidden, state: state, scope: selectedScope)
             }
             processedCount = limit
         }
@@ -215,7 +239,7 @@ private final class SpotlightRunner: @unchecked Sendable {
 /// synthetic-result tests without executing a system query or indexing a file.
 enum IndexedResultGate {
     static func observe(_ url: URL, roots: [URL], request: SearchRequest,
-                        includeExternalVolumes: Bool, state: SearchSessionState, scope: SearchScope? = nil) {
+                        includeExternalVolumes: Bool, showHidden: Bool = false, state: SearchSessionState, scope: SearchScope? = nil) {
         let normalized = url.standardizedFileURL
         guard normalized.path == url.path,
               let permittedRoot = roots.filter({ $0.path == "/" || normalized.path == $0.path || normalized.path.hasPrefix($0.path + "/") })
@@ -224,14 +248,15 @@ enum IndexedResultGate {
         }
         guard !MetadataObservation.isCredentialLocation(url) else { state.issue(url, .credentialLocation); return }
         if let scope, !scope.permits(url) { state.issue(url, .excluded); return }
+        let allowHidden = (scope?.showHidden == true) || showHidden
         let relative = normalized.path.dropFirst(permittedRoot.path == "/" ? 1 : permittedRoot.path.count)
-        if scope?.showHidden != true && relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) {
+        if !allowHidden && relative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) {
             state.issue(url, .hidden); return
         }
         do {
             try DatalessFilePolicy.withoutMaterialization {
                 observeMetadata(url, request: request, includeExternalVolumes: includeExternalVolumes,
-                                state: state, showHidden: scope?.showHidden == true)
+                                state: state, showHidden: allowHidden)
             }
         } catch { state.issue(url, .unavailable) }
     }
@@ -253,6 +278,8 @@ enum IndexedResultGate {
         guard !MetadataObservation.isDataless(observed) else { state.issue(url, .cloudItem); return }
         if !showHidden && observed.st_flags & UInt32(UF_HIDDEN) != 0 { state.issue(url, .hidden); return }
         var kind = MetadataObservation.kind(observed)
+        var finderTags: [String] = []
+        var finderTagItems: [FinderTagItem] = []
         if kind == .symbolicLink {
             do {
                 let values = try url.deletingLastPathComponent().resourceValues(forKeys: [.volumeIsLocalKey, .volumeIsInternalKey])
@@ -263,18 +290,26 @@ enum IndexedResultGate {
         }
         else {
             do {
-                let keys: Set<URLResourceKey> = [.isPackageKey, .isUbiquitousItemKey, .volumeIsLocalKey, .volumeIsInternalKey]
+                let keys: Set<URLResourceKey> = [.isPackageKey, .isUbiquitousItemKey, .volumeIsLocalKey, .volumeIsInternalKey, .tagNamesKey]
                 let values = try url.resourceValues(forKeys: keys)
                 guard values.volumeIsLocal == true else { state.issue(url, .unavailable); return }
                 guard includeExternalVolumes || values.volumeIsInternal == true else { state.issue(url, .excluded); return }
                 if values.isUbiquitousItem == true { state.issue(url, .cloudItem); return }
                 if kind == .directory && values.isPackage == true { kind = .package }
+                if let tags = values.tagNames, !tags.isEmpty {
+                    finderTags = tags
+                    finderTagItems = FinderTagItem.readFromExtendedAttribute(at: url) ?? tags.map { FinderTagItem(name: $0) }
+                } else if request.finderTag != nil, let xattrItems = FinderTagItem.readFromExtendedAttribute(at: url), !xattrItems.isEmpty {
+                    finderTagItems = xattrItems
+                    finderTags = xattrItems.map(\.name)
+                }
             } catch { state.issue(url, .metadataUnavailable); return }
             var rechecked = stat()
             guard fstatat(parent, url.lastPathComponent, &rechecked, AT_SYMLINK_NOFOLLOW) == 0,
                   MetadataObservation.sameObject(observed, rechecked) else { state.issue(url, .changedDuringSearch); return }
         }
-        let entry = MetadataObservation.entry(url, name: url.lastPathComponent, kind: kind, observed: observed)
+        let entry = MetadataObservation.entry(url, name: url.lastPathComponent, kind: kind, observed: observed,
+                                              finderTags: finderTags, finderTagItems: finderTagItems)
         if request.matches(entry) { state.match(SearchMatch(entry: entry, source: .spotlightIndex)) }
     }
 

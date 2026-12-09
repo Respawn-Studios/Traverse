@@ -1001,10 +1001,26 @@ enum BrowserMenus {
             command("Review Recovery Folder…", #selector(BrowserViewController.reviewSelectedRecoveryFolder(_:))),
             command("Names & Labels…", #selector(BrowserViewController.editPrivateNames(_:))),
             command("Open Containing Folder", #selector(BrowserViewController.openContainingFolder(_:)))]
-        if target.location.directoryURL != nil, !target.orderedSelectedURLs.isEmpty {
+        if !target.isRemoteLocation, !target.isArchiveLocation, !target.showsComputerVolumes,
+           !target.orderedSelectedURLs.isEmpty, target.orderedSelectedURLs.allSatisfy(\.isFileURL) {
             let tagsItem = NSMenuItem()
             let urls = target.orderedSelectedURLs
+            let selectedURLSet = Set(urls)
+            let entriesByURL = Dictionary(
+                target.displayedEntries.filter { selectedURLSet.contains($0.url) }.map { ($0.url, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            var initialCommon: Set<String>?
+            for url in urls.prefix(32) {
+                if let entry = entriesByURL[url] {
+                    let tags = Set(entry.finderTags.map { $0.lowercased() })
+                    initialCommon = initialCommon.map { $0.intersection(tags) } ?? tags
+                    if initialCommon?.isEmpty == true { break }
+                }
+            }
             let bar = FinderTagMenuItemView(
+                initialActiveTags: initialCommon ?? [],
+                microAnimations: target.settings.motion.allows(.microAnimations),
                 onSelectTag: { [weak target, weak tagsItem] colorName in
                     tagsItem?.menu?.cancelTracking()
                     target?.toggleFinderTagByName(colorName)
@@ -1015,18 +1031,6 @@ enum BrowserMenus {
                 }
             )
             tagsItem.view = bar
-            Task { @MainActor [weak bar] in
-                let commonTags = await Task.detached(priority: .userInitiated) {
-                    var intersection: Set<String>?
-                    for url in urls.prefix(32) {
-                        let tags = Set(LocalMetadataMutation.readFinderTags(at: url))
-                        intersection = intersection.map { $0.intersection(tags) } ?? tags
-                        if intersection?.isEmpty == true { break }
-                    }
-                    return intersection ?? []
-                }.value
-                bar?.setActiveTags(commonTags)
-            }
             information.insert(tagsItem, at: 0)
         }
         if copy.submenu != nil { information.insert(copy, at: 0) }
@@ -1090,7 +1094,8 @@ enum BrowserMenus {
 final class FinderTagMenuItemView: NSView {
     private let onSelectTag: (String) -> Void
     private let onOpenTagsPanel: () -> Void
-    private var activeTags: Set<String> = []
+    private let microAnimations: Bool
+    private var activeTags: Set<String>
     private var hoveredIndex: Int?
     private let captionLabel = NSTextField(labelWithString: "Tags")
     private var tracking: NSTrackingArea?
@@ -1098,7 +1103,14 @@ final class FinderTagMenuItemView: NSView {
     private let dotSpacing: CGFloat = 8
     private let leadingInset: CGFloat = 14
 
-    init(onSelectTag: @escaping (String) -> Void, onOpenTagsPanel: @escaping () -> Void) {
+    init(
+        initialActiveTags: Set<String> = [],
+        microAnimations: Bool = true,
+        onSelectTag: @escaping (String) -> Void,
+        onOpenTagsPanel: @escaping () -> Void
+    ) {
+        self.activeTags = Set(initialActiveTags.map { $0.lowercased() })
+        self.microAnimations = microAnimations
         self.onSelectTag = onSelectTag
         self.onOpenTagsPanel = onOpenTagsPanel
         super.init(frame: NSRect(x: 0, y: 0, width: 224, height: 42))
@@ -1117,6 +1129,8 @@ final class FinderTagMenuItemView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     func setActiveTags(_ tags: Set<String>) {
         activeTags = Set(tags.map { $0.lowercased() })
@@ -1163,13 +1177,13 @@ final class FinderTagMenuItemView: NSView {
         }
     }
 
-    override func mouseUp(with event: NSEvent) {
+    override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if let index = hitDotIndex(at: point) {
             onSelectTag(FinderTagPalette.standardNames[index])
             return
         }
-        super.mouseUp(with: event)
+        super.mouseDown(with: event)
     }
 
     @objc private func openTagsPanel(_ sender: Any?) {
@@ -1189,9 +1203,10 @@ final class FinderTagMenuItemView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         for (index, name) in FinderTagPalette.standardNames.enumerated() {
-            let rect = dotRect(at: index)
+            let baseRect = dotRect(at: index)
             let isApplied = activeTags.contains(name.lowercased())
             let isHovered = hoveredIndex == index
+            let rect = (isHovered && microAnimations) ? baseRect.insetBy(dx: -1.1, dy: -1.1) : baseRect
             if isHovered || isApplied {
                 let ringRect = rect.insetBy(dx: -2.2, dy: -2.2)
                 (isHovered ? NSColor.labelColor.withAlphaComponent(0.55) : NSColor.secondaryLabelColor.withAlphaComponent(0.7)).setStroke()
@@ -1202,7 +1217,7 @@ final class FinderTagMenuItemView: NSView {
             (FinderTagPalette.color(for: name) ?? .systemGray).setFill()
             NSBezierPath(ovalIn: rect).fill()
             if isApplied {
-                NSColor.white.withAlphaComponent(0.9).setStroke()
+                NSColor.white.withAlphaComponent(0.92).setStroke()
                 let check = NSBezierPath()
                 check.lineWidth = 1.4
                 check.lineCapStyle = .round

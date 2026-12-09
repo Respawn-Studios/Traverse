@@ -348,10 +348,25 @@ import AppKit
         capabilities += " Remote Trash and Undo are unavailable."
         table.setAccessibilityLabel(capabilities)
     }
-    func configure(glass: Bool, motion: Bool, mode: BrowserMotionMode) {
-        if let header = table.headerView as? FileTableHeaderView { header.usesGlass = glass; header.motionEnabled = motion; header.motionMode = mode }
-        table.backgroundColor = glass ? .clear : .controlBackgroundColor; table.usesAlternatingRowBackgroundColors = !glass
-        scroll.drawsBackground = !glass; scroll.contentView.drawsBackground = !glass; scroll.backgroundColor = .controlBackgroundColor
+    func configure(glass: Bool, motion: Bool, mode: BrowserMotionMode, themeStyle: TraverseResolvedSurfaceStyle? = nil) {
+        let isGlass = themeStyle?.isGlass ?? glass
+        let solidColor = themeStyle?.opaqueColor ?? .controlBackgroundColor
+        if let header = table.headerView as? FileTableHeaderView {
+            if let themeStyle { header.applyThemeStyle(themeStyle) } else { header.usesGlass = isGlass }
+            header.motionEnabled = motion
+            header.motionMode = mode
+        }
+        if let themeStyle {
+            if let corner = table.cornerView as? ThemedTableCornerView {
+                corner.applyThemeStyle(themeStyle)
+            } else {
+                let corner = ThemedTableCornerView()
+                corner.applyThemeStyle(themeStyle)
+                table.cornerView = corner
+            }
+        }
+        table.backgroundColor = isGlass ? .clear : solidColor; table.usesAlternatingRowBackgroundColors = !isGlass && themeStyle?.tintColor == nil
+        scroll.drawsBackground = !isGlass; scroll.contentView.drawsBackground = !isGlass; scroll.backgroundColor = solidColor
     }
     func loading() { dropHighlight.isHidden = true; available = true; paused = false; retryAllowed = false; recoveryActions.isHidden = true; cache.clear(); selectedIDs = []; reload(); message.stringValue = "Loading folder…"; message.isHidden = false }
     func disconnected(_ text: String, retainingObservedRows: Bool = false) {

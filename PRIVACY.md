@@ -69,9 +69,15 @@ server's filesystem permissions.
 
 ## App logs and crash reports
 
-App Logs contain bounded technical events, versions, timings and failure codes.
-They exclude file contents, filenames, paths, search text and passwords. Export
-is an explicit action; review the exported material before sending it anywhere.
+App Logs contain bounded technical events, operational breadcrumbs, versions,
+timings and failure codes. Operational activity logging is enabled by default
+with an opt-out toggle in Settings, expires automatically after 3 days by
+default (configurable to 1, 3 or 7 days), and stays within a 16 MiB rolling
+cap on this Mac. File contents, credentials and tokens are never logged. By
+default, Strict privacy redaction masks your macOS username, home path, remote
+hosts, emails, IP addresses and personal item names before copying logs or
+optionally attaching recent pre-crash breadcrumbs to a Crash Report. Export is
+always an explicit action; review the text before sending it anywhere.
 
 Local crash capture is separately controllable in Settings. A native capture can
 contain process paths, loaded-image information, exception text and register

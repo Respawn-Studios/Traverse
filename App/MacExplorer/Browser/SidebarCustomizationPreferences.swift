@@ -150,19 +150,172 @@ enum SidebarSectionSlot: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+enum SidebarCustomIcon: Codable, Equatable, Hashable, Sendable {
+    case sfSymbol(String)
+    case emoji(String)
+    case imageFile(String)
+}
+
+@MainActor
+final class SidebarCustomIconStore {
+    static let shared = SidebarCustomIconStore()
+    private static let maxStoredImages = 128
+    private var imageCache: [String: NSImage] = [:]
+
+    private var directoryURL: URL? {
+        AppStorageLocations.stateDirectory?.appendingPathComponent("sidebar-icons", isDirectory: true)
+    }
+
+    func importImage(from sourceURL: URL) -> String? {
+        guard let dir = directoryURL, let sourceImage = NSImage(contentsOf: sourceURL) else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let existing = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil),
+           existing.count >= Self.maxStoredImages {
+            return nil
+        }
+        // Normalize to 64x64 Retina PNG (32pt @ 2x) for crisp, bounded sidebar icons.
+        let pixelSize = 64
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelSize,
+            pixelsHigh: pixelSize,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: 32, height: 32)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        let targetRect = NSRect(x: 0, y: 0, width: 32, height: 32)
+        let srcSize = sourceImage.size
+        if srcSize.width > 0 && srcSize.height > 0 {
+            let scale = min(targetRect.width / srcSize.width, targetRect.height / srcSize.height)
+            let drawSize = NSSize(width: srcSize.width * scale, height: srcSize.height * scale)
+            let drawRect = NSRect(
+                x: (targetRect.width - drawSize.width) / 2,
+                y: (targetRect.height - drawSize.height) / 2,
+                width: drawSize.width,
+                height: drawSize.height
+            )
+            sourceImage.draw(in: drawRect, from: .zero, operation: .copy, fraction: 1.0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let pngData = rep.representation(using: .png, properties: [:]) else { return nil }
+        let filename = UUID().uuidString + ".png"
+        let dest = dir.appendingPathComponent(filename)
+        do {
+            try pngData.write(to: dest, options: .atomic)
+            if let img = NSImage(data: pngData) {
+                img.size = NSSize(width: 16, height: 16)
+                img.isTemplate = false
+                imageCache[filename] = img
+            }
+            return filename
+        } catch {
+            return nil
+        }
+    }
+
+    func nsImage(for icon: SidebarCustomIcon, accessibilityDescription: String = "") -> NSImage? {
+        switch icon {
+        case .sfSymbol(let name):
+            let img = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)
+            img?.isTemplate = true
+            return img
+        case .emoji(let raw):
+            let trimmed = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4))
+            guard !trimmed.isEmpty else { return nil }
+            let cacheKey = "emoji:" + trimmed
+            if let cached = imageCache[cacheKey] { return cached }
+            let size = NSSize(width: 18, height: 18)
+            let img = NSImage(size: size, flipped: false) { rect in
+                let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13.5)]
+                let str = NSAttributedString(string: trimmed, attributes: attrs)
+                let strSize = str.size()
+                let origin = NSPoint(
+                    x: (rect.width - strSize.width) / 2,
+                    y: (rect.height - strSize.height) / 2
+                )
+                str.draw(at: origin)
+                return true
+            }
+            img.isTemplate = false
+            imageCache[cacheKey] = img
+            return img
+        case .imageFile(let filename):
+            let clean = (filename as NSString).lastPathComponent
+            if let cached = imageCache[clean] { return cached }
+            guard let dir = directoryURL else { return nil }
+            let url = dir.appendingPathComponent(clean)
+            guard let img = NSImage(contentsOf: url) else { return nil }
+            img.size = NSSize(width: 16, height: 16)
+            img.isTemplate = false
+            imageCache[clean] = img
+            return img
+        }
+    }
+
+    func pruneUnreferenced(keeping filenames: Set<String>) {
+        guard let dir = directoryURL,
+              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for file in files where !filenames.contains(file.lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+            imageCache.removeValue(forKey: file.lastPathComponent)
+        }
+    }
+
+    static let curatedEmojis: [String] = [
+        "📁", "📂", "⭐", "🔥", "⚡", "🚀", "💼", "🏠", "💻", "🖥️",
+        "☁️", "🌐", "🔒", "🔑", "🎨", "🎵", "🎬", "📷", "📚", "📝",
+        "🧪", "🛠️", "📦", "🎯", "💎", "🌿", "🧭", "📌", "🗂️", "🧩",
+        "🧠", "🎮", "📱", "💾", "🗄️", "🌈"
+    ]
+
+    static let expandedSymbols: [String] = [
+        "folder", "folder.fill", "folder.badge.person.crop", "folder.badge.gearshape", "folder.badge.plus",
+        "star", "star.fill", "heart", "heart.fill", "bookmark", "bookmark.fill", "pin", "pin.fill", "flag", "flag.fill",
+        "house", "house.fill", "building.2", "briefcase", "briefcase.fill", "bag", "cart", "creditcard",
+        "desktopcomputer", "laptopcomputer", "macstudio", "display", "iphone", "ipad", "applewatch", "airpodspro",
+        "externaldrive", "externaldrive.fill", "internaldrive", "opticaldiscdrive", "memorychip", "cpu", "server.rack",
+        "network", "globe", "cloud", "cloud.fill", "icloud", "wifi", "antenna.radiowaves.left.and.right", "link",
+        "doc", "doc.fill", "doc.text", "doc.richtext", "doc.zipper", "book", "books.vertical", "magazine", "newspaper",
+        "note.text", "list.bullet.rectangle", "checklist", "calendar", "clock", "timer", "tray", "tray.full",
+        "archivebox", "shippingbox", "cube", "square.stack.3d.up", "square.grid.2x2", "rectangle.stack",
+        "terminal", "chevron.left.forwardslash.chevron.right", "hammer", "wrench.and.screwdriver", "gearshape", "slider.horizontal.3",
+        "paintbrush", "paintpalette", "pencil", "highlighter", "scissors", "wand.and.stars", "sparkles", "camera", "photo",
+        "film", "video", "music.note", "headphones", "mic", "gamecontroller", "tv", "play.rectangle",
+        "lock", "lock.shield", "key", "checkmark.shield", "eye", "bell", "envelope", "paperplane", "bubble.left.and.bubble.right",
+        "person", "person.2", "person.3", "graduationcap", "lightbulb", "bolt", "flame", "leaf", "drop", "sun.max", "moon.stars",
+        "tag", "tag.fill", "arrow.down.circle", "arrow.up.circle", "trash", "magnifyingglass", "compass.drawing", "map"
+    ]
+}
+
 struct SidebarCustomCategory: Codable, Equatable, Identifiable, Sendable {
     var id: UUID
     var title: String
     var symbolName: String?
+    var customIcon: SidebarCustomIcon?
     var color: SidebarRGBAColor?
     var isHidden: Bool
     var isCollapsed: Bool
 
-    init(id: UUID = UUID(), title: String, symbolName: String? = "folder", color: SidebarRGBAColor? = nil,
-         isHidden: Bool = false, isCollapsed: Bool = false) {
+    var effectiveIcon: SidebarCustomIcon? {
+        if let customIcon { return customIcon }
+        if let symbolName, !symbolName.isEmpty { return .sfSymbol(symbolName) }
+        return nil
+    }
+
+    init(id: UUID = UUID(), title: String, symbolName: String? = "folder", customIcon: SidebarCustomIcon? = nil,
+         color: SidebarRGBAColor? = nil, isHidden: Bool = false, isCollapsed: Bool = false) {
         self.id = id
         self.title = title
         self.symbolName = symbolName
+        self.customIcon = customIcon
         self.color = color
         self.isHidden = isHidden
         self.isCollapsed = isCollapsed
@@ -172,25 +325,39 @@ struct SidebarCustomCategory: Codable, Equatable, Identifiable, Sendable {
 struct SidebarSectionStyleOverride: Codable, Equatable, Sendable {
     var customTitle: String?
     var symbolName: String?
+    var customIcon: SidebarCustomIcon?
     var color: SidebarRGBAColor?
     var showWhenEmpty: Bool?
+
+    var effectiveIcon: SidebarCustomIcon? {
+        if let customIcon { return customIcon }
+        if let symbolName, !symbolName.isEmpty { return .sfSymbol(symbolName) }
+        return nil
+    }
 
     var isEmpty: Bool {
         (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             && (symbolName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            && color == nil && showWhenEmpty == nil
+            && customIcon == nil && color == nil && showWhenEmpty == nil
     }
 }
 
 struct SidebarItemStyleOverride: Codable, Equatable, Sendable {
     var customTitle: String?
     var symbolName: String?
+    var customIcon: SidebarCustomIcon?
     var color: SidebarRGBAColor?
+
+    var effectiveIcon: SidebarCustomIcon? {
+        if let customIcon { return customIcon }
+        if let symbolName, !symbolName.isEmpty { return .sfSymbol(symbolName) }
+        return nil
+    }
 
     var isEmpty: Bool {
         (customTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             && (symbolName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            && color == nil
+            && customIcon == nil && color == nil
     }
 }
 
@@ -199,17 +366,26 @@ struct SidebarCustomItem: Codable, Equatable, Identifiable, Sendable {
     var section: SidebarSectionSlot
     var title: String
     var symbolName: String?
+    var customIcon: SidebarCustomIcon?
     var color: SidebarRGBAColor?
     var isHidden: Bool
     var sourceItemKey: String?
     var folderPath: String?
 
+    var effectiveIcon: SidebarCustomIcon? {
+        if let customIcon { return customIcon }
+        if let symbolName, !symbolName.isEmpty { return .sfSymbol(symbolName) }
+        return nil
+    }
+
     init(id: UUID = UUID(), section: SidebarSectionSlot, title: String, symbolName: String? = nil,
-         color: SidebarRGBAColor? = nil, isHidden: Bool = false, sourceItemKey: String? = nil, folderPath: String? = nil) {
+         customIcon: SidebarCustomIcon? = nil, color: SidebarRGBAColor? = nil, isHidden: Bool = false,
+         sourceItemKey: String? = nil, folderPath: String? = nil) {
         self.id = id
         self.section = section
         self.title = title
         self.symbolName = symbolName
+        self.customIcon = customIcon
         self.color = color
         self.isHidden = isHidden
         self.sourceItemKey = sourceItemKey

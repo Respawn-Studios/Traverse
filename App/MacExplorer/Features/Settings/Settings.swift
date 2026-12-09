@@ -132,6 +132,7 @@ final class BrowserSettings: ObservableObject {
     // Preserve the old settings field for profiles shared with earlier builds.
     private var previousFolderApplication: URL?
     @Published var newTabDestination = BrowserNewTabDestination.computer { didSet { save() } }
+    @Published var interceptsDesktopFolderDoubleClicks = true { didSet { save() } }
     @Published var opensArchivesInTraverse = true { didSet { save() } }
     @Published var quickCompressionFormat = ArchiveCreationFormat.zip { didSet { save() } }
     @Published var alwaysReviewArchiveCopies = false { didSet { save() } }
@@ -142,6 +143,17 @@ final class BrowserSettings: ObservableObject {
         if value.isValid { trashIndicator = value }
     }
     @Published var diagnosticHistoryEnabled = true { didSet { save() } }
+    @Published var appLogsEnabled = true { didSet { AppLog.configure(from: self); save() } }
+    @Published var appLogRetentionDays = AppLogStore.defaultRetentionDays {
+        didSet {
+            let clamped = [1, 3, 7].contains(appLogRetentionDays) ? appLogRetentionDays : 3
+            if appLogRetentionDays != clamped { appLogRetentionDays = clamped; return }
+            AppLog.configure(from: self)
+            save()
+        }
+    }
+    @Published var appLogPrivacy: AppLogPrivacyMode = .strict { didSet { AppLog.configure(from: self); save() } }
+    @Published var includeLogsInCrashReports = true { didSet { save() } }
     @Published var crashCaptureEnabled = true { didSet { save() } }
     @Published var automaticUpdateChecks = true { didSet { save() } }
     @Published var publicAutomaticUpdateChecks = false { didSet { save() } }
@@ -308,11 +320,115 @@ final class BrowserSettings: ObservableObject {
     @Published var appearance = BrowserAppearance.system { didSet { save() } }
     @Published var motion = BrowserMotionPreferences() { didSet { save() } }
     @Published var paneFocus = PaneFocusPreferences() { didSet { save() } }
-    @Published var navigationStyle = NavigationStyle.glass { didSet { save() } }
-    @Published var glassNavigation = true { didSet { save() } }
-    @Published var glassSidebar = true { didSet { save() } }
-    @Published var glassStatusBar = true { didSet { save() } }
-    @Published var glassFileContent = false { didSet { save() } }
+    private var syncingTheme = false
+    @Published var theme: TraverseThemeConfiguration = .systemNative {
+        didSet {
+            if !syncingTheme {
+                syncLegacyGlassFieldsFromTheme()
+            }
+            save()
+        }
+    }
+    @Published var navigationStyle = NavigationStyle.glass {
+        didSet {
+            if !syncingTheme { syncThemeFromLegacyGlassFields() }
+            save()
+        }
+    }
+    @Published var glassNavigation = true {
+        didSet {
+            if !syncingTheme { syncThemeFromLegacyGlassFields() }
+            save()
+        }
+    }
+    @Published var glassSidebar = true {
+        didSet {
+            if !syncingTheme { syncThemeFromLegacyGlassFields() }
+            save()
+        }
+    }
+    @Published var glassStatusBar = true {
+        didSet {
+            if !syncingTheme { syncThemeFromLegacyGlassFields() }
+            save()
+        }
+    }
+    @Published var glassFileContent = false {
+        didSet {
+            if !syncingTheme { syncThemeFromLegacyGlassFields() }
+            save()
+        }
+    }
+
+    private func syncLegacyGlassFieldsFromTheme() {
+        syncingTheme = true
+        defer { syncingTheme = false }
+        InterfaceAccent.themeAccentOverride = theme.globalAccent
+        let anyGlass = theme.anySectionUsesLiquidGlass
+        navigationStyle = anyGlass ? .glass : .solid
+        // Only update individual glass-area preferences when at least one section
+        // uses Liquid Glass, so switching master Surface Style to Solid and back
+        // remembers which areas had glass enabled.
+        if anyGlass {
+            glassNavigation = theme.effectiveTheme(for: .navigationBar).material == .liquidGlass
+            glassSidebar = theme.effectiveTheme(for: .sidebar).material == .liquidGlass
+            glassStatusBar = theme.effectiveTheme(for: .statusBar).material == .liquidGlass
+            glassFileContent = theme.effectiveTheme(for: .fileContent).material == .liquidGlass
+        }
+    }
+
+    private func syncThemeFromLegacyGlassFields() {
+        syncingTheme = true
+        defer { syncingTheme = false }
+        var updated = theme
+        if navigationStyle == .solid {
+            updated.global.material = .solid
+            for section in TraverseThemeSection.allCases {
+                if var over = updated.sectionOverrides[section] {
+                    over.material = .solid
+                    updated.sectionOverrides[section] = over
+                }
+            }
+        } else {
+            updated.global.material = .liquidGlass
+            if updated.global.transparency < 0.05 {
+                updated.global.transparency = 0.55
+            }
+            func syncSection(_ section: TraverseThemeSection, glass: Bool) {
+                let desired: TraverseSurfaceMaterial = glass ? .liquidGlass : .solid
+                if var over = updated.sectionOverrides[section] {
+                    over.material = desired
+                    if desired == .liquidGlass && over.transparency < 0.05 {
+                        over.transparency = section.isHighDensityTextSurface ? 0.30 : updated.global.transparency
+                    } else if desired == .solid {
+                        over.transparency = 0
+                    }
+                    // Prune redundant override when it matches global completely.
+                    if over == updated.global {
+                        updated.sectionOverrides.removeValue(forKey: section)
+                    } else {
+                        updated.sectionOverrides[section] = over
+                    }
+                } else if updated.global.material != desired {
+                    var over = updated.global
+                    over.material = desired
+                    if desired == .solid {
+                        over.transparency = 0
+                    } else if over.transparency < 0.05 {
+                        over.transparency = section.isHighDensityTextSurface ? 0.30 : 0.55
+                    }
+                    updated.sectionOverrides[section] = over
+                }
+            }
+            syncSection(.navigationBar, glass: glassNavigation)
+            syncSection(.titleAndTabs, glass: glassNavigation)
+            syncSection(.sidebar, glass: glassSidebar)
+            syncSection(.statusBar, glass: glassStatusBar)
+            syncSection(.fileContent, glass: glassFileContent)
+        }
+        InterfaceAccent.themeAccentOverride = updated.globalAccent
+        theme = updated
+    }
     @Published private(set) var initialSetupCompleted = false
     @Published var editorTourCompleted = false { didSet { save() } }
     @Published var restoresSession = true {
@@ -375,6 +491,7 @@ final class BrowserSettings: ObservableObject {
     @Published var showsFileExtensions = true { didSet { save() } }
     @Published var showsFileThumbnails = true { didSet { save() } }
     @Published var showsFinderTagDots = true { didSet { save() } }
+    @Published var tintsTaggedFolders = true { didSet { save() } }
     @Published var showsSidebarTags = true { didSet { save() } }
     @Published var foldersFirst = true { didSet { save() } }
     @Published var showsModifiedColumn = true { didSet { save() } }
@@ -424,6 +541,10 @@ final class BrowserSettings: ObservableObject {
         var addressVisitEntryLimit = 200
         var addressVisitDays = 30
         var diagnosticHistoryEnabled = true
+        var appLogsEnabled = true
+        var appLogRetentionDays = AppLogStore.defaultRetentionDays
+        var appLogPrivacy: AppLogPrivacyMode = .strict
+        var includeLogsInCrashReports = true
         var crashCaptureEnabled = true
         var automaticUpdateChecks = true
         var publicAutomaticUpdateChecks = false
@@ -449,6 +570,7 @@ final class BrowserSettings: ObservableObject {
         var glassSidebar = true
         var glassStatusBar = true
         var glassFileContent = false
+        var theme: TraverseThemeConfiguration? = nil
         var initialSetupCompleted = false
         var editorTourCompleted = false
         var restoresSession = true
@@ -482,6 +604,7 @@ final class BrowserSettings: ObservableObject {
         var showsFileExtensions = true
         var showsFileThumbnails = true
         var showsFinderTagDots = true
+        var tintsTaggedFolders = true
         var showsSidebarTags = true
         var foldersFirst = true
         var showsModifiedColumn = true
@@ -490,6 +613,7 @@ final class BrowserSettings: ObservableObject {
         var showsCreatedColumn = false
         var showsAccessedColumn = false
         var showsExtensionColumn = false
+        var interceptsDesktopFolderDoubleClicks = true
 
         enum CodingKeys: String, CodingKey {
             case newTabDestination, interfaceSize, previousFolderApplication, editorPreferences
@@ -504,23 +628,24 @@ final class BrowserSettings: ObservableObject {
             case addressPresentation, addressSuggestionLimit, ranksAddressVisits, addressVisitEntryLimit, addressVisitDays
             case version, showsCommandRow, showsPathBar, showsHiddenFiles, keyboardProfile, customBehavior, appearance, navigationStyle
             case showsTerminalButton, showsGitControls, showsGitIndexCounts, showsGitFileBadges, externalComparisonTool
-            case diagnosticHistoryEnabled, crashCaptureEnabled
+            case diagnosticHistoryEnabled, appLogsEnabled, appLogRetentionDays, appLogPrivacy, includeLogsInCrashReports, crashCaptureEnabled
             case automaticUpdateChecks, publicAutomaticUpdateChecks, updateInvitationSaved, pendingUpdateBuild
             case publicLastUpdateCheck
             case supportReminders
             case shortcutPreferences
             case paneFocus
             case motion
-            case glassNavigation, glassSidebar, glassStatusBar, glassFileContent, restoresSession, autoRefreshFolders
+            case glassNavigation, glassSidebar, glassStatusBar, glassFileContent, theme, restoresSession, autoRefreshFolders
             case initialSetupCompleted, editorTourCompleted
             case startupMode, startupProfileID
             case operationIndicatorPosition, showsDockProgress, reviewsRecoveryAtStartup, autoSettleVerifiedOperations, quietOperationFeedback, confirmCloudTrash, cloudTextOpenMode, preferredTerminalApp, tabSwitchesPanes, operationReviewAcknowledgements
             case transferMetadata, conflictPreferences, ejectNewWorkPolicy, groupedCopyPreview, showsSidebarEject, showsDriveStatus, renamesSelectedNameOnClick, hiddenEjectVolumes
             case showsEmptyNetworkStorage, expandsNetworkStorage
             case copyPreviewActivationReceipt, copyPreviewDisclosureAccepted
-            case viewMode, rowDensity, showsFileExtensions, showsFileThumbnails, showsFinderTagDots, showsSidebarTags, foldersFirst
+            case viewMode, rowDensity, showsFileExtensions, showsFileThumbnails, showsFinderTagDots, tintsTaggedFolders, showsSidebarTags, foldersFirst
             case showsModifiedColumn, showsKindColumn, showsSizeColumn
             case showsCreatedColumn, showsAccessedColumn, showsExtensionColumn
+            case interceptsDesktopFolderDoubleClicks
         }
 
         init(from decoder: Decoder) throws {
@@ -582,6 +707,11 @@ final class BrowserSettings: ObservableObject {
                 throw DecodingError.dataCorruptedError(forKey: .addressSuggestionLimit, in: values, debugDescription: "Invalid address settings")
             }
             diagnosticHistoryEnabled = try values.decodeIfPresent(Bool.self, forKey: .diagnosticHistoryEnabled) ?? true
+            appLogsEnabled = try values.decodeIfPresent(Bool.self, forKey: .appLogsEnabled) ?? true
+            let rawRetention = try values.decodeIfPresent(Int.self, forKey: .appLogRetentionDays) ?? AppLogStore.defaultRetentionDays
+            appLogRetentionDays = [1, 3, 7].contains(rawRetention) ? rawRetention : AppLogStore.defaultRetentionDays
+            appLogPrivacy = try values.decodeIfPresent(AppLogPrivacyMode.self, forKey: .appLogPrivacy) ?? .strict
+            includeLogsInCrashReports = try values.decodeIfPresent(Bool.self, forKey: .includeLogsInCrashReports) ?? true
             crashCaptureEnabled = try values.decodeIfPresent(Bool.self, forKey: .crashCaptureEnabled) ?? true
             automaticUpdateChecks = try values.decodeIfPresent(Bool.self, forKey: .automaticUpdateChecks) ?? true
             publicAutomaticUpdateChecks = try values.decodeIfPresent(Bool.self, forKey: .publicAutomaticUpdateChecks) ?? false
@@ -616,6 +746,7 @@ final class BrowserSettings: ObservableObject {
             glassSidebar = try values.decodeIfPresent(Bool.self, forKey: .glassSidebar) ?? true
             glassStatusBar = try values.decodeIfPresent(Bool.self, forKey: .glassStatusBar) ?? true
             glassFileContent = try values.decodeIfPresent(Bool.self, forKey: .glassFileContent) ?? false
+            theme = try values.decodeIfPresent(TraverseThemeConfiguration.self, forKey: .theme)
             // New profiles reopen by default. Existing documents, including
             // versions predating startupMode, retain their earlier opt-in rule.
             restoresSession = try values.decodeIfPresent(Bool.self, forKey: .restoresSession) ?? false
@@ -659,6 +790,7 @@ final class BrowserSettings: ObservableObject {
             showsFileExtensions = try values.decodeIfPresent(Bool.self, forKey: .showsFileExtensions) ?? true
             showsFileThumbnails = try values.decodeIfPresent(Bool.self, forKey: .showsFileThumbnails) ?? true
             showsFinderTagDots = try values.decodeIfPresent(Bool.self, forKey: .showsFinderTagDots) ?? true
+            tintsTaggedFolders = try values.decodeIfPresent(Bool.self, forKey: .tintsTaggedFolders) ?? true
             showsSidebarTags = try values.decodeIfPresent(Bool.self, forKey: .showsSidebarTags) ?? true
             foldersFirst = try values.decodeIfPresent(Bool.self, forKey: .foldersFirst) ?? true
             showsModifiedColumn = try values.decodeIfPresent(Bool.self, forKey: .showsModifiedColumn) ?? true
@@ -667,6 +799,7 @@ final class BrowserSettings: ObservableObject {
             showsCreatedColumn = try values.decodeIfPresent(Bool.self, forKey: .showsCreatedColumn) ?? false
             showsAccessedColumn = try values.decodeIfPresent(Bool.self, forKey: .showsAccessedColumn) ?? false
             showsExtensionColumn = try values.decodeIfPresent(Bool.self, forKey: .showsExtensionColumn) ?? false
+            interceptsDesktopFolderDoubleClicks = try values.decodeIfPresent(Bool.self, forKey: .interceptsDesktopFolderDoubleClicks) ?? true
         }
 
         static func validApplicationURL(_ url: URL) -> Bool {
@@ -702,6 +835,10 @@ final class BrowserSettings: ObservableObject {
             addressVisitEntryLimit = settings.addressVisitEntryLimit
             addressVisitDays = settings.addressVisitDays
             diagnosticHistoryEnabled = settings.diagnosticHistoryEnabled
+            appLogsEnabled = settings.appLogsEnabled
+            appLogRetentionDays = settings.appLogRetentionDays
+            appLogPrivacy = settings.appLogPrivacy
+            includeLogsInCrashReports = settings.includeLogsInCrashReports
             crashCaptureEnabled = settings.crashCaptureEnabled
             automaticUpdateChecks = settings.automaticUpdateChecks
             publicAutomaticUpdateChecks = settings.publicAutomaticUpdateChecks
@@ -727,6 +864,7 @@ final class BrowserSettings: ObservableObject {
             glassSidebar = settings.glassSidebar
             glassStatusBar = settings.glassStatusBar
             glassFileContent = settings.glassFileContent
+            theme = settings.theme
             restoresSession = settings.restoresSession
             startupMode = settings.startupMode
             newTabDestination = settings.newTabDestination
@@ -767,6 +905,7 @@ final class BrowserSettings: ObservableObject {
             showsFileExtensions = settings.showsFileExtensions
             showsFileThumbnails = settings.showsFileThumbnails
             showsFinderTagDots = settings.showsFinderTagDots
+            tintsTaggedFolders = settings.tintsTaggedFolders
             showsSidebarTags = settings.showsSidebarTags
             foldersFirst = settings.foldersFirst
             showsModifiedColumn = settings.showsModifiedColumn
@@ -775,6 +914,7 @@ final class BrowserSettings: ObservableObject {
             showsCreatedColumn = settings.showsCreatedColumn
             showsAccessedColumn = settings.showsAccessedColumn
             showsExtensionColumn = settings.showsExtensionColumn
+            interceptsDesktopFolderDoubleClicks = settings.interceptsDesktopFolderDoubleClicks
         }
     }
 
@@ -820,6 +960,10 @@ final class BrowserSettings: ObservableObject {
             addressVisitEntryLimit = value.addressVisitEntryLimit
             addressVisitDays = value.addressVisitDays
             diagnosticHistoryEnabled = value.diagnosticHistoryEnabled
+            appLogsEnabled = value.appLogsEnabled
+            appLogRetentionDays = value.appLogRetentionDays
+            appLogPrivacy = value.appLogPrivacy
+            includeLogsInCrashReports = value.includeLogsInCrashReports
             crashCaptureEnabled = value.crashCaptureEnabled
             automaticUpdateChecks = value.automaticUpdateChecks
             publicAutomaticUpdateChecks = value.publicAutomaticUpdateChecks
@@ -840,11 +984,20 @@ final class BrowserSettings: ObservableObject {
             shortcutPreferences = value.shortcutPreferences
             appearance = value.appearance
             paneFocus = value.paneFocus
+            syncingTheme = true
             navigationStyle = value.navigationStyle
             glassNavigation = value.glassNavigation
             glassSidebar = value.glassSidebar
             glassStatusBar = value.glassStatusBar
             glassFileContent = value.glassFileContent
+            if let decodedTheme = value.theme {
+                theme = decodedTheme
+                syncLegacyGlassFieldsFromTheme()
+            } else {
+                theme = .systemNative
+                syncThemeFromLegacyGlassFields()
+            }
+            syncingTheme = false
             restoresSession = value.restoresSession
             startupMode = value.startupMode
             newTabDestination = value.newTabDestination
@@ -885,6 +1038,7 @@ final class BrowserSettings: ObservableObject {
             showsFileExtensions = value.showsFileExtensions
             showsFileThumbnails = value.showsFileThumbnails
             showsFinderTagDots = value.showsFinderTagDots
+            tintsTaggedFolders = value.tintsTaggedFolders
             showsSidebarTags = value.showsSidebarTags
             foldersFirst = value.foldersFirst
             showsModifiedColumn = value.showsModifiedColumn
@@ -893,6 +1047,7 @@ final class BrowserSettings: ObservableObject {
             showsCreatedColumn = value.showsCreatedColumn
             showsAccessedColumn = value.showsAccessedColumn
             showsExtensionColumn = value.showsExtensionColumn
+            interceptsDesktopFolderDoubleClicks = value.interceptsDesktopFolderDoubleClicks
             restoring = false
         }
         if let file {
@@ -1046,6 +1201,8 @@ struct BrowserSettingsView: View {
     @State private var searchReveal: SearchReveal?
     @State private var analysisMaintenanceRunning = false
     @State private var analysisMaintenanceMessage = ""
+    @State private var cacheCleanupRunning = false
+    @State private var cacheCleanupMessage = ""
     @StateObject private var folderDefaultPresentation: FolderDefaultSettingsPresentation
     let folderDefaultsOwner: ApplicationFolderDefaults
     let namesOwner: ApplicationPrivateNames
@@ -1285,7 +1442,7 @@ struct BrowserSettingsView: View {
             observedPage(Form {
                 if let coordinator = folderDefaultPresentation.owner.coordinator {
                     Section {
-                        FolderDefaultSettingsCard(owner: coordinator, presentation: folderDefaultPresentation)
+                        FolderDefaultSettingsCard(owner: coordinator, presentation: folderDefaultPresentation, settings: settings)
                             .settingsSearchAnchor("Default Folder App")
                     }
                 }
@@ -1300,6 +1457,35 @@ struct BrowserSettingsView: View {
                     Text("Applies when Traverse next starts. Native capture may contain private paths and is kept only on this Mac, up to five reports within 4 MiB. Nothing is uploaded automatically. Review, redact, export or remove copies in Help → Crash Reports & Feedback.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingButton("Crash Reports & Feedback…") { ApplicationCrashReports.shared.show(settings: settings) }
+                }
+                Section("App logs") {
+                    settingToggle("Record local operational logs", isOn: $settings.appLogsEnabled)
+                    settingPicker("Auto-delete logs after", selection: $settings.appLogRetentionDays) {
+                        Text("1 day").tag(1)
+                        Text("3 days").tag(3)
+                        Text("7 days").tag(7)
+                    }
+                    .disabled(!settings.appLogsEnabled)
+                    settingPicker("Privacy redaction", selection: $settings.appLogPrivacy) {
+                        ForEach(AppLogPrivacyMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .disabled(!settings.appLogsEnabled)
+                    Text(settings.appLogPrivacy.summary)
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                    settingToggle("Include redacted recent logs in Crash Reports", isOn: $settings.includeLogsInCrashReports)
+                        .disabled(!settings.appLogsEnabled)
+                    Text("Logs capture actions and function traces locally to help diagnose crashes. Older files expire automatically and stay within a 16 MiB rolling cap.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        settingButton("Open App Logs…") {
+                            TraverseHelpController.shared.show(.diagnostics, settings: settings, offscreen: false)
+                        }
+                        settingButton("Clear App Logs Now") {
+                            Task { await AppLog.clearAll() }
+                        }
+                    }
                 }
                 Section("Updates") {
                     settingToggle("Show What’s New after updates", isOn: $settings.updateNotices.enabled)
@@ -1346,8 +1532,6 @@ struct BrowserSettingsView: View {
                              : "Enable Eject buttons beside external drives first.")
                             .interfaceFont(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Moves the address and its suggestions to the bottom of each pane, and combines navigation and Search with the tabs. Click an ancestor to navigate or control-click for folder actions. Option-Command-P switches layouts.")
-                        .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingPicker("Start with", selection: Binding(get: { settings.startupMode }, set: { mode in
                         Task {
                             do { try await settings.chooseStartup(mode, profile: settings.startupProfileID); startupNotice = "" }
@@ -1480,8 +1664,29 @@ struct BrowserSettingsView: View {
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                     Text("Downloads, Desktop, Documents and private/system locations currently require explicit Analyze Storage while their automatic-access support is qualified.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
-                    settingButton("Inspect Traverse Storage…") { ApplicationStorageAnalysis.shared.showAppStorage(settings: settings) }
-                        .disabled(settings.storageStateDirectory == nil)
+                    HStack(spacing: 8) {
+                        settingButton("Inspect Traverse Storage…") { ApplicationStorageAnalysis.shared.showAppStorage(settings: settings) }
+                            .disabled(settings.storageStateDirectory == nil)
+                        settingButton(cacheCleanupRunning ? "Cleaning…" : "Clean Temporary Caches Now") {
+                            cacheCleanupRunning = true
+                            cacheCleanupMessage = ""
+                            Task {
+                                let report = await TraverseStorageMaintenance.shared.runManualCleanup()
+                                await MainActor.run {
+                                    cacheCleanupRunning = false
+                                    if report.removedItems > 0 {
+                                        cacheCleanupMessage = "Cleaned \(report.removedItems) temporary item(s) (\(report.formattedReclaimedBytes) reclaimed)."
+                                    } else {
+                                        cacheCleanupMessage = "No temporary caches needed cleanup."
+                                    }
+                                }
+                            }
+                        }
+                        .disabled(cacheCleanupRunning)
+                    }
+                    if !cacheCleanupMessage.isEmpty {
+                        Text(cacheCleanupMessage).interfaceFont(.caption).foregroundStyle(.secondary)
+                    }
                     Text("Shows local app state separately from macOS Spotlight, developer fixtures and recovery files stored elsewhere. This is read-only; no persistent content index is created.")
                         .interfaceFont(.caption).foregroundStyle(.secondary)
                 }
@@ -1524,6 +1729,8 @@ struct BrowserSettingsView: View {
                     settingPicker("Surface style", selection: $settings.navigationStyle) {
                         ForEach(NavigationStyle.allCases) { Text($0.rawValue).tag($0) }
                     }
+                    TraverseThemeSettingsSummaryCard(settings: settings)
+                        .settingsSearchAnchor("Theme Studio")
                     Group {
                         settingToggle("Glass navigation", isOn: $settings.glassNavigation)
                         settingToggle("Glass sidebar", isOn: $settings.glassSidebar)
@@ -1551,6 +1758,9 @@ struct BrowserSettingsView: View {
                         ForEach(BrowserRowDensity.allCases) { Text($0.rawValue).tag($0) }
                     }
                     settingToggle("Show Finder color tag dots", isOn: $settings.showsFinderTagDots)
+                    settingToggle("Tint folder icons with primary tag color", isOn: $settings.tintsTaggedFolders)
+                    Text("Tagged folders take the color of their primary Finder tag, matching macOS Finder.")
+                        .interfaceFont(.caption).foregroundStyle(.secondary)
                     settingToggle("Show Tags in sidebar", isOn: $settings.showsSidebarTags)
                     settingButton("Customize Sidebar…") {
                         if let browser = NSApp.windows.compactMap({

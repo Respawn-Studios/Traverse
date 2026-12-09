@@ -160,6 +160,8 @@ private final class CrashReportWorker: @unchecked Sendable {
     @Published private(set) var canDiscardPending = false
     @Published var includeOtherThreads = false
     @Published private(set) var hasCurrentDeviceInfo = false
+    @Published var includeRecentActivityLogs = true
+    static let recentActivityHeading = "## Recent App Activity (Redacted)"
     private let worker = CrashReportWorker()
     private var controller: NSWindowController?
     private var started = false
@@ -282,8 +284,8 @@ private final class CrashReportWorker: @unchecked Sendable {
         if let report = current {
             if let draft = drafts[report.id], draft.devicePrepared {
                 document = draft.text; devicePrepared = true
-            } else if let draft = drafts[report.id] { prepareDocument(draft.text) }
-            else { prepareDocument((try? report.text()) ?? "") }
+            } else if let draft = drafts[report.id] { prepareDocument(draft.text, capturedAt: report.capturedAt) }
+            else { prepareDocument((try? report.text()) ?? "", capturedAt: report.capturedAt) }
         }
     }
 
@@ -297,18 +299,52 @@ private final class CrashReportWorker: @unchecked Sendable {
     /// Device facts belong in the first editable draft, before any sharing
     /// action. Never append hidden fields when copying, exporting or opening a
     /// GitHub draft: those actions still use exactly the text the user reviewed.
-    private func prepareDocument(_ body: String) {
+    private func prepareDocument(_ body: String, capturedAt: Date? = nil) {
         let ticket = UUID(); reportPreparation = ticket
         document = body; devicePrepared = false; preparingReport = true
+        let shouldIncludeLogs = (settings?.includeLogsInCrashReports ?? true) && includeRecentActivityLogs
+        let privacy = settings?.appLogPrivacy ?? .strict
         Task {
             let details = await worker.deviceDetails(deviceDetails)
+            let breadcrumbs: String = shouldIncludeLogs
+                ? await AppLog.recentBreadcrumbsForCrash(before: capturedAt, limit: 40, maxBytes: 3_500, privacy: privacy)
+                : ""
             guard reportPreparation == ticket else { return }
             preparingReport = false
             guard document.utf8.count + details.utf8.count + 2 <= CrashReportRedaction.maximumBytes else {
                 notice = "Device details could not fit in this report. Review the text before sharing."; return
             }
             document += "\n\n" + details
+            if !breadcrumbs.isEmpty {
+                let logSection = "\n\n" + Self.recentActivityHeading + "\n\n" + breadcrumbs
+                if document.utf8.count + logSection.utf8.count <= CrashReportRedaction.maximumBytes {
+                    document += logSection
+                }
+            }
             devicePrepared = true
+        }
+    }
+
+    func toggleRecentActivityLogs(_ include: Bool) {
+        includeRecentActivityLogs = include
+        settings?.includeLogsInCrashReports = include
+        let marker = "\n\n" + Self.recentActivityHeading
+        if !include {
+            if let range = document.range(of: marker) {
+                document.removeSubrange(range.lowerBound..<document.endIndex)
+            }
+            return
+        }
+        guard !document.contains(Self.recentActivityHeading), !preparingReport else { return }
+        let capturedAt = current?.capturedAt
+        let privacy = settings?.appLogPrivacy ?? .strict
+        Task {
+            let breadcrumbs = await AppLog.recentBreadcrumbsForCrash(before: capturedAt, limit: 40, maxBytes: 3_500, privacy: privacy)
+            guard !breadcrumbs.isEmpty, includeRecentActivityLogs, !document.contains(Self.recentActivityHeading) else { return }
+            let section = marker + "\n\n" + breadcrumbs
+            if document.utf8.count + section.utf8.count <= CrashReportRedaction.maximumBytes {
+                document += section
+            }
         }
     }
 

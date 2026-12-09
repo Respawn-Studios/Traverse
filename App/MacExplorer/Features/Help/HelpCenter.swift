@@ -205,7 +205,7 @@ extension TraverseReleaseNote {
         show(page, settings: settings, offscreen: false)
     }
     #endif
-    private func show(_ page: TraverseHelpPage, settings: BrowserSettings, offscreen: Bool) {
+    func show(_ page: TraverseHelpPage, settings: BrowserSettings, offscreen: Bool = false) {
         self.page = page; self.settings = settings
         let window: NSWindow
         if let existing = self.window { window = existing }
@@ -353,9 +353,139 @@ private struct TraverseHelpView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+    @State private var activityRecords: [AppLogRecord] = []
+    @State private var activityCategory: AppLogCategory? = nil
+    @State private var activityMinLevel: AppLogLevel = .info
+    @State private var activityQuery: String = ""
+    @State private var activityStorageBytes: UInt64 = 0
+    @State private var activityCopiedNotice: String = ""
+
+    private func reloadActivityLogs() {
+        let cat = activityCategory
+        let lvl = activityMinLevel
+        let q = activityQuery
+        Task {
+            let entries = await AppLog.recentEntries(limit: 400, category: cat, minimumLevel: lvl, query: q)
+            let bytes = await AppLog.storageBytes()
+            await MainActor.run {
+                activityRecords = entries
+                activityStorageBytes = bytes
+            }
+        }
+    }
+
     private var diagnosticHistory: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle("Record app logs", isOn: $settings.diagnosticHistoryEnabled)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("Live Operational Activity")
+                        .interfaceFont(.headline)
+                    Text(settings.appLogPrivacy.displayName)
+                        .interfaceFont(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(InterfaceAccent.color.opacity(0.14), in: Capsule())
+                    Text("\(settings.appLogRetentionDays)d · \(ByteCountFormatter.string(fromByteCount: Int64(activityStorageBytes), countStyle: .file))")
+                        .interfaceFont(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Refresh") { reloadActivityLogs() }
+                        .controlSize(.small)
+                    Button("Copy Redacted") {
+                        Task {
+                            let text = await AppLog.exportText(privacy: settings.appLogPrivacy)
+                            await MainActor.run {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(text, forType: .string)
+                                activityCopiedNotice = text.isEmpty ? "No operational log entries yet." : "Copied redacted activity logs."
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    Button("Clear") {
+                        Task {
+                            await AppLog.clearAll()
+                            reloadActivityLogs()
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                HStack(spacing: 8) {
+                    TextField("Filter events, functions, or messages…", text: $activityQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: activityQuery) { _, _ in reloadActivityLogs() }
+                    Picker("Category", selection: $activityCategory) {
+                        Text("All Categories").tag(Optional<AppLogCategory>.none)
+                        ForEach(AppLogCategory.allCases) { cat in
+                            Text(cat.displayName).tag(Optional(cat))
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 128)
+                    .onChange(of: activityCategory) { _, _ in reloadActivityLogs() }
+                    Picker("Level", selection: $activityMinLevel) {
+                        ForEach(AppLogLevel.allCases, id: \.self) { level in
+                            Text(level.displayName + "+").tag(level)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 104)
+                    .onChange(of: activityMinLevel) { _, _ in reloadActivityLogs() }
+                }
+                if !activityCopiedNotice.isEmpty {
+                    Text(activityCopiedNotice)
+                        .interfaceFont(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if activityRecords.isEmpty {
+                    Text(settings.appLogsEnabled ? "No operational events match the current filter yet." : "Operational logging is turned off in Settings -> General.")
+                        .interfaceFont(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(activityRecords) { item in
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    Text(item.timestamp.formatted(date: .omitted, time: .standard))
+                                        .interfaceFont(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                    Text("[\(item.category.rawValue)/\(item.level.rawValue)]")
+                                        .interfaceFont(.caption2.monospaced())
+                                        .foregroundStyle(item.level >= .error ? InterfaceStatusTone.error.textColor : (item.level == .warning ? InterfaceStatusTone.warning.textColor : InterfaceAccent.color))
+                                    Text(item.event)
+                                        .interfaceFont(.caption.monospaced().weight(.medium))
+                                    if !item.sourceFunction.isEmpty {
+                                        Text(item.sourceFunction)
+                                            .interfaceFont(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    if !item.message.isEmpty {
+                                        Text(item.message)
+                                            .interfaceFont(.caption)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 2)
+                                .textSelection(.enabled)
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .frame(minHeight: 110, maxHeight: 170)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+                }
+            }
+            .onAppear { reloadActivityLogs() }
+
+            Divider()
+
+            Toggle("Record technical checkpoints", isOn: $settings.diagnosticHistoryEnabled)
             Text("Technical logs for troubleshooting: checkpoints, worker stages, state, timings, error symbols and command/job correlations. Kept on this Mac for up to 14 days / 64 MiB. File names, paths, search text, passwords and file contents are excluded.")
                 .interfaceFont(.caption).foregroundStyle(.secondary)
             HStack {

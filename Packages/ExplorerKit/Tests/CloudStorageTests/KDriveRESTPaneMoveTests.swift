@@ -16,7 +16,7 @@ import Testing
         let state = try LocalStorageTestFixtures.directory()
         defer { try? FileManager.default.removeItem(at: state) }
         let history = KDriveRESTRenameHistory(stateDirectory: state)
-        let focused = Mutex(true)
+        let focused = LockedBox(true)
         let wire = Wire(scenario, state: state) { focused.withLock { $0 = false } }
         let (sender, source) = try await open(wire, folder: 41, moving: true)
         let (receiver, target) = try await open(wire, folder: 42, creating: true)
@@ -122,7 +122,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: state) }
         let wire = Wire(.verified, state: state) {}
         let (sender, home) = try await open(wire, folder: 40)
-        let confirmationChecks = Mutex(0)
+        let confirmationChecks = LockedBox(0)
         await #expect(throws: KDriveRESTFailure.changed) {
             try await sender.openFolderInNewTab(42, in: home) { confirmationChecks.withLock { $0 += 1; return $0 == 1 } }
         }

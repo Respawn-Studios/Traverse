@@ -61,6 +61,7 @@ final class BrowserSearchController: NSObject {
     private var cloudFolderScope: SearchScope?
     private var chosenCloudSearchFolder: CloudFolderObservation?
     private var submittedFilenameRequest: SearchRequest?
+    private(set) var activeFinderTag: String?
     private let filtersPopover = NSPopover()
     private let filterFeedback = label("", size: 11, color: .secondaryLabelColor)
     private var filtersContent: NSStackView?
@@ -181,6 +182,21 @@ final class BrowserSearchController: NSObject {
         browser?.folderFilter.focus()
     }
 
+    func searchFinderTag(_ tagName: String, scopeThisMac: Bool = true) {
+        let trimmed = tagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, admittedLocalSearchBrowser() != nil else { return }
+        activeFinderTag = trimmed
+        queryField.stringValue = ""
+        sources = .files
+        if scopeThisMac || !canSearchFolder {
+            scopePopup.selectItem(at: 1)
+            externalToggle.state = .on
+        } else {
+            scopePopup.selectItem(at: 0)
+        }
+        submit()
+    }
+
     func submit() {
         guard let browser = admittedLocalSearchBrowser() else { return }
         let text = queryField.stringValue
@@ -188,11 +204,12 @@ final class BrowserSearchController: NSObject {
         do { request = try makeRequest(filename: "") }
         catch { presentFilterError(error); return }
         clearFilterError()
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty || activeFinderTag != nil else {
             presentError("Enter a name to search", detail: "Press Return or Search after entering a filename, nickname or label."); return
         }
-        let filenameRequest = sources == .saved ? nil : try? makeRequest(filename: text)
-        let nameQuery = sources == .files ? nil : try? RememberedNameQuery(text: text,
+        let filenameRequest = (sources == .saved && activeFinderTag == nil) ? nil : try? makeRequest(filename: text)
+        let nameQuery = (sources == .files || trimmedText.isEmpty) ? nil : try? RememberedNameQuery(text: text,
             match: exactToggle.state == .on ? .exact : .prefixAndWords,
             separatorTolerant: browser.settings.symbolTolerantNames)
         guard filenameRequest != nil || nameQuery != nil else {
@@ -226,7 +243,9 @@ final class BrowserSearchController: NSObject {
         wasStopped = false
         ranFiles = sources != .saved
         fileQueryUnavailable = ranFiles && filenameRequest == nil
-        effectiveQuery = text
+        effectiveQuery = activeFinderTag.map { tag in
+            trimmedText.isEmpty ? "Tag: \(tag)" : "Tag: \(tag) · \(text)"
+        } ?? text
         if folderScope == nil {
             effectiveScope = externalToggle.state == .on ? "This Mac + external drives · Spotlight" : "This Mac · Spotlight"
         } else {
@@ -294,9 +313,9 @@ final class BrowserSearchController: NSObject {
             else {
                 #if DEBUG
                 if let fixture = self.indexedFixtureScope { session = self.indexed.start(request: request, scope: fixture) }
-                else { session = self.indexed.start(request: request, includeExternalVolumes: includeExternal) }
+                else { session = self.indexed.start(request: request, includeExternalVolumes: includeExternal, showHidden: browser.settings.showsHiddenFiles) }
                 #else
-                session = self.indexed.start(request: request, includeExternalVolumes: includeExternal)
+                session = self.indexed.start(request: request, includeExternalVolumes: includeExternal, showHidden: browser.settings.showsHiddenFiles)
                 #endif
             }
             self.session = session
@@ -350,6 +369,7 @@ final class BrowserSearchController: NSObject {
             browser.renderFilePresentation(selection: [])
         }
         filtersPopover.close()
+        activeFinderTag = nil
         view.isHidden = true
         browser?.folderFilter.showFilterField()
         browser?.folderFilter.synchronize()
@@ -742,11 +762,16 @@ final class BrowserSearchController: NSObject {
         let suffix = extensionField.stringValue.trimmingCharacters(in: .whitespaces)
         return try SearchRequest(filename: filename ?? queryField.stringValue, filenameMatch: exactToggle.state == .on ? .exact : .contains,
                                  kind: kind, filenameExtension: suffix.isEmpty ? nil : suffix, byteRange: byteRange, dateRange: dateRange,
-                                 symbolTolerant: browser?.settings.symbolTolerantNames ?? true)
+                                 symbolTolerant: browser?.settings.symbolTolerantNames ?? true,
+                                 finderTag: activeFinderTag)
     }
 
     private func filterDescription(_ request: SearchRequest) -> String {
-        var values = [request.filenameMatch == .exact ? "Complete filename" : "Filename contains"]
+        var values: [String] = []
+        if let tag = request.finderTag { values.append("Tag: " + tag) }
+        if !request.filename.isEmpty {
+            values.append(request.filenameMatch == .exact ? "Complete filename" : "Filename contains")
+        }
         if let kind = request.kind { values.append("Type: " + kind.rawValue) }
         if let suffix = request.filenameExtension { values.append("Extension: " + suffix) }
         if request.byteRange != nil {
@@ -954,7 +979,14 @@ final class BrowserSearchController: NSObject {
         sources = value; filtersChanged(sender); rebuildSearchMenu(); browser?.folderFilter.synchronize()
     }
     @objc private func moreSavedNames(_ sender: Any?) { savedNames.loadMore() }
-    @objc private func scopeChanged(_ sender: Any?) { filtersChanged(sender); rebuildSearchMenu(); browser?.folderFilter.synchronize() }
+    @objc private func scopeChanged(_ sender: Any?) {
+        filtersChanged(sender)
+        rebuildSearchMenu()
+        browser?.folderFilter.synchronize()
+        if activeFinderTag != nil && isShowingResults {
+            submit()
+        }
+    }
     @objc private func selectFolder(_ sender: Any?) { guard canSearchFolder else { return }; scopePopup.selectItem(at: 0); scopeChanged(sender) }
     @objc private func selectMac(_ sender: Any?) { scopePopup.selectItem(at: 1); scopeChanged(sender) }
     @objc private func toggleExternal(_ sender: Any?) { externalToggle.state = externalToggle.state == .on ? .off : .on; filtersChanged(sender) }

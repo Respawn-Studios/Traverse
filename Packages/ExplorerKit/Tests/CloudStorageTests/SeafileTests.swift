@@ -2531,7 +2531,8 @@ import Testing
             let reports = try await cold.pendingLibraryChanges(in: current, history: history)
             guard reports.count == 1, case .rename(let review) = reports[0] else { Issue.record("Missing pending library rename"); return }
             #expect(review.name == name && review.originalName == "Notes")
-            #expect(!current.canRenameLibrary(try #require(current.items.first)))
+            let firstItem = try #require(current.items.first)
+            #expect(!current.canRenameLibrary(firstItem))
             #expect(try await cold.checkLibraryRename(review, in: current, history: history) == .newNameVisible)
             #expect(try await cold.pendingLibraryChanges(in: current, history: history).count == 1)
             #expect(await coldWire.creates == 0)

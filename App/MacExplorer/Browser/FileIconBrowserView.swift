@@ -15,6 +15,14 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
     private var cut = Set<URL>()
     let thumbnails = FileIconThumbnails()
     private var showsExtensions = true
+    var tintsTaggedFolders = true {
+        didSet {
+            guard oldValue != tintsTaggedFolders else { return }
+            for item in visibleItems {
+                item.tintsTaggedFolders = tintsTaggedFolders
+            }
+        }
+    }
     var showsFullPathsInTooltips = false
     var emphasizesSelection = true {
         didSet { if emphasizesSelection != oldValue { refreshVisibleItems() } }
@@ -56,13 +64,20 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
     var onValidateDrop: ((NSDraggingInfo, URL?) -> NSDragOperation)?
     var onAcceptDrop: ((NSDraggingInfo, URL?) -> Bool)?
     var onDragExited: (() -> Void)?
+    var solidBackgroundColor: NSColor = .controlBackgroundColor {
+        didSet { applyContentBackground() }
+    }
     var contentBackgroundIsTransparent = false {
-        didSet {
-            collectionView.backgroundColors = contentBackgroundIsTransparent ? [.clear] : [.controlBackgroundColor]
-            scrollView.drawsBackground = !contentBackgroundIsTransparent
-            scrollView.contentView.drawsBackground = !contentBackgroundIsTransparent
-            needsDisplay = true
-        }
+        didSet { applyContentBackground() }
+    }
+
+    private func applyContentBackground() {
+        collectionView.backgroundColors = contentBackgroundIsTransparent ? [.clear] : [solidBackgroundColor]
+        scrollView.backgroundColor = solidBackgroundColor
+        scrollView.contentView.backgroundColor = solidBackgroundColor
+        scrollView.drawsBackground = !contentBackgroundIsTransparent
+        scrollView.contentView.drawsBackground = !contentBackgroundIsTransparent
+        needsDisplay = true
     }
 
     var orderedSelectedURLs: [URL] {
@@ -352,6 +367,7 @@ final class FileIconBrowserView: NSView, NSCollectionViewDataSource, NSCollectio
     }
     private func configure(_ item: FileIconItem, entry: FileEntry) {
         let opening = openingAppearanceForEntry?(entry) ?? .ordinary
+        item.tintsTaggedFolders = tintsTaggedFolders
         item.configure(entry, showsExtensions: showsExtensions, cut: cut.contains(entry.url), emphasized: selectionIsEmphasized,
                        openingAppearance: opening, git: gitBadgeForEntry?(entry), thumbnail: thumbnails.image(for: entry))
         if showsFullPathsInTooltips {
@@ -713,11 +729,13 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
     var onAccessibleOpen: ((URL) -> Bool)?
     var emphasized = false { didSet { refreshAppearance() } }
     var isDropTarget = false { didSet { refreshAppearance() } }
+    var tintsTaggedFolders = true { didSet { if oldValue != tintsTaggedFolders { refreshAppearance() } } }
     private var isCut = false
     private(set) var hasThumbnail = false
     private var openingAppearance = FileOpeningAppearance.ordinary
     private var gitLabel: NSTextField?
     private var gitBadgeColor: NSColor?
+    private var tagDots: FinderTagDotsView?
     override var isSelected: Bool { didSet { refreshAppearance() } }
     override var highlightState: NSCollectionViewItem.HighlightState { didSet {
         refreshAppearance()
@@ -769,18 +787,22 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
     override func prepareForReuse() {
         super.prepareForReuse()
         WorkspaceReflowAnimation.finish(view)
+        if let bg = view as? FileIconBackground {
+            bg.resetHoverState()
+        }
     }
     func configure(_ entry: FileEntry, showsExtensions: Bool, cut: Bool, emphasized: Bool,
                    openingAppearance: FileOpeningAppearance = .ordinary, git: GitStatusBadge? = nil, thumbnail: NSImage? = nil) {
         _ = view
         self.entry = entry; self.isCut = cut; self.openingAppearance = openingAppearance; self.emphasized = emphasized
-        let name = showsExtensions || entry.kind == .directory ? entry.name : (entry.name as NSString).deletingPathExtension
-        filenameLabel.stringValue = name
+        let rawName = showsExtensions || entry.kind == .directory ? entry.name : (entry.name as NSString).deletingPathExtension
+        filenameLabel.stringValue = rawName.singleLineDisplayName
         let icon = FileIconRole.classify(name: entry.name, kind: entry.kind.rawValue)
         hasThumbnail = thumbnail != nil
         fileImage.image = thumbnail ?? FileOpeningSymbol.image(role: icon, appearance: openingAppearance)
         cutBadge.isHidden = !cut
         showGitBadge(git)
+        showTagDots(entry.finderTagItems)
         view.toolTip = entry.name + (cut ? " · Cut: ready to move when pasted" : "")
         if let explanation = openingAppearance.explanation { view.toolTip = (view.toolTip ?? entry.name) + "\n" + explanation }
         if let git { view.toolTip = ([view.toolTip ?? entry.name] + git.details).joined(separator: "\n") }
@@ -815,6 +837,25 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
         gitLabel?.isHidden = false
         gitLabel?.stringValue = badge.text
     }
+
+    private func showTagDots(_ items: [FinderTagItem]) {
+        guard !items.isEmpty else {
+            tagDots?.configure(items: [])
+            return
+        }
+        if tagDots == nil {
+            let dots = FinderTagDotsView()
+            dots.translatesAutoresizingMaskIntoConstraints = false
+            dots.setAccessibilityHidden(true)
+            view.addSubview(dots)
+            NSLayoutConstraint.activate([
+                dots.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                dots.topAnchor.constraint(equalTo: fileImage.bottomAnchor, constant: 1)
+            ])
+            tagDots = dots
+        }
+        tagDots?.configure(items: items)
+    }
     private func refreshAppearance() {
         guard isViewLoaded, let background = view as? FileIconBackground else { return }
         let selected = displaysSelection
@@ -826,7 +867,12 @@ final class FileIconItem: NSCollectionViewItem, NSGestureRecognizerDelegate {
             ? text
             : (gitBadgeColor ?? .secondaryLabelColor)
         fileImage.contentTintColor = hasThumbnail ? nil
-            : selected ? text : FileOpeningSymbol.tint(openingAppearance, directory: entry?.kind == .directory)
+            : selected ? text : FileOpeningSymbol.tint(
+                openingAppearance,
+                directory: entry?.kind == .directory,
+                finderTagItems: entry?.finderTagItems ?? [],
+                tintTaggedFolders: tintsTaggedFolders
+            )
         fileImage.alphaValue = isCut ? 0.5 : 1
         filenameLabel.alphaValue = isCut ? 0.65 : 1
         background.needsDisplay = true
@@ -873,7 +919,18 @@ private final class FileIconBackground: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { setHovered(false) }
+        if window == nil { resetHoverState() }
+    }
+
+    func resetHoverState() {
+        isHovered = false
+        if let layer {
+            layer.removeAnimation(forKey: "iconHoverLift")
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            layer.transform = CATransform3DIdentity
+            CATransaction.commit()
+        }
+        needsDisplay = true
     }
 
     private func setHovered(_ hovered: Bool) {

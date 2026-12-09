@@ -15,10 +15,16 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
         let text: String
         switch key {
         case "name":
-            text = settings.showsFileExtensions || entry.kind == .directory ? entry.name : (entry.name as NSString).deletingPathExtension
+            let rawName = settings.showsFileExtensions || entry.kind == .directory ? entry.name : (entry.name as NSString).deletingPathExtension
+            text = rawName.singleLineDisplayName
             let icon = FileIconRole.classify(name: entry.name, kind: entry.kind.rawValue)
             cell.imageView?.image = FileOpeningSymbol.image(role: icon, appearance: opening)
-            cell.imageView?.contentTintColor = FileOpeningSymbol.tint(opening, directory: entry.kind == .directory)
+            cell.imageView?.contentTintColor = FileOpeningSymbol.tint(
+                opening,
+                directory: entry.kind == .directory,
+                finderTagItems: entry.finderTagItems,
+                tintTaggedFolders: settings.tintsTaggedFolders
+            )
         case "modified": text = entry.modifiedAt.map { Self.dateFormatter.string(from: $0) } ?? "—"
         case "created": text = entry.createdAt.map { Self.dateFormatter.string(from: $0) } ?? "—"
         case "accessed": text = entry.accessedAt.map { Self.dateFormatter.string(from: $0) } ?? "—"
@@ -30,6 +36,8 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
         case "searchReason": text = metadataSearch.savedNames.reason(entry.url)
         default: text = ""
         }
+        cell.textField?.usesSingleLineMode = true
+        cell.textField?.maximumNumberOfLines = 1
         cell.textField?.stringValue = text
         cell.textField?.textColor = key == "name" ? .labelColor : .secondaryLabelColor
         cell.textField?.alignment = key == "size" ? .right : .left
@@ -48,7 +56,7 @@ extension BrowserViewController: NSTableViewDataSource, NSTableViewDelegate {
         let git = gitControls.badge(for: entry)
         cell.showCutMarker(cut)
         cell.showNameBadge(git?.text, color: git?.semanticColor)
-        cell.showFinderTags(settings.showsFinderTagDots ? entry.finderTags : [])
+        cell.showFinderTagItems(settings.showsFinderTagDots ? entry.finderTagItems : [])
         let tagNote = entry.finderTags.isEmpty ? nil : "Tags: " + entry.finderTags.joined(separator: ", ")
         let details = ([cut ? "Cut: ready to move when pasted" : nil, tagNote, opening.explanation].compactMap { $0 }) + (git?.details ?? [])
         let text = cell.textField?.stringValue ?? entry.name
@@ -131,9 +139,9 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         var tagsGroup: SidebarNode?
         let customization = sidebarCustomization.preferences
         if settings.showsSidebarTags && !customization.isSectionHidden(.tags) {
-            let tagNodes = FinderTagPalette.standardNames.map { colorName in
-                SidebarNode(colorName, icon: "circle.fill", children: [],
-                            detail: "Show items tagged \(colorName)", action: .openFinderTag(colorName))
+            let tagNodes = FinderTagCatalogStore.shared.sidebarTags.map { tag in
+                SidebarNode(tag.name, icon: "circle.fill", children: [],
+                            detail: "Show items tagged \(tag.name)", action: .openFinderTag(tag.name))
             }
             let title = customization.displayTitle(for: .tags, fallback: "Tags")
             let group = SidebarNode(title, group: true, children: tagNodes)
@@ -146,6 +154,12 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         sidebarLayout.restoreExpansion()
         if let tagsGroup { outline.expandItem(tagsGroup) }
         for root in sidebarRoots where root.group && sidebarLayout.section(for: root) == nil && root !== tagsGroup {
+            if let key = root.customizationKey, key.hasPrefix("custom:"),
+               let uuid = UUID(uuidString: String(key.dropFirst("custom:".count))),
+               let cat = customization.customCategories.first(where: { $0.id == uuid }),
+               cat.isCollapsed {
+                continue
+            }
             outline.expandItem(root)
         }
     }
@@ -315,7 +329,26 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let node = item as? SidebarNode else { return nil }
         if node.group {
-            return sidebarLayoutView(label(node.title, size: 11, color: .secondaryLabelColor, weight: .semibold), for: node)
+            if let groupIcon = node.customIcon,
+               let image = SidebarCustomIconStore.shared.nsImage(for: groupIcon, accessibilityDescription: node.title) {
+                let row = NSStackView()
+                row.orientation = .horizontal
+                row.alignment = .centerY
+                row.spacing = 5
+                let iv = NSImageView(image: image)
+                iv.imageScaling = .scaleProportionallyDown
+                iv.contentTintColor = image.isTemplate ? (node.customTintColor ?? .secondaryLabelColor) : nil
+                iv.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    iv.widthAnchor.constraint(equalToConstant: 12),
+                    iv.heightAnchor.constraint(equalToConstant: 12)
+                ])
+                let text = label(node.title, size: 11, color: node.customTintColor ?? .secondaryLabelColor, weight: .semibold)
+                row.addArrangedSubview(iv)
+                row.addArrangedSubview(text)
+                return sidebarLayoutView(row, for: node)
+            }
+            return sidebarLayoutView(label(node.title, size: 11, color: node.customTintColor ?? .secondaryLabelColor, weight: .semibold), for: node)
         }
         let id = NSUserInterfaceItemIdentifier("sidebar.location")
         let cell: SidebarLocationCell
@@ -351,6 +384,18 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         if case .openFinderTag(let tagName) = node.action {
             cell.imageView?.image = FinderTagPalette.sidebarDotImage(for: tagName)
             cell.imageView?.contentTintColor = nil
+        } else if let customIcon = node.customIcon,
+                  let customImage = SidebarCustomIconStore.shared.nsImage(for: customIcon, accessibilityDescription: node.title) {
+            cell.imageView?.image = customImage
+            if !customImage.isTemplate {
+                cell.imageView?.contentTintColor = nil
+            } else if let customTint = node.customTintColor {
+                cell.imageView?.contentTintColor = customTint
+            } else if customization.iconStyle == .colorful, case .sfSymbol(let sym) = customIcon {
+                cell.imageView?.contentTintColor = SidebarCustomizationPreferences.semanticColor(for: sym)
+            } else {
+                cell.imageView?.contentTintColor = .secondaryLabelColor
+            }
         } else if let customSymbol = node.customSymbolName, let customImage = symbol(customSymbol, node.title) {
             cell.imageView?.image = customImage
             if let customTint = node.customTintColor {
@@ -445,6 +490,9 @@ extension BrowserViewController: NSOutlineViewDataSource, NSOutlineViewDelegate 
         updatingSidebarSelection = true
         defer { updatingSidebarSelection = false }
         func matches(_ node: SidebarNode) -> Bool {
+            if case .openFinderTag(let tagName) = node.action, let activeTag = metadataSearch.activeFinderTag {
+                return tagName.caseInsensitiveCompare(activeTag) == .orderedSame
+            }
             if case .openSavedGoogleDrive(let shortcut) = node.action, let tab = currentGoogleDriveTab, tab.isConnected {
                 return tab.savedConnectionID == shortcut.id
             }

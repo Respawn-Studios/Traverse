@@ -53,6 +53,15 @@ struct CrashReportsView: View {
 
     @ViewBuilder private var privacyControls: some View {
         Button("Hide Private Details", action: owner.redact)
+        Toggle(
+            "Include Recent Activity Logs",
+            isOn: Binding(
+                get: { owner.includeRecentActivityLogs },
+                set: { owner.toggleRecentActivityLogs($0) }
+            )
+        )
+        .toggleStyle(.checkbox)
+        .help("Appends recent redacted operational breadcrumbs from App Logs to help trace what led up to a crash.")
         if owner.canDiscardPending {
             Button("Discard Unreadable Capture…", action: owner.discardUnreadableCapture)
         }

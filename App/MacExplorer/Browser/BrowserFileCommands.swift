@@ -554,74 +554,108 @@ extension BrowserViewController {
         moveLocalSelectionToTrash()
     }
 
-    @objc func toggleFinderTag(_ sender: NSMenuItem) {
-        guard let tagName = sender.representedObject as? String else { return }
-        toggleFinderTagByName(tagName)
-    }
-
-    func toggleFinderTagByName(_ tagName: String) {
-        guard canModifyCurrentFolder, !isRemoteLocation, !isArchiveLocation, !showsComputerVolumes,
-              !orderedSelectedURLs.isEmpty else { return }
-        let urls = orderedSelectedURLs
-        guard !ordinaryOperationRequiresFinder(urls) else {
-            status.stringValue = "Finder tags for cloud-synced items are managed in Finder."
-            return
-        }
+    func toggleFinderTagByName(_ tagName: String, colorIndex: Int? = nil) {
+        guard !isRemoteLocation, !isArchiveLocation, !showsComputerVolumes else { return }
+        let urls = orderedSelectedURLs.filter(\.isFileURL)
+        guard !urls.isEmpty else { return }
+        let resolvedColor = colorIndex ?? FinderTagCatalogStore.shared.colorIndex(forTagNamed: tagName)
         let tab = activeID, visit = sessionID
         Task { @MainActor [weak self] in
             guard let self else { return }
             let access = await self.accessLifetime(for: urls)
-            let (allHaveTag, updated) = await Task.detached(priority: .userInitiated) {
+            let outcome: (allPresent: Bool, updated: Int, failed: Int, updatedByURL: [URL: [FinderTagItem]]) = await Task.detached(priority: .userInitiated) {
                 defer { withExtendedLifetime(access) {} }
-                let allPresent = urls.allSatisfy { LocalMetadataMutation.readFinderTags(at: $0).contains(tagName) }
-                var count = 0
+                let lowered = tagName.lowercased()
+                let existingByURL = Dictionary(uniqueKeysWithValues: urls.map { ($0, LocalMetadataMutation.readFinderTagItems(at: $0)) })
+                let allPresent = urls.allSatisfy { url in
+                    existingByURL[url]?.contains { $0.name.lowercased() == lowered } == true
+                }
+                var updated = 0
+                var failed = 0
+                var finalMap: [URL: [FinderTagItem]] = [:]
                 for url in urls {
-                    var tags = LocalMetadataMutation.readFinderTags(at: url)
+                    var items = existingByURL[url] ?? []
                     if allPresent {
-                        tags.removeAll { $0 == tagName }
-                    } else if !tags.contains(tagName) {
-                        tags.append(tagName)
+                        items.removeAll { $0.name.lowercased() == lowered }
+                    } else if !items.contains(where: { $0.name.lowercased() == lowered }) {
+                        items.append(FinderTagItem(name: tagName, colorIndex: resolvedColor))
                     }
-                    if (try? LocalMetadataMutation.setFinderTags(tags, at: url)) != nil {
-                        count += 1
+                    do {
+                        try LocalMetadataMutation.setFinderTagItems(items, at: url)
+                        finalMap[url] = LocalMetadataMutation.readFinderTagItems(at: url)
+                        updated += 1
+                    } catch {
+                        failed += 1
                     }
                 }
-                return (allPresent, count)
+                return (allPresent, updated, failed, finalMap)
             }.value
-            guard !self.isBrowserSuspended, self.activeID == tab, self.sessionID == visit else { return }
-            self.status.stringValue = allHaveTag
-                ? "Removed “\(tagName)” tag from \(updated) item\(updated == 1 ? "" : "s")."
-                : "Added “\(tagName)” tag to \(updated) item\(updated == 1 ? "" : "s")."
-            self.refresh(nil)
+            guard !self.isBrowserSuspended else { return }
+            if outcome.updated > 0 {
+                NotificationCenter.default.post(
+                    name: FinderTagCatalogStore.tagsDidMutateNotification,
+                    object: nil,
+                    userInfo: ["tagsByURL": outcome.updatedByURL]
+                )
+            }
+            guard self.activeID == tab, self.sessionID == visit else { return }
+            if outcome.updated == 0 {
+                self.status.stringValue = "Could not update tag “\(tagName)”. Check folder permissions or item lock status."
+            } else if outcome.failed > 0 {
+                self.status.stringValue = outcome.allPresent
+                    ? "Removed “\(tagName)” from \(outcome.updated) item\(outcome.updated == 1 ? "" : "s") (\(outcome.failed) failed)."
+                    : "Added “\(tagName)” to \(outcome.updated) item\(outcome.updated == 1 ? "" : "s") (\(outcome.failed) failed)."
+            } else {
+                self.status.stringValue = outcome.allPresent
+                    ? "Removed “\(tagName)” tag from \(outcome.updated) item\(outcome.updated == 1 ? "" : "s")."
+                    : "Added “\(tagName)” tag to \(outcome.updated) item\(outcome.updated == 1 ? "" : "s")."
+            }
+            self.applyMutatedFinderTags(outcome.updatedByURL)
+        }
+    }
+
+    func applyMutatedFinderTags(_ updatedByURL: [URL: [FinderTagItem]]) {
+        guard !updatedByURL.isEmpty else { return }
+        var changed = false
+        for idx in rawEntries.indices {
+            if let items = updatedByURL[rawEntries[idx].url] {
+                let entry = rawEntries[idx]
+                rawEntries[idx] = FileEntry(
+                    url: entry.url, name: entry.name, kind: entry.kind,
+                    byteCount: entry.byteCount, modifiedAt: entry.modifiedAt,
+                    createdAt: entry.createdAt, accessedAt: entry.accessedAt,
+                    isDataless: entry.isDataless, finderTags: items.map(\.name),
+                    finderTagItems: items
+                )
+                changed = true
+            }
+        }
+        for idx in displayedEntries.indices {
+            if let items = updatedByURL[displayedEntries[idx].url] {
+                let entry = displayedEntries[idx]
+                displayedEntries[idx] = FileEntry(
+                    url: entry.url, name: entry.name, kind: entry.kind,
+                    byteCount: entry.byteCount, modifiedAt: entry.modifiedAt,
+                    createdAt: entry.createdAt, accessedAt: entry.accessedAt,
+                    isDataless: entry.isDataless, finderTags: items.map(\.name),
+                    finderTagItems: items
+                )
+                changed = true
+            }
+        }
+        if changed {
+            FinderTagCatalogStore.shared.observeEntries(displayedEntries)
+            let selection = Set(orderedSelectedURLs)
+            renderFilePresentation(selection: selection)
         }
     }
 
     func openSidebarFinderTag(_ tagName: String) {
-        if let dir = location.directoryURL {
-            let matches = displayedEntries.filter { $0.finderTags.contains { $0.caseInsensitiveCompare(tagName) == .orderedSame } }
-            if !matches.isEmpty {
-                let urlSet = Set(matches.map(\.url))
-                if usesFileIcons {
-                    iconBrowser.setSelection(urlSet)
-                } else if usesMillerColumns {
-                    columnBrowser.setSelection(urlSet)
-                } else {
-                    let rows = IndexSet(matches.compactMap { rowsByURL[$0.url] })
-                    if !rows.isEmpty {
-                        table.selectRowIndexes(rows, byExtendingSelection: false)
-                        if let first = rows.first { table.scrollRowToVisible(first) }
-                    }
-                }
-                status.stringValue = "Tag “\(tagName)” · \(matches.count) item\(matches.count == 1 ? "" : "s") in \(dir.lastPathComponent)"
-                return
-            }
-            status.stringValue = "No items tagged “\(tagName)” in \(dir.lastPathComponent)."
-            return
+        if isRemoteLocation || isArchiveLocation {
+            navigate(to: .computer)
         }
-        if let home = BrowsingHome.url {
-            navigate(to: .directory(home))
-            status.stringValue = "Opened Home. Select a folder to view items tagged “\(tagName)”."
-        }
+        metadataSearch.searchFinderTag(tagName, scopeThisMac: true)
+        syncSidebarSelection()
     }
 
     @objc func deleteSelectionPermanently(_ sender: Any?) {

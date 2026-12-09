@@ -21,17 +21,20 @@ final class VolumeBrowserView: NSView, NSCollectionViewDataSource, NSCollectionV
     private var visibleBoundsObservation: BrowserNotificationObservation?
     private var clipFrameObservation: BrowserNotificationObservation?
     private var dropTarget: URL?
+    var solidBackgroundColor: NSColor = .controlBackgroundColor {
+        didSet { applyContentBackground() }
+    }
     var contentBackgroundIsTransparent = false {
-        didSet {
-            let solid = !contentBackgroundIsTransparent
-            // Native color assignment can enable background drawing again.
-            // Apply the requested paint policy after both colors are set.
-            scrollView.backgroundColor = .controlBackgroundColor
-            scrollView.contentView.backgroundColor = .controlBackgroundColor
-            collectionView.backgroundColors = solid ? [.controlBackgroundColor] : [.clear]
-            scrollView.drawsBackground = solid
-            scrollView.contentView.drawsBackground = solid
-        }
+        didSet { applyContentBackground() }
+    }
+
+    private func applyContentBackground() {
+        let solid = !contentBackgroundIsTransparent
+        scrollView.backgroundColor = solidBackgroundColor
+        scrollView.contentView.backgroundColor = solidBackgroundColor
+        collectionView.backgroundColors = solid ? [solidBackgroundColor] : [.clear]
+        scrollView.drawsBackground = solid
+        scrollView.contentView.drawsBackground = solid
     }
 
     var onBack: (() -> Void)? {

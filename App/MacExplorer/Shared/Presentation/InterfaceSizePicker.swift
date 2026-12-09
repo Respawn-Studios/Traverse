@@ -88,36 +88,62 @@ struct InterfaceSizePicker: View {
     }
 
     private var sample: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7) {
-                Image(systemName: "folder").foregroundStyle(.secondary)
-                Text("Preview · Downloads").font(.system(size: 12 * draftScale, weight: .medium))
-                Spacer(minLength: 0)
-            }.padding(10)
-            Divider()
-            HStack {
-                Text("Name"); Spacer(); Text("Size")
-            }.font(.system(size: 10 * draftScale, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 7)
-            previewRow("Project reference notes.txt", symbol: "doc.text", size: "24 KB", selected: true)
-            previewRow("Design resources", symbol: "folder", size: "—", selected: false)
-            Divider()
-            HStack { Text("2 items"); Spacer(); Image(systemName: "tablecells") }
-                .font(.system(size: 10 * draftScale)).foregroundStyle(.secondary).padding(10)
+        let palette = ThemedPreviewPalette(settings: settings)
+        return ZStack {
+            if palette.usesAnyGlass {
+                palette.glassBackdropGradient
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 7) {
+                    Image(systemName: "folder").foregroundStyle(palette.secondaryText(for: .navigationBar))
+                    Text("Preview · Downloads")
+                        .font(.system(size: 12 * draftScale, weight: .medium))
+                        .foregroundStyle(palette.primaryText(for: .navigationBar))
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .background(palette.surfaceFill(for: .navigationBar))
+                Divider()
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("Name"); Spacer(); Text("Size")
+                    }
+                    .font(.system(size: 10 * draftScale, weight: .semibold))
+                    .foregroundStyle(palette.secondaryText(for: .fileContent))
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    previewRow("Project reference notes.txt", symbol: "doc.text", size: "24 KB", selected: true, palette: palette)
+                    previewRow("Design resources", symbol: "folder", size: "-", selected: false, palette: palette)
+                }
+                .background(palette.surfaceFill(for: .fileContent))
+                Divider()
+                HStack { Text("2 items"); Spacer(); Image(systemName: "tablecells") }
+                    .font(.system(size: 10 * draftScale))
+                    .foregroundStyle(palette.secondaryText(for: .statusBar))
+                    .padding(10)
+                    .background(palette.surfaceFill(for: .statusBar))
+            }
         }
-        .background(Color.primary.opacity(settings.navigationStyle == .glass ? 0.035 : 0.055), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7))
         .accessibilityElement(children: .contain).accessibilityLabel("Interface size preview; generated items")
     }
 
-    private func previewRow(_ name: String, symbol: String, size: String, selected: Bool) -> some View {
+    private func previewRow(_ name: String, symbol: String, size: String, selected: Bool, palette: ThemedPreviewPalette) -> some View {
         HStack(spacing: 8 * draftScale) {
-            Image(systemName: symbol).font(.system(size: 13 * draftScale)).frame(width: 18 * draftScale)
-            Text(name).lineLimit(1).truncationMode(.middle)
+            Image(systemName: symbol)
+                .font(.system(size: 13 * draftScale))
+                .foregroundStyle(palette.secondaryText(for: .fileContent))
+                .frame(width: 18 * draftScale)
+            Text(name)
+                .foregroundStyle(palette.primaryText(for: .fileContent))
+                .lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 6)
-            Text(size).foregroundStyle(.secondary).monospacedDigit()
+            Text(size)
+                .foregroundStyle(palette.secondaryText(for: .fileContent))
+                .monospacedDigit()
         }
         .font(.system(size: 13 * draftScale)).padding(.horizontal, 10).frame(minHeight: 29 * draftScale)
-        .background(selected ? InterfaceAccent.color.opacity(0.15) : .clear)
+        .background(selected ? palette.accent(for: .fileContent).opacity(0.20) : .clear)
         .help(name)
     }
 }

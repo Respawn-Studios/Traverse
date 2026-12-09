@@ -219,7 +219,7 @@ import Testing
         let profile = try LocalStorageTestFixtures.directory()
         defer { try? FileManager.default.removeItem(at: profile) }
         let history = KoofrRESTOriginalTextHistory(stateDirectory: profile)
-        let active = Mutex(true)
+        let active = LockedBox(true)
         let wire = Wire(.verified, profile: profile, changingBeforeReadback: state == .changed, afterAccepting: {
             active.withLock { $0 = false }
             if state == .stopped { try await Task.sleep(for: .seconds(10)) }

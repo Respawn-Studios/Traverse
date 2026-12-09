@@ -338,6 +338,12 @@ final class BrowserSidebarRowView: NSTableRowView {
         super.drawBackground(in: dirtyRect)
         if showsContextHighlight { drawContextHighlight() }
     }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        if selectionStyle == .passive || (selectionStyle == .alwaysAccent && !isEmphasized) {
+            return .normal
+        }
+        return super.interiorBackgroundStyle
+    }
     override func drawSelection(in dirtyRect: NSRect) {
         if showsContextHighlight {
             drawContextHighlight()

@@ -96,7 +96,7 @@ import Testing
         let state = try LocalStorageTestFixtures.directory()
         defer { try? FileManager.default.removeItem(at: state) }
         let history = KDriveRESTRenameHistory(stateDirectory: state)
-        let focused = Mutex(change != .beforeRequest)
+        let focused = LockedBox(change != .beforeRequest)
         let wire = Wire(change == .changedContent ? .reedited : .verified, state: state) {
             focused.withLock { $0 = false }
         }
@@ -470,7 +470,8 @@ import Testing
                 throw KDriveRESTFailure.unexpectedReply
             }
             #expect(query == nil && request.value(forHTTPHeaderField: "If-Match") == nil)
-            #expect(try JSONDecoder().decode([String: String].self, from: #require(request.httpBody)) == ["name": Self.requested])
+            let requestBody = try #require(request.httpBody)
+            #expect(try JSONDecoder().decode([String: String].self, from: requestBody) == ["name": Self.requested])
             let directory = state.appendingPathComponent("kdrive-file-renames", isDirectory: true)
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             let record = try #require(files.first { $0.pathExtension == "json" })

@@ -75,9 +75,25 @@ final class FilePropertiesWindowController: NSWindowController, NSWindowDelegate
         }
         model.update(urls: urls, checkingFolderAvailability: checkingFolderAvailability, cloudFile: cloudFile, diskImage: diskImage,
                      onCloudAvailabilityChanged: onCloudAvailabilityChanged)
+        updateWindowTitle(urls: urls, cloudFile: cloudFile)
         if cloudFile == nil, urls.count == 1, let first = urls.first {
             if namesEditor?.source != first || (namesEditor?.itemID == nil && namesEditor?.hasChanges != true) { namesEditor?.select(first) }
         } else { namesEditor?.cancel() }
+    }
+
+    private func updateWindowTitle(urls: [URL], cloudFile: FilePropertiesModel.CloudFileCheck?) {
+        if let cloudFile {
+            let name = String(cloudFile.entry.name.singleLineDisplayName.prefix(80))
+            window?.title = "\(name) · Cloud Availability"
+        } else if urls.count == 1, let first = urls.first {
+            let raw = FileManager.default.displayName(atPath: first.path)
+            let name = String((raw.isEmpty ? first.lastPathComponent : raw).singleLineDisplayName.prefix(80))
+            window?.title = "\(name) · Properties"
+        } else if urls.count > 1 {
+            window?.title = "\(urls.count) Items · Properties"
+        } else {
+            window?.title = "Properties"
+        }
     }
     func cancel() { namesEditor?.cancel(); model.cancel() }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -101,7 +117,10 @@ final class FilePropertiesWindowController: NSWindowController, NSWindowDelegate
             if response == .alertFirstButtonReturn { self?.namesEditor?.cancel(); action() }
         }
     }
-    func windowWillClose(_ notification: Notification) { cancel() }
+    func windowWillClose(_ notification: Notification) {
+        window?.title = "Properties"
+        cancel()
+    }
     func windowDidResignKey(_ notification: Notification) { model.retireCloudFinderReveal() }
     func windowDidBecomeKey(_ notification: Notification) {
         if window?.attachedSheet == nil { model.checkAfterFinderReturn() }
@@ -135,16 +154,15 @@ struct FilePropertiesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(model.cloudFile != nil ? "Cloud Availability" : model.urls.count == 1 ? "Properties" : "\(model.urls.count) items selected")
-                    .interfaceFont(.title2.weight(.semibold))
-                Spacer()
+            HStack(alignment: .center, spacing: 12) {
+                headerIdentity
+                Spacer(minLength: 8)
                 if model.isWatchingDownloads {
                     Text("Checking iCloud availability…").interfaceFont(.caption).foregroundStyle(.secondary)
                 }
                 DelayedActivityIndicator(active: model.isLoading || model.isCheckingAvailability,
                     label: model.isCheckingAvailability ? "Checking availability" : nil)
-            }.padding(20)
+            }.padding(.horizontal, 20).padding(.vertical, 16)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -221,6 +239,78 @@ struct FilePropertiesView: View {
         }
         .frame(minWidth: 400, minHeight: 400)
         .textSelection(.enabled)
+    }
+
+    @ViewBuilder
+    private var headerIdentity: some View {
+        if let file = model.cloudFile {
+            let icon = NSWorkspace.shared.icon(forFile: file.entry.url.path)
+            let parentName = file.entry.url.deletingLastPathComponent().lastPathComponent
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(file.entry.name.singleLineDisplayName)
+                    .interfaceFont(.title2.bold())
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(file.entry.url.path)
+                Text(parentName.isEmpty ? "Cloud Availability" : "Cloud Availability · \(parentName)")
+                    .interfaceFont(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        } else if model.urls.count == 1, let first = model.urls.first {
+            let icon = NSWorkspace.shared.icon(forFile: first.path)
+            let rawName = FileManager.default.displayName(atPath: first.path)
+            let displayName = (rawName.isEmpty ? first.lastPathComponent : rawName).singleLineDisplayName
+            let parentURL = first.deletingLastPathComponent()
+            let parentLabel = parentURL.lastPathComponent.isEmpty ? parentURL.path : parentURL.lastPathComponent
+            let subtitleParts = [model.selectedObservation?.kind, parentLabel].compactMap { value -> String? in
+                guard let value, !value.isEmpty else { return nil }
+                return value
+            }
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 36, height: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayName)
+                    .interfaceFont(.title2.bold())
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(first.path)
+                if !subtitleParts.isEmpty {
+                    Text(subtitleParts.joined(separator: " · "))
+                        .interfaceFont(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        } else if model.urls.count > 1 {
+            Image(systemName: "doc.on.doc")
+                .interfaceFont(.system(size: 28))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(model.urls.count) items selected")
+                    .interfaceFont(.title2.bold())
+                if let obs = model.selectedObservation {
+                    Text("Inspecting: \(obs.name.singleLineDisplayName)")
+                        .interfaceFont(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        } else {
+            Text("Properties")
+                .interfaceFont(.title2.weight(.semibold))
+        }
     }
 
     var storageSection: some View {

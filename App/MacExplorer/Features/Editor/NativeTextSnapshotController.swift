@@ -38,7 +38,7 @@ import FileOperations
         self.group = group
         self.explanation = explanation
         window = .init(displayName: title ?? filename, installChrome: { native in
-            native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings)
+            native.isRestorable = false; ToolWindowChrome.install(in: native, settings: settings, section: .editorChrome)
         })
         window.surface.install(contents)
         if let onSwitchToEditMode {

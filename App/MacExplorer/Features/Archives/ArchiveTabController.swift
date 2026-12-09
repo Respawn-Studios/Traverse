@@ -829,14 +829,15 @@ final class ArchiveTabController: NSObject, NSMenuItemValidation {
 
     func render() {
         guard let browser, !isClosed else { return }
-        let glass = browser.settings.navigationStyle == .glass && browser.settings.glassFileContent
+        let contentStyle = BrowserThemeResolver.resolve(section: .fileContent, configuration: browser.settings.theme, appAppearance: browser.settings.appearance)
+        let glass = contentStyle.isGlass
         let offset: Int, total: Int, count: Int, hasNext: Bool, matching: Bool
         let publicationHelp: String?
         switch model {
         case .zip(let m, let rows):
             publicationHelp = nil
             rows.table.behavior = browser.settings.behavior
-            rows.configure(glass: glass, motion: browser.settings.motion, order: ArchiveOrderingActivation.available ? m.ordering : nil)
+            rows.configure(glass: glass, motion: browser.settings.motion, order: ArchiveOrderingActivation.available ? m.ordering : nil, themeStyle: contentStyle)
             rows.setExternalExportsReady(m.externalExportReady)
             // A retained tab may still have its previous page while the new
             // visit is queried. It must not paint that page before the fade.

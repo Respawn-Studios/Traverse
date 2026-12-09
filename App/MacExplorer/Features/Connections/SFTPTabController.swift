@@ -582,7 +582,8 @@ typealias SFTPUploadHistoryAction = RemoteUploadHistoryAction
         rows.table.nameClickRenameEnabled = { [weak browser] in browser?.settings.renamesSelectedNameOnClick == true }
         rows.table.onNameClickRename = { [weak self, weak browser] in guard let self, let browser else { return }; browser.sftpFileActions.requestRename(from: self) }
         rows.table.behavior = browser.settings.behavior
-        self.browser = browser; rows.configure(glass: browser.contentSurface?.isGlassEnabled == true, motion: browser.settings.motion.allows(.sortIndicators), mode: browser.settings.motion.mode)
+        let contentStyle = BrowserThemeResolver.resolve(section: .fileContent, configuration: browser.settings.theme, appAppearance: browser.settings.appearance)
+        self.browser = browser; rows.configure(glass: contentStyle.isGlass, motion: browser.settings.motion.allows(.sortIndicators), mode: browser.settings.motion.mode, themeStyle: contentStyle)
         guard !isClosing, references.resolve(location) != nil else { rows.disconnected("Connection closed. Connect explicitly to browse again."); return }
         if desired != location || refresh {
             storageSpace = nil

@@ -88,7 +88,7 @@ enum TARArchiveEditingFeature {
                 guard !reviewingTermination, value.archiveURL == source, value.archivePath == path else { throw CancellationError() }
                 let document = ArchiveTextDocumentController(opened: value, engine: engine,
                     access: access, interactions: interactions, installChrome: {
-                        $0.isRestorable = false; ToolWindowChrome.install(in: $0, settings: settings)
+                        $0.isRestorable = false; ToolWindowChrome.install(in: $0, settings: settings, section: .editorChrome)
                     })
                 document.window.bindPreferences(to: settings)
                 document.window.surface.find.motion = { [weak preferenceOwner = settings] in preferenceOwner?.motion ?? .init() }

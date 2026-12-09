@@ -252,14 +252,27 @@ import ExplorerCore
         rejected ? [] : IndexSet(loadedRows.filter { proposed.contains($0) })
     }
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { !rejected && cached(row) != nil }
-    func configure(glass: Bool, motion: Bool, mode: BrowserMotionMode = .full) {
-        (table.headerView as? FileTableHeaderView)?.usesGlass = glass
-        (table.headerView as? FileTableHeaderView)?.motionEnabled = motion
-        (table.headerView as? FileTableHeaderView)?.motionMode = mode
-        table.backgroundColor = glass ? .clear : .controlBackgroundColor
-        table.usesAlternatingRowBackgroundColors = !glass
-        scroll.drawsBackground = !glass; scroll.contentView.drawsBackground = !glass
-        scroll.backgroundColor = .controlBackgroundColor
+    func configure(glass: Bool, motion: Bool, mode: BrowserMotionMode = .full, themeStyle: TraverseResolvedSurfaceStyle? = nil) {
+        let isGlass = themeStyle?.isGlass ?? glass
+        let solidColor = themeStyle?.opaqueColor ?? .controlBackgroundColor
+        if let header = table.headerView as? FileTableHeaderView {
+            if let themeStyle { header.applyThemeStyle(themeStyle) } else { header.usesGlass = isGlass }
+            header.motionEnabled = motion
+            header.motionMode = mode
+        }
+        if let themeStyle {
+            if let corner = table.cornerView as? ThemedTableCornerView {
+                corner.applyThemeStyle(themeStyle)
+            } else {
+                let corner = ThemedTableCornerView()
+                corner.applyThemeStyle(themeStyle)
+                table.cornerView = corner
+            }
+        }
+        table.backgroundColor = isGlass ? .clear : solidColor
+        table.usesAlternatingRowBackgroundColors = !isGlass && themeStyle?.tintColor == nil
+        scroll.drawsBackground = !isGlass; scroll.contentView.drawsBackground = !isGlass
+        scroll.backgroundColor = solidColor
     }
     func loading() { dropHighlight.isHidden = true; rejected = false; recoveryActions.isHidden = true; cache.clear(); selectedIDs = []; reload(); message.stringValue = "Reading directory metadata…"; message.isHidden = false }
     func disconnected(_ text: String) { dropHighlight.isHidden = true; rejected = false; recoveryActions.isHidden = true; cache.clear(); table.reloadData(); message.stringValue = text; message.isHidden = false }

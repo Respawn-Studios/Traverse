@@ -16,7 +16,7 @@ import Testing
         let directory = try LocalStorageTestFixtures.directory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let history = PCloudRESTFolderRenameHistory(stateDirectory: directory)
-        let focused = Mutex(true)
+        let focused = LockedBox(true)
         let wire = Wire(directory: directory, scenario: scenario) {
             if scenario == .acknowledgedInBackground { focused.withLock { $0 = false } }
         }

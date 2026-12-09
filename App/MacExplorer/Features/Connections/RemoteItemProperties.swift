@@ -112,7 +112,7 @@ enum RemoteFolderSizeCacheKey: Equatable {
             window.delegate = self; controller = NSWindowController(window: window)
         }
         guard let window else { return }
-        window.title = "Properties · " + String(value.name.prefix(80))
+        window.title = "Properties · " + String(value.name.singleLineDisplayName.prefix(80))
         if !window.isVisible {
             ToolWindowChrome.position(window, relativeTo: parent)
         }
@@ -183,7 +183,7 @@ private struct ListedItemPropertiesView: View {
                 HStack(alignment: .top,spacing: 12) {
                     Image(systemName: symbol(selection)).interfaceFont(.system(size:32)).foregroundStyle(.secondary)
                     VStack(alignment: .leading,spacing: 5) {
-                        Text(selection.name).interfaceFont(.title2.bold()).lineLimit(3).truncationMode(.middle).textSelection(.enabled)
+                        Text(selection.name.singleLineDisplayName).interfaceFont(.title2.bold()).lineLimit(3).truncationMode(.middle).textSelection(.enabled)
                         Text(subtitle(selection)).interfaceFont(.callout).foregroundStyle(.secondary)
                             .lineLimit(2).truncationMode(.middle).help(subtitle(selection))
                     }

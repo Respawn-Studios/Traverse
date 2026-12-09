@@ -1366,8 +1366,9 @@ final class BrowserWorkspaceController: NSViewController {
 
     func updateChromeBackdrop() {
         let settings = primaryBrowser.settings
-        sharedChromeBackdrop.isHidden = settings.navigationStyle != .glass
-            || !(settings.glassNavigation || settings.glassSidebar || settings.glassStatusBar || settings.glassFileContent)
+        let ws = NSWorkspace.shared
+        let forceOpaque = ws.accessibilityDisplayShouldReduceTransparency || ws.accessibilityDisplayShouldIncreaseContrast
+        sharedChromeBackdrop.isHidden = forceOpaque || !settings.theme.anySectionUsesLiquidGlass
     }
 
     private func installSharedViews() {

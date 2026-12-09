@@ -1639,7 +1639,7 @@ import Testing
             }
         }
         let script = Script(steps)
-        let isCurrent = Mutex(true)
+        let isCurrent = LockedBox(true)
         let session = OneDriveSession(generatedRequest: { request, limit in
             let reply = try await script.send(request, limit: limit)
             if request.httpMethod == "PUT", reply.0 == 201 {
@@ -2727,8 +2727,15 @@ import Testing
         let records = try await receiver.pendingPublications(in: currentTarget, history: history)
         #expect(records.count == (mode == .lostResponse || mode == .reusedSourceID ? 1 : 0))
         if mode == .lostResponse {
-            let coldWire = Script(Self.connection + Self.listingWithChild + folder + [.init(route, output)] + folder
-                + readback + [.init(route, output)] + folder)
+            var coldSteps: [Script.Step] = Self.connection
+            coldSteps += Self.listingWithChild
+            coldSteps += folder
+            coldSteps.append(.init(route, output))
+            coldSteps += folder
+            coldSteps += readback
+            coldSteps.append(.init(route, output))
+            coldSteps += folder
+            let coldWire = Script(coldSteps)
             let cold = Self.session(coldWire)
             let reopened = try await cold.connect(read.consent, callback: read.callback)
             let record = try #require(records.first)
@@ -2940,8 +2947,12 @@ import Testing
                 let changed = editedRow(id: preparedID, name: preparedName, tag: "external-edit")
                 finishSteps += [root, nameStep(preparedName, changed)]
             } else if mode != .replacedLocalReceipt {
-                finishSteps += preparedChecks + originalVacancy + [ticket(named: originalName, at: finalUploadAddress)]
-                    + recycled() + preparedChecks + originalVacancy
+                finishSteps += preparedChecks
+                finishSteps += originalVacancy
+                finishSteps.append(ticket(named: originalName, at: finalUploadAddress))
+                finishSteps += recycled()
+                finishSteps += preparedChecks
+                finishSteps += originalVacancy
                 if mode == .lostColdFinalResponse {
                     finishSteps += [.init("/up/generated-file", "", exactURL: finalUploadAddress, status: 503, payload: editedBytes)]
                 } else {

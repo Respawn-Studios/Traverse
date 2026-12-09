@@ -32,6 +32,12 @@ final class MillerColumnsBrowserView: NSView {
     private var childLoadToken = UUID()
     private var showsExtensions = true
     private var showsHidden = false
+    var tintsTaggedFolders = true {
+        didSet {
+            guard oldValue != tintsTaggedFolders else { return }
+            for column in columnViews { column.tintsTaggedFolders = tintsTaggedFolders }
+        }
+    }
     private var cutURLs: Set<URL> = []
 
     var childDirectoryLoader: ((URL) async -> [FileEntry]?)?
@@ -238,6 +244,7 @@ final class MillerColumnsBrowserView: NSView {
 
     private func makeColumnView(index: Int, model: ColumnModel) -> MillerColumnPaneView {
         let pane = MillerColumnPaneView(columnIndex: index)
+        pane.tintsTaggedFolders = tintsTaggedFolders
         pane.gitBadgeForEntry = { [weak self] entry in self?.gitBadgeForEntry?(entry) }
         pane.update(entries: model.entries, selectedURL: model.selectedURL, cutURLs: cutURLs, showsExtensions: showsExtensions)
         pane.onSelectionChange = { [weak self] colIdx, entry in
@@ -317,7 +324,7 @@ final class MillerColumnsBrowserView: NSView {
                 loaded = await Task.detached(priority: .userInitiated) {
                     let keys: [URLResourceKey] = [
                         .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey,
-                        .localizedTypeDescriptionKey, .isHiddenKey, .isUbiquitousItemKey
+                        .localizedTypeDescriptionKey, .isHiddenKey, .isUbiquitousItemKey, .tagNamesKey
                     ]
                     var options: FileManager.DirectoryEnumerationOptions = []
                     if !includeHidden { options.insert(.skipsHiddenFiles) }
@@ -334,12 +341,18 @@ final class MillerColumnsBrowserView: NSView {
                         let kind: FileKind = isLink ? .symbolicLink : (isDir ? .directory : .file)
                         let size = isDir ? nil : values?.fileSize.map(Int64.init)
                         let modified = values?.contentModificationDate
+                        let tagNames = values?.tagNames ?? []
+                        let tagItems: [FinderTagItem] = tagNames.isEmpty
+                            ? []
+                            : (FinderTagItem.readFromExtendedAttribute(at: url) ?? tagNames.map { FinderTagItem(name: $0) })
                         entries.append(FileEntry(
                             url: url,
                             name: url.lastPathComponent,
                             kind: kind,
                             byteCount: size,
-                            modifiedAt: modified
+                            modifiedAt: modified,
+                            finderTags: tagNames,
+                            finderTagItems: tagItems
                         ))
                     }
                     entries.sort { a, b in
@@ -448,6 +461,12 @@ private final class MillerColumnPaneView: NSView, NSTableViewDataSource, NSTable
     private var entries: [FileEntry] = []
     private var cutURLs: Set<URL> = []
     private var showsExtensions = true
+    var tintsTaggedFolders = true {
+        didSet {
+            guard oldValue != tintsTaggedFolders else { return }
+            tableView.reloadData()
+        }
+    }
     private var suppressSelection = false
 
     var gitBadgeForEntry: ((FileEntry) -> GitStatusBadge?)?
@@ -634,16 +653,19 @@ private final class MillerColumnPaneView: NSView, NSTableViewDataSource, NSTable
             cell.identifier = id
         }
         let icon = Self.cachedSmallIcon(for: entry)
-        let displayName = showsExtensions || entry.kind == .directory ? entry.name : (entry.name as NSString).deletingPathExtension
+        let rawDisplayName = showsExtensions || entry.kind == .directory ? entry.name : (entry.name as NSString).deletingPathExtension
+        let displayName = (rawDisplayName.isEmpty ? entry.name : rawDisplayName).singleLineDisplayName
         let isCut = cutURLs.contains(entry.url)
         let isHiddenFile = entry.name.hasPrefix(".")
         let badge = gitBadgeForEntry?(entry)
         cell.configure(
             icon: icon,
-            title: displayName.isEmpty ? entry.name : displayName,
+            title: displayName,
             isFolder: entry.kind == .directory,
             alpha: isCut ? 0.45 : (isHiddenFile ? 0.58 : 1.0),
-            gitBadge: badge
+            gitBadge: badge,
+            tagItems: entry.finderTagItems,
+            tintTaggedFolders: tintsTaggedFolders
         )
         return cell
     }
@@ -710,6 +732,7 @@ private final class MillerColumnTableView: NSTableView, NSMenuItemValidation {
 private final class MillerColumnCellView: NSTableCellView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let tagDots = FinderTagDotsView()
     private let gitBadgeLabel = NSTextField(labelWithString: "")
     private let chevronView = NSImageView()
 
@@ -720,9 +743,15 @@ private final class MillerColumnCellView: NSTableCellView {
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.usesSingleLineMode = true
+        titleLabel.maximumNumberOfLines = 1
         titleLabel.font = .systemFont(ofSize: 13)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         self.textField = titleLabel
+
+        tagDots.translatesAutoresizingMaskIntoConstraints = false
+        tagDots.setContentHuggingPriority(.required, for: .horizontal)
+        tagDots.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         gitBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         gitBadgeLabel.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
@@ -737,6 +766,7 @@ private final class MillerColumnCellView: NSTableCellView {
 
         addSubview(iconView)
         addSubview(titleLabel)
+        addSubview(tagDots)
         addSubview(gitBadgeLabel)
         addSubview(chevronView)
         NSLayoutConstraint.activate([
@@ -745,8 +775,10 @@ private final class MillerColumnCellView: NSTableCellView {
             iconView.widthAnchor.constraint(equalToConstant: 16),
             iconView.heightAnchor.constraint(equalToConstant: 16),
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 6),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: gitBadgeLabel.leadingAnchor, constant: -4),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: tagDots.leadingAnchor, constant: -4),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            tagDots.trailingAnchor.constraint(equalTo: gitBadgeLabel.leadingAnchor, constant: -4),
+            tagDots.centerYAnchor.constraint(equalTo: centerYAnchor),
             gitBadgeLabel.trailingAnchor.constraint(equalTo: chevronView.leadingAnchor, constant: -4),
             gitBadgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
@@ -757,11 +789,20 @@ private final class MillerColumnCellView: NSTableCellView {
 
     required init?(coder: NSCoder) { nil }
 
-    func configure(icon: NSImage, title: String, isFolder: Bool, alpha: CGFloat, gitBadge: GitStatusBadge?) {
-        iconView.image = icon
+    func configure(icon: NSImage, title: String, isFolder: Bool, alpha: CGFloat, gitBadge: GitStatusBadge?, tagItems: [FinderTagItem] = [], tintTaggedFolders: Bool = false) {
+        if isFolder, tintTaggedFolders, let primary = tagItems.first(where: { $0.colorIndex > 0 }),
+           let tintedFolder = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil) {
+            tintedFolder.isTemplate = true
+            iconView.image = tintedFolder
+            iconView.contentTintColor = FinderTagPalette.color(for: primary)
+        } else {
+            iconView.image = icon
+            iconView.contentTintColor = nil
+        }
         titleLabel.stringValue = title
         chevronView.isHidden = !isFolder
         alphaValue = alpha
+        tagDots.configure(items: tagItems)
         if let gitBadge {
             gitBadgeLabel.stringValue = gitBadge.text
             gitBadgeLabel.textColor = gitBadge.semanticColor
@@ -897,7 +938,7 @@ private final class MillerPreviewColumnView: NSView {
         }
         baseIcon.size = NSSize(width: 96, height: 96)
         iconView.image = baseIcon
-        nameLabel.stringValue = entry.name
+        nameLabel.stringValue = entry.name.singleLineDisplayName
         kindLabel.stringValue = entry.kind == .directory ? "Folder" : "Loading…"
         metaLabel.stringValue = entry.byteCount.map { "Size: \(FileSizeText.string($0))" } ?? ""
         snippetLabel.isHidden = true

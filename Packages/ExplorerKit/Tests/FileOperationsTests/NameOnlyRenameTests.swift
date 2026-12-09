@@ -255,8 +255,9 @@ func nameRenameCaseAndNormalizationHaveExactStoredSpelling(names: (String, Strin
     #expect(symlink("missing-generated-target", source.path) == 0)
     let result = await f.service().perform(.rename(source: source, name: "link"))
     #expect(result.result.disposition == .succeeded)
-    #expect(try f.record(#require(result.recordID)).nameRename?.entry.identity.type == S_IFLNK)
-    #expect(await f.service().undo(recordID: try #require(result.recordID)).result.disposition == .succeeded)
+    let recordID = try #require(result.recordID)
+    #expect(try f.record(recordID).nameRename?.entry.identity.type == S_IFLNK)
+    #expect(await f.service().undo(recordID: recordID).result.disposition == .succeeded)
     #expect(try FileManager().destinationOfSymbolicLink(atPath: source.path) == "missing-generated-target")
 }
 
@@ -761,7 +762,8 @@ private final class RenameSaveCounter: @unchecked Sendable {
     #expect(try Data(contentsOf: held.appendingPathComponent("child")) == Data("child".utf8))
     #expect(try FileManager().contentsOfDirectory(atPath: parent.path).isEmpty)
     #expect(result.result.items.flatMap(\.recoveryURLs).contains(held.appendingPathComponent("child")))
-    #expect(try f.record(#require(forward.recordID)).locations.contains(held.appendingPathComponent("child")))
+    let forwardRecordID = try #require(forward.recordID)
+    #expect(try f.record(forwardRecordID).locations.contains(held.appendingPathComponent("child")))
 }
 
 @Test func nameRenameRejectsMixedProtocolAndPhaseHeaders() async throws {

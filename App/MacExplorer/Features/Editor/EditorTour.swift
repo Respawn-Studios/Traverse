@@ -192,19 +192,22 @@ private struct EditorTourView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            header
-            progressBar
-            visualStage
-                .frame(maxWidth: .infinity)
-                .frame(height: 196)
-                .id(model.page)
-                .transition(.opacity)
-            Text(model.detail)
-                .interfaceFont(.body)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            featureGrid
-            Spacer(minLength: 4)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    header
+                    progressBar
+                    visualStage
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 196)
+                        .id(model.page)
+                        .transition(.opacity)
+                    Text(model.detail)
+                        .interfaceFont(.body)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    featureGrid
+                }
+            }
             footer
         }
         .padding(20)
@@ -334,12 +337,16 @@ private struct EditorMockupFrame<Content: View>: View {
     let title: String
     @ViewBuilder let content: () -> Content
 
+    private var palette: ThemedPreviewPalette {
+        ThemedPreviewPalette(settings: InterfacePresentation.shared.settings)
+    }
+
     private var frameBackground: Color {
-        colorScheme == .dark ? Color(nsColor: .windowBackgroundColor).opacity(0.75) : Color(nsColor: .controlBackgroundColor)
+        palette.surfaceFill(for: .editorChrome)
     }
 
     private var headerBackground: Color {
-        colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.04)
+        palette.surfaceFill(for: .titleAndTabs)
     }
 
     var body: some View {

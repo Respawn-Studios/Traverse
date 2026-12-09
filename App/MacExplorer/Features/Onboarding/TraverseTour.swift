@@ -354,31 +354,37 @@ private struct TourMockWindowFrame<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34).opacity(0.8)).frame(width: 7, height: 7)
-                Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18).opacity(0.8)).frame(width: 7, height: 7)
-                Circle().fill(Color(red: 0.15, green: 0.79, blue: 0.25).opacity(0.8)).frame(width: 7, height: 7)
-                Spacer()
-                Text(title)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Color.clear.frame(width: 31, height: 7)
+        let palette = ThemedPreviewPalette(settings: InterfacePresentation.shared.settings)
+        ZStack {
+            if palette.usesAnyGlass {
+                palette.glassBackdropGradient
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.04))
+            VStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34).opacity(0.85)).frame(width: 7, height: 7)
+                    Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18).opacity(0.85)).frame(width: 7, height: 7)
+                    Circle().fill(Color(red: 0.15, green: 0.79, blue: 0.25).opacity(0.85)).frame(width: 7, height: 7)
+                    Spacer()
+                    Text(title)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(palette.secondaryText(for: .titleAndTabs))
+                    Spacer()
+                    Color.clear.frame(width: 31, height: 7)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(palette.surfaceFill(for: .titleAndTabs))
 
-            Divider().opacity(0.5)
+                Divider().opacity(0.5)
 
-            content()
+                content()
+                    .background(palette.surfaceFill(for: .fileContent))
+            }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.8)
         )
         .shadow(color: Color.black.opacity(0.14), radius: 8, x: 0, y: 3)
     }

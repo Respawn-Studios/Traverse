@@ -480,7 +480,7 @@ import Testing
 
     @Test(arguments: CopySettlementMode.allCases)
     func completesAcknowledgedCopyReadbackWithoutRequiringTheSourcePane(_ mode: CopySettlementMode) async throws {
-        let active = Mutex(true)
+        let active = LockedBox(true)
         let fixture = try Fixture(paneCopy: mode == .inactiveBeforeSubmission ? .movedDestination : .verified, finalPaneObservation: {
             if mode == .inactiveBeforeSubmission { active.withLock { $0 = false } }
         })

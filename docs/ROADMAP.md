@@ -13,13 +13,16 @@ come talk to us in [Discussions](https://github.com/Respawn-Studios/Traverse/dis
 Our first public releases bring the main pieces together:
 
 - **A workspace that stretches with you.** Tabs, up to four panes, native
-  AppKit Miller Columns (`Columns` view), Finder Color Tags, Finder/Explorer
-  experience presets, a customizable sidebar with a glassy overlay scrollbar,
-  and readable names even in a narrow pane.
+  AppKit Miller Columns (`Columns` view), Finder Color Tags with global search
+  and tag-tinted folder icons, Finder/Explorer experience presets, a full Liquid
+  Glass and Solid Theme Studio with per-section transparency and WCAG AA
+  contrast protection, a customizable sidebar with custom icons and a glassy
+  overlay scrollbar, and readable names even in a narrow pane.
 - **Everyday actions that stay out of your way.** Copy, move, Power Batch Rename
-  (`⌘⇧R`), editable Properties (`⌘I`), native Trash and Undo, configurable
-  conflict policies (Ask, Skip, Keep Both, Replace, Merge), and default folder
-  app integration (`Make Traverse Default`).
+  (`⌘⇧R`), editable Properties (`⌘I`) with a prominent item header and per-file
+  or global Open With, native Trash and Undo, configurable conflict policies
+  (Ask, Skip, Keep Both, Replace, Merge), and default folder app integration
+  (`Make Traverse Default` with Desktop double-click capture and Restore Finder).
 - **Get to the bottom of a change.** Compare folders or text side by side,
   search across a diff, and use the 2-column Git Workbench to stage, unstage,
   commit, amend, branch, stash, pull, and push.
@@ -38,9 +41,11 @@ Our first public releases bring the main pieces together:
   Analysis across all local drives including Macintosh HD, parallel Rust
   Treemap/Sunburst space analysis and duplicate finding, Smart Cleanup, guarded
   Quick Format and First Aid, SMART readings, and verified file benchmarks.
-- **The essentials around the app.** A dependable updater, local crash reports
-  you can review before sharing, and a source tree contributors can find their
-  way around.
+- **The essentials around the app.** A dependable updater with automatic
+  post-update archive cleanup, rolling operational App Logs with configurable
+  privacy redaction and optional redacted Crash Report breadcrumbs, unified
+  background cache hygiene, and a source tree contributors can find their way
+  around.
 
 Traverse runs on Apple Silicon and Intel with macOS 15 or later. The
 [release notes](https://github.com/Respawn-Studios/Traverse/releases) tell you

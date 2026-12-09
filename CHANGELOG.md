@@ -4,6 +4,68 @@ Public Traverse releases live here. Each download also has its own notes on
 [GitHub Releases](https://github.com/Respawn-Studios/Traverse/releases).
 Earlier private-beta version numbers belong to a separate release history.
 
+## [0.6.1] - 2026-12-10
+
+Build 158 has separate signed, notarized Apple Silicon and Intel installers.
+This release expands the Live Theme Studio across every surface, adds Desktop
+double-click default folder integration, upgrades Finder Color Tags and
+Properties headers, recreates App Logs with automatic redacted crash
+breadcrumbs, and introduces unified automatic storage hygiene.
+
+### Features
+- **Live Theme Studio & Expanded Theme Engine:** Customize Solid and Liquid Glass
+  themes globally or per section (Title and Tabs, Navigation Bar, Sidebar, File
+  Canvas, Status Bar, Editor Chrome, and Cards/Popovers) with independent Liquid
+  Glass transparency sliders, an automatic WCAG AA readability guard,
+  palette-preserving preset switching, theme presets in Initial Setup, and live
+  themed previews across Onboarding, Settings, Tours, and Sidebar Customization.
+- **Default Folder App (`NSFileViewer`) & Desktop Double-Click Integration:**
+  Unified `ExternalFileViewerRouter` routes Show in Finder actions (opening and
+  selecting target files cleanly) and optionally intercepts Desktop folder,
+  mounted drive, and folder-alias double-clicks (hold Option while double-clicking
+  to open in Finder). Added separate **Restore Previous** and **Restore Finder**
+  buttons plus a running-browser notice explaining that already-open apps like
+  Chrome or Safari cache `NSFileViewer` until quit (`Cmd+Q`) and reopened.
+- **Finder Color Tags & Tag-Tinted Folder Icons:** Reworked Finder tag
+  attachment and custom tag creation, enabled global Spotlight tag searches
+  across local volumes including hidden folders (such as `.codex`) when Show
+  Hidden Files is turned on (while keeping sensitive paths like `.ssh` excluded),
+  and added automatic tag-tinted folder icons in Details, List, Icons, and Miller
+  Columns views (toggleable in Settings -> Appearance -> File List).
+- **Prominent File & Folder Properties Header:** The Properties window (`⌘I`)
+  now displays the selected file or folder's native icon, bold display name,
+  kind, and parent folder prominently at the top and in the window title bar.
+- **Sidebar Customization with Custom Icons:** Support custom SF Symbols and
+  custom image files on sidebar items and categories, with automatic pruning of
+  unreferenced icon files.
+- **Operational App Logs v2 & Redacted Crash Report Breadcrumbs:** Recreated
+  local operational logging with rolling daily JSONL files (1/3/7-day expiration
+  defaulting to 3 days, 16 MiB cap, opt-out enabled by default), Strict/Balanced/
+  Off privacy redaction, a searchable Live Operational Activity viewer in
+  Help -> App Logs, and automatic redacted pre-crash breadcrumbs in Crash Reports
+  & Feedback (with a live include/exclude checkbox).
+- **Unified Automatic Storage Hygiene:** Added background launch, shutdown, and
+  manual (**Clean Temporary Caches Now**) cleanup for finished Sparkle update
+  packages, cloud Quick Look/transfer/draft caches (7-day TTL, 256 MiB cap),
+  orphaned Storage Analysis sessions, stale Git review checkouts, dead
+  `OpenWithPreferences` entries (preserving unmounted volumes), orphaned sidebar
+  icons, and expired operational logs.
+
+### Fixes
+- **Consistent Edge-to-Edge Details Table Headers & Theme Integration:** Extended
+  Details table headers seamlessly edge-to-edge across the full pane width
+  without left/right glass-capsule seams, and unified tabs, address/search
+  fields, hover cards, and remote/archive tables under the active theme.
+- **Single-Line Filenames (`Icon\r`):** Sanitized control characters in display
+  names across file lists, tabs, and Properties headers so macOS custom-icon
+  `Icon\r` files align properly.
+- **Managed Cloud Cache & Storage Analysis Cleanup:** Fixed in-session staged
+  cloud transfer and draft cleanup across OneDrive, Dropbox, pCloud, and Traverse
+  Editor, and added lock-contention retry in `AnalysisStoreDiscard`.
+- **Quick Format Eligibility & CI Cleanups:** Fixed `isWholeDisk` disk-device
+  matching for Quick Format on external/synthetic media and resolved Swift 6
+  strict concurrency and type-checking issues in `CloudStorageTests`.
+
 ## [0.6.0] - 2026-12-09
 
 Build 154 has separate signed, notarized Apple Silicon and Intel installers.

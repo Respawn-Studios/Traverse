@@ -208,9 +208,10 @@ extension BrowserViewController {
         seafileHost.isHidden = !isSeafileLocation
         s3BucketHost.isHidden = !isS3BucketLocation
         smbHost.isHidden = !isSMBLocation; sftpHost.isHidden = !isSFTPLocation
-        if isRemoteLocation || isArchiveLocation { folderScroll.isHidden = true; table.marquee?.setVisible(false); iconBrowser.isHidden = true; columnBrowser.isHidden = true; volumeBrowser.isHidden = true; canvasTransition?.stageIncomingForeground(); return }
+        if isRemoteLocation || isArchiveLocation { folderScroll.isHidden = true; tableHeaderLeadingFill.isHidden = true; table.marquee?.setVisible(false); iconBrowser.isHidden = true; columnBrowser.isHidden = true; volumeBrowser.isHidden = true; canvasTransition?.stageIncomingForeground(); return }
         let folder = !showsComputerVolumes
         folderScroll.isHidden = !folder || usesFileIcons || usesMillerColumns
+        tableHeaderLeadingFill.isHidden = folderScroll.isHidden || table.headerView == nil
         table.marquee?.setVisible(!folderScroll.isHidden)
         iconBrowser.isHidden = !folder || !usesFileIcons
         columnBrowser.isHidden = !folder || !usesMillerColumns
@@ -306,10 +307,72 @@ extension BrowserViewController {
         scroll.reflectScrolledClipView(clip)
     }
 
+    func matchingListedURLs(for targets: [URL]) -> [URL] {
+        guard !targets.isEmpty else { return [] }
+        var matched: [URL] = []
+        var seen: Set<URL> = []
+        var normalizedPathLookup: [String: URL]?
+        var canonicalPathLookup: [String: URL]?
+
+        func trimTrailingSlash(_ path: String) -> String {
+            path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+        }
+
+        for target in targets {
+            let found: URL?
+            if let index = rowsByURL[target], displayedEntries.indices.contains(index) {
+                found = displayedEntries[index].url
+            } else {
+                if normalizedPathLookup == nil {
+                    var map: [String: URL] = [:]
+                    map.reserveCapacity(displayedEntries.count)
+                    for entry in displayedEntries {
+                        let key = trimTrailingSlash(entry.url.standardizedFileURL.path)
+                        if map[key] == nil { map[key] = entry.url }
+                    }
+                    normalizedPathLookup = map
+                }
+                let targetNormalized = trimTrailingSlash(target.standardizedFileURL.path)
+                if let hit = normalizedPathLookup?[targetNormalized] {
+                    found = hit
+                } else {
+                    if canonicalPathLookup == nil {
+                        var map: [String: URL] = [:]
+                        map.reserveCapacity(displayedEntries.count)
+                        for entry in displayedEntries {
+                            let resolved = trimTrailingSlash(entry.url.resolvingSymlinksInPath().standardizedFileURL.path)
+                                .decomposedStringWithCanonicalMapping
+                            if map[resolved] == nil { map[resolved] = entry.url }
+                        }
+                        canonicalPathLookup = map
+                    }
+                    let targetCanonical = trimTrailingSlash(target.resolvingSymlinksInPath().standardizedFileURL.path)
+                        .decomposedStringWithCanonicalMapping
+                    found = canonicalPathLookup?[targetCanonical]
+                }
+            }
+            if let found, seen.insert(found).inserted {
+                matched.append(found)
+            }
+        }
+        return matched
+    }
+
     func revealFile(_ url: URL) {
         if usesFileIcons { iconBrowser.reveal(url) }
         else if usesMillerColumns { columnBrowser.reveal(url) }
-        else if let row = rowsByURL[url] { table.scrollRowToVisible(row) }
+        else if let row = rowsByURL[url] {
+            let rowRect = table.rect(ofRow: row)
+            if !table.visibleRect.contains(rowRect) {
+                let clip = activeFileScrollView.contentView
+                let visibleHeight = clip.bounds.height
+                let targetY = max(0, rowRect.midY - visibleHeight * 0.5)
+                let proposed = NSPoint(x: clip.bounds.origin.x, y: targetY)
+                clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: proposed, size: clip.bounds.size)).origin)
+                activeFileScrollView.reflectScrolledClipView(clip)
+            }
+            table.scrollRowToVisible(row)
+        }
     }
 
     func fileViewsForRenameMotion() -> [(URL, NSView)] {

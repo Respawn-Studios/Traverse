@@ -183,6 +183,8 @@ final class BrowserViewController: NSViewController {
     let outline = BrowserSidebarOutlineView()
     let table = FileTableView()
     var detailsHeader: NSTableHeaderView?
+    let tableCornerView = ThemedTableCornerView()
+    let tableHeaderLeadingFill = ThemedTableCornerView()
     let folderScroll = NSScrollView()
     let iconBrowser = FileIconBrowserView()
     let columnBrowser = MillerColumnsBrowserView()
@@ -957,7 +959,7 @@ final class BrowserViewController: NSViewController {
         outlineScroll.documentView = outline
         pin(outlineScroll, inside: sidebarContent, inset: 8)
         let fileContent = NSView()
-        let fileMaterial = NavigationGlassSurface(contentView: fileContent, isGlassEnabled: false)
+        let fileMaterial = NavigationGlassSurface(contentView: fileContent, isGlassEnabled: false, embedsContentInGlass: false)
         contentSurface = fileMaterial
         // The workspace already has a native sidebar split. A pane only
         // needs its file surface, even when it supplies the active sidebar.
@@ -973,9 +975,15 @@ final class BrowserViewController: NSViewController {
         folderScroll.hasHorizontalScroller = false
         folderScroll.autohidesScrollers = true
         folderScroll.translatesAutoresizingMaskIntoConstraints = false; fileContent.addSubview(folderScroll)
+        tableHeaderLeadingFill.translatesAutoresizingMaskIntoConstraints = false
+        fileContent.addSubview(tableHeaderLeadingFill)
         NSLayoutConstraint.activate([folderScroll.leadingAnchor.constraint(equalTo: fileContent.leadingAnchor, constant: 12).interfaceScaled,
             folderScroll.trailingAnchor.constraint(equalTo: fileContent.trailingAnchor), folderScroll.topAnchor.constraint(equalTo: fileContent.topAnchor),
-            folderScroll.bottomAnchor.constraint(equalTo: fileContent.bottomAnchor)])
+            folderScroll.bottomAnchor.constraint(equalTo: fileContent.bottomAnchor),
+            tableHeaderLeadingFill.leadingAnchor.constraint(equalTo: fileContent.leadingAnchor),
+            tableHeaderLeadingFill.trailingAnchor.constraint(equalTo: folderScroll.leadingAnchor),
+            tableHeaderLeadingFill.topAnchor.constraint(equalTo: folderScroll.topAnchor),
+            tableHeaderLeadingFill.heightAnchor.constraint(equalToConstant: 28).interfaceScaled])
         table.marquee = TableMarqueeSelection(table: table, scroll: folderScroll, parent: fileContent)
         table.marquee?.onBegin = { [weak self] in guard let self else { return }; workspace?.activate(self, focus: false); folderSummary.cancel() }
         pin(iconBrowser, inside: fileContent)
@@ -1071,6 +1079,7 @@ final class BrowserViewController: NSViewController {
     }
 
     func setupTable() {
+        table.cornerView = tableCornerView
         table.columnAutoresizingStyle = .noColumnAutoresizing
         for definition in BrowserColumn.allCases {
             let id = definition.rawValue
@@ -1159,7 +1168,16 @@ final class BrowserViewController: NSViewController {
             }.store(in: &subscriptions)
         settings.$showsHiddenFiles.removeDuplicates().dropFirst().sink { [weak self] _ in
             // @Published emits before assignment; refresh on the next main-actor turn.
-            Task { @MainActor [weak self] in self?.saveViewState(); self?.rebuildSidebar(); self?.loadLocation() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.saveViewState()
+                self.rebuildSidebar()
+                if self.metadataSearch.isShowingResults {
+                    self.metadataSearch.submit()
+                } else {
+                    self.loadLocation()
+                }
+            }
         }.store(in: &subscriptions)
     }
 

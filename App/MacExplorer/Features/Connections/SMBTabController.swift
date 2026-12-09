@@ -585,7 +585,8 @@ import FileOperations
         browser.configureRemoteClipboard(on: self)
         rows.table.behavior = browser.settings.behavior
         self.browser = browser
-        rows.configure(glass: browser.contentSurface?.isGlassEnabled == true, motion: browser.settings.motion.allows(.sortIndicators), mode: browser.settings.motion.mode)
+        let contentStyle = BrowserThemeResolver.resolve(section: .fileContent, configuration: browser.settings.theme, appAppearance: browser.settings.appearance)
+        rows.configure(glass: contentStyle.isGlass, motion: browser.settings.motion.allows(.sortIndicators), mode: browser.settings.motion.mode, themeStyle: contentStyle)
         guard !closed, references.resolve(location) != nil else {
             rows.disconnected(closed && drain == nil ? "Closing connection… Waiting for its local work to finish."
                 : drain?.ownerReleased == false ? "Connection closure needs attention. Its local data remains protected."

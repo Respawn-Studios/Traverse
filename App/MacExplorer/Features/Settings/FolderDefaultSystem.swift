@@ -109,6 +109,13 @@ enum FolderDefaultIdentityPolicy {
 }
 
 struct FolderDefaultApplication: Codable, Equatable, Sendable {
+    static let systemFinder = FolderDefaultApplication(
+        url: FolderDefaultIdentityPolicy.systemFinderURL,
+        bundleIdentifier: "com.apple.finder",
+        name: "Finder",
+        previewCaseID: nil
+    )
+
     let url: URL
     let bundleIdentifier: String
     let name: String
@@ -290,6 +297,7 @@ final class NativeFolderDefaultSystem: FolderDefaultSystem, @unchecked Sendable 
         }
     }
     private static func current() throws -> FolderDefaultApplication? {
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
         if let viewerBundleID = CFPreferencesCopyAppValue("NSFileViewer" as CFString, kCFPreferencesAnyApplication) as? String,
            !viewerBundleID.isEmpty,
            let viewerURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: viewerBundleID),

@@ -7,6 +7,9 @@ import ExplorerCore
 @MainActor
 final class BrowserSidebarCustomizationController: ObservableObject {
     @Published private(set) var preferences = SidebarCustomizationPreferences()
+    /// Pre-mutation snapshot of built-in sidebar items captured before hiding/relocating,
+    /// so hidden and relocated items never vanish from the Sidebar Customizer preview.
+    var rawBaseItemsSnapshot: [SidebarSectionSlot: [SidebarCustomizerItemSnapshot]] = [:]
 
     private let file: BrowserSnapshotFile?
     private let queue = DispatchQueue(label: "local.macexplorer.sidebar-customization", qos: .utility)
@@ -49,6 +52,17 @@ final class BrowserSidebarCustomizationController: ObservableObject {
     }
 
     private func persist(_ value: SidebarCustomizationPreferences) {
+        // Prune unreferenced custom icon PNGs on disk.
+        var referencedImages = Set<String>()
+        func collect(_ icon: SidebarCustomIcon?) {
+            if case .imageFile(let name) = icon { referencedImages.insert((name as NSString).lastPathComponent) }
+        }
+        for cat in value.customCategories { collect(cat.customIcon) }
+        for ov in value.sectionOverrides.values { collect(ov.customIcon) }
+        for ov in value.itemOverrides.values { collect(ov.customIcon) }
+        for item in value.customItems { collect(item.customIcon) }
+        SidebarCustomIconStore.shared.pruneUnreferenced(keeping: referencedImages)
+
         guard let file else { return }
         let snapshot = file
         queue.async {
@@ -105,8 +119,21 @@ extension BrowserViewController {
     }
 
     func customizerBaseItems(for slot: SidebarSectionSlot) -> [SidebarCustomizerItemSnapshot] {
+        if let cached = sidebarCustomization.rawBaseItemsSnapshot[slot] {
+            return cached
+        }
+        return liveBaseItems(for: slot)
+    }
+
+    private func liveBaseItems(for slot: SidebarSectionSlot) -> [SidebarCustomizerItemSnapshot] {
         let nodes: [SidebarNode]
         switch slot {
+        case .builtIn(.computer):
+            if let root = sidebarLayout.root(for: .computer) {
+                nodes = [root]
+            } else {
+                nodes = []
+            }
         case .builtIn(let section):
             nodes = sidebarLayout.root(for: section)?.children ?? []
         case .tags:
@@ -126,6 +153,7 @@ extension BrowserViewController {
                 title: node.title,
                 defaultTitle: node.title,
                 symbolName: node.customSymbolName ?? node.icon,
+                customIcon: node.customIcon,
                 isGroup: false,
                 sectionSlot: slot,
                 isCustomItem: false,
@@ -139,6 +167,15 @@ extension BrowserViewController {
     }
 
     func applySidebarCustomizationToRoots() {
+        // Always capture the raw pre-mutation base snapshot BEFORE hiding/relocating items
+        // so hidden and relocated items remain visible and recoverable in the Customizer.
+        var snapshot: [SidebarSectionSlot: [SidebarCustomizerItemSnapshot]] = [:]
+        for section in SidebarLayoutSection.allCases {
+            snapshot[.builtIn(section)] = liveBaseItems(for: .builtIn(section))
+        }
+        snapshot[.tags] = liveBaseItems(for: .tags)
+        sidebarCustomization.rawBaseItemsSnapshot = snapshot
+
         let prefs = sidebarCustomization.preferences
         guard !prefs.isDefault else { return }
 
@@ -149,6 +186,15 @@ extension BrowserViewController {
                 let key = customizerItemKey(for: root)
                 root.customizationKey = key
                 nodesByKey[key] = root
+            } else if let section = sidebarLayout.section(for: root) {
+                let slot = SidebarSectionSlot.builtIn(section)
+                if let ov = prefs.sectionOverrides[slot] {
+                    if let customTitle = ov.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !customTitle.isEmpty {
+                        root.title = customTitle
+                    }
+                    root.customIcon = ov.effectiveIcon
+                    if let col = ov.color { root.customTintColor = col.nsColor }
+                }
             }
             for child in root.children ?? [] {
                 let key = customizerItemKey(for: child)
@@ -157,8 +203,20 @@ extension BrowserViewController {
             }
         }
 
-        // Remove hidden built-in sections.
+        // Apply overrides on non-group roots (e.g. "This Mac").
         sidebarRoots.removeAll { root in
+            if !root.group {
+                let key = customizerItemKey(for: root)
+                if prefs.hiddenItems.contains(key) { return true }
+                if let ov = prefs.itemOverrides[key] {
+                    if let customTitle = ov.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !customTitle.isEmpty {
+                        root.title = customTitle
+                    }
+                    if let sym = ov.symbolName, !sym.isEmpty { root.customSymbolName = sym }
+                    root.customIcon = ov.effectiveIcon
+                    if let col = ov.color { root.customTintColor = col.nsColor }
+                }
+            }
             if let section = sidebarLayout.section(for: root) {
                 return prefs.isSectionHidden(.builtIn(section))
             }
@@ -170,6 +228,7 @@ extension BrowserViewController {
         for category in prefs.customCategories where !category.isHidden {
             let group = SidebarNode(category.title, icon: category.symbolName ?? "folder", group: true, children: [])
             group.customSymbolName = category.symbolName
+            group.customIcon = category.effectiveIcon
             group.customTintColor = category.color?.nsColor
             group.customizationKey = SidebarSectionSlot.custom(category.id).storageKey
             customGroupMap[category.id] = group
@@ -185,7 +244,11 @@ extension BrowserViewController {
                 let key = customizerItemKey(for: child)
                 if prefs.hiddenItems.contains(key) { continue }
                 if let ov = prefs.itemOverrides[key] {
+                    if let customTitle = ov.customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !customTitle.isEmpty {
+                        child.title = customTitle
+                    }
                     if let sym = ov.symbolName, !sym.isEmpty { child.customSymbolName = sym }
+                    child.customIcon = ov.effectiveIcon
                     if let col = ov.color { child.customTintColor = col.nsColor }
                 }
                 if let targetSlot = prefs.relocatedItems[key] {
@@ -227,11 +290,12 @@ extension BrowserViewController {
             guard let target = groupNode(for: custom.section) else { continue }
             let node: SidebarNode
             if let sourceKey = custom.sourceItemKey, let original = nodesByKey[sourceKey] {
+                let isExpandableFolder = original.location?.directoryURL != nil && original.children == nil
                 node = SidebarNode(
                     custom.title,
                     location: original.location,
                     icon: custom.symbolName ?? original.icon,
-                    children: [],
+                    children: isExpandableFolder ? nil : [],
                     connectionTarget: original.connectionTarget,
                     detail: original.detail,
                     remotePin: original.remotePin,
@@ -246,6 +310,7 @@ extension BrowserViewController {
                 continue
             }
             node.customSymbolName = custom.symbolName
+            node.customIcon = custom.effectiveIcon
             node.customTintColor = custom.color?.nsColor
             node.customizationKey = "custom-item:" + custom.id.uuidString
             target.children = (target.children ?? []) + [node]

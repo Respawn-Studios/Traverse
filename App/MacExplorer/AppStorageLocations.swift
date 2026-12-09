@@ -98,6 +98,10 @@ enum AppStorageLocations {
         #endif
     }()
     static var stateDirectory: URL? { layout?.stateDirectory }
+    static var cacheDirectory: URL? { layout?.cacheDirectory }
+    static var appLogsV2Directory: URL? {
+        layout?.cacheDirectory.appendingPathComponent("app-logs-v2", isDirectory: true)
+    }
     static var folderDefaultRestoreDirectory: URL? {
         stateDirectory?.appendingPathComponent("folder-opening", isDirectory: true)
     }
